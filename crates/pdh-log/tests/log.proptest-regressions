@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc de0ce93e6756b0a4bd29472fd6ed16f3680289cb8df0eddff2965052c2968bc1 # shrinks to payloads = [Object {"": Object {"": Number(117170302370.14595)}}]

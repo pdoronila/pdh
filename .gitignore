@@ -1,0 +1,3 @@
+/target
+/plugins-dist
+.claude/settings.local.json
