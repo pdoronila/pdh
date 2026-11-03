@@ -7,7 +7,7 @@ Rust agent harness. Tiny kernel; everything else is a hot-reloadable plugin.
 Read docs/design.md before changing architecture. Decisions live in docs/adr/.
 
 ## Current phase
-Phase 0: workspace skeleton
+Phase 1: kernel
 
 ## Rules
 - The kernel (crates/pdh-kernel) knows nothing about models, tools, sessions or UI.

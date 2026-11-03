@@ -13,6 +13,10 @@ lint:
 fmt:
     cargo fmt --all
 
+# Kernel lines excluding tests (budget: 5,000)
+loc:
+    @cat crates/pdh-kernel/src/*.rs | wc -l
+
 # Build all wasm plugins into ./plugins-dist (Phase 2)
 plugins:
     @echo "no plugins yet (Phase 2)"
