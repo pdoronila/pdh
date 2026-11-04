@@ -1,0 +1,12 @@
+[plugin]
+id = "pdh.prompt.base"
+version = "0.1.0"
+kind = "wasm"
+artifact = "prompt_base.wasm"
+world = "prompt-plugin"
+
+[services]
+provide = ["prompt-section@1"]
+
+[config]
+schema = "config.schema.json"

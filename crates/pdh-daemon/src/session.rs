@@ -85,6 +85,10 @@ struct Inner {
     sandboxes: Option<Arc<pdh_sandbox::Sandboxes>>,
     /// Whether sandboxed process plugins that ask for network get it.
     plugin_network: bool,
+    /// This session's id (also the kernel's).
+    session_id: String,
+    /// A handle to itself, for plugins that need the session (Creator).
+    me: std::sync::OnceLock<std::sync::Weak<Inner>>,
 }
 
 fn hex_encode(bytes: [u8; 32]) -> String {
@@ -167,8 +171,13 @@ impl Session {
         let mut builder = KernelBuilder::new(&options.log_path)
             .resume(options.resume)
             .redactor(Arc::clone(&redactor));
-        if let Some(id) = options.session_id {
-            builder = builder.session(id);
+        match options.session_id {
+            Some(id) => builder = builder.session(id),
+            None => {
+                if let Ok(uuid) = session_key.parse() {
+                    builder = builder.session(pdh_log::SessionId(uuid));
+                }
+            }
         }
         for collection in pdh_native::collections() {
             builder = builder.collection(collection);
@@ -223,7 +232,10 @@ impl Session {
             hashes: Mutex::default(),
             sandboxes,
             plugin_network,
+            session_id: session_key.clone(),
+            me: std::sync::OnceLock::new(),
         });
+        let _ = inner.me.set(Arc::downgrade(&inner));
 
         let mut started = Vec::new();
         {
@@ -383,32 +395,12 @@ impl Session {
     /// it, replacing whatever filled the slot (even an identical entry, which
     /// reloads the plugin from its source). Returns the new plugin's id.
     pub async fn set_slot(&self, entry: Entry) -> Result<PluginId, DaemonError> {
-        let mut profile = Profile::read(&self.inner.profile_path)?;
-        match profile.plugins.iter_mut().find(|e| e.slot == entry.slot) {
-            Some(existing) => *existing = entry.clone(),
-            None => profile.plugins.push(entry.clone()),
-        }
-        self.inner.write_profile(&profile)?;
-        self.inner.put(&entry).await
+        self.inner.set_slot(entry).await
     }
 
     /// Removes a slot from the profile file and unmounts its plugin.
     pub async fn remove_slot(&self, slot: &str) -> Result<(), DaemonError> {
-        let mut profile = Profile::read(&self.inner.profile_path)?;
-        let before = profile.plugins.len();
-        profile.plugins.retain(|e| e.slot != slot);
-        if profile.plugins.len() == before {
-            return Err(DaemonError::Profile(format!("no slot {slot:?}")));
-        }
-        self.inner.write_profile(&profile)?;
-        let removed = self.inner.slots.lock().await.remove(slot);
-        if let Some((_, id)) = removed {
-            self.inner.kernel.unmount(&id).await?;
-            self.inner
-                .kernel
-                .emit("plugin.slot.removed", json!({ "slot": slot, "plugin": id }))?;
-        }
-        Ok(())
+        self.inner.remove_slot(slot).await
     }
 
     /// Re-reads the profile and swaps changed slots in place. Also runs
@@ -524,10 +516,25 @@ impl Inner {
             Source::Native(name) if name == "sandbox-exec" => {
                 Ok(Arc::new(pdh_sandbox::SandboxExec::new()))
             }
+            Source::Native(name) if name == "creator" => {
+                let me =
+                    self.me.get().cloned().ok_or_else(|| {
+                        DaemonError::NotReady("session not ready for creator".into())
+                    })?;
+                let home = entry.config["home"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(crate::pdh_home);
+                let target = entry.config["target_dir"].as_str().map(PathBuf::from);
+                Ok(Arc::new(pdh_creator::Creator::new(
+                    Arc::new(CreatorBridge { inner: me, home }),
+                    target,
+                )))
+            }
             Source::Native(name) if name == "otel-exporter" => Ok(Arc::new(
                 pdh_otel::OtelExporter::new(pdh_otel::endpoint_from_config(&entry.config)),
             )),
-            Source::Native(name) => pdh_native::by_name(&name, &self.native)
+            Source::Native(name) => pdh_native::by_name(&name, &self.native, &entry.config)
                 .ok_or_else(|| DaemonError::Profile(format!("unknown native plugin {name:?}"))),
             Source::Process(dir) => {
                 crate::process::load(
@@ -564,6 +571,33 @@ impl Inner {
             })
             .collect();
         Err(DaemonError::NotReady(waiting.join("; ")))
+    }
+
+    async fn set_slot(&self, entry: Entry) -> Result<PluginId, DaemonError> {
+        let mut profile = Profile::read(&self.profile_path)?;
+        match profile.plugins.iter_mut().find(|e| e.slot == entry.slot) {
+            Some(existing) => *existing = entry.clone(),
+            None => profile.plugins.push(entry.clone()),
+        }
+        self.write_profile(&profile)?;
+        self.put(&entry).await
+    }
+
+    async fn remove_slot(&self, slot: &str) -> Result<(), DaemonError> {
+        let mut profile = Profile::read(&self.profile_path)?;
+        let before = profile.plugins.len();
+        profile.plugins.retain(|e| e.slot != slot);
+        if profile.plugins.len() == before {
+            return Err(DaemonError::Profile(format!("no slot {slot:?}")));
+        }
+        self.write_profile(&profile)?;
+        let removed = self.slots.lock().await.remove(slot);
+        if let Some((_, id)) = removed {
+            self.kernel.unmount(&id).await?;
+            self.kernel
+                .emit("plugin.slot.removed", json!({ "slot": slot, "plugin": id }))?;
+        }
+        Ok(())
     }
 
     fn write_profile(&self, profile: &Profile) -> Result<(), DaemonError> {
@@ -692,6 +726,21 @@ fn answer_approvals(
         let mut stdin = BufReader::new(tokio::io::stdin()).lines();
         while let Some(request) = requests.recv().await {
             let p = &request.payload;
+            // Guarded requests (promotes, rollbacks) need a human: automatic
+            // approval refuses them, and says so in the log.
+            if p["guarded"] == true && matches!(mode, Approvals::Always(_)) {
+                let payload = json!({
+                    "call_id": p["call_id"],
+                    "approved": false,
+                    "reason": "guarded: needs a human's approval; automatic approval refuses it",
+                });
+                if let Err(error) =
+                    kernel.emit_caused("tool.call.approval.resolved", payload, request.seq)
+                {
+                    tracing::error!(%error, "could not record approval");
+                }
+                continue;
+            }
             let approved = match mode {
                 Approvals::Always(answer) => answer,
                 Approvals::External => continue,
@@ -752,5 +801,119 @@ async fn reload_on_change(inner: Arc<Inner>, mut changes: mpsc::UnboundedReceive
                 )
                 .ok();
         }
+    }
+}
+
+/// `pdh.creator`'s view of this session.
+struct CreatorBridge {
+    inner: std::sync::Weak<Inner>,
+    home: PathBuf,
+}
+
+impl CreatorBridge {
+    fn inner(&self) -> Result<Arc<Inner>, String> {
+        self.inner
+            .upgrade()
+            .ok_or_else(|| "the session has closed".to_owned())
+    }
+}
+
+impl pdh_creator::CreatorHost for CreatorBridge {
+    fn session_id(&self) -> String {
+        self.inner()
+            .map(|i| i.session_id.clone())
+            .unwrap_or_default()
+    }
+
+    fn home(&self) -> PathBuf {
+        self.home.clone()
+    }
+
+    fn workspace(&self) -> PathBuf {
+        self.inner()
+            .map(|i| i.native.workspace.clone())
+            .unwrap_or_default()
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.inner().map(|i| i.log_path.clone()).unwrap_or_default()
+    }
+
+    fn flush_log(&self) {
+        if let Ok(i) = self.inner() {
+            let _ = i.kernel.flush_log();
+        }
+    }
+
+    fn inspect(&self) -> pdh_kernel::BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async move {
+            let inner = self.inner()?;
+            let snapshot = inner.kernel.snapshot().await.map_err(|e| e.to_string())?;
+            let slots = inner.slots.lock().await.clone();
+            let plugins: Vec<Value> = snapshot
+                .plugins
+                .iter()
+                .map(|p| {
+                    let slot = slots
+                        .iter()
+                        .find(|(_, (_, id))| id == &p.id)
+                        .map(|(s, _)| s.clone());
+                    let provides: Vec<&str> = snapshot
+                        .providers
+                        .iter()
+                        .filter(|(_, ids)| ids.contains(&p.id))
+                        .map(|(s, _)| s.as_str())
+                        .collect();
+                    json!({
+                        "id": p.id.as_str(),
+                        "version": p.version,
+                        "state": format!("{:?}", p.state).to_lowercase(),
+                        "slot": slot,
+                        "provides": provides,
+                        "requires": p.require.iter().map(ServiceName::as_str).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            let slot_entries: BTreeMap<String, Value> = slots
+                .iter()
+                .map(|(s, (e, _))| (s.clone(), serde_json::to_value(e).unwrap_or(Value::Null)))
+                .collect();
+            Ok(json!({ "plugins": plugins, "slots": slot_entries }))
+        })
+    }
+
+    fn slot(&self, slot: &str) -> pdh_kernel::BoxFuture<'_, Option<Value>> {
+        let slot = slot.to_owned();
+        Box::pin(async move {
+            let inner = self.inner().ok()?;
+            let slots = inner.slots.lock().await;
+            slots
+                .get(&slot)
+                .and_then(|(e, _)| serde_json::to_value(e).ok())
+        })
+    }
+
+    fn put_slot(&self, entry: Value) -> pdh_kernel::BoxFuture<'_, Result<String, String>> {
+        Box::pin(async move {
+            let inner = self.inner()?;
+            let entry: Entry =
+                serde_json::from_value(entry).map_err(|e| format!("bad entry: {e}"))?;
+            let id = inner.set_slot(entry).await.map_err(|e| e.to_string())?;
+            inner.kernel.settle().await.map_err(|e| e.to_string())?;
+            Ok(id.as_str().to_owned())
+        })
+    }
+
+    fn remove_slot(&self, slot: &str) -> pdh_kernel::BoxFuture<'_, Result<(), String>> {
+        let slot = slot.to_owned();
+        Box::pin(async move {
+            let inner = self.inner()?;
+            inner.remove_slot(&slot).await.map_err(|e| e.to_string())
+        })
+    }
+
+    fn profile_toml(&self) -> Result<String, String> {
+        let inner = self.inner()?;
+        std::fs::read_to_string(&inner.profile_path).map_err(|e| e.to_string())
     }
 }

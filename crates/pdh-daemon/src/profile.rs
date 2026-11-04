@@ -174,6 +174,10 @@ native = "session-store"
 [[plugin]]
 slot = "exec"
 native = "host-exec"
+
+[[plugin]]
+slot = "prompt"
+native = "prompt-assembler"
 "#;
 
 /// One patch entry: like [`Entry`] but every field optional, plus `remove`.
@@ -233,6 +237,32 @@ pub fn home_patch(home: &Path) -> PathBuf {
 }
 
 pub fn compose(profile: &Path, home: &Path, patches: &[PathBuf]) -> Result<Composed, DaemonError> {
+    compose_with(profile, home, patches, false)
+}
+
+static SAFE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns on `pdh --safe` for this process (children get `PDH_SAFE=1`).
+pub fn set_safe() {
+    SAFE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Is `pdh --safe` in effect (the flag, or `PDH_SAFE=1` from a parent)?
+pub fn safe_mode() -> bool {
+    SAFE.load(std::sync::atomic::Ordering::SeqCst)
+        || std::env::var("PDH_SAFE").is_ok_and(|v| v == "1")
+}
+
+/// [`compose`]; with `safe`, built-in plugins only: no `$PDH_HOME` patch, no
+/// `--patch` files, and no slot whose plugin lives under `$PDH_HOME/plugins`
+/// or `$PDH_HOME/creator` (user-installed or self-created).
+pub fn compose_with(
+    profile: &Path,
+    home: &Path,
+    patches: &[PathBuf],
+    safe: bool,
+) -> Result<Composed, DaemonError> {
+    let patches: &[PathBuf] = if safe { &[] } else { patches };
     let mut layers = vec![Layer {
         source: "built-in".into(),
         hash: hash(BUILT_IN),
@@ -247,13 +277,15 @@ pub fn compose(profile: &Path, home: &Path, patches: &[PathBuf]) -> Result<Compo
     let base = absolute_dir(profile);
     let main: Profile = toml::from_str(&text)
         .map_err(|e| DaemonError::Profile(format!("{}: {e}", profile.display())))?;
-    let main = main.absolute(&base);
+    let mut main = main.absolute(&base);
+    for entry in &mut main.plugins {
+        absolutize_config(&mut entry.config, &base);
+    }
     check_slots(&main, profile)?;
     apply(&mut out, Patch::from_profile(main));
 
     let home_file = home_patch(home);
-    let files = home_file
-        .is_file()
+    let files = (home_file.is_file() && !safe)
         .then_some(home_file)
         .into_iter()
         .chain(patches.iter().cloned());
@@ -265,6 +297,22 @@ pub fn compose(profile: &Path, home: &Path, patches: &[PathBuf]) -> Result<Compo
         });
         let patch = parse_patch(&text, &file.display().to_string(), &absolute_dir(&file))?;
         apply(&mut out, patch);
+    }
+    if safe {
+        let user = [home.join("plugins"), home.join("creator")];
+        let before: Vec<String> = out.plugins.iter().map(|e| e.slot.clone()).collect();
+        out.plugins.retain(|e| {
+            let path = e.wasm.as_ref().or(e.process.as_ref());
+            !path.is_some_and(|p| user.iter().any(|u| p.starts_with(u)))
+        });
+        let dropped: Vec<String> = before
+            .into_iter()
+            .filter(|s| out.entry(s).is_none())
+            .collect();
+        layers.push(Layer {
+            source: format!("--safe (dropped: {})", dropped.join(", ")),
+            hash: String::new(),
+        });
     }
     for entry in &out.plugins {
         entry.source(Path::new("/"))?;
@@ -365,8 +413,41 @@ fn parse_patch(text: &str, source: &str, base: &Path) -> Result<Patch, DaemonErr
                 *path = base.join(&*path);
             }
         }
+        if let Some(config) = &mut p.config {
+            absolutize_config(config, base);
+        }
     }
     Ok(patch)
+}
+
+/// Config strings that start with `./` or `../` are paths relative to the
+/// layer file; make them absolute so they survive the composed profile
+/// being written elsewhere.
+fn absolutize_config(value: &mut Value, base: &Path) {
+    match value {
+        Value::String(s) if s.starts_with("./") || s.starts_with("../") => {
+            let joined = base.join(&*s);
+            *s = normalize(&joined).display().to_string();
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| absolutize_config(v, base)),
+        Value::Object(map) => map.values_mut().for_each(|v| absolutize_config(v, base)),
+        _ => {}
+    }
+}
+
+/// Resolves `.` and `..` components without touching the filesystem.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn check_slots(profile: &Profile, path: &Path) -> Result<(), DaemonError> {

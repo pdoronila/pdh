@@ -7,6 +7,7 @@ license.workspace = true
 description = "Kernel-adjacent native plugins: tool-registry, session-store, host-exec"
 
 [dependencies]
+blake3.workspace = true
 pdh-kernel.workspace = true
 pdh-log.workspace = true
 serde_json.workspace = true

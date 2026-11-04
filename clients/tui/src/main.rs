@@ -331,6 +331,7 @@ async fn perform(
                         env,
                         title: None,
                         patches: Vec::new(),
+                        safe: std::env::var("PDH_SAFE").is_ok_and(|v| v == "1"),
                     })
                     .await;
                 let _ = tx.send(match r {

@@ -658,6 +658,12 @@ fn approval_modal(f: &mut Frame, a: &pdh_client::Approval, area: Rect) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(format!("policy: {reason}"), DIM)));
     }
+    if a.guarded {
+        lines.push(Line::from(Span::styled(
+            "This changes PDH itself; only you can approve it.",
+            Style::new().fg(Color::Yellow).bold(),
+        )));
+    }
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::styled(" y ", Style::new().bg(Color::Green).fg(Color::Black).bold()),

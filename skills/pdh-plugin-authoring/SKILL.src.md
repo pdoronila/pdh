@@ -1,0 +1,178 @@
+---
+name: pdh-plugin-authoring
+description: How PDH plugins work and how to write, build, trial and promote one (manifest, worlds, capabilities, events, common failures). Load before creating or changing a plugin.
+---
+<!-- generated-notice -->
+
+# Writing PDH plugins
+
+Everything in PDH except the kernel is a plugin. A plugin provides services
+(versioned names like `tool@1`), may require or optionally use others, and
+talks to the rest of the system only through its context: every event it
+emits and every service call it makes is logged.
+
+## Hosts
+
+| Host | What | Use for |
+| --- | --- | --- |
+| WASM | A WASI 0.3 component built with `wit-bindgen`, sandboxed by wasmtime, capabilities denied unless granted | Almost everything; the only kind Creator builds |
+| Process | Any executable speaking JSON-RPC 2.0 over stdio (one message per line), supervised and restarted on crash, optionally run in the sandbox | Plugins that need a language runtime or a host binary |
+| Native | Rust inside the daemon | First-party infrastructure only (registry, session store, sandbox); not available to created plugins |
+
+## The manifest (`pdh-plugin.toml`)
+
+```toml
+[plugin]
+id = "pdh.tool.example"      # unique; dotted
+version = "0.1.0"
+kind = "wasm"                # or "process" (then `command = [...]` instead of artifact/world)
+artifact = "example.wasm"    # the built component, next to the manifest
+world = "tool-plugin"        # one of the worlds below
+
+[services]
+provide = ["tool@1"]
+require = []                 # mount waits until these have providers
+optional = []                # callable if present; never blocks the mount
+
+[capabilities]               # all denied unless listed
+fs = []                      # "workspace:ro" | "workspace:rw"  (the workspace appears at /workspace)
+net = []                     # "host:port", "*" for any; also gates outgoing HTTP
+env = []                     # globs of env var names the profile may grant
+exec = false                 # may call exec@* / sandbox@* services
+
+[config]
+schema = "config.schema.json" # JSON Schema; config is validated before load
+
+[limits]
+fuel = 1000000000
+memory_mb = 32
+```
+
+A plugin can only call services it lists in `require` or `optional`.
+
+**Capability ceiling for plugins PDH builds itself:** at most
+`fs = ["workspace:ro"]` (or `workspace:rw` when asked for), no `net`, no
+`env`, no `exec`. Anything wider must be requested at promote time, and the
+human sees it in the approval prompt.
+
+## Worlds
+
+All worlds import the same `host` interface:
+
+<!-- wit:interface:host -->
+
+Shared types:
+
+<!-- wit:interface:types -->
+
+The worlds:
+
+<!-- worlds -->
+
+### tool-plugin: tools the agent can call
+
+<!-- wit:interface:tool -->
+
+<!-- template:tool-plugin:src/lib.rs -->
+
+Tool names are dotted (`todo.count`). `input_schema` is a JSON Schema
+string; `call.input` is JSON text. Write streamed output to the stream and
+the final result to the future. `ToolResult::Ok` carries JSON text (a
+string is fine), `Error`/`Denied` a message.
+
+### prompt-plugin: sections of the system prompt
+
+<!-- wit:interface:prompt-section -->
+
+<!-- template:prompt-plugin:src/lib.rs -->
+
+### ui-plugin: panels in every client
+
+<!-- wit:interface:ui-contribution -->
+
+<!-- template:ui-plugin:src/lib.rs -->
+
+View tree nodes: `panel {title, children}`, `text`, `markdown`, `stat {label,
+value}`, `list {items}`, `table {columns, rows}`, `diff`, `terminal {stream,
+text}`, `button {label, command, args}`, `form {fields, submit}`. Unknown
+types render as a placeholder.
+
+### policy-plugin: allow, deny or ask for each tool call
+
+<!-- wit:interface:policy -->
+
+<!-- template:policy-plugin:src/lib.rs -->
+
+Changing `policy@1` always needs a human's approval.
+
+### model-plugin: a model provider
+
+<!-- wit:interface:model-provider -->
+
+<!-- template:model-plugin:src/lib.rs -->
+
+### loop-plugin: the agent loop
+
+<!-- wit:interface:agent-loop -->
+
+<!-- template:loop-plugin:src/lib.rs -->
+
+## Files of a WASM plugin
+
+<!-- template:tool-plugin:Cargo.toml -->
+
+<!-- template:tool-plugin:pdh-plugin.toml -->
+
+<!-- template:tool-plugin:config.schema.json -->
+
+## Building and testing
+
+**In Creator mode** (the tools do the steps; you supply the code):
+
+1. `pdh_inspect` to see what is mounted and which services exist.
+2. `plugin_scaffold {name, world}`: creates the plugin from the template above and returns its files.
+3. `plugin_build {name, files: {"src/lib.rs": "..."}}`: writes the files and builds. On errors it returns `{file, line, message}` items; fix and build again.
+4. `plugin_trial {build_id, tests: [{tool, input}]}`: mounts the build in a throwaway child kernel with mock services, runs its health check (tool specs, prompt sections or views) and the test calls. Fix until it passes.
+5. `plugin_promote {build_id, slot}`: needs a passing trial and a human's approval; installs the plugin, mounts it in this session, health-checks it, and rolls back on failure. Then use it.
+6. `mode_save {name}` saves the current setup as a profile.
+
+**In the repo:**
+
+```sh
+cargo pdh new-plugin <name> --world <world>   # scaffold into plugins/<name>
+just plugins                                  # build every plugin into plugins-dist/
+cargo nextest run --workspace                 # host tests (they build plugins themselves)
+```
+
+Names are kebab-case (`[a-z][a-z0-9-]*`). The crate builds for
+`wasm32-wasip2`; `wit-bindgen` generates the bindings from the WIT at
+compile time.
+
+## Services, events and the log
+
+- Call services with `host::call_service(service, method, args_json)`. The
+  common ones: `tool-registry@1` (`specs`, `dispatch`), `session-store@1`
+  (`messages`), `model@1` (`complete`), `prompt@1` (`assemble`), `skill@1`
+  (`list`, `get`), `exec@1` (`run`, needs `exec`), `sandbox@1`.
+- Emit events with `host::emit(topic, payload_json)`. Every event is written
+  to the session log before anyone sees it. Topics are dotted; use your own
+  prefix (`todo.counted`) and keep payloads small (big ones go to the blob
+  store automatically). Secrets are redacted on the way in.
+- Tool calls are logged by the registry as `tool.call.requested` →
+  `policy` → (`approval.*`) → `started` → `output`* → `finished`; your
+  streamed output becomes `tool.call.output`.
+- Prompt sections become `context.injected {kind: "prompt_section"}`;
+  loaded skills `context.injected {kind: "skill"}`.
+
+## Common failures
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `component does not export world X` | `world` in the manifest differs from the `world:` in `wit_bindgen::generate!` | Make them the same |
+| `capability ... not allowed` / file reads fail | The manifest doesn't grant it (`fs`, `net`, `env`) | Add the capability; for created plugins, stay within the ceiling or ask at promote |
+| `call-service: X is not required or optional` | Calling a service the manifest doesn't list | Add it to `require` or `optional` |
+| Plugin stuck `pending` | A `require`d service has no provider | Use `optional` if you can work without it |
+| Remount loop | Two plugins require each other, or a plugin replaces a provider it depends on | Break the cycle; depend on the narrower service |
+| `trial failed: wasm trap` | A panic (`unwrap`, index out of bounds) in your code | Return errors instead; the trial shows where |
+| `out of fuel` | An unbounded loop | Bound it or raise `[limits] fuel` |
+| A cancelled turn loses UI plugin state | The instance was discarded mid-call | Keep state derivable from events (it is replayed on mount) |

@@ -1,10 +1,10 @@
 //! {{name}}: a PDH tool plugin (world `tool-plugin`).
 //!
-//! Build with `just plugins`; output streams on the first tuple element and
+//! Build with `just plugins` (in the repo) or `plugin_build` (Creator); output streams on the first tuple element and
 //! the final result resolves the future.
 
 wit_bindgen::generate!({
-    path: "../../crates/pdh-wit/wit",
+    path: "{{wit}}",
     world: "tool-plugin",
 });
 

@@ -1,0 +1,9 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "files": { "type": "array", "items": { "type": "string" }, "description": "Rule files to read, in order (default AGENTS.md, CLAUDE.md)" },
+    "max_chars": { "type": "integer", "minimum": 100 }
+  }
+}

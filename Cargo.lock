@@ -4974,6 +4974,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "pdh-creator"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "pdh-index",
+ "pdh-kernel",
+ "pdh-log",
+ "pdh-templates",
+ "pdh-wasm-host",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 1.1.8+spec-1.1.0",
+ "tracing",
+]
+
+[[package]]
 name = "pdh-daemon"
 version = "0.1.0"
 dependencies = [
@@ -4984,6 +5003,7 @@ dependencies = [
  "getrandom 0.4.3",
  "notify",
  "pdh-client",
+ "pdh-creator",
  "pdh-index",
  "pdh-kernel",
  "pdh-log",
@@ -5066,6 +5086,7 @@ dependencies = [
 name = "pdh-native"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "pdh-kernel",
  "pdh-log",
  "serde_json",
@@ -5127,6 +5148,10 @@ dependencies = [
  "tokio",
  "tracing",
 ]
+
+[[package]]
+name = "pdh-templates"
+version = "0.1.0"
 
 [[package]]
 name = "pdh-tui"
@@ -9757,6 +9782,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "pdh-templates",
 ]
 
 [[package]]

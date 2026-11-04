@@ -1,0 +1,15 @@
+[plugin]
+id = "pdh.prompt.project-rules"
+version = "0.1.0"
+kind = "wasm"
+artifact = "prompt_project_rules.wasm"
+world = "prompt-plugin"
+
+[services]
+provide = ["prompt-section@1"]
+
+[capabilities]
+fs = ["workspace:ro"]
+
+[config]
+schema = "config.schema.json"

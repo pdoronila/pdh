@@ -1,37 +1,19 @@
 //! Repo tasks, run as `cargo pdh <task>`.
 //!
-//! - `new-plugin <name> --world tool-plugin [--dir <plugins dir>]`
+//! - `new-plugin <name> --world <world> [--dir <plugins dir>]`
+//! - `gen-skill [--check]`: regenerate `skills/pdh-plugin-authoring/SKILL.md`
+//!   from its source, the WIT and the templates (`--check` fails on drift).
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-const TOOL_PLUGIN: &[(&str, &str)] = &[
-    (
-        "Cargo.toml",
-        include_str!("../templates/tool-plugin/Cargo.toml"),
-    ),
-    (
-        "pdh-plugin.toml",
-        include_str!("../templates/tool-plugin/pdh-plugin.toml"),
-    ),
-    (
-        "config.schema.json",
-        include_str!("../templates/tool-plugin/config.schema.json"),
-    ),
-    (
-        "src/lib.rs",
-        include_str!("../templates/tool-plugin/lib.rs"),
-    ),
-];
+use pdh_templates::{WORLDS, render, valid_name};
 
-const WORLDS: &[&str] = &[
-    "tool-plugin",
-    "model-plugin",
-    "policy-plugin",
-    "loop-plugin",
-    "ui-plugin",
-];
+/// From a plugin in `plugins/<name>` to the repo's WIT.
+const REPO_WIT: &str = "../../crates/pdh-wit/wit";
+
+mod skill;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -43,7 +25,22 @@ fn main() -> Result<()> {
             println!("build it with `just plugins`");
             Ok(())
         }
-        _ => bail!("usage: cargo pdh new-plugin <name> --world tool-plugin [--dir <plugins dir>]"),
+        Some("gen-skill") => {
+            let check = args.iter().any(|a| a == "--check");
+            let changed = skill::generate(&skill::repo(), check)?;
+            match (check, changed) {
+                (true, true) => bail!(
+                    "skills/pdh-plugin-authoring/SKILL.md is out of date with the WIT or templates; run `cargo pdh gen-skill`"
+                ),
+                (true, false) => println!("skill is up to date"),
+                (false, true) => println!("wrote skills/pdh-plugin-authoring/SKILL.md"),
+                (false, false) => println!("skill already up to date"),
+            }
+            Ok(())
+        }
+        _ => bail!(
+            "usage: cargo pdh new-plugin <name> --world <world> [--dir <plugins dir>] | cargo pdh gen-skill [--check]"
+        ),
     }
 }
 
@@ -79,35 +76,26 @@ impl NewPlugin {
 
 fn new_plugin(opts: &NewPlugin) -> Result<PathBuf> {
     let name = &opts.name;
-    let valid = name.starts_with(|c: char| c.is_ascii_lowercase())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    if !valid {
+    if !valid_name(name) {
         bail!("plugin name {name:?} must be kebab-case ([a-z][a-z0-9-]*)");
     }
-    let template = match opts.world.as_str() {
-        "tool-plugin" => TOOL_PLUGIN,
-        world if WORLDS.contains(&world) => bail!("no template for {world} yet; only tool-plugin"),
-        world => bail!(
-            "unknown world {world}; expected one of {}",
+    let Some(files) = render(&opts.world, name, REPO_WIT) else {
+        bail!(
+            "unknown world {}; expected one of {}",
+            opts.world,
             WORLDS.join(", ")
-        ),
+        );
     };
     let dir = opts.plugins_dir.join(name);
     if dir.exists() {
         bail!("{} already exists", dir.display());
     }
-    let snake = name.replace('-', "_");
-    for (path, contents) in template {
+    for (path, text) in files {
         let target = dir.join(path);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        let text = contents
-            .replace("{{name}}", name)
-            .replace("{{snake}}", &snake);
         std::fs::write(&target, text).with_context(|| format!("writing {}", target.display()))?;
     }
     Ok(dir)
@@ -136,6 +124,7 @@ mod tests {
         assert!(manifest.contains("artifact = \"word_count.wasm\""));
         let lib = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
         assert!(lib.contains("name: \"word-count\".into()"));
+        assert!(lib.contains(REPO_WIT));
         assert!(!lib.contains("{{"));
         assert!(
             new_plugin(&opts("word-count", "tool-plugin", &tmp)).is_err(),
@@ -148,7 +137,7 @@ mod tests {
     fn rejects_bad_names_and_worlds() {
         let tmp = std::env::temp_dir();
         assert!(new_plugin(&opts("Bad_Name", "tool-plugin", &tmp)).is_err());
-        assert!(new_plugin(&opts("x", "model-plugin", &tmp)).is_err());
+        assert!(new_plugin(&opts("Bad", "model-plugin", &tmp)).is_err());
         assert!(new_plugin(&opts("x", "nope", &tmp)).is_err());
     }
 

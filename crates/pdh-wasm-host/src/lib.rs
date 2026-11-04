@@ -21,6 +21,7 @@ mod manifest;
 mod model;
 mod plugin;
 mod policy;
+mod prompt;
 mod reload;
 mod runtime;
 mod state;

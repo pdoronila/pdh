@@ -35,6 +35,7 @@ impl Harness {
                 home: home.path().to_owned(),
                 token: TOKEN.into(),
                 redaction_key: Some([7; 32]),
+                safe: false,
             },
             socket: Some(socket.clone()),
             websocket: true,
@@ -62,6 +63,7 @@ impl Harness {
                 env: Default::default(),
                 title: None,
                 patches: Vec::new(),
+                safe: false,
             })
             .await
             .unwrap()
@@ -629,6 +631,7 @@ async fn images_go_to_the_blob_store_and_the_model() {
             env: [("PDH_TEST_IMAGE_KEY".to_string(), key.clone())].into(),
             title: None,
             patches: Vec::new(),
+            safe: false,
         })
         .await
         .unwrap()

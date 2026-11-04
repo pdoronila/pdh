@@ -111,6 +111,8 @@ pub struct Approval {
     pub seq: u64,
     /// `None` while waiting.
     pub approved: Option<bool>,
+    /// Changes PDH itself (promote, rollback): only a person may approve.
+    pub guarded: bool,
 }
 
 fn stop_streaming(turn: &mut Turn) {
@@ -270,6 +272,7 @@ impl Transcript {
                     reason: str_of(&p["reason"]),
                     seq: event.seq,
                     approved: None,
+                    guarded: p["guarded"] == true,
                 };
                 self.pending
                     .insert(approval.call_id.clone(), approval.clone());

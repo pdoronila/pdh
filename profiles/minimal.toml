@@ -56,3 +56,15 @@ native = "session-store"
 [[plugin]]
 slot = "exec"
 native = "host-exec"
+
+[[plugin]]
+slot = "prompt"
+native = "prompt-assembler"
+
+[[plugin]]
+slot = "prompt-base"
+wasm = "../plugins-dist/prompt-base"
+
+[[plugin]]
+slot = "rules"
+wasm = "../plugins-dist/prompt-project-rules"

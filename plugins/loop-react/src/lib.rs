@@ -16,10 +16,6 @@ use pdh::core::host;
 use serde_json::{Value, json};
 
 const DEFAULT_MAX_STEPS: u64 = 24;
-const DEFAULT_SYSTEM: &str = "You are PDH, a coding agent working in the user's workspace. \
-Use the tools to inspect and change files and to run commands; paths are relative to the \
-workspace root. Read before you edit, keep changes minimal, run the project's tests to check \
-your work, and finish with a short summary of what you did.";
 
 struct Loop;
 
@@ -36,7 +32,6 @@ impl Guest for Loop {
     async fn run_turn(session_id: String, user_input: String) -> Result<String, String> {
         let config: Value = serde_json::from_str(&host::config()).unwrap_or_default();
         let max_steps = config["max_steps"].as_u64().unwrap_or(DEFAULT_MAX_STEPS);
-        let system = config["system"].as_str().unwrap_or(DEFAULT_SYSTEM);
         let input: Value = serde_json::from_str(&user_input).unwrap_or(Value::String(user_input));
         let text = input
             .as_str()
@@ -51,8 +46,17 @@ impl Guest for Loop {
         emit("session.user", user);
         for step in 0..max_steps {
             let history = call("session-store@1", "messages", json!({})).await?;
-            let mut messages =
-                vec![json!({ "role": "system", "content": [{ "type": "text", "text": system }] })];
+            // The system prompt is assembled from prompt-section plugins; the
+            // loop owns no prompt text. Without an assembler there is none.
+            let system = call("prompt@1", "assemble", json!({}))
+                .await
+                .ok()
+                .and_then(|p| p["text"].as_str().map(str::to_owned))
+                .filter(|t| !t.is_empty());
+            let mut messages: Vec<Value> = system
+                .map(|text| json!({ "role": "system", "content": [{ "type": "text", "text": text }] }))
+                .into_iter()
+                .collect();
             messages.extend(history.as_array().cloned().unwrap_or_default());
             let tools = call("tool-registry@1", "specs", json!({})).await?;
             let mut request = json!({ "messages": messages, "tools": tools });

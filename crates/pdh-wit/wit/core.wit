@@ -79,8 +79,21 @@ interface ui-contribution {
   command: func(name: string, args: json) -> result<json, string>;
 }
 
+/// Prompt sections. The `prompt-assembler` orders every provider's sections,
+/// enforces a token budget (dropping optional, low-priority ones first) and
+/// logs one `context.injected` per section.
+interface prompt-section {
+  use types.{json};
+  /// `[{id, order, priority, optional, text}]`: `order` sorts sections
+  /// (lower first), `priority` decides what an over-budget prompt drops
+  /// first (lower first) among `optional` ones. `context` is
+  /// `{workspace, session}`.
+  sections: func(context: json) -> json;
+}
+
 world tool-plugin { import host; export tool; }
 world model-plugin { import host; export model-provider; }
 world policy-plugin { import host; export policy; }
 world loop-plugin { import host; export agent-loop; }
 world ui-plugin { import host; export ui-contribution; }
+world prompt-plugin { import host; export prompt-section; }

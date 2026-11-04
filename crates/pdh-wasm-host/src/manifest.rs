@@ -50,6 +50,7 @@ pub enum World {
     PolicyPlugin,
     LoopPlugin,
     UiPlugin,
+    PromptPlugin,
 }
 
 impl fmt::Display for World {
@@ -60,6 +61,7 @@ impl fmt::Display for World {
             Self::PolicyPlugin => "policy-plugin",
             Self::LoopPlugin => "loop-plugin",
             Self::UiPlugin => "ui-plugin",
+            Self::PromptPlugin => "prompt-plugin",
         })
     }
 }

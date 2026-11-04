@@ -1,0 +1,22 @@
+[plugin]
+id = "pdh.policy.{{name}}"
+version = "0.1.0"
+kind = "wasm"
+artifact = "{{snake}}.wasm"
+world = "policy-plugin"
+
+[services]
+provide = ["policy@1"]
+
+# Everything is denied unless granted here.
+[capabilities]
+fs = []        # "workspace:ro" or "workspace:rw"
+net = []       # "host:port", "*" matches any
+exec = false
+
+[config]
+schema = "config.schema.json"
+
+[limits]
+fuel = 1000000000
+memory_mb = 32

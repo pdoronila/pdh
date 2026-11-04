@@ -3,7 +3,6 @@
   "type": "object",
   "properties": {
     "max_steps": { "type": "integer", "minimum": 1 },
-    "system": { "type": "string" },
     "model": { "type": "string" },
     "params": { "type": "object" }
   },

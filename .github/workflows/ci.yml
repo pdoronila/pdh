@@ -28,7 +28,9 @@ jobs:
       - run: just test
       - run: just lint
       - run: just plugins
-      - name: Plugin template builds
+      - name: Every plugin template builds
         run: |
-          cargo pdh new-plugin ci-smoke --world tool-plugin
-          cd plugins && cargo build --release -q -p ci-smoke
+          for w in tool model policy loop ui prompt; do cargo pdh new-plugin ci-$w --world $w-plugin; done
+          cd plugins && cargo build --release -q -p ci-tool -p ci-model -p ci-policy -p ci-loop -p ci-ui -p ci-prompt
+      - name: The plugin-authoring skill matches the WIT and templates
+        run: cargo pdh gen-skill --check

@@ -301,6 +301,9 @@ pub struct SessionCreate {
     /// `$PDH_HOME/profile.patch.toml`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patches: Vec<PathBuf>,
+    /// Built-in plugins only (`pdh --safe`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub safe: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

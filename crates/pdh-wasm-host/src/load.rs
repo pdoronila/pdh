@@ -18,6 +18,7 @@ pub(crate) enum Pre {
     Policy(pdh_wit::policy::PolicyPluginPre<HostState>),
     Loop(pdh_wit::agent_loop::LoopPluginPre<HostState>),
     Ui(pdh_wit::ui::UiPluginPre<HostState>),
+    Prompt(pdh_wit::prompt::PromptPluginPre<HostState>),
 }
 
 /// The session's events so far, for replaying into a UI plugin at mount.
@@ -175,6 +176,9 @@ impl WasmHost {
             World::UiPlugin => {
                 Pre::Ui(pdh_wit::ui::UiPluginPre::new(instance_pre).map_err(exports_err)?)
             }
+            World::PromptPlugin => Pre::Prompt(
+                pdh_wit::prompt::PromptPluginPre::new(instance_pre).map_err(exports_err)?,
+            ),
         };
 
         let limits = file.limits;

@@ -48,6 +48,7 @@ wasmtime-wasi-http = { version = "=50.0.1", default-features = false, features =
 wat = "1"
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
 
+pdh-creator = { path = "crates/pdh-creator" }
 pdh-client = { path = "crates/pdh-client" }
 pdh-index = { path = "crates/pdh-index" }
 pdh-kernel = { path = "crates/pdh-kernel" }
@@ -55,6 +56,7 @@ pdh-log = { path = "crates/pdh-log" }
 pdh-native = { path = "crates/pdh-native" }
 pdh-otel = { path = "crates/pdh-otel" }
 pdh-protocol = { path = "crates/pdh-protocol" }
+pdh-templates = { path = "crates/pdh-templates" }
 pdh-sandbox = { path = "crates/pdh-sandbox" }
 pdh-proc-host = { path = "crates/pdh-proc-host" }
 pdh-wasm-host = { path = "crates/pdh-wasm-host" }

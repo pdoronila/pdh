@@ -300,10 +300,10 @@ impl Registry {
         }
 
         let specs = self.specs().await?;
-        let Some(provider) = specs
+        let Some((provider, guarded)) = specs
             .iter()
             .find(|(_, s)| s["name"] == name.as_str())
-            .map(|(i, _)| *i)
+            .map(|(i, s)| (*i, s["requires_approval"] == true))
         else {
             return finish(
                 "error",
@@ -329,11 +329,18 @@ impl Registry {
                 );
             }
         };
-        let decision = verdict["decision"].as_str().unwrap_or("deny").to_owned();
-        let reason = verdict["reason"].clone();
+        let mut decision = verdict["decision"].as_str().unwrap_or("deny").to_owned();
+        let mut reason = verdict["reason"].clone();
+        // Guarded tools (spec `requires_approval`) always ask a human,
+        // whatever the policy says; a policy deny still stands.
+        let overridden = guarded && decision == "allow";
+        if overridden {
+            decision = "ask".into();
+            reason = json!("requires a human's approval (guarded tool)");
+        }
         let decided = self.emit(
             "tool.call.policy",
-            json!({ "call_id": call_id, "decision": decision, "reason": reason }),
+            json!({ "call_id": call_id, "decision": decision, "reason": reason, "guarded": guarded, "policy_overridden": overridden }),
             Some(requested),
         )?;
         unfinished.at(decided);
@@ -349,6 +356,9 @@ impl Registry {
                 let mut ask = call.clone();
                 if let Some(obj) = ask.as_object_mut() {
                     obj.insert("reason".into(), reason.clone());
+                    if guarded {
+                        obj.insert("guarded".into(), json!(true));
+                    }
                 }
                 unfinished.at(self.emit("tool.call.approval.requested", ask, Some(decided))?);
                 let cancel = self.ctx.cancel_token();

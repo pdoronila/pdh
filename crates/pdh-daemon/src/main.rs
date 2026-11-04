@@ -15,6 +15,7 @@ use pdh_daemon::{Approvals, Session, SessionOptions, pdh_home, profile};
 use tokio::io::AsyncBufReadExt;
 
 const USAGE: &str = "usage:
+  pdh [--safe] <command>    (--safe: built-in plugins only)
   pdh daemon [stop|status]
   pdh run --profile <name|path> [--workspace <dir>] [--patch <file>]... [--resume <id>] [--yes] \"prompt\"
   pdh run --in-process [--session <dir> | --resume <dir>] ...   (no daemon)
@@ -38,7 +39,13 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_env("PDH_LOG"))
         .with_writer(std::io::stderr)
         .init();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `pdh --safe <command>`: built-in plugins only, for this command and
+    // anything it starts (a daemon, the TUI).
+    if args.first().is_some_and(|a| a == "--safe") {
+        args.remove(0);
+        profile::set_safe();
+    }
     match args.first().map(String::as_str) {
         Some("run") => run(&args[1..]).await,
         Some("daemon") => daemon(&args[1..]).await,
@@ -136,7 +143,7 @@ async fn run_in_process(args: RunArgs) -> Result<()> {
         .with_context(|| format!("creating {}", session_dir.display()))?;
     // The composed profile (built-in, profile, $PDH_HOME patch, --patch)
     // is what the session runs from and watches.
-    let composed = profile::compose(&profile, &home, &args.patches)?;
+    let composed = profile::compose_with(&profile, &home, &args.patches, profile::safe_mode())?;
     let effective = session_dir.join("profile.toml");
     std::fs::write(&effective, toml::to_string(&composed.profile)?)?;
     let session = Session::start(SessionOptions {
@@ -200,6 +207,7 @@ async fn run_client(args: RunArgs) -> Result<()> {
                     env: env.clone(),
                     title: None,
                     patches: args.patches.clone(),
+                    safe: profile::safe_mode(),
                 })
                 .await?;
             created.session_id
@@ -244,7 +252,15 @@ async fn run_client(args: RunArgs) -> Result<()> {
         let p = &event.payload;
         match event.topic.as_str() {
             "tool.call.approval.requested" => {
-                let approved = if args.yes {
+                // `--yes` never answers guarded requests: they need a person.
+                let guarded = p["guarded"] == true;
+                if guarded && args.yes {
+                    printer.finish();
+                    eprintln!(
+                        "guarded request (needs a human): answer below; --yes does not apply"
+                    );
+                }
+                let approved = if args.yes && !guarded {
                     true
                 } else {
                     printer.finish();
@@ -331,6 +347,7 @@ async fn daemon(args: &[String]) -> Result<()> {
             home: home.clone(),
             token: new_token()?,
             redaction_key: None,
+            safe: profile::safe_mode(),
         },
         socket: None,
         websocket: true,
@@ -366,10 +383,12 @@ fn tui(args: &[String]) -> Result<()> {
     } else {
         PathBuf::from("pdh-tui")
     };
-    let error = std::process::Command::new(&bin)
-        .args(args)
-        .env("PDH_BIN", &exe)
-        .exec();
+    let mut command = std::process::Command::new(&bin);
+    command.args(args).env("PDH_BIN", &exe);
+    if profile::safe_mode() {
+        command.env("PDH_SAFE", "1");
+    }
+    let error = command.exec();
     bail!("running {}: {error}", bin.display())
 }
 

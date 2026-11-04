@@ -26,6 +26,8 @@ pub struct DaemonConfig {
     pub token: String,
     /// Key for redaction markers; `None` uses `$PDH_HOME/redaction.key`.
     pub redaction_key: Option<[u8; 32]>,
+    /// Every session built-in plugins only (`pdh --safe daemon`).
+    pub safe: bool,
 }
 
 /// A session loaded in the daemon.
@@ -306,7 +308,9 @@ impl Sessions {
         let dir = self.sessions_dir().join(id.0.to_string());
         std::fs::create_dir_all(&dir)
             .map_err(|e| DaemonError::Profile(format!("{}: {e}", dir.display())))?;
-        let composed = crate::profile::compose(&req.profile, &self.config.home, &req.patches)?;
+        let safe = req.safe || self.config.safe;
+        let composed =
+            crate::profile::compose_with(&req.profile, &self.config.home, &req.patches, safe)?;
         write_profile(&dir, &composed.profile)?;
         if let Some(title) = &req.title {
             let _ = std::fs::write(dir.join("title"), title);

@@ -12,8 +12,10 @@
 //! See docs/adr/0003-minimal-agent.md for the service contracts.
 
 mod exec;
+pub mod prompt;
 mod registry;
 mod session;
+pub mod skills;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,7 +34,11 @@ pub struct NativeDeps {
 }
 
 /// A native plugin by profile name, or `None` if unknown.
-pub fn by_name(name: &str, deps: &NativeDeps) -> Option<Arc<dyn Plugin>> {
+pub fn by_name(
+    name: &str,
+    deps: &NativeDeps,
+    config: &serde_json::Value,
+) -> Option<Arc<dyn Plugin>> {
     Some(match name {
         "tool-registry" => Arc::new(ToolRegistry::new()),
         "session-store" => Arc::new(SessionStore::new(
@@ -40,13 +46,22 @@ pub fn by_name(name: &str, deps: &NativeDeps) -> Option<Arc<dyn Plugin>> {
             deps.log_path.clone(),
         )),
         "host-exec" => Arc::new(HostExec::new(deps.workspace.clone())),
+        "prompt-assembler" => {
+            Arc::new(prompt::PromptAssembler::new(deps.workspace.clone(), config))
+        }
+        "skills" => Arc::new(skills::Skills::new(config)),
         _ => return None,
     })
 }
 
 /// Collection services the agent plugins rely on; declare them on the kernel.
 pub fn collections() -> Vec<ServiceName> {
-    vec![svc("tool@1"), svc("ui@1")]
+    vec![
+        svc("tool@1"),
+        svc("ui@1"),
+        svc("prompt-section@1"),
+        svc("skill@1"),
+    ]
 }
 
 pub(crate) fn svc(name: &'static str) -> ServiceName {

@@ -1,0 +1,25 @@
+[package]
+name = "pdh-creator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "pdh.creator: tools for PDH to scaffold, build, trial and promote its own plugins, under guardrails"
+
+[dependencies]
+blake3.workspace = true
+pdh-index.workspace = true
+pdh-kernel.workspace = true
+pdh-log.workspace = true
+pdh-templates.workspace = true
+pdh-wasm-host.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "macros", "process", "rt", "sync", "time"] }
+toml.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

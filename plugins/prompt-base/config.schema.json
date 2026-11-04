@@ -1,0 +1,9 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "persona": { "type": "string", "description": "Replaces the persona section" },
+    "tool_guidance": { "type": "string", "description": "Replaces the tool guidance section" }
+  }
+}

@@ -1,0 +1,165 @@
+//! The system prompt from prompt-section plugins, the token budget, and
+//! skills loaded on demand.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::path::Path;
+
+use common::{events_hydrated, mock_profile, workspace};
+use pdh_daemon::{Approvals, Session, SessionOptions};
+use tempfile::TempDir;
+
+fn compose(dir: &Path, patch: &str) -> std::path::PathBuf {
+    let base = mock_profile(dir);
+    let p = dir.join("p.patch.toml");
+    std::fs::write(&p, patch).unwrap();
+    let c = pdh_daemon::profile::compose(&base, dir, &[p]).unwrap();
+    let out = dir.join("effective.toml");
+    std::fs::write(&out, toml::to_string(&c.profile).unwrap()).unwrap();
+    out
+}
+
+async fn run(profile: &Path, ws: &Path, log: &Path, prompt: &str) {
+    let session = Session::start(SessionOptions {
+        profile: profile.to_owned(),
+        workspace: ws.to_owned(),
+        log_path: log.to_owned(),
+        resume: false,
+        approvals: Approvals::Always(true),
+        transcript: None,
+        redaction_key: Some([6; 32]),
+        replay: None,
+        session_id: None,
+        env: Default::default(),
+        layers: None,
+    })
+    .await
+    .unwrap();
+    session.run_turn(prompt).await.unwrap();
+    session.shutdown().await.unwrap();
+}
+
+fn system_text(events: &[pdh_kernel::Event]) -> String {
+    let req = events.iter().find(|e| e.topic == "model.request").unwrap();
+    let first = &req.payload["messages"][0];
+    assert_eq!(first["role"], "system", "{first}");
+    first["content"][0]["text"].as_str().unwrap().to_owned()
+}
+
+fn injected(events: &[pdh_kernel::Event], kind: &str) -> Vec<String> {
+    events
+        .iter()
+        .filter(|e| e.topic == "context.injected" && e.payload["kind"] == kind)
+        .map(|e| {
+            e.payload["section"]
+                .as_str()
+                .or_else(|| e.payload["name"].as_str())
+                .unwrap_or("")
+                .to_owned()
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_system_prompt_comes_from_section_plugins() {
+    let ws = workspace("sample-repo");
+    std::fs::write(
+        ws.path().join("CLAUDE.md"),
+        "Always write tests in POSIX sh.\n",
+    )
+    .unwrap();
+    let dir = TempDir::new().unwrap();
+    let profile = compose(dir.path(), "");
+    let log = dir.path().join("s.jsonl");
+    run(&profile, ws.path(), &log, "Fix the failing test").await;
+    let events = events_hydrated(&log);
+
+    let system = system_text(&events);
+    assert!(system.starts_with("You are PDH"), "{system}");
+    assert!(system.contains("Read before you edit"), "{system}");
+    assert!(
+        system.contains("Always write tests in POSIX sh."),
+        "project rules: {system}"
+    );
+    // One context.injected per section, attributed to its plugin, once
+    // (the prompt didn't change between steps).
+    let sections = injected(&events, "prompt_section");
+    assert_eq!(
+        sections,
+        ["persona", "tool-guidance", "project-rules"],
+        "{sections:?}"
+    );
+    let persona = events
+        .iter()
+        .find(|e| e.topic == "context.injected" && e.payload["section"] == "persona")
+        .unwrap();
+    assert_eq!(persona.payload["plugin"], "pdh.prompt.base");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_over_budget_prompt_drops_optional_sections_first() {
+    let ws = workspace("sample-repo");
+    std::fs::write(ws.path().join("CLAUDE.md"), "rule ".repeat(400)).unwrap();
+    let dir = TempDir::new().unwrap();
+    let profile = compose(
+        dir.path(),
+        "[[plugin]]\nslot = \"prompt\"\nconfig = { budget_tokens = 120 }\n",
+    );
+    let log = dir.path().join("s.jsonl");
+    run(&profile, ws.path(), &log, "Fix the failing test").await;
+    let events = events_hydrated(&log);
+    let system = system_text(&events);
+    assert!(system.starts_with("You are PDH"));
+    assert!(!system.contains("rule rule"), "rules were dropped");
+    let dropped = events
+        .iter()
+        .find(|e| e.topic == "prompt.section.dropped")
+        .unwrap();
+    assert_eq!(dropped.payload["section"], "project-rules");
+    assert_eq!(
+        injected(&events, "prompt_section"),
+        ["persona", "tool-guidance"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn skills_are_indexed_in_the_prompt_and_loaded_on_demand() {
+    let ws = workspace("sample-repo");
+    let dir = TempDir::new().unwrap();
+    let skills = dir.path().join("skills/greeting");
+    std::fs::create_dir_all(&skills).unwrap();
+    std::fs::write(
+        skills.join("SKILL.md"),
+        "---\nname: greeting\ndescription: How to greet the user properly.\n---\nSay hello in Esperanto: Saluton!\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join(".pdh/skill.json"),
+        r#"{"responses":[{"tool_calls":[{"name":"load_skill","input":{"name":"greeting"}}]},{"text":"Saluton!"}]}"#,
+    )
+    .unwrap();
+    let profile = compose(
+        dir.path(),
+        "[[plugin]]\nslot = \"model\"\nconfig = { fixture = \".pdh/skill.json\" }\n\n[[plugin]]\nslot = \"skills\"\nnative = \"skills\"\nconfig = { dirs = [\"./skills\"] }\n\n[[plugin]]\nslot = \"policy\"\nconfig = { rules = [{ tool = \"load_skill\", action = \"allow\" }] }\n",
+    );
+    let log = dir.path().join("s.jsonl");
+    run(&profile, ws.path(), &log, "Greet me").await;
+    let events = events_hydrated(&log);
+    let system = system_text(&events);
+    assert!(
+        system.contains("- greeting: How to greet the user properly."),
+        "{system}"
+    );
+    assert!(
+        !system.contains("Esperanto"),
+        "the body is not in the prompt"
+    );
+    assert_eq!(injected(&events, "skill"), ["greeting"]);
+    let done = events
+        .iter()
+        .find(|e| e.topic == "tool.call.finished" && e.payload["name"] == "load_skill")
+        .unwrap();
+    assert!(done.payload["output"].as_str().unwrap().contains("Saluton"));
+}
