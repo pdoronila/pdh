@@ -1,3 +1,5 @@
 [toolchain]
-channel = "stable"
+# Pinned: wasmtime 50 needs rustc >= 1.97. Bump deliberately.
+channel = "1.99"
 components = ["rustfmt", "clippy"]
+targets = ["wasm32-wasip2"]

@@ -27,3 +27,8 @@ jobs:
       - run: just check
       - run: just test
       - run: just lint
+      - run: just plugins
+      - name: Plugin template builds
+        run: |
+          cargo pdh new-plugin ci-smoke --world tool-plugin
+          cd plugins && cargo build --release -q -p ci-smoke

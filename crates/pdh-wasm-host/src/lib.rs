@@ -1,3 +1,29 @@
-//! wasmtime embedding, component loading and file-watch hot reload.
+//! Loads WASM component plugins into the PDH kernel and hot-reloads them.
 //!
-//! Stub: implemented in a later phase (see docs/design.md).
+//! A plugin directory holds `pdh-plugin.toml`, the component artifact and an
+//! optional config JSON Schema. [`WasmHost::load`] validates all of it and
+//! type-checks the component's exports without running any guest code; the
+//! result becomes a kernel [`pdh_kernel::Plugin`]. [`WasmHost::mount_watched`]
+//! mounts it and reloads it whenever the directory changes.
+//!
+//! Guest imports (`pdh:core/host`) are served through the plugin's kernel
+//! `Context`, so everything a guest does is scoped and logged. WASI access is
+//! denied unless the manifest's `[capabilities]` grant it.
+//!
+//! See docs/adr/0002-wasm-host.md.
+
+mod caps;
+mod engine;
+mod error;
+mod load;
+mod manifest;
+mod reload;
+mod state;
+mod tool;
+
+pub use caps::{Grants, NetRule};
+pub use engine::{HostConfig, WasmHost};
+pub use error::{HostError, LoadError};
+pub use load::LoadedPlugin;
+pub use manifest::{Capabilities, Kind, Limits, PluginManifest, World};
+pub use reload::Reloader;

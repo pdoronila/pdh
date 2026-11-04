@@ -1,0 +1,278 @@
+//! Loader validation and capability grants.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use pdh_kernel::{BoxError, Context, KernelBuilder, Manifest, Plugin, ServiceName};
+use pdh_wasm_host::{
+    Capabilities, Grants, HostConfig, LoadError, NetRule, PluginManifest, WasmHost,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use wasmtime_wasi::FsPerms;
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+/// Release builds of the fixture plugins, built once per test binary.
+fn artifact(name: &str) -> Vec<u8> {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    let target = BUILT.get_or_init(|| {
+        let target = repo_root().join("target/plugin-tests-load");
+        let status = Command::new(env!("CARGO"))
+            .current_dir(repo_root().join("plugins"))
+            .args([
+                "build",
+                "--release",
+                "-q",
+                "-p",
+                "echo-tool",
+                "-p",
+                "cap-probe",
+                "--target-dir",
+            ])
+            .arg(&target)
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("ECHO_PREFIX")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        target
+    });
+    std::fs::read(target.join(format!("wasm32-wasip2/release/{name}.wasm"))).unwrap()
+}
+
+const MANIFEST: &str = r#"
+[plugin]
+id = "t.plugin"
+version = "1.0.0"
+kind = "wasm"
+artifact = "plugin.wasm"
+world = "tool-plugin"
+
+[services]
+provide = ["tool@1"]
+"#;
+
+fn write_plugin(manifest: &str, artifact: &[u8], schema: Option<Value>) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("pdh-plugin.toml"), manifest).unwrap();
+    std::fs::write(dir.path().join("plugin.wasm"), artifact).unwrap();
+    if let Some(schema) = schema {
+        std::fs::write(dir.path().join("schema.json"), schema.to_string()).unwrap();
+    }
+    dir
+}
+
+fn host(workspace: &Path) -> WasmHost {
+    WasmHost::new(HostConfig::new(workspace)).unwrap()
+}
+
+#[test]
+fn manifest_parses_and_rejects_unknown_fields() {
+    let path = Path::new("pdh-plugin.toml");
+    let m = PluginManifest::parse(MANIFEST, path).unwrap();
+    assert_eq!(m.plugin.id, "t.plugin");
+    assert_eq!(m.services.provide[0].as_str(), "tool@1");
+    assert_eq!(m.capabilities, Capabilities::default());
+
+    for bad in [
+        MANIFEST.replace("world = \"tool-plugin\"", "world = \"nope\""),
+        MANIFEST.replace("tool@1", "tool"),
+        format!("{MANIFEST}\n[extra]\nx = 1\n"),
+    ] {
+        assert!(
+            matches!(
+                PluginManifest::parse(&bad, path),
+                Err(LoadError::Manifest { .. })
+            ),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn non_wasm_and_unsupported_worlds_are_rejected() {
+    let ws = TempDir::new().unwrap();
+    let host = host(ws.path());
+    let process = write_plugin(
+        &MANIFEST.replace("kind = \"wasm\"", "kind = \"process\""),
+        b"",
+        None,
+    );
+    assert!(
+        matches!(host.load(process.path(), json!({})), Err(LoadError::NotWasm(k)) if k == "process")
+    );
+    let model = write_plugin(&MANIFEST.replace("tool-plugin", "model-plugin"), b"", None);
+    assert!(
+        matches!(host.load(model.path(), json!({})), Err(LoadError::UnsupportedWorld(w)) if w == "model-plugin")
+    );
+}
+
+#[test]
+fn config_is_validated_against_its_schema() {
+    let ws = TempDir::new().unwrap();
+    let schema = json!({
+        "type": "object",
+        "properties": { "greeting": { "type": "string" } },
+        "additionalProperties": false
+    });
+    let manifest = format!("{MANIFEST}\n[config]\nschema = \"schema.json\"\n");
+    let dir = write_plugin(
+        &manifest,
+        b"irrelevant: schema is checked first",
+        Some(schema),
+    );
+    let err = host(ws.path())
+        .load(dir.path(), json!({ "greeting": 3, "other": true }))
+        .unwrap_err();
+    match err {
+        LoadError::Config(errors) => {
+            assert_eq!(errors.len(), 2, "{errors:?}");
+            assert!(
+                errors.iter().any(|e| e.starts_with("/greeting:")),
+                "{errors:?}"
+            );
+        }
+        other => panic!("expected a config error, got {other}"),
+    }
+}
+
+#[test]
+fn capabilities_resolve_and_default_to_deny() {
+    let ws = Path::new("/tmp/ws");
+    let none = Grants::resolve(&Capabilities::default(), ws).unwrap();
+    assert_eq!(none.workspace, None);
+    assert!(none.net.is_empty());
+
+    let caps = Capabilities {
+        fs: vec!["workspace:ro".into()],
+        net: vec!["127.0.0.1:8080".into(), "*:443".into()],
+        exec: true,
+    };
+    let grants = Grants::resolve(&caps, ws).unwrap();
+    assert_eq!(grants.workspace, Some((ws.to_owned(), FsPerms::ReadOnly)));
+    assert_eq!(
+        grants.net,
+        [
+            NetRule {
+                ip: Some("127.0.0.1".parse().unwrap()),
+                port: Some(8080)
+            },
+            NetRule {
+                ip: None,
+                port: Some(443)
+            },
+        ]
+    );
+    assert!(grants.exec);
+
+    for bad in ["/etc:rw", "workspace:rwx"] {
+        let caps = Capabilities {
+            fs: vec![bad.into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            Grants::resolve(&caps, ws),
+            Err(LoadError::Capability(_))
+        ));
+    }
+    let caps = Capabilities {
+        net: vec!["no-port".into()],
+        ..Default::default()
+    };
+    assert!(matches!(
+        Grants::resolve(&caps, ws),
+        Err(LoadError::Capability(_))
+    ));
+}
+
+#[test]
+fn limits_are_clamped_to_host_maximums() {
+    let ws = TempDir::new().unwrap();
+    let manifest = format!("{MANIFEST}\n[limits]\nfuel = 999999999999999\nmemory_mb = 4096\n");
+    let dir = write_plugin(&manifest, &artifact("echo_tool"), None);
+    let mut config = HostConfig::new(ws.path());
+    config.max_fuel = 1_000;
+    config.max_memory_mb = 16;
+    let loaded = WasmHost::new(config)
+        .unwrap()
+        .load(dir.path(), json!({}))
+        .unwrap();
+    assert_eq!(loaded.limits(), (1_000, 16 << 20));
+    assert_eq!(
+        loaded.artifact_hash(),
+        *blake3::hash(&artifact("echo_tool")).as_bytes()
+    );
+}
+
+/// Mounts cap-probe with the given `fs` grant and runs `op` in it.
+async fn probe_fs(fs: &str, op: &str) -> Value {
+    let ws = TempDir::new().unwrap();
+    std::fs::write(ws.path().join("hello.txt"), "hi").unwrap();
+    let manifest = format!("{MANIFEST}\n[capabilities]\nfs = [{fs}]\n");
+    let dir = write_plugin(&manifest, &artifact("cap_probe"), None);
+    let session = TempDir::new().unwrap();
+    let kernel = KernelBuilder::new(session.path().join("log.jsonl"))
+        .start()
+        .unwrap();
+    let loaded = host(ws.path()).load(dir.path(), json!({})).unwrap();
+    kernel.mount(loaded.into_plugin()).await.unwrap();
+
+    struct Caller(Manifest, Arc<Mutex<Option<Context>>>);
+    impl Plugin for Caller {
+        fn manifest(&self) -> &Manifest {
+            &self.0
+        }
+        fn apply(&self, ctx: &Context) -> Result<(), BoxError> {
+            *self.1.lock().unwrap() = Some(ctx.clone());
+            Ok(())
+        }
+    }
+    let slot = Arc::new(Mutex::new(None));
+    let tool = ServiceName::new("tool@1").unwrap();
+    let caller = Caller(
+        Manifest::new("caller", "1").requires(tool.clone()),
+        Arc::clone(&slot),
+    );
+    kernel.mount(Arc::new(caller)).await.unwrap();
+    let ctx = slot.lock().unwrap().clone().unwrap();
+    let service = ctx.inject(&tool).unwrap().unwrap();
+    let out = service
+        .call(
+            "invoke",
+            json!({ "call_id": "p", "name": "probe", "input": { "op": op } }),
+        )
+        .await
+        .unwrap();
+    kernel.shutdown().await.unwrap();
+    out["result"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn filesystem_is_denied_without_a_grant() {
+    assert_eq!(probe_fs("", "list").await["status"], "error");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_only_workspace_can_be_listed_but_not_written() {
+    let list = probe_fs("\"workspace:ro\"", "list").await;
+    assert_eq!(list, json!({ "status": "ok", "output": ["hello.txt"] }));
+    assert_eq!(
+        probe_fs("\"workspace:ro\"", "write").await["status"],
+        "error"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_write_workspace_can_be_written() {
+    let out = probe_fs("\"workspace:rw\"", "write").await;
+    assert_eq!(out, json!({ "status": "ok", "output": "written" }));
+}

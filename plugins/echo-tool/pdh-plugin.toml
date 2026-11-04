@@ -1,0 +1,16 @@
+[plugin]
+id = "pdh.tool.echo"
+version = "0.1.0"
+kind = "wasm"
+artifact = "echo_tool.wasm"
+world = "tool-plugin"
+
+[services]
+provide = ["tool@1"]
+
+[config]
+schema = "config.schema.json"
+
+[limits]
+fuel = 1000000000
+memory_mb = 32

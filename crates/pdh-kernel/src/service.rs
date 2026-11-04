@@ -85,11 +85,14 @@ pub trait ServiceObj: Send + Sync + 'static {
 
 pub type Service = Arc<dyn ServiceObj>;
 
-/// Which plugin version provides a service.
+/// Which plugin build provides a service. The artifact hash makes a rebuilt
+/// plugin with an unchanged version show up as a provider change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderRef {
     pub plugin: PluginId,
     pub version: String,
+    /// Hex blake3 of the loaded artifact; `None` for native plugins.
+    pub artifact_hash: Option<String>,
 }
 
 pub(crate) struct Provided {

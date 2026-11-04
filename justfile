@@ -9,17 +9,30 @@ test:
 lint:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets -- -D warnings
+    cd plugins && cargo fmt --all --check && cargo clippy -q -- -D warnings
 
 fmt:
     cargo fmt --all
+    cd plugins && cargo fmt --all
 
 # Kernel lines excluding tests (budget: 5,000)
 loc:
     @cat crates/pdh-kernel/src/*.rs | wc -l
 
-# Build all wasm plugins into ./plugins-dist (Phase 2)
+# Build all wasm plugins into ./plugins-dist/<name>/ (artifact, manifest, schema)
 plugins:
-    @echo "no plugins yet (Phase 2)"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    (cd plugins && cargo build --release -q)
+    rm -rf plugins-dist && mkdir -p plugins-dist
+    for manifest in plugins/*/pdh-plugin.toml; do
+      dir=$(dirname "$manifest"); name=$(basename "$dir")
+      artifact=$(sed -n 's/^artifact = "\(.*\)"/\1/p' "$manifest")
+      mkdir -p "plugins-dist/$name"
+      cp "$manifest" "plugins/target/wasm32-wasip2/release/$artifact" "plugins-dist/$name/"
+      if [ -f "$dir/config.schema.json" ]; then cp "$dir/config.schema.json" "plugins-dist/$name/"; fi
+      echo "plugins-dist/$name"
+    done
 
 # Run the daemon with the dev profile (Phase 3)
 dev:

@@ -1,0 +1,64 @@
+package pdh:core@0.1.0;
+
+interface types {
+  /// Serialized JSON; typed later.
+  type json = string;
+
+  /// An image stored in the session's blob store.
+  record image-ref { blob: string, media-type: string }
+  variant content-part { text(string), image(image-ref) }
+
+  record message { role: string, content: list<content-part> }
+  record tool-spec { name: string, description: string, input-schema: json }
+  record tool-call { call-id: string, name: string, input: json }
+  variant tool-result { ok(json), error(string), denied(string) }
+  record usage { input-tokens: u32, output-tokens: u32, cached-tokens: u32 }
+}
+
+/// Host-provided to every plugin: the Context surface.
+interface host {
+  use types.{json};
+  emit: func(topic: string, payload: json);
+  log: func(level: string, msg: string);
+  config: func() -> json;
+  call-service: async func(service: string, method: string, args: json) -> result<json, string>;
+}
+
+interface model-provider {
+  use types.{message, tool-spec, usage, json};
+  record request { model: string, messages: list<message>, tools: list<tool-spec>, params: json }
+  variant chunk { text(string), thinking(string), tool-call-delta(json) }
+  /// Chunks stream in; the future resolves with usage or an error when the stream ends.
+  complete: async func(req: request) -> result<tuple<stream<chunk>, future<result<usage, string>>>, string>;
+}
+
+interface tool {
+  use types.{tool-spec, tool-call, tool-result};
+  specs: func() -> list<tool-spec>;
+  /// Incremental output on the stream; final result on the future; dropping both cancels.
+  invoke: async func(call: tool-call) -> tuple<stream<string>, future<tool-result>>;
+}
+
+interface policy {
+  use types.{tool-call};
+  variant decision { allow, deny(string), ask(string) }
+  decide: async func(call: tool-call) -> decision;
+}
+
+interface agent-loop {
+  use types.{json};
+  run-turn: async func(session-id: string, user-input: json) -> result<json, string>;
+}
+
+interface ui-contribution {
+  use types.{json};
+  views: func() -> list<string>;
+  /// Declarative view tree.
+  render: func(view: string, state: json) -> json;
+}
+
+world tool-plugin { import host; export tool; }
+world model-plugin { import host; export model-provider; }
+world policy-plugin { import host; export policy; }
+world loop-plugin { import host; export agent-loop; }
+world ui-plugin { import host; export ui-contribution; }

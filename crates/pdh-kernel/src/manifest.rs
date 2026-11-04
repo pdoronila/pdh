@@ -94,6 +94,7 @@ impl Manifest {
         ProviderRef {
             plugin: self.id.clone(),
             version: self.version.clone(),
+            artifact_hash: self.artifact_hash.map(hex::encode),
         }
     }
 }

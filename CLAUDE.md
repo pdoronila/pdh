@@ -7,7 +7,7 @@ Rust agent harness. Tiny kernel; everything else is a hot-reloadable plugin.
 Read docs/design.md before changing architecture. Decisions live in docs/adr/.
 
 ## Current phase
-Phase 1: kernel
+Phase 2: wasm host and hot reloading
 
 ## Rules
 - The kernel (crates/pdh-kernel) knows nothing about models, tools, sessions or UI.
@@ -25,6 +25,7 @@ Phase 1: kernel
 - cargo nextest run --workspace
 - cargo clippy --workspace -- -D warnings
 - just plugins   # build all wasm plugins into ./plugins-dist
+- cargo pdh new-plugin <name> --world tool-plugin   # scaffold a plugin in plugins/
 - just dev       # run daemon with the dev profile
 ```
 

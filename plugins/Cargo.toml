@@ -1,0 +1,20 @@
+# First-party WASM plugins. Separate from the root workspace because they
+# build for wasm32-wasip2 (see .cargo/config.toml); `just plugins` builds them.
+[workspace]
+resolver = "3"
+members = ["[a-z]*"]
+exclude = ["target"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+serde_json = "1"
+wit-bindgen = { version = "=0.63.0", features = ["async-spawn"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

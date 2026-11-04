@@ -1,0 +1,3 @@
+[alias]
+# cargo pdh new-plugin <name> --world tool-plugin
+pdh = "run -q -p xtask --"
