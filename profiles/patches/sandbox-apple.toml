@@ -1,0 +1,17 @@
+# Run shell tools and process plugins in an Apple container (macOS 26+).
+# Needs `container system start` once.
+#   pdh run --profile commandcode --patch profiles/patches/sandbox-apple.toml ...
+# Network stays off unless the policy allows the `sandbox.network` call.
+
+[[plugin]]
+slot = "sandbox"
+native = "sandbox-apple"
+config = { image = "docker.io/library/python:3.13-slim", memory_mb = 2048, cpus = 2 }
+
+[[plugin]]
+slot = "exec"
+native = "sandbox-exec"
+
+[[plugin]]
+slot = "policy"
+config = { rules = [{ tool = "shell.*", action = "allow" }] }

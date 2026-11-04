@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+blake3.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
@@ -23,6 +24,7 @@ pdh-log.workspace = true
 pdh-native.workspace = true
 pdh-otel.workspace = true
 pdh-proc-host.workspace = true
+pdh-sandbox.workspace = true
 pdh-protocol.workspace = true
 pdh-wasm-host.workspace = true
 serde.workspace = true

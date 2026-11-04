@@ -29,6 +29,7 @@ async fn agent_fixes_the_sample_repo() {
         replay: None,
         session_id: None,
         env: Default::default(),
+        layers: None,
     })
     .await
     .unwrap();

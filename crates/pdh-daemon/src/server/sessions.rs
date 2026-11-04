@@ -306,13 +306,15 @@ impl Sessions {
         let dir = self.sessions_dir().join(id.0.to_string());
         std::fs::create_dir_all(&dir)
             .map_err(|e| DaemonError::Profile(format!("{}: {e}", dir.display())))?;
-        let base = absolute_parent(&req.profile);
-        let profile = Profile::read(&req.profile)?.absolute(&base);
-        write_profile(&dir, &profile)?;
+        let composed = crate::profile::compose(&req.profile, &self.config.home, &req.patches)?;
+        write_profile(&dir, &composed.profile)?;
         if let Some(title) = &req.title {
             let _ = std::fs::write(dir.join("title"), title);
         }
-        let running = self.start(id, &dir, &req.workspace, false, req.env).await?;
+        let layers = Some(composed.layers_json());
+        let running = self
+            .start(id, &dir, &req.workspace, false, req.env, layers)
+            .await?;
         Ok(proto::Created {
             session_id: running.id.clone(),
             log: running.log(),
@@ -345,7 +347,7 @@ impl Sessions {
             .clone()
             .ok_or_else(|| DaemonError::Profile(format!("session {id} has no workspace")))?;
         let running = self
-            .start(meta.session, &dir, &workspace, true, env)
+            .start(meta.session, &dir, &workspace, true, env, None)
             .await?;
         Ok((running, true))
     }
@@ -357,6 +359,7 @@ impl Sessions {
         workspace: &Path,
         resume: bool,
         env: BTreeMap<String, String>,
+        layers: Option<Value>,
     ) -> Result<Arc<Running>, DaemonError> {
         let mut running = self.running.lock().await;
         let key = id.0.to_string();
@@ -376,6 +379,7 @@ impl Sessions {
             replay: None,
             session_id: Some(id),
             env,
+            layers,
         })
         .await?;
         let r = Arc::new(Running {
@@ -575,7 +579,9 @@ impl Sessions {
         let workspace = meta
             .workspace
             .ok_or_else(|| DaemonError::Profile("source session has no workspace".into()))?;
-        let running = self.start(id, &dir, &workspace, true, req.env).await?;
+        let running = self
+            .start(id, &dir, &workspace, true, req.env, None)
+            .await?;
         Ok(proto::Created {
             session_id: running.id.clone(),
             log,

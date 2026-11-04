@@ -17,16 +17,18 @@ const LOG_CAP: usize = 20_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Transcript,
+    Panels,
     Plugins,
     Log,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Transcript, Tab::Plugins, Tab::Log];
+    pub const ALL: [Tab; 4] = [Tab::Transcript, Tab::Panels, Tab::Plugins, Tab::Log];
 
     pub fn title(self) -> &'static str {
         match self {
             Tab::Transcript => "Transcript",
+            Tab::Panels => "Panels",
             Tab::Plugins => "Plugins",
             Tab::Log => "Log",
         }
@@ -107,6 +109,12 @@ pub enum Action {
         slot: String,
         config: serde_json::Value,
     },
+    UiCommand {
+        session: String,
+        plugin: String,
+        command: String,
+        args: serde_json::Value,
+    },
     PasteImage,
     Quit,
 }
@@ -137,6 +145,8 @@ pub struct App {
     pub plugins: Vec<proto::PluginInfo>,
     pub plugin_sel: usize,
     pub log_sel: usize,
+    /// Selected action in the Panels tab (`view_model::actions` order).
+    pub panel_sel: usize,
     pub log_filter: String,
     pub session_sel: usize,
     /// Approvals the user put off with Esc (shown again on next request).
@@ -166,6 +176,7 @@ impl App {
             plugins: Vec::new(),
             plugin_sel: 0,
             log_sel: 0,
+            panel_sel: 0,
             log_filter: String::new(),
             session_sel: 0,
             deferred: BTreeSet::new(),
@@ -340,6 +351,7 @@ impl App {
             Focus::Sessions => self.sessions_key(key),
             Focus::Main => match self.tab {
                 Tab::Transcript => self.transcript_key(key),
+                Tab::Panels => self.panels_key(key),
                 Tab::Plugins => self.plugins_key(key),
                 Tab::Log => self.log_key(key),
             },
@@ -536,6 +548,34 @@ impl App {
                     .any(|i| matches!(i, pdh_client::Item::Tool(c) if c.call_id == call_id))
             })
             .map(|t| t.number)
+    }
+
+    fn panels_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let actions = self
+            .transcript()
+            .map(|t| pdh_client::view_model::actions(&t.views))
+            .unwrap_or_default();
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab if !actions.is_empty() => {
+                self.panel_sel = (self.panel_sel + 1).min(actions.len() - 1)
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.panel_sel = self.panel_sel.saturating_sub(1),
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let (Some(a), Some(session)) =
+                    (actions.get(self.panel_sel), self.current.clone())
+                {
+                    self.status = format!("{} → {}", a.label, a.command);
+                    return vec![Action::UiCommand {
+                        session,
+                        plugin: a.plugin.clone(),
+                        command: a.command.clone(),
+                        args: a.args.clone(),
+                    }];
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
     }
 
     fn plugins_key(&mut self, key: KeyEvent) -> Vec<Action> {

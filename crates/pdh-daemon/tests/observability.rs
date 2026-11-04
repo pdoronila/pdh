@@ -35,6 +35,7 @@ async fn run(ws: &Path, script: Value, prompt: &str) -> (TempDir, PathBuf, Strin
         replay: None,
         session_id: None,
         env: Default::default(),
+        layers: None,
     })
     .await
     .unwrap();

@@ -55,6 +55,7 @@ pdh-log = { path = "crates/pdh-log" }
 pdh-native = { path = "crates/pdh-native" }
 pdh-otel = { path = "crates/pdh-otel" }
 pdh-protocol = { path = "crates/pdh-protocol" }
+pdh-sandbox = { path = "crates/pdh-sandbox" }
 pdh-proc-host = { path = "crates/pdh-proc-host" }
 pdh-wasm-host = { path = "crates/pdh-wasm-host" }
 pdh-wit = { path = "crates/pdh-wit" }

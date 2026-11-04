@@ -38,6 +38,7 @@ async fn start(profile: &Path, ws: &Path, log: &Path, resume: bool) -> Session {
         replay: None,
         session_id: None,
         env: Default::default(),
+        layers: None,
     })
     .await
     .unwrap()

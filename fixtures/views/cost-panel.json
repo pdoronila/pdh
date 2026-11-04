@@ -1,0 +1,19 @@
+{
+  "plugin": "pdh.ui.cost-panel",
+  "view": "cost",
+  "tree": {
+    "type": "panel",
+    "title": "Cost",
+    "children": [
+      { "type": "stat", "label": "Spend", "value": "$0.0123" },
+      { "type": "stat", "label": "Tokens in", "value": "4.2k" },
+      { "type": "stat", "label": "Tokens out", "value": "512" },
+      { "type": "stat", "label": "Model calls", "value": "4" },
+      { "type": "stat", "label": "Turns", "value": "1" },
+      { "type": "table", "columns": ["model", "calls", "in", "cached", "out", "spend"],
+        "rows": [["deepseek-chat", "4", "4.2k", "1.0k", "512", "$0.0123"]] },
+      { "type": "button", "label": "Reset view", "command": "reset" },
+      { "type": "sparkle", "label": "a node type from the future" }
+    ]
+  }
+}

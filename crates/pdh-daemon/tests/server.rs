@@ -61,6 +61,7 @@ impl Harness {
                 workspace: ws.to_owned(),
                 env: Default::default(),
                 title: None,
+                patches: Vec::new(),
             })
             .await
             .unwrap()
@@ -627,6 +628,7 @@ async fn images_go_to_the_blob_store_and_the_model() {
             workspace: ws.path().to_owned(),
             env: [("PDH_TEST_IMAGE_KEY".to_string(), key.clone())].into(),
             title: None,
+            patches: Vec::new(),
         })
         .await
         .unwrap()

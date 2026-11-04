@@ -7,7 +7,7 @@ Rust agent harness. Tiny kernel; everything else is a hot-reloadable plugin.
 Read docs/design.md before changing architecture. Decisions live in docs/adr/.
 
 ## Current phase
-Phase 5: daemon protocol and TUI
+Phase 6: full plugin model
 
 ## Rules
 - The kernel (crates/pdh-kernel) knows nothing about models, tools, sessions or UI.
@@ -29,6 +29,8 @@ Phase 5: daemon protocol and TUI
 - just dev       # run daemon with the dev profile
 - pdh daemon [stop|status]   # clients start it on demand; state in $PDH_HOME/run
 - pdh tui                    # the TUI (cargo build -p pdh-tui first)
+- target/debug/pdh-gui       # native client (macOS; cargo build -p pdh-gui)
+- pdh run --patch profiles/patches/sandbox-apple.toml ...   # layered profile patches (also $PDH_HOME/profile.patch.toml)
 - pdh run --profile mock --workspace fixtures/sample-repo --yes "Fix the failing test"   # agent without an API key (via the daemon; --in-process for no daemon)
 - pdh log tree|stats|search|export last ; pdh replay last --swap model=<profile.toml>
 ```

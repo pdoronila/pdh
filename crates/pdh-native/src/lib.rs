@@ -46,7 +46,7 @@ pub fn by_name(name: &str, deps: &NativeDeps) -> Option<Arc<dyn Plugin>> {
 
 /// Collection services the agent plugins rely on; declare them on the kernel.
 pub fn collections() -> Vec<ServiceName> {
-    vec![svc("tool@1")]
+    vec![svc("tool@1"), svc("ui@1")]
 }
 
 pub(crate) fn svc(name: &'static str) -> ServiceName {

@@ -29,6 +29,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cost-panel"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "echo-tool"
 version = "0.1.0"
 dependencies = [

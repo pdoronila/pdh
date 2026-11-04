@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "claude_bin": { "type": "string", "description": "Path to the claude CLI (default: claude on PATH)" },
+    "model": { "type": "string" },
+    "permission_mode": { "type": "string", "enum": ["default", "acceptEdits", "plan", "bypassPermissions"] },
+    "allowed_tools": { "type": "array", "items": { "type": "string" } },
+    "max_turns": { "type": "integer", "minimum": 1 },
+    "timeout_s": { "type": "integer", "minimum": 1 }
+  }
+}

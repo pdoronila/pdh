@@ -10,14 +10,20 @@
 //! - `host.call_service {service, method, args}` → result JSON; only
 //!   services the manifest requires or lists as optional are reachable.
 //!
-//! Process plugins are trusted and unsandboxed until Phase 6, which adds
-//! supervision, restarts and the sandbox. See docs/adr/0003-minimal-agent.md.
+//! Each mount is supervised: when the process exits, its in-flight calls fail
+//! (`process plugin crashed …`), `plugin.process.exited` is logged, and the
+//! process is restarted with backoff (`plugin.process.restarted`) behind the
+//! same services, so dependents are not remounted. Too many restarts in a
+//! window ends in `plugin.failed`. A [`Launcher`] lets the daemon run the
+//! process inside a sandbox. See docs/adr/0006-sandbox.md.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use pdh_kernel::{
     BoxError, BoxFuture, Context, Manifest, Plugin, ServiceError, ServiceName, ServiceObj,
@@ -25,8 +31,8 @@ use pdh_kernel::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
-use tokio::sync::{mpsc, oneshot};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub const MANIFEST_FILE: &str = "pdh-plugin.toml";
 
@@ -53,6 +59,35 @@ pub struct ProcManifest {
     pub services: Services,
     #[serde(default)]
     pub config: ConfigSection,
+    #[serde(default)]
+    pub sandbox: SandboxSpec,
+}
+
+/// Where a process plugin may run (`[sandbox]` in its manifest).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxSpec {
+    #[serde(default)]
+    pub mode: SandboxMode,
+    /// Container image for sandboxed runs.
+    pub image: Option<String>,
+    /// Needs network access inside the sandbox.
+    #[serde(default)]
+    pub network: bool,
+    pub memory_mb: Option<u64>,
+    pub cpus: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxMode {
+    /// Refuse to run without a sandbox.
+    Required,
+    /// Sandbox when a provider is available, else run on the host.
+    #[default]
+    Preferred,
+    /// Always on the host (it needs host binaries or the user's login).
+    Host,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -121,9 +156,14 @@ pub fn load(dir: &Path, config: Value) -> Result<ProcPlugin, ProcError> {
     Ok(ProcPlugin {
         manifest,
         program,
+        command: file.plugin.command.clone(),
         args: args.to_vec(),
         dir: dir.to_owned(),
         config,
+        sandbox: file.sandbox.clone(),
+        launcher: None,
+        restart: RestartPolicy::default(),
+        workspace: None,
     })
 }
 
@@ -149,17 +189,115 @@ fn validate(schema_path: &Path, config: &Value) -> Result<(), ProcError> {
     }
 }
 
-/// A process plugin ready to mount. Each mount spawns a fresh process; the
-/// process is killed when the plugin's scope is disposed.
+/// Builds the command that starts a plugin process. The default runs the
+/// manifest's command on the host; the daemon substitutes one that runs it
+/// inside the session's sandbox.
+pub type Launcher = Arc<dyn Fn(&LaunchSpec) -> Command + Send + Sync>;
+
+/// What a [`Launcher`] needs to know.
+#[derive(Debug, Clone)]
+pub struct LaunchSpec {
+    /// The manifest's command, unresolved (program relative to the plugin
+    /// directory or on `PATH`).
+    pub command: Vec<String>,
+    /// The resolved host program and its arguments.
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// The plugin directory.
+    pub dir: PathBuf,
+}
+
+/// When to give up restarting.
+#[derive(Debug, Clone, Copy)]
+pub struct RestartPolicy {
+    /// More than this many restarts within `window` means the plugin failed.
+    pub max_restarts: usize,
+    pub window: Duration,
+    pub min_backoff: Duration,
+    pub max_backoff: Duration,
+}
+
+impl Default for RestartPolicy {
+    fn default() -> Self {
+        Self {
+            max_restarts: 5,
+            window: Duration::from_secs(60),
+            min_backoff: Duration::from_millis(200),
+            max_backoff: Duration::from_secs(5),
+        }
+    }
+}
+
+/// A process plugin ready to mount. Each mount supervises one process at a
+/// time; it is killed when the plugin's scope is disposed.
 pub struct ProcPlugin {
     manifest: Manifest,
     program: PathBuf,
+    command: Vec<String>,
     args: Vec<String>,
     dir: PathBuf,
     config: Value,
+    sandbox: SandboxSpec,
+    launcher: Option<Launcher>,
+    restart: RestartPolicy,
+    workspace: Option<PathBuf>,
+}
+
+impl ProcPlugin {
+    /// The workspace path as the process sees it, sent in `initialize`.
+    pub fn with_workspace(mut self, path: impl Into<PathBuf>) -> Self {
+        self.workspace = Some(path.into());
+        self
+    }
+
+    pub fn sandbox(&self) -> &SandboxSpec {
+        &self.sandbox
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Runs the process through `launcher` (e.g. inside a sandbox).
+    pub fn with_launcher(mut self, launcher: Launcher) -> Self {
+        self.launcher = Some(launcher);
+        self
+    }
+
+    pub fn with_restart_policy(mut self, policy: RestartPolicy) -> Self {
+        self.restart = policy;
+        self
+    }
+
+    /// A command factory for this plugin's process (used for every restart).
+    fn command_factory(&self) -> Arc<dyn Fn() -> Command + Send + Sync> {
+        let launcher = self.launcher.clone();
+        let spec = LaunchSpec {
+            command: self.command.clone(),
+            program: self.program.clone(),
+            args: self.args.clone(),
+            dir: self.dir.clone(),
+        };
+        Arc::new(move || match &launcher {
+            Some(launch) => launch(&spec),
+            None => {
+                let mut c = Command::new(&spec.program);
+                c.args(&spec.args).current_dir(&spec.dir);
+                c
+            }
+        })
+    }
 }
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
+/// The current process, as services see it.
+#[derive(Clone)]
+enum Link {
+    Up(Arc<Conn>),
+    Restarting,
+    Failed(String),
+}
 
 impl Plugin for ProcPlugin {
     fn manifest(&self) -> &Manifest {
@@ -167,75 +305,213 @@ impl Plugin for ProcPlugin {
     }
 
     fn apply(&self, ctx: &Context) -> Result<(), BoxError> {
-        let mut child = Command::new(&self.program)
-            .args(&self.args)
-            .current_dir(&self.dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("spawning {}: {e}", self.program.display()))?;
-        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err("child has no stdio".into());
+        // The first spawn happens here so a plugin that cannot start at all
+        // fails its mount, as before.
+        let init = json!({ "config": self.config, "workspace": self.workspace });
+        let factory = self.command_factory();
+        let first = start(ctx, factory(), &init, &self.manifest.id)?;
+        let (link_tx, link_rx) = watch::channel(Link::Up(Arc::clone(&first.conn)));
+        let supervisor = Supervisor {
+            ctx: ctx.clone(),
+            plugin: ProcPluginHandle {
+                command: Arc::clone(&factory),
+                init: init.clone(),
+                id: self.manifest.id.clone(),
+            },
+            policy: self.restart,
+            link: link_tx,
         };
-
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
-        let pending: Pending = Arc::default();
-        let conn = Arc::new(Conn {
-            out: out_tx.clone(),
-            pending: Arc::clone(&pending),
-            next_id: AtomicU64::new(1),
-        });
-
-        ctx.spawn(async move {
-            while let Some(message) = out_rx.recv().await {
-                let line = format!("{message}\n");
-                if stdin.write_all(line.as_bytes()).await.is_err() {
-                    break;
-                }
-            }
-        })?;
-        let reader_ctx = ctx.clone();
-        let plugin_id = self.manifest.id.clone();
-        ctx.spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(message) = serde_json::from_str::<Value>(&line) else {
-                    tracing::warn!(plugin = %plugin_id, %line, "non-JSON line from process plugin");
-                    continue;
-                };
-                handle_incoming(&reader_ctx, &out_tx, &pending, message);
-            }
-            // The process is gone: fail everything still waiting.
-            let waiting: Vec<_> = pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .drain()
-                .collect();
-            for (_, tx) in waiting {
-                let _ = tx.send(Err("process plugin exited".into()));
-            }
-        })?;
-        let child = Arc::new(Mutex::new(Some(child)));
-        ctx.on_dispose(move || {
-            // kill_on_drop sends SIGKILL.
-            child.lock().unwrap_or_else(PoisonError::into_inner).take();
-        })?;
-
-        // Ordered before any service call on the same pipe.
-        let init = conn.request("initialize", json!({ "config": self.config }));
-        drop(init);
+        ctx.spawn(supervisor.run(first))?;
 
         for name in &self.manifest.provide {
             let service = Arc::new(ProcService {
-                conn: Arc::clone(&conn),
+                link: link_rx.clone(),
                 ctx: ctx.clone(),
                 service: name.clone(),
             });
             ctx.provide(name.clone(), service)?;
         }
         Ok(())
+    }
+}
+
+/// What the supervisor needs to start the process again.
+struct ProcPluginHandle {
+    command: Arc<dyn Fn() -> Command + Send + Sync>,
+    /// `initialize` params.
+    init: Value,
+    id: pdh_kernel::PluginId,
+}
+
+/// One running process and its I/O tasks.
+struct Running {
+    conn: Arc<Conn>,
+    child: Child,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+/// Spawns the process, wires its stdio and sends `initialize` (ordered
+/// before any service call on the same pipe).
+fn start(
+    ctx: &Context,
+    mut command: Command,
+    init: &Value,
+    plugin_id: &pdh_kernel::PluginId,
+) -> Result<Running, BoxError> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("spawning {}: {e}", plugin_id))?;
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return Err("child has no stdio".into());
+    };
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let pending: Pending = Arc::default();
+    let conn = Arc::new(Conn {
+        out: out_tx.clone(),
+        pending: Arc::clone(&pending),
+        next_id: AtomicU64::new(1),
+    });
+    let writer = tokio::spawn(async move {
+        while let Some(message) = out_rx.recv().await {
+            let line = format!("{message}\n");
+            if stdin.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    });
+    let reader_ctx = ctx.clone();
+    let id = plugin_id.clone();
+    let reader = tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                tracing::warn!(plugin = %id, %line, "non-JSON line from process plugin");
+                continue;
+            };
+            handle_incoming(&reader_ctx, &out_tx, &pending, message);
+        }
+    });
+    drop(conn.request("initialize", init.clone()));
+    Ok(Running {
+        conn,
+        child,
+        tasks: vec![writer, reader],
+    })
+}
+
+struct Supervisor {
+    ctx: Context,
+    plugin: ProcPluginHandle,
+    policy: RestartPolicy,
+    link: watch::Sender<Link>,
+}
+
+impl Supervisor {
+    async fn run(self, first: Running) {
+        let cancel = self.ctx.cancel_token();
+        let mut running = first;
+        let mut restarts: VecDeque<Instant> = VecDeque::new();
+        let mut backoff = self.policy.min_backoff;
+        let mut attempt = 0u64;
+        loop {
+            let started = Instant::now();
+            let status = tokio::select! {
+                () = cancel.cancelled() => {
+                    let _ = running.child.kill().await;
+                    for t in &running.tasks { t.abort(); }
+                    return;
+                }
+                status = running.child.wait() => status,
+            };
+            let _ = self.link.send(Link::Restarting);
+            for t in &running.tasks {
+                t.abort();
+            }
+            let (code, signal) = match &status {
+                Ok(s) => (s.code(), s.signal()),
+                Err(_) => (None, None),
+            };
+            let reason = match (code, signal) {
+                (Some(c), _) => format!("exit {c}"),
+                (None, Some(sig)) => format!("signal {sig}"),
+                _ => "unknown exit".to_owned(),
+            };
+            let waiting: Vec<_> = running
+                .conn
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .drain()
+                .collect();
+            let in_flight = waiting.len();
+            for (_, tx) in waiting {
+                let _ = tx.send(Err(format!("process plugin crashed ({reason})")));
+            }
+            let _ = self.ctx.emit(
+                "plugin.process.exited",
+                json!({ "plugin": self.plugin.id, "code": code, "signal": signal, "in_flight": in_flight }),
+            );
+
+            // A process that ran a good while resets the backoff.
+            if started.elapsed() > Duration::from_secs(30) {
+                backoff = self.policy.min_backoff;
+            }
+            let now = Instant::now();
+            restarts.push_back(now);
+            while restarts
+                .front()
+                .is_some_and(|t| now.duration_since(*t) > self.policy.window)
+            {
+                restarts.pop_front();
+            }
+            if restarts.len() > self.policy.max_restarts {
+                let error = format!(
+                    "exited {} times within {:?}; giving up ({reason})",
+                    restarts.len(),
+                    self.policy.window
+                );
+                let _ = self.link.send(Link::Failed(error.clone()));
+                let _ = self.ctx.emit(
+                    "plugin.failed",
+                    json!({ "plugin": self.plugin.id, "error": error }),
+                );
+                return;
+            }
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(backoff) => {}
+            }
+            backoff = (backoff * 2).min(self.policy.max_backoff);
+            attempt += 1;
+            match start(
+                &self.ctx,
+                (self.plugin.command)(),
+                &self.plugin.init,
+                &self.plugin.id,
+            ) {
+                Ok(next) => {
+                    let _ = self.ctx.emit(
+                        "plugin.process.restarted",
+                        json!({ "plugin": self.plugin.id, "attempt": attempt }),
+                    );
+                    let _ = self.link.send(Link::Up(Arc::clone(&next.conn)));
+                    running = next;
+                }
+                Err(error) => {
+                    let error = error.to_string();
+                    let _ = self.link.send(Link::Failed(error.clone()));
+                    let _ = self.ctx.emit(
+                        "plugin.failed",
+                        json!({ "plugin": self.plugin.id, "error": error }),
+                    );
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -351,10 +627,13 @@ async fn call_service(ctx: &Context, p: &Value) -> Result<Value, String> {
 }
 
 struct ProcService {
-    conn: Arc<Conn>,
+    link: watch::Receiver<Link>,
     ctx: Context,
     service: ServiceName,
 }
+
+/// How long a call waits for a restarting process before failing.
+const RESTART_WAIT: Duration = Duration::from_secs(10);
 
 impl ServiceObj for ProcService {
     fn call<'a>(
@@ -362,12 +641,30 @@ impl ServiceObj for ProcService {
         method: &'a str,
         args: Value,
     ) -> BoxFuture<'a, Result<Value, ServiceError>> {
-        let rx = self.conn.request(
-            "service.call",
-            json!({ "service": self.service, "method": method, "args": args }),
-        );
         let cancel = self.ctx.cancel_token();
+        let mut link = self.link.clone();
+        let params = json!({ "service": self.service, "method": method, "args": args });
         Box::pin(async move {
+            let conn = tokio::time::timeout(RESTART_WAIT, async {
+                loop {
+                    let current = link.borrow_and_update().clone();
+                    match current {
+                        Link::Up(conn) => return Ok(conn),
+                        Link::Failed(error) => {
+                            return Err(format!("process plugin failed: {error}"));
+                        }
+                        Link::Restarting => {
+                            if link.changed().await.is_err() {
+                                return Err("process plugin stopped".to_owned());
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .map_err(|_| ServiceError::Failed("process plugin is restarting".into()))?
+            .map_err(ServiceError::Failed)?;
+            let rx = conn.request("service.call", params);
             tokio::select! {
                 () = cancel.cancelled() => Err(ServiceError::Failed("aborted_by_reload".into())),
                 reply = rx => match reply {

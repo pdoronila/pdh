@@ -1,0 +1,219 @@
+//! `ui-plugin` adapter: the `ui@1` service and the event pump.
+//!
+//! On mount the pump subscribes to the bus, replays the session's history
+//! into `on-event`, then feeds live events (deduplicated by seq). Whenever
+//! the plugin says its views changed, it re-renders them (debounced) and
+//! emits `ui.view.updated {plugin, view, tree}`; clients render the tree.
+//!
+//! `ui@1` methods: `views`, `render {view, state}`, and
+//! `command {plugin, name, args}` (ignored, returning null, when `plugin`
+//! names another UI plugin, so a client can call every provider).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use pdh_kernel::{BoxError, BoxFuture, Context, Event, ServiceError, ServiceObj};
+use pdh_wit::ui::UiPlugin;
+use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc};
+
+use crate::load::Pre;
+use crate::plugin::Service;
+use crate::runtime::{bad_args, failed, instance, parse_or_string};
+
+/// Re-render at most this often.
+const DEBOUNCE: Duration = Duration::from_millis(250);
+
+impl ServiceObj for Service<UiPlugin> {
+    fn call<'a>(
+        &'a self,
+        method: &'a str,
+        args: Value,
+    ) -> BoxFuture<'a, Result<Value, ServiceError>> {
+        Box::pin(async move {
+            match method {
+                "views" => Ok(json!(self.views().await?)),
+                "render" => {
+                    let view = args["view"].as_str().unwrap_or_default();
+                    self.render(view, args.get("state").cloned().unwrap_or(json!({})))
+                        .await
+                }
+                "command" => {
+                    if args["plugin"]
+                        .as_str()
+                        .is_some_and(|p| p != self.loaded.manifest.id.as_str())
+                    {
+                        return Ok(Value::Null);
+                    }
+                    let name = args["name"].as_str().unwrap_or_default().to_owned();
+                    let result = self
+                        .command(&name, args.get("args").cloned().unwrap_or(json!({})))
+                        .await?;
+                    // A command may change state: re-render now.
+                    publish(self).await;
+                    Ok(json!({ "plugin": self.loaded.manifest.id, "result": result }))
+                }
+                other => Err(ServiceError::UnknownMethod(other.to_owned())),
+            }
+        })
+    }
+}
+
+macro_rules! ui_call {
+    ($self:expr, $name:literal, |$ui:ident, $store:ident| $body:expr) => {{
+        let Pre::Ui(pre) = &$self.loaded.pre else {
+            return Err(bad_args("not a ui plugin"));
+        };
+        let mut slot = instance!($self, pre);
+        let Some(crate::runtime::Instance { store, bindings }) = slot.as_mut() else {
+            return Err(bad_args("instance unavailable"));
+        };
+        let $ui = bindings.pdh_core_ui_contribution();
+        let $store = &mut *store;
+        let out = $body.await.map_err(failed($name))?;
+        slot.done();
+        out
+    }};
+}
+
+impl Service<UiPlugin> {
+    async fn views(&self) -> Result<Vec<String>, ServiceError> {
+        Ok(ui_call!(self, "views", |ui, store| ui.call_views(store)))
+    }
+
+    async fn subscriptions(&self) -> Result<Vec<String>, ServiceError> {
+        Ok(ui_call!(self, "subscriptions", |ui, store| ui
+            .call_subscriptions(store)))
+    }
+
+    async fn on_event(&self, event: &Event) -> Result<bool, ServiceError> {
+        let json = json!({
+            "seq": event.seq,
+            "ts": event.ts,
+            "topic": event.topic,
+            "source": event.source.id,
+            "payload": event.payload,
+        })
+        .to_string();
+        Ok(ui_call!(self, "on-event", |ui, store| ui.call_on_event(store, &json)))
+    }
+
+    async fn render(&self, view: &str, state: Value) -> Result<Value, ServiceError> {
+        let state = state.to_string();
+        let tree = ui_call!(self, "render", |ui, store| ui
+            .call_render(store, view, &state));
+        Ok(parse_or_string(&tree))
+    }
+
+    async fn command(&self, name: &str, args: Value) -> Result<Value, ServiceError> {
+        let args = args.to_string();
+        let out = ui_call!(self, "command", |ui, store| ui
+            .call_command(store, name, &args));
+        out.map(|s| parse_or_string(&s))
+            .map_err(ServiceError::Failed)
+    }
+}
+
+/// Renders every view and emits `ui.view.updated` for each.
+async fn publish(service: &Service<UiPlugin>) {
+    let views = match service.views().await {
+        Ok(v) => v,
+        Err(error) => {
+            tracing::warn!(%error, "ui plugin views");
+            return;
+        }
+    };
+    for view in views {
+        match service.render(&view, json!({})).await {
+            Ok(tree) => {
+                let _ = service.ctx.emit(
+                    "ui.view.updated",
+                    json!({ "plugin": service.loaded.manifest.id, "view": view, "tree": tree }),
+                );
+            }
+            Err(error) => {
+                let _ = service.ctx.emit(
+                    "ui.view.failed",
+                    json!({ "plugin": service.loaded.manifest.id, "view": view, "error": error.to_string() }),
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn start_pump(service: &Arc<Service<UiPlugin>>, ctx: &Context) -> Result<(), BoxError> {
+    // Subscribe before reading history so nothing falls in between.
+    let (tx, mut live) = mpsc::unbounded_channel::<Arc<Event>>();
+    ctx.on("*", move |event| {
+        let tx = tx.clone();
+        async move {
+            let _ = tx.send(event);
+        }
+    })?;
+    let dirty = Arc::new(Notify::new());
+
+    let renderer = Arc::clone(service);
+    let wake = Arc::clone(&dirty);
+    ctx.spawn(async move {
+        loop {
+            wake.notified().await;
+            tokio::time::sleep(DEBOUNCE).await;
+            publish(&renderer).await;
+        }
+    })?;
+
+    let pump = Arc::clone(service);
+    let history = pump.loaded.options.history.clone();
+    ctx.spawn(async move {
+        let globs = match pump.subscriptions().await {
+            Ok(g) => g,
+            Err(error) => {
+                tracing::warn!(%error, "ui plugin subscriptions");
+                return;
+            }
+        };
+        let own = pump.loaded.manifest.id.as_str().to_owned();
+        let wanted = |e: &Event| e.source.id != own && globs.iter().any(|g| glob(g, &e.topic));
+        let mut last: Option<u64> = None;
+        if let Some(history) = history {
+            let events = tokio::task::spawn_blocking(move || (history.0)())
+                .await
+                .unwrap_or_default();
+            for e in events.iter().filter(|e| wanted(e)) {
+                if let Err(error) = pump.on_event(e).await {
+                    tracing::warn!(%error, "ui plugin on-event (history)");
+                }
+            }
+            last = events.last().map(|e| e.seq);
+        }
+        // Always publish once: the initial (or rebuilt) views.
+        publish(&pump).await;
+        while let Some(event) = live.recv().await {
+            if last.is_some_and(|l| event.seq <= l) || !wanted(&event) {
+                continue;
+            }
+            match pump.on_event(&event).await {
+                Ok(true) => dirty.notify_one(),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%error, "ui plugin on-event"),
+            }
+        }
+    })?;
+    Ok(())
+}
+
+/// `*` matches any run of characters.
+fn glob(pattern: &str, text: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == text,
+        Some((prefix, rest)) => {
+            let Some(tail) = text.strip_prefix(prefix) else {
+                return false;
+            };
+            if rest.is_empty() {
+                return true;
+            }
+            (0..=tail.len()).any(|i| tail.is_char_boundary(i) && glob(rest, &tail[i..]))
+        }
+    }
+}

@@ -202,6 +202,8 @@ fn keys_drive_the_composer_focus_and_turns() {
     assert!(running.transcript().unwrap().running());
     assert_eq!(running.on_key(ctrl('c')), vec![Action::Cancel(ID.into())]);
     assert_eq!(running.on_key(ctrl('c')), vec![Action::Quit]);
+    assert_eq!(app.on_key(ctrl('t')), vec![]);
+    assert_eq!(app.tab, Tab::Panels);
     assert_eq!(
         app.on_key(ctrl('t')),
         vec![Action::RefreshPlugins(ID.into())]
@@ -241,4 +243,48 @@ fn pasting_an_image_path_attaches_it() {
     assert_eq!(app.on_paste("plain text"), None);
     assert_eq!(app.composer.text(), "plain text");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Acceptance (TUI half): the cost-panel tree renders in the Panels tab,
+/// and its button sends the plugin's command.
+#[test]
+fn the_panels_tab_renders_a_view_tree_and_runs_its_button() {
+    let golden: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/views/cost-panel.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut events = fixture();
+    let mut view = events.last().unwrap().clone();
+    view.seq += 1;
+    view.topic = "ui.view.updated".into();
+    view.payload = golden;
+    events.push(view);
+    let mut app = app_with(&events);
+    app.tab = Tab::Panels;
+    app.focus = Focus::Main;
+    let s = screen(&app, 120, 30);
+    for want in [
+        "pdh.ui.cost-panel · cost",
+        "Cost",
+        "Spend $0.0123",
+        "Model calls 4",
+        "deepseek-chat",
+        "[ Reset view ]",
+        "[unsupported view node: sparkle]",
+    ] {
+        assert!(s.contains(want), "missing {want:?}:\n{s}");
+    }
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        vec![Action::UiCommand {
+            session: ID.into(),
+            plugin: "pdh.ui.cost-panel".into(),
+            command: "reset".into(),
+            args: serde_json::Value::Null,
+        }]
+    );
 }

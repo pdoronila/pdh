@@ -53,6 +53,8 @@ pub struct SessionOptions {
     /// Values for env names the profile grants, overriding the process
     /// environment (the daemon passes the creating client's values).
     pub env: BTreeMap<String, String>,
+    /// Profile layers (`[{source, hash}]`) recorded in `session.started`.
+    pub layers: Option<Value>,
 }
 
 /// A running agent session: a kernel with the profile's plugins mounted, a
@@ -79,6 +81,10 @@ struct Inner {
     env: BTreeMap<String, String>,
     /// Artifact hash (hex) of each loaded plugin, by plugin id.
     hashes: Mutex<BTreeMap<String, String>>,
+    /// The session's sandboxes, if the profile has a sandbox slot.
+    sandboxes: Option<Arc<pdh_sandbox::Sandboxes>>,
+    /// Whether sandboxed process plugins that ask for network get it.
+    plugin_network: bool,
 }
 
 fn hex_encode(bytes: [u8; 32]) -> String {
@@ -105,6 +111,47 @@ fn redactor(profile: &Profile, key: Option<[u8; 32]>) -> Result<Redactor, Daemon
     Ok(redactor)
 }
 
+/// The profile's sandbox slot (`native = "sandbox-apple"` or
+/// `"sandbox-local"`), if any, as this session's [`pdh_sandbox::Sandboxes`].
+/// Config: `image`, `network` (tool container), `plugin_network`,
+/// `memory_mb`, `cpus`, `pids`.
+fn sandboxes(
+    profile: &Profile,
+    session: &str,
+    workspace: &Path,
+    kernel: &Kernel,
+) -> (Option<Arc<pdh_sandbox::Sandboxes>>, bool) {
+    let Some(entry) = profile.plugins.iter().find(|e| {
+        e.native
+            .as_deref()
+            .is_some_and(|n| matches!(n, "sandbox-apple" | "sandbox-local"))
+    }) else {
+        return (None, false);
+    };
+    let backend: Arc<dyn pdh_sandbox::Backend> = match entry.native.as_deref() {
+        Some("sandbox-apple") => Arc::new(pdh_sandbox::apple::AppleContainers::new()),
+        _ => Arc::new(pdh_sandbox::local::LocalBackend::new()),
+    };
+    let c = &entry.config;
+    let image = c["image"]
+        .as_str()
+        .unwrap_or("docker.io/library/python:3.13-slim");
+    let events = kernel.clone();
+    let mut sandboxes = pdh_sandbox::Sandboxes::new(backend, session, workspace, image)
+        .with_events(Arc::new(move |topic, payload| {
+            if let Err(error) = events.emit(topic, payload) {
+                tracing::warn!(%error, "could not record a sandbox event");
+            }
+        }));
+    sandboxes.limits = pdh_sandbox::Limits {
+        memory_mb: c["memory_mb"].as_u64(),
+        cpus: c["cpus"].as_u64().map(|n| n as u32),
+        pids: c["pids"].as_u64().map(|n| n as u32),
+    };
+    let plugin_network = c["plugin_network"].as_bool().unwrap_or(false);
+    (Some(Arc::new(sandboxes)), plugin_network)
+}
+
 fn svc(name: &str) -> ServiceName {
     ServiceName::new(name).unwrap_or_else(|e| unreachable!("{e}"))
 }
@@ -113,6 +160,10 @@ impl Session {
     pub async fn start(options: SessionOptions) -> Result<Self, DaemonError> {
         let profile = Profile::read(&options.profile)?;
         let redactor = Arc::new(redactor(&profile, options.redaction_key)?);
+        let session_key = options
+            .session_id
+            .map(|s| s.0.to_string())
+            .unwrap_or_else(|| pdh_log::SessionId::new().0.to_string());
         let mut builder = KernelBuilder::new(&options.log_path)
             .resume(options.resume)
             .redactor(Arc::clone(&redactor));
@@ -123,6 +174,8 @@ impl Session {
             builder = builder.collection(collection);
         }
         let kernel = builder.start()?;
+        let (sandboxes, plugin_network) =
+            sandboxes(&profile, &session_key, &options.workspace, &kernel);
 
         let printer = match options.transcript {
             Some(out) => {
@@ -168,6 +221,8 @@ impl Session {
             replay: options.replay,
             env: options.env,
             hashes: Mutex::default(),
+            sandboxes,
+            plugin_network,
         });
 
         let mut started = Vec::new();
@@ -196,6 +251,7 @@ impl Session {
                 "workspace": options.workspace,
                 "resumed": options.resume,
                 "slots": started,
+                "layers": options.layers,
             }),
         )?;
         kernel.mount(driver(Arc::clone(&inner.driver))).await?;
@@ -245,6 +301,34 @@ impl Session {
         Ok(agent
             .call("run_turn", json!({ "session_id": "main", "input": input }))
             .await?)
+    }
+
+    /// Runs a UI plugin's command (a button in its view).
+    pub async fn ui_command(
+        &self,
+        plugin: &str,
+        command: &str,
+        args: Value,
+    ) -> Result<Value, DaemonError> {
+        let ctx = self
+            .inner
+            .driver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(DaemonError::NotReady("driver not mounted".into()))?;
+        for ui in ctx.inject_all(&svc("ui@1"))? {
+            let out = ui
+                .call(
+                    "command",
+                    json!({ "plugin": plugin, "name": command, "args": args }),
+                )
+                .await?;
+            if !out.is_null() {
+                return Ok(out["result"].clone());
+            }
+        }
+        Err(DaemonError::NotReady(format!("no UI plugin {plugin}")))
     }
 
     /// Approval requests no one has answered yet, oldest first.
@@ -349,6 +433,9 @@ impl Session {
         {
             task.abort();
         }
+        if let Some(sandboxes) = &self.inner.sandboxes {
+            sandboxes.destroy_all().await;
+        }
         let result = self.inner.kernel.shutdown().await;
         let printer = self
             .printer
@@ -364,6 +451,19 @@ impl Session {
 }
 
 impl Inner {
+    /// The session's events so far, flushed and hydrated (UI plugins replay
+    /// them when they mount).
+    fn history(&self) -> pdh_wasm_host::History {
+        let kernel = self.kernel.clone();
+        let log = self.log_path.clone();
+        pdh_wasm_host::History(Arc::new(move || {
+            let _ = kernel.flush_log();
+            pdh_log::Reader::open(&log)
+                .map(|r| r.hydrated().filter_map(Result::ok).collect())
+                .unwrap_or_default()
+        }))
+    }
+
     fn env_value(&self, name: &str) -> Option<String> {
         self.env
             .get(name)
@@ -401,6 +501,7 @@ impl Inner {
                     config: entry.config.clone(),
                     env: entry.env.clone(),
                     env_values: self.env.clone(),
+                    history: Some(self.history()),
                 };
                 let loaded = tokio::task::spawn_blocking(move || host.load(&dir, options))
                     .await
@@ -411,12 +512,33 @@ impl Inner {
                 let recorded = self.replay.clone().unwrap_or_default();
                 Ok(Arc::new(pdh_native::ToolRegistry::replaying(recorded)))
             }
+            Source::Native(name) if name.starts_with("sandbox-") && name != "sandbox-exec" => {
+                let sandboxes = self.sandboxes.clone().ok_or_else(|| {
+                    DaemonError::Profile(format!("unknown sandbox backend {name:?}"))
+                })?;
+                let network = entry.config["network"].as_bool().unwrap_or(false);
+                Ok(Arc::new(pdh_sandbox::SandboxPlugin::new(
+                    sandboxes, network,
+                )))
+            }
+            Source::Native(name) if name == "sandbox-exec" => {
+                Ok(Arc::new(pdh_sandbox::SandboxExec::new()))
+            }
             Source::Native(name) if name == "otel-exporter" => Ok(Arc::new(
                 pdh_otel::OtelExporter::new(pdh_otel::endpoint_from_config(&entry.config)),
             )),
             Source::Native(name) => pdh_native::by_name(&name, &self.native)
                 .ok_or_else(|| DaemonError::Profile(format!("unknown native plugin {name:?}"))),
-            Source::Process(dir) => crate::process::load(&dir, entry, &self.native).await,
+            Source::Process(dir) => {
+                crate::process::load(
+                    &dir,
+                    entry,
+                    &self.native,
+                    self.sandboxes.as_ref(),
+                    self.plugin_network,
+                )
+                .await
+            }
         }
     }
 
@@ -526,8 +648,9 @@ fn driver(slot: Arc<Mutex<Option<Context>>>) -> Arc<dyn Plugin> {
             Ok(())
         }
     }
-    let manifest =
-        Manifest::new("pdh.driver", env!("CARGO_PKG_VERSION")).requires(svc("agent-loop@1"));
+    let manifest = Manifest::new("pdh.driver", env!("CARGO_PKG_VERSION"))
+        .requires(svc("agent-loop@1"))
+        .optionally(svc("ui@1"));
     Arc::new(Driver(manifest, slot))
 }
 

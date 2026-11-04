@@ -1,0 +1,21 @@
+//! `pdh-gui`: the native PDH client on GPUI (docs/adr/0008-native-client.md).
+//!
+//! A client of the daemon like the TUI: sessions, a transcript built from
+//! the same `pdh_client::Transcript`, approvals, a composer, and the same
+//! UI plugin panels, drawn from the same view trees. macOS only for now.
+
+#[cfg(target_os = "macos")]
+mod bridge;
+#[cfg(target_os = "macos")]
+mod window;
+
+#[cfg(target_os = "macos")]
+fn main() {
+    window::run();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("pdh-gui is macOS-only for now; use `pdh tui`.");
+    std::process::exit(1);
+}

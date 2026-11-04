@@ -1,0 +1,17 @@
+# A subagent tool: hands a task to the Claude Code CLI (`claude -p`) in the
+# workspace and returns its result. Runs on the host: `claude` is a macOS
+# binary logged in with your account, which a Linux sandbox can't use.
+[plugin]
+id = "pdh.subagent.claude"
+version = "0.1.0"
+kind = "process"
+command = ["python3", "plugin.py"]
+
+[services]
+provide = ["tool@1"]
+
+[config]
+schema = "config.schema.json"
+
+[sandbox]
+mode = "host"

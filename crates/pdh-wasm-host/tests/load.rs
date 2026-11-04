@@ -99,7 +99,7 @@ fn manifest_parses_and_rejects_unknown_fields() {
 }
 
 #[test]
-fn non_wasm_and_unsupported_worlds_are_rejected() {
+fn non_wasm_plugins_are_rejected_and_ui_plugins_are_a_known_world() {
     let ws = TempDir::new().unwrap();
     let host = host(ws.path());
     let process = write_plugin(
@@ -110,9 +110,12 @@ fn non_wasm_and_unsupported_worlds_are_rejected() {
     assert!(
         matches!(host.load(process.path(), json!({})), Err(LoadError::NotWasm(k)) if k == "process")
     );
+    // Since Phase 6 the ui-plugin world loads; an empty artifact then fails
+    // to compile rather than being refused by world.
     let ui = write_plugin(&MANIFEST.replace("tool-plugin", "ui-plugin"), b"", None);
     assert!(
-        matches!(host.load(ui.path(), json!({})), Err(LoadError::UnsupportedWorld(w)) if w == "ui-plugin")
+        matches!(host.load(ui.path(), json!({})), Err(LoadError::Compile(_))),
+        "ui-plugin is a supported world"
     );
 }
 

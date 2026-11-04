@@ -1,0 +1,14 @@
+# A process plugin in plain Python (stdlib only): JSON-RPC 2.0 over stdio.
+# Sandboxed in the session container when a sandbox provider is present.
+[plugin]
+id = "pdh.example.tool-py"
+version = "0.1.0"
+kind = "process"
+command = ["python3", "plugin.py"]
+
+[services]
+provide = ["tool@1"]
+
+[sandbox]
+mode = "preferred"
+image = "docker.io/library/python:3.13-slim"

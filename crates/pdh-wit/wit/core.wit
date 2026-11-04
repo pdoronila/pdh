@@ -60,11 +60,23 @@ interface agent-loop {
   run-turn: async func(session-id: string, user-input: json) -> result<json, string>;
 }
 
+/// A UI panel. The host replays the session's matching events into
+/// `on-event` when the plugin mounts, then feeds it live ones, so plugin
+/// state can always be rebuilt from the log. After changes it calls
+/// `render` for each view and publishes the trees (`ui.view.updated`).
 interface ui-contribution {
   use types.{json};
+  /// View ids this plugin renders.
   views: func() -> list<string>;
-  /// Declarative view tree.
+  /// Topic globs to receive (`model.*`, `session.turn.finished`).
+  subscriptions: func() -> list<string>;
+  /// One event `{seq, ts, topic, source, payload}`; true if views changed.
+  on-event: func(event: json) -> bool;
+  /// Declarative view tree (docs/adr/0007-view-tree.md); `state` is
+  /// client-side view state, `{}` for now.
   render: func(view: string, state: json) -> json;
+  /// A button's command, with its arguments.
+  command: func(name: string, args: json) -> result<json, string>;
 }
 
 world tool-plugin { import host; export tool; }

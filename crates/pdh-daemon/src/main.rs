@@ -16,7 +16,7 @@ use tokio::io::AsyncBufReadExt;
 
 const USAGE: &str = "usage:
   pdh daemon [stop|status]
-  pdh run --profile <name|path> [--workspace <dir>] [--resume <id>] [--yes] \"prompt\"
+  pdh run --profile <name|path> [--workspace <dir>] [--patch <file>]... [--resume <id>] [--yes] \"prompt\"
   pdh run --in-process [--session <dir> | --resume <dir>] ...   (no daemon)
   pdh tui
   pdh log tail|tree|list|search|stats|verify|export [<session>|last] ...   (pdh log help)
@@ -66,6 +66,7 @@ struct RunArgs {
     resume: Option<String>,
     yes: bool,
     in_process: bool,
+    patches: Vec<PathBuf>,
     prompt: String,
 }
 
@@ -77,6 +78,7 @@ fn run_args(args: &[String]) -> Result<RunArgs> {
         resume: None,
         yes: false,
         in_process: false,
+        patches: Vec::new(),
         prompt: String::new(),
     };
     let mut prompt = None;
@@ -94,6 +96,7 @@ fn run_args(args: &[String]) -> Result<RunArgs> {
             "--resume" => out.resume = Some(value()?.clone()),
             "--yes" => out.yes = true,
             "--in-process" => out.in_process = true,
+            "--patch" => out.patches.push(std::path::absolute(value()?)?),
             flag if flag.starts_with("--") => bail!("unknown flag {flag}\n{USAGE}"),
             text if prompt.is_none() => prompt = Some(text.to_owned()),
             extra => bail!("unexpected argument {extra:?}\n{USAGE}"),
@@ -131,8 +134,13 @@ async fn run_in_process(args: RunArgs) -> Result<()> {
     };
     std::fs::create_dir_all(&session_dir)
         .with_context(|| format!("creating {}", session_dir.display()))?;
+    // The composed profile (built-in, profile, $PDH_HOME patch, --patch)
+    // is what the session runs from and watches.
+    let composed = profile::compose(&profile, &home, &args.patches)?;
+    let effective = session_dir.join("profile.toml");
+    std::fs::write(&effective, toml::to_string(&composed.profile)?)?;
     let session = Session::start(SessionOptions {
-        profile,
+        profile: effective,
         workspace: args.workspace,
         log_path: session_dir.join("session.jsonl"),
         resume,
@@ -146,6 +154,7 @@ async fn run_in_process(args: RunArgs) -> Result<()> {
         replay: None,
         session_id: None,
         env: Default::default(),
+        layers: Some(composed.layers_json()),
     })
     .await?;
     let outcome = session.run_turn(&args.prompt).await;
@@ -190,6 +199,7 @@ async fn run_client(args: RunArgs) -> Result<()> {
                     workspace: args.workspace.clone(),
                     env: env.clone(),
                     title: None,
+                    patches: args.patches.clone(),
                 })
                 .await?;
             created.session_id

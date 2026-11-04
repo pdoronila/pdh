@@ -1,0 +1,538 @@
+//! `sandbox@1`: per-session containers for tools and process plugins.
+//!
+//! The contract (JSON at the kernel boundary, no provider types) is in
+//! docs/adr/0006-sandbox.md. A [`Backend`] knows how to create a container
+//! and how to build a command that runs inside it; everything else (exec
+//! with streaming output, copy in/out via tar, one reused container per
+//! session and image) is built on those two operations, so a Docker backend
+//! drops in by implementing [`Backend`].
+//!
+//! - [`apple::AppleContainers`]: the `container` CLI on macOS.
+//! - [`local::LocalBackend`]: runs on the host with paths mapped; **no
+//!   isolation**, for tests and machines without a container runtime.
+
+pub mod apple;
+pub mod local;
+mod plugin;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use pdh_kernel::BoxFuture;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::{Mutex, mpsc};
+
+pub use plugin::{SandboxExec, SandboxPlugin};
+
+/// Where the workspace appears inside every sandbox.
+pub const WORKSPACE: &str = "/workspace";
+/// Plugin directories are mounted read-only under this path.
+pub const PLUGINS: &str = "/plugins";
+
+#[derive(Debug, thiserror::Error)]
+pub enum SandboxError {
+    #[error("{0}")]
+    Backend(String),
+    #[error("running {what}: {source}")]
+    Io {
+        what: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("no sandbox {0}")]
+    NoSuch(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Mount {
+    pub host: PathBuf,
+    pub guest: String,
+    #[serde(default)]
+    pub readonly: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    pub memory_mb: Option<u64>,
+    pub cpus: Option<u32>,
+    pub pids: Option<u32>,
+}
+
+/// What to create: `create {session, image, mounts, network, limits, env}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Spec {
+    pub session: String,
+    pub image: String,
+    pub mounts: Vec<Mount>,
+    #[serde(default)]
+    pub network: bool,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+/// A container runtime.
+pub trait Backend: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    /// Does code inside see guest paths (`/workspace`)? False for the local
+    /// backend, where processes run on the host and see host paths.
+    fn isolated(&self) -> bool {
+        true
+    }
+
+    /// Starts a long-lived container for `spec`; returns its id.
+    fn create<'a>(&'a self, spec: &'a Spec) -> BoxFuture<'a, Result<String, SandboxError>>;
+
+    /// A command that runs `argv` inside container `id` (stdin attached when
+    /// `stdin` is set). Exec, copy and process plugins all go through this.
+    fn command(
+        &self,
+        id: &str,
+        argv: &[String],
+        cwd: &str,
+        env: &BTreeMap<String, String>,
+        stdin: bool,
+    ) -> Command;
+
+    fn destroy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), SandboxError>>;
+}
+
+/// Result of [`Sandboxes::exec`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecResult {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    /// Combined output, tail-truncated.
+    pub output: String,
+}
+
+const TAIL_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone)]
+struct Container {
+    id: String,
+    spec: Spec,
+}
+
+/// One session's sandboxes: one container per image, created on first use
+/// and reused for every call; recreated if it needs a mount or network
+/// setting it was not created with.
+pub struct Sandboxes {
+    backend: Arc<dyn Backend>,
+    session: String,
+    workspace: PathBuf,
+    /// Image for tools (`exec@1`) and plugins that name none.
+    pub default_image: String,
+    pub limits: Limits,
+    containers: Mutex<HashMap<String, Container>>,
+    events: Option<EventSink>,
+}
+
+/// Receives `(topic, payload)` for sandbox lifecycle events, so they are
+/// logged whoever triggered them (a tool call or a plugin launch).
+pub type EventSink = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
+
+impl Sandboxes {
+    pub fn new(
+        backend: Arc<dyn Backend>,
+        session: impl Into<String>,
+        workspace: impl Into<PathBuf>,
+        default_image: impl Into<String>,
+    ) -> Self {
+        Self {
+            backend,
+            session: session.into(),
+            workspace: workspace.into(),
+            default_image: default_image.into(),
+            limits: Limits::default(),
+            containers: Mutex::new(HashMap::new()),
+            events: None,
+        }
+    }
+
+    /// Reports `sandbox.created` / `sandbox.destroyed` to `sink`.
+    pub fn with_events(mut self, sink: EventSink) -> Self {
+        self.events = Some(sink);
+        self
+    }
+
+    fn event(&self, topic: &str, payload: serde_json::Value) {
+        if let Some(sink) = &self.events {
+            sink(topic, payload);
+        }
+    }
+
+    pub fn backend(&self) -> &Arc<dyn Backend> {
+        &self.backend
+    }
+
+    /// The container for `image` with at least `mounts` and the given
+    /// network setting. The workspace is always mounted read-write.
+    pub async fn ensure(
+        &self,
+        image: Option<&str>,
+        mounts: &[Mount],
+        network: bool,
+    ) -> Result<(String, bool), SandboxError> {
+        let image = image.unwrap_or(&self.default_image).to_owned();
+        let mut containers = self.containers.lock().await;
+        if let Some(c) = containers.get(&image) {
+            let has_mounts = mounts.iter().all(|m| c.spec.mounts.contains(m));
+            if has_mounts && c.spec.network == network {
+                return Ok((c.id.clone(), false));
+            }
+        }
+        let mut all = vec![Mount {
+            host: self.workspace.clone(),
+            guest: WORKSPACE.into(),
+            readonly: false,
+        }];
+        if let Some(old) = containers.remove(&image) {
+            for m in old.spec.mounts {
+                if !all.contains(&m) {
+                    all.push(m);
+                }
+            }
+            self.backend.destroy(&old.id).await?;
+            self.event(
+                "sandbox.destroyed",
+                serde_json::json!({ "sandbox_id": old.id, "reason": "recreated" }),
+            );
+        }
+        for m in mounts {
+            if !all.contains(m) {
+                all.push(m.clone());
+            }
+        }
+        let spec = Spec {
+            session: self.session.clone(),
+            image: image.clone(),
+            mounts: all,
+            network,
+            limits: self.limits.clone(),
+            env: BTreeMap::new(),
+        };
+        let id = self.backend.create(&spec).await?;
+        self.event(
+            "sandbox.created",
+            serde_json::json!({
+                "sandbox_id": id,
+                "backend": self.backend.name(),
+                "image": spec.image,
+                "network": spec.network,
+                "mounts": spec.mounts,
+            }),
+        );
+        containers.insert(
+            image,
+            Container {
+                id: id.clone(),
+                spec,
+            },
+        );
+        Ok((id, true))
+    }
+
+    /// The spec a container was created with.
+    pub async fn spec(&self, id: &str) -> Option<Spec> {
+        self.containers
+            .lock()
+            .await
+            .values()
+            .find(|c| c.id == id)
+            .map(|c| c.spec.clone())
+    }
+
+    /// Runs `argv` to completion, sending each output line to `lines`.
+    pub async fn exec(
+        &self,
+        id: &str,
+        argv: &[String],
+        cwd: &str,
+        env: &BTreeMap<String, String>,
+        timeout: Duration,
+        lines: Option<mpsc::UnboundedSender<String>>,
+    ) -> Result<ExecResult, SandboxError> {
+        let mut child = self
+            .backend
+            .command(id, argv, cwd, env, false)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|source| SandboxError::Io {
+                what: format!("{} exec", self.backend.name()),
+                source,
+            })?;
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        if let Some(out) = child.stdout.take() {
+            tokio::spawn(forward(out, tx.clone()));
+        }
+        if let Some(err) = child.stderr.take() {
+            tokio::spawn(forward(err, tx.clone()));
+        }
+        drop(tx);
+        let mut output = String::new();
+        let collect = async {
+            while let Some(line) = rx.recv().await {
+                if let Some(lines) = &lines {
+                    let _ = lines.send(line.clone());
+                }
+                output.push_str(&line);
+                output.push('\n');
+                if output.len() > 2 * TAIL_BYTES {
+                    let cut = output.len() - TAIL_BYTES;
+                    let cut = (cut..output.len())
+                        .find(|i| output.is_char_boundary(*i))
+                        .unwrap_or(cut);
+                    output.drain(..cut);
+                }
+            }
+            child.wait().await
+        };
+        match tokio::time::timeout(timeout, collect).await {
+            Ok(status) => {
+                let status = status.map_err(|source| SandboxError::Io {
+                    what: "waiting for exec".into(),
+                    source,
+                })?;
+                Ok(ExecResult {
+                    exit_code: status.code(),
+                    timed_out: false,
+                    output,
+                })
+            }
+            Err(_) => Ok(ExecResult {
+                exit_code: None,
+                timed_out: true,
+                output: String::new(),
+            }),
+        }
+    }
+
+    /// Copies a host file or directory into the sandbox (`guest` is the
+    /// destination directory), via tar on both sides.
+    pub async fn copy_in(
+        &self,
+        id: &str,
+        host: &Path,
+        guest_dir: &str,
+    ) -> Result<(), SandboxError> {
+        let (parent, name) = split(host)?;
+        let mut tar = Command::new("tar")
+            .arg("-C")
+            .arg(parent)
+            .arg("-cf")
+            .arg("-")
+            .arg(name)
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|source| SandboxError::Io {
+                what: "tar".into(),
+                source,
+            })?;
+        let argv = strings(&[
+            "sh",
+            "-c",
+            &format!("mkdir -p '{guest_dir}' && tar -C '{guest_dir}' -xf -"),
+        ]);
+        let mut untar = self
+            .backend
+            .command(id, &argv, "/", &BTreeMap::new(), true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|source| SandboxError::Io {
+                what: "sandbox tar".into(),
+                source,
+            })?;
+        pipe(&mut tar, &mut untar).await?;
+        check(untar.wait_with_output().await, "copy_in")?;
+        Ok(())
+    }
+
+    /// Copies a guest file or directory out to `host_dir` on the host.
+    pub async fn copy_out(
+        &self,
+        id: &str,
+        guest: &str,
+        host_dir: &Path,
+    ) -> Result<(), SandboxError> {
+        let (parent, name) = guest
+            .rsplit_once('/')
+            .map(|(p, n)| (if p.is_empty() { "/" } else { p }, n))
+            .ok_or_else(|| SandboxError::Backend(format!("bad guest path {guest}")))?;
+        let argv = strings(&["tar", "-C", parent, "-cf", "-", name]);
+        let mut tar = self
+            .backend
+            .command(id, &argv, "/", &BTreeMap::new(), false)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|source| SandboxError::Io {
+                what: "sandbox tar".into(),
+                source,
+            })?;
+        std::fs::create_dir_all(host_dir).map_err(|source| SandboxError::Io {
+            what: format!("creating {}", host_dir.display()),
+            source,
+        })?;
+        let mut untar = Command::new("tar")
+            .arg("-C")
+            .arg(host_dir)
+            .arg("-xf")
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|source| SandboxError::Io {
+                what: "tar".into(),
+                source,
+            })?;
+        pipe(&mut tar, &mut untar).await?;
+        check(untar.wait_with_output().await, "copy_out")?;
+        Ok(())
+    }
+
+    pub async fn destroy(&self, id: &str) -> Result<(), SandboxError> {
+        let mut containers = self.containers.lock().await;
+        containers.retain(|_, c| c.id != id);
+        self.backend.destroy(id).await?;
+        self.event("sandbox.destroyed", serde_json::json!({ "sandbox_id": id }));
+        Ok(())
+    }
+
+    /// Destroys every container of this session.
+    pub async fn destroy_all(&self) {
+        let all: Vec<Container> = self
+            .containers
+            .lock()
+            .await
+            .drain()
+            .map(|(_, c)| c)
+            .collect();
+        for c in all {
+            match self.backend.destroy(&c.id).await {
+                Ok(()) => self.event(
+                    "sandbox.destroyed",
+                    serde_json::json!({ "sandbox_id": c.id }),
+                ),
+                Err(error) => tracing::warn!(id = %c.id, %error, "destroying a sandbox"),
+            }
+        }
+    }
+
+    /// The guest path a host path appears at, given a container's mounts.
+    pub fn guest_path(spec: &Spec, host: &Path) -> Option<String> {
+        spec.mounts.iter().find_map(|m| {
+            let rest = host.strip_prefix(&m.host).ok()?;
+            let rest = rest.to_string_lossy();
+            Some(if rest.is_empty() {
+                m.guest.clone()
+            } else {
+                format!("{}/{rest}", m.guest.trim_end_matches('/'))
+            })
+        })
+    }
+}
+
+/// Mount for a plugin directory: `/plugins/<name>`, read-only.
+pub fn plugin_mount(dir: &Path) -> Mount {
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "plugin".into());
+    Mount {
+        host: dir.to_owned(),
+        guest: format!("{PLUGINS}/{name}"),
+        readonly: true,
+    }
+}
+
+fn strings(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn split(path: &Path) -> Result<(&Path, &std::ffi::OsStr), SandboxError> {
+    match (path.parent(), path.file_name()) {
+        (Some(p), Some(n)) => Ok((
+            if p.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                p
+            },
+            n,
+        )),
+        _ => Err(SandboxError::Backend(format!(
+            "bad path {}",
+            path.display()
+        ))),
+    }
+}
+
+async fn pipe(
+    from: &mut tokio::process::Child,
+    to: &mut tokio::process::Child,
+) -> Result<(), SandboxError> {
+    let (Some(mut out), Some(mut input)) = (from.stdout.take(), to.stdin.take()) else {
+        return Err(SandboxError::Backend("missing pipe".into()));
+    };
+    // The reading tar stops at the archive's end marker and may exit before
+    // the writer's trailing padding arrives: a broken pipe there is normal,
+    // and the reader's own exit status (checked by the caller) is what counts.
+    let mut reader_done_early = false;
+    match tokio::io::copy(&mut out, &mut input).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => reader_done_early = true,
+        Err(source) => {
+            return Err(SandboxError::Io {
+                what: "copying through tar".into(),
+                source,
+            });
+        }
+    }
+    input.shutdown().await.ok();
+    drop(input);
+    let status = from.wait().await.map_err(|source| SandboxError::Io {
+        what: "tar".into(),
+        source,
+    })?;
+    // A writer cut off by the reader finishing early may die of SIGPIPE.
+    if !status.success() && !reader_done_early {
+        return Err(SandboxError::Backend(format!("tar exited with {status}")));
+    }
+    Ok(())
+}
+
+fn check(out: std::io::Result<std::process::Output>, what: &str) -> Result<(), SandboxError> {
+    let out = out.map_err(|source| SandboxError::Io {
+        what: what.into(),
+        source,
+    })?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(SandboxError::Backend(format!(
+            "{what} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )))
+    }
+}
+
+async fn forward(stream: impl AsyncRead + Unpin, tx: mpsc::UnboundedSender<String>) {
+    let mut lines = BufReader::new(stream).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if tx.send(line).is_err() {
+            break;
+        }
+    }
+}

@@ -22,6 +22,8 @@ pub struct Transcript {
     /// Seq of the last event applied.
     pub last_seq: Option<u64>,
     pub forked_from: Option<String>,
+    /// The latest tree of each UI plugin view, by (plugin, view).
+    pub views: BTreeMap<(String, String), pdh_protocol::view::Node>,
     /// Where each call sits: (turn index, item index).
     calls: HashMap<String, (usize, usize)>,
 }
@@ -353,6 +355,14 @@ impl Transcript {
                         }
                     }
                 }
+            }
+            "ui.view.updated" => {
+                let key = (
+                    str_of(&p["plugin"]).unwrap_or_default(),
+                    str_of(&p["view"]).unwrap_or_default(),
+                );
+                self.views
+                    .insert(key, pdh_protocol::view::Node::parse(&p["tree"]));
             }
             "plugin.reloaded" => self.plugin_log.push((
                 event.seq,

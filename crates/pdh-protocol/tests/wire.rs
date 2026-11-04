@@ -48,6 +48,7 @@ fn every_method_round_trips() {
                 workspace: "/ws".into(),
                 env: [("K".to_string(), "v".to_string())].into(),
                 title: None,
+                patches: Vec::new(),
             }
             .into(),
             json!({"method":"session.create","params":{"profile":"profiles/mock.toml","workspace":"/ws","env":{"K":"v"}}}),

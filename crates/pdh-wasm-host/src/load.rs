@@ -17,6 +17,18 @@ pub(crate) enum Pre {
     Model(pdh_wit::model::ModelPluginPre<HostState>),
     Policy(pdh_wit::policy::PolicyPluginPre<HostState>),
     Loop(pdh_wit::agent_loop::LoopPluginPre<HostState>),
+    Ui(pdh_wit::ui::UiPluginPre<HostState>),
+}
+
+/// The session's events so far, for replaying into a UI plugin at mount.
+/// The daemon flushes the log before reading it.
+#[derive(Clone)]
+pub struct History(pub std::sync::Arc<dyn Fn() -> Vec<pdh_kernel::Event> + Send + Sync>);
+
+impl std::fmt::Debug for History {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("History(..)")
+    }
 }
 
 /// What the profile supplies when loading a plugin.
@@ -26,6 +38,9 @@ pub struct LoadOptions {
     pub config: Value,
     /// Env var names to pass in; each must match the manifest's `env` ceiling.
     pub env: Vec<String>,
+    /// For UI plugins: the session's events so far (flushed first), replayed
+    /// into the plugin when it mounts.
+    pub history: Option<History>,
     /// Values for those names; a name missing here falls back to the
     /// process environment. The daemon fills this from the client that
     /// created the session.
@@ -120,9 +135,6 @@ impl WasmHost {
                 format!("{:?}", file.plugin.kind).to_lowercase(),
             ));
         }
-        if file.plugin.world == World::UiPlugin {
-            return Err(LoadError::UnsupportedWorld(file.plugin.world.to_string()));
-        }
         let grants = Grants::resolve(
             &file.capabilities,
             &self.config.workspace,
@@ -160,7 +172,9 @@ impl WasmHost {
             World::LoopPlugin => Pre::Loop(
                 pdh_wit::agent_loop::LoopPluginPre::new(instance_pre).map_err(exports_err)?,
             ),
-            World::UiPlugin => return Err(LoadError::UnsupportedWorld(world.to_string())),
+            World::UiPlugin => {
+                Pre::Ui(pdh_wit::ui::UiPluginPre::new(instance_pre).map_err(exports_err)?)
+            }
         };
 
         let limits = file.limits;

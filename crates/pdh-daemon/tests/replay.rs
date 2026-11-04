@@ -32,6 +32,7 @@ async fn original(ws: &Path) -> (TempDir, PathBuf, PathBuf) {
         replay: None,
         session_id: None,
         env: Default::default(),
+        layers: None,
     })
     .await
     .unwrap();

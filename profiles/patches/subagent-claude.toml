@@ -1,0 +1,5 @@
+# A Claude Code subagent as a tool (`claude.task`), asked before each use.
+[[plugin]]
+slot = "subagent"
+process = "../../plugins-dist/subagent-claude"
+config = { permission_mode = "acceptEdits", max_turns = 20 }

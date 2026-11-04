@@ -1,0 +1,12 @@
+{
+  "responses": [
+    { "tool_calls": [{ "name": "py.crash", "input": {} }] },
+    { "tool_calls": [{ "name": "py.crash", "input": {} }] },
+    { "tool_calls": [{ "name": "py.crash", "input": {} }] },
+    { "tool_calls": [{ "name": "py.crash", "input": {} }] },
+    { "tool_calls": [{ "name": "py.crash", "input": {} }] },
+    { "tool_calls": [{ "name": "py.crash", "input": {} }] },
+    { "tool_calls": [{ "name": "py.wordcount", "input": { "path": "calc.sh" } }] },
+    { "text": "Gave up." }
+  ]
+}

@@ -60,6 +60,11 @@ impl Plugin for WasmPlugin {
             Pre::Model(_) => Arc::new(Service::<pdh_wit::model::ModelPlugin>::new(loaded, ctx)),
             Pre::Policy(_) => Arc::new(Service::<pdh_wit::policy::PolicyPlugin>::new(loaded, ctx)),
             Pre::Loop(_) => Arc::new(Service::<pdh_wit::agent_loop::LoopPlugin>::new(loaded, ctx)),
+            Pre::Ui(_) => {
+                let service = Arc::new(Service::<pdh_wit::ui::UiPlugin>::new(loaded, ctx));
+                crate::ui::start_pump(&service, ctx)?;
+                service
+            }
         };
         for name in &loaded.manifest.provide {
             ctx.provide(name.clone(), Arc::clone(&service))?;

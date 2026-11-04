@@ -64,6 +64,7 @@ async fn turn(name: &str, fixture: Value, prompt: &str) -> Value {
         replay: None,
         session_id: None,
         env: Default::default(),
+        layers: None,
     })
     .await
     .unwrap();

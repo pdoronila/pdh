@@ -1,0 +1,6 @@
+{
+  "responses": [
+    { "text": "Delegating.", "tool_calls": [{ "name": "claude.task", "input": { "prompt": "Explain what calc.sh does" } }] },
+    { "text": "The subagent explained it." }
+  ]
+}

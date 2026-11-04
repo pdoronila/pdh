@@ -15,6 +15,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+pub mod view;
+
 pub use pdh_log::Event;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -216,6 +218,8 @@ pub enum Call {
     PluginConfigSet(PluginConfigSet),
     #[serde(rename = "log.read")]
     LogRead(LogRead),
+    #[serde(rename = "ui.command")]
+    UiCommand(UiCommand),
 }
 
 impl Call {
@@ -237,6 +241,7 @@ impl Call {
             Call::PluginUnload(_) => PluginUnload::NAME,
             Call::PluginConfigSet(_) => PluginConfigSet::NAME,
             Call::LogRead(_) => LogRead::NAME,
+            Call::UiCommand(_) => UiCommand::NAME,
         }
     }
 }
@@ -292,6 +297,10 @@ pub struct SessionCreate {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Profile patch files, applied in order after the profile and
+    /// `$PDH_HOME/profile.patch.toml`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -553,6 +562,18 @@ pub struct LogPage {
 }
 method!(LogRead, LogRead, "log.read", LogPage);
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiCommand {
+    pub session_id: SessionRef,
+    /// The UI plugin's id (`view.update` names it).
+    pub plugin: String,
+    /// A button's `command`.
+    pub command: String,
+    #[serde(default)]
+    pub args: Value,
+}
+method!(UiCommand, UiCommand, "ui.command", Value);
+
 // ---- notifications -------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -568,6 +589,8 @@ pub enum Notice {
     #[serde(rename = "view.update")]
     ViewUpdate {
         session_id: SessionRef,
+        /// The UI plugin that rendered it.
+        plugin: String,
         view_id: String,
         tree: Value,
     },

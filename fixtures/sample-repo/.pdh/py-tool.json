@@ -1,0 +1,8 @@
+{
+  "responses": [
+    { "text": "Counting.", "tool_calls": [{ "name": "py.wordcount", "input": { "path": "calc.sh" } }] },
+    { "text": "Now the crash tool.", "tool_calls": [{ "name": "py.crash", "input": {} }] },
+    { "text": "Again after the restart.", "tool_calls": [{ "name": "py.wordcount", "input": { "path": "test.sh" } }] },
+    { "text": "Done: the plugin came back." }
+  ]
+}

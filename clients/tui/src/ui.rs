@@ -152,6 +152,10 @@ fn main(f: &mut Frame, app: &App, area: Rect) {
     };
     match app.tab {
         Tab::Transcript => transcript(f, app, t, body),
+        Tab::Panels => {
+            let lines = crate::panels::lines(app, body.width);
+            f.render_widget(Paragraph::new(Text::from(lines)), body);
+        }
         Tab::Plugins => plugins(f, app, t, body),
         Tab::Log => log(f, app, body),
     }

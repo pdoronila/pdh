@@ -9,6 +9,7 @@
 //!   the screen it had.
 
 mod transcript;
+pub mod view_model;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

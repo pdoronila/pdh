@@ -1,0 +1,12 @@
+[plugin]
+id = "pdh.ui.cost-panel"
+version = "0.1.0"
+kind = "wasm"
+artifact = "cost_panel.wasm"
+world = "ui-plugin"
+
+[services]
+provide = ["ui@1"]
+
+[config]
+schema = "config.schema.json"

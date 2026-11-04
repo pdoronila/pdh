@@ -42,6 +42,12 @@ plugins:
       if [ -f "$dir/config.schema.json" ]; then cp "$dir/config.schema.json" "plugins-dist/$name/"; fi
       echo "plugins-dist/$name"
     done
+    # Script process plugins: copied as they are.
+    for dir in plugins-proc/*/; do
+      name=$(basename "$dir")
+      rm -rf "plugins-dist/$name" && cp -R "$dir" "plugins-dist/$name"
+      echo "plugins-dist/$name"
+    done
 
 # Run the agent on the sample repo with the scripted model (no API key)
 dev: plugins

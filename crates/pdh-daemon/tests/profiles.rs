@@ -1,0 +1,161 @@
+//! Layered profiles: built-in → profile → $PDH_HOME patch → --patch files.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+
+use pdh_daemon::profile::compose;
+use serde_json::json;
+use tempfile::TempDir;
+
+fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+const PROFILE: &str = r#"
+[[plugin]]
+slot = "model"
+wasm = "dist/model-mock"
+config = { fixture = "a.json", params = { temperature = 0.2, top_p = 1.0 } }
+
+[[plugin]]
+slot = "shell"
+wasm = "dist/tool-shell"
+"#;
+
+#[test]
+fn built_in_slots_come_first_and_the_profile_overrides_them() {
+    let dir = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let profile = write(
+        dir.path(),
+        "p.toml",
+        &format!("{PROFILE}\n[[plugin]]\nslot = \"exec\"\nnative = \"sandbox-exec\"\n"),
+    );
+    let c = compose(&profile, home.path(), &[]).unwrap();
+    let slots: Vec<&str> = c.profile.plugins.iter().map(|e| e.slot.as_str()).collect();
+    assert_eq!(slots, ["registry", "session", "exec", "model", "shell"]);
+    assert_eq!(
+        c.profile.entry("exec").unwrap().native.as_deref(),
+        Some("sandbox-exec")
+    );
+    // Paths resolve against the profile's directory.
+    let model = c.profile.entry("model").unwrap();
+    assert_eq!(
+        model.wasm.as_deref(),
+        Some(dir.path().join("dist/model-mock").as_path())
+    );
+    assert_eq!(c.layers.len(), 2);
+    assert_eq!(c.layers[0].source, "built-in");
+}
+
+#[test]
+fn home_and_cli_patches_merge_in_order() {
+    let dir = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let profile = write(dir.path(), "p.toml", PROFILE);
+    write(
+        home.path(),
+        "profile.patch.toml",
+        "[[plugin]]\nslot = \"model\"\nconfig = { params = { temperature = 0.7 } }\n",
+    );
+    let patches = TempDir::new().unwrap();
+    let p1 = write(
+        patches.path(),
+        "one.toml",
+        "[[plugin]]\nslot = \"shell\"\nremove = true\n\n[[plugin]]\nslot = \"panel\"\nwasm = \"plugins/cost-panel\"\n",
+    );
+    let p2 = write(
+        patches.path(),
+        "two.toml",
+        "[[plugin]]\nslot = \"model\"\nconfig = { fixture = \"b.json\" }\nenv = [\"PDH_X\"]\n\n[[redaction.patterns]]\nkind = \"internal\"\nregex = \"itok_[a-z]+\"\n",
+    );
+    let c = compose(&profile, home.path(), &[p1.clone(), p2]).unwrap();
+    let model = c.profile.entry("model").unwrap();
+    // Deep merge: home set temperature, the profile's top_p survives, the
+    // last patch replaced the fixture; the source is untouched.
+    assert_eq!(
+        model.config,
+        json!({ "fixture": "b.json", "params": { "temperature": 0.7, "top_p": 1.0 } })
+    );
+    assert_eq!(model.env, ["PDH_X"]);
+    assert!(model.wasm.as_ref().unwrap().ends_with("dist/model-mock"));
+    assert!(c.profile.entry("shell").is_none(), "removed");
+    // A patch's relative paths resolve against the patch's directory.
+    assert_eq!(
+        c.profile.entry("panel").unwrap().wasm.as_deref(),
+        Some(patches.path().join("plugins/cost-panel").as_path())
+    );
+    assert_eq!(c.profile.redaction.patterns.len(), 1);
+    let sources: Vec<&str> = c.layers.iter().map(|l| l.source.as_str()).collect();
+    assert_eq!(sources.len(), 5);
+    assert!(sources[2].ends_with("profile.patch.toml"));
+    assert_eq!(sources[3], p1.display().to_string());
+    assert_eq!(c.layers.len(), 5, "built-in, profile, home, two patches");
+}
+
+#[test]
+fn a_new_slot_needs_a_source_and_bad_patches_are_named() {
+    let dir = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let profile = write(dir.path(), "p.toml", PROFILE);
+    let bad = write(
+        dir.path(),
+        "bad.toml",
+        "[[plugin]]\nslot = \"ghost\"\nconfig = { a = 1 }\n",
+    );
+    let err = compose(&profile, home.path(), &[bad])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ghost"), "{err}");
+    let typo = write(
+        dir.path(),
+        "typo.toml",
+        "[[plugin]]\nslot = \"model\"\nconfg = {}\n",
+    );
+    let err = compose(&profile, home.path(), std::slice::from_ref(&typo))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("typo.toml"), "{err}");
+}
+
+#[test]
+fn the_shipped_patches_compose_onto_the_shipped_profiles() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let home = TempDir::new().unwrap();
+    let mut patches: Vec<PathBuf> = std::fs::read_dir(root.join("profiles/patches"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    patches.sort();
+    assert!(patches.len() >= 4);
+    for profile in ["minimal", "mock", "commandcode"] {
+        let c = compose(
+            &root.join(format!("profiles/{profile}.toml")),
+            home.path(),
+            &patches,
+        )
+        .unwrap();
+        assert_eq!(
+            c.profile.entry("exec").unwrap().native.as_deref(),
+            Some("sandbox-exec")
+        );
+        assert_eq!(
+            c.profile.entry("sandbox").unwrap().native.as_deref(),
+            Some("sandbox-apple")
+        );
+        let cost = c.profile.entry("cost").unwrap().wasm.clone().unwrap();
+        assert!(
+            cost.ends_with("plugins-dist/cost-panel"),
+            "{}",
+            cost.display()
+        );
+        assert!(c.profile.entry("pytool").is_some() && c.profile.entry("subagent").is_some());
+    }
+}

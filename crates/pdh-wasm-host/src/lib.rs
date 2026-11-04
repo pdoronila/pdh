@@ -25,10 +25,11 @@ mod reload;
 mod runtime;
 mod state;
 mod tool;
+mod ui;
 
 pub use caps::{EnvVar, Grants, NetRule};
 pub use engine::{HostConfig, WasmHost};
 pub use error::{HostError, LoadError};
-pub use load::{LoadOptions, LoadedPlugin};
+pub use load::{History, LoadOptions, LoadedPlugin};
 pub use manifest::{Capabilities, Kind, Limits, PluginManifest, World};
 pub use reload::Reloader;

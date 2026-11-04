@@ -237,6 +237,14 @@ impl Connection {
                 )
             }
             Call::LogRead(req) => to_value(self.log_read(req).await?),
+            Call::UiCommand(req) => {
+                let running = s.running(&req.session_id).await?;
+                running
+                    .session
+                    .ui_command(&req.plugin, &req.command, req.args)
+                    .await
+                    .map_err(failed)?
+            }
         })
     }
 
@@ -392,13 +400,32 @@ impl Connection {
         if !proto::topic_matches(topics, &event.topic) {
             return true;
         }
+        // View trees also go out as `view.update` (design doc, protocol v1).
+        let view = (event.topic == "ui.view.updated").then(|| {
+            Notification::new(Notice::ViewUpdate {
+                session_id: session_id.to_owned(),
+                plugin: event.payload["plugin"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                view_id: event.payload["view"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                tree: event.payload["tree"].clone(),
+            })
+        });
         let note = Notification::new(Notice::Event {
             session_id: session_id.to_owned(),
             event: Box::new(event),
         });
-        match serde_json::to_string(&note) {
+        let sent = match serde_json::to_string(&note) {
             Ok(text) => self.out.try_send(text).is_ok(),
             Err(_) => true,
+        };
+        match view.and_then(|v| serde_json::to_string(&v).ok()) {
+            Some(text) => sent && self.out.try_send(text).is_ok(),
+            None => sent,
         }
     }
 

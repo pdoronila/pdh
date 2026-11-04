@@ -7,6 +7,7 @@
 mod app;
 mod input;
 mod notify;
+mod panels;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -139,6 +140,8 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint)
                         app.status = "connection lost; reconnecting…".into();
                         conn = None;
                     }
+                    // Views also arrive as `ui.view.updated` events, which
+                    // the transcript folds; nothing more to do.
                     Some(Notice::ViewUpdate { .. }) => {}
                 }
             }
@@ -327,6 +330,7 @@ async fn perform(
                         workspace,
                         env,
                         title: None,
+                        patches: Vec::new(),
                     })
                     .await;
                 let _ = tx.send(match r {
@@ -428,6 +432,26 @@ async fn perform(
                     Err(e) => format!("load failed: {e}"),
                 }));
                 spawn_plugins(client, session, tx);
+            });
+        }
+        Action::UiCommand {
+            session,
+            plugin,
+            command,
+            args,
+        } => {
+            tokio::spawn(async move {
+                let r = client
+                    .call(proto::UiCommand {
+                        session_id: session,
+                        plugin,
+                        command,
+                        args,
+                    })
+                    .await;
+                if let Err(e) = r {
+                    let _ = tx.send(Outcome::Status(format!("command failed: {e}")));
+                }
             });
         }
         Action::EditConfig { .. } | Action::PasteImage | Action::Quit => {}
