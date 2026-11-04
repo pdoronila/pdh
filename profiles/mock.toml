@@ -1,0 +1,38 @@
+# Agent with the scripted model, for tests and demos without an API key.
+# Use with fixtures/sample-repo as the workspace:
+#   pdh run --profile profiles/mock.toml --workspace fixtures/sample-repo --yes "Fix the failing test"
+
+[[plugin]]
+slot = "model"
+wasm = "../plugins-dist/model-mock"
+config = { fixture = ".pdh/mock-fix.json" }
+
+[[plugin]]
+slot = "policy"
+wasm = "../plugins-dist/policy-basic"
+config = { rules = [{ tool = "fs.*", action = "allow" }, { tool = "shell.*", action = "ask", reason = "runs a command without a sandbox" }], default = "deny" }
+
+[[plugin]]
+slot = "fs"
+wasm = "../plugins-dist/tool-fs"
+
+[[plugin]]
+slot = "shell"
+wasm = "../plugins-dist/tool-shell"
+
+[[plugin]]
+slot = "loop"
+wasm = "../plugins-dist/loop-react"
+config = { max_steps = 12 }
+
+[[plugin]]
+slot = "registry"
+native = "tool-registry"
+
+[[plugin]]
+slot = "session"
+native = "session-store"
+
+[[plugin]]
+slot = "exec"
+native = "host-exec"

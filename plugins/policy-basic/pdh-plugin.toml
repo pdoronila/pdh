@@ -1,0 +1,12 @@
+[plugin]
+id = "pdh.policy.basic"
+version = "0.1.0"
+kind = "wasm"
+artifact = "policy_basic.wasm"
+world = "policy-plugin"
+
+[services]
+provide = ["policy@1"]
+
+[config]
+schema = "config.schema.json"

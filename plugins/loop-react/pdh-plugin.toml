@@ -1,0 +1,13 @@
+[plugin]
+id = "pdh.loop.react"
+version = "0.1.0"
+kind = "wasm"
+artifact = "loop_react.wasm"
+world = "loop-plugin"
+
+[services]
+provide = ["agent-loop@1"]
+require = ["model@1", "tool-registry@1", "session-store@1"]
+
+[config]
+schema = "config.schema.json"

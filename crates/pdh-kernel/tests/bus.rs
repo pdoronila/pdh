@@ -111,3 +111,24 @@ async fn events_are_logged_with_source_scope_and_cause() {
     assert_eq!(events[1].cause, Some(events[0].seq));
     pdh_log::verify(&h.path).unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn resumed_kernel_continues_the_log() {
+    let h = harness();
+    h.kernel.emit("test.first", json!(1)).unwrap();
+    h.kernel.shutdown().await.unwrap();
+
+    let kernel = pdh_kernel::KernelBuilder::new(&h.path)
+        .resume(true)
+        .start()
+        .unwrap();
+    let seq = kernel.emit("test.second", json!(2)).unwrap();
+    kernel.shutdown().await.unwrap();
+    let report = pdh_log::verify(&h.path).unwrap();
+    assert_eq!(report.count, seq + 1);
+    let topics: Vec<_> = common::read_log(&h.path)
+        .into_iter()
+        .map(|e| e.topic)
+        .collect();
+    assert_eq!(topics, ["test.first", "test.second"]);
+}

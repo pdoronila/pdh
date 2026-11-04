@@ -1,0 +1,250 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use pdh_kernel::{BoxError, BoxFuture, Context, Manifest, Plugin, ServiceError, ServiceObj};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+use crate::svc;
+
+/// `tool-registry@1`: the one path every tool call takes.
+///
+/// `dispatch` logs `tool.call.requested` → `tool.call.policy` →
+/// (`tool.call.approval.requested` … `tool.call.approval.resolved`) →
+/// `tool.call.started` → `tool.call.output`* → `tool.call.finished` →
+/// `context.injected`, all sharing a `call_id`, each caused by the one before.
+pub struct ToolRegistry {
+    manifest: Manifest,
+}
+
+impl ToolRegistry {
+    pub fn new() -> Self {
+        Self {
+            manifest: Manifest::new("pdh.tool-registry", env!("CARGO_PKG_VERSION"))
+                .provides(svc("tool-registry@1"))
+                .requires(svc("policy@1"))
+                .optionally(svc("tool@1")),
+        }
+    }
+}
+
+impl Default for ToolRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Approvals waiting for a `tool.call.approval.resolved`, by call id.
+type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<(bool, u64)>>>>;
+
+impl Plugin for ToolRegistry {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    fn apply(&self, ctx: &Context) -> Result<(), BoxError> {
+        let pending: Pending = Arc::default();
+        let waiting = Arc::clone(&pending);
+        ctx.on("tool.call.approval.resolved", move |event| {
+            let waiting = Arc::clone(&waiting);
+            async move {
+                let Some(call_id) = event.payload["call_id"].as_str() else {
+                    return;
+                };
+                let approved = event.payload["approved"].as_bool().unwrap_or(false);
+                let tx = waiting
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(call_id);
+                if let Some(tx) = tx {
+                    let _ = tx.send((approved, event.seq));
+                }
+            }
+        })?;
+        let service = Arc::new(Registry {
+            ctx: ctx.clone(),
+            pending,
+        });
+        ctx.provide(svc("tool-registry@1"), service)?;
+        Ok(())
+    }
+}
+
+struct Registry {
+    ctx: Context,
+    pending: Pending,
+}
+
+impl ServiceObj for Registry {
+    fn call<'a>(
+        &'a self,
+        method: &'a str,
+        args: Value,
+    ) -> BoxFuture<'a, Result<Value, ServiceError>> {
+        Box::pin(async move {
+            match method {
+                "specs" => Ok(Value::Array(
+                    self.specs().await?.into_iter().map(|(_, s)| s).collect(),
+                )),
+                "dispatch" => self.dispatch(args).await,
+                other => Err(ServiceError::UnknownMethod(other.to_owned())),
+            }
+        })
+    }
+}
+
+fn kernel_err(e: pdh_kernel::KernelError) -> ServiceError {
+    ServiceError::Failed(e.to_string())
+}
+
+impl Registry {
+    /// Every provider's specs, tagged with the provider's index.
+    async fn specs(&self) -> Result<Vec<(usize, Value)>, ServiceError> {
+        let providers = self.ctx.inject_all(&svc("tool@1")).map_err(kernel_err)?;
+        let mut out = Vec::new();
+        for (i, provider) in providers.iter().enumerate() {
+            match provider.call("specs", json!({})).await {
+                Ok(Value::Array(specs)) => out.extend(specs.into_iter().map(|s| (i, s))),
+                Ok(other) => tracing::warn!(?other, "tool provider returned non-list specs"),
+                Err(error) => tracing::warn!(%error, "tool provider failed to list specs"),
+            }
+        }
+        Ok(out)
+    }
+
+    fn emit(&self, topic: &str, payload: Value, cause: Option<u64>) -> Result<u64, ServiceError> {
+        match cause {
+            Some(cause) => self.ctx.emit_caused(topic, payload, cause),
+            None => self.ctx.emit(topic, payload),
+        }
+        .map_err(kernel_err)
+    }
+
+    async fn dispatch(&self, args: Value) -> Result<Value, ServiceError> {
+        let field = |name: &str| {
+            args[name]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| ServiceError::Failed(format!("dispatch needs a string `{name}`")))
+        };
+        let (call_id, name) = (field("call_id")?, field("name")?);
+        let input = args.get("input").cloned().unwrap_or(Value::Null);
+        let call = json!({ "call_id": call_id, "name": name, "input": input });
+
+        let requested = self.emit("tool.call.requested", call.clone(), args["cause"].as_u64())?;
+        let finish = |status: &str, detail: Value, cause: u64| -> Result<Value, ServiceError> {
+            let mut payload = json!({ "call_id": call_id, "name": name, "status": status });
+            let mut result = json!({ "status": status });
+            if let (Some(p), Some(r), Some(d)) = (
+                payload.as_object_mut(),
+                result.as_object_mut(),
+                detail.as_object(),
+            ) {
+                for (k, v) in d {
+                    p.insert(k.clone(), v.clone());
+                    r.insert(k.clone(), v.clone());
+                }
+            }
+            let finished = self.emit("tool.call.finished", payload, Some(cause))?;
+            let bytes = result.to_string().len();
+            self.emit(
+                "context.injected",
+                json!({ "call_id": call_id, "source": name, "kind": "tool_result", "bytes": bytes }),
+                Some(finished),
+            )?;
+            Ok(result)
+        };
+
+        let specs = self.specs().await?;
+        let Some(provider) = specs
+            .iter()
+            .find(|(_, s)| s["name"] == name.as_str())
+            .map(|(i, _)| *i)
+        else {
+            return finish(
+                "error",
+                json!({ "message": format!("unknown tool {name}") }),
+                requested,
+            );
+        };
+
+        let policy = self
+            .ctx
+            .inject(&svc("policy@1"))
+            .map_err(kernel_err)?
+            .ok_or_else(|| ServiceError::Failed("no policy@1 provider".into()))?;
+        let verdict = policy.call("decide", json!({ "call": call })).await?;
+        let decision = verdict["decision"].as_str().unwrap_or("deny").to_owned();
+        let reason = verdict["reason"].clone();
+        let decided = self.emit(
+            "tool.call.policy",
+            json!({ "call_id": call_id, "decision": decision, "reason": reason }),
+            Some(requested),
+        )?;
+
+        let approved_at = match decision.as_str() {
+            "allow" => decided,
+            "ask" => {
+                let (tx, rx) = oneshot::channel();
+                self.pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(call_id.clone(), tx);
+                let mut ask = call.clone();
+                if let Some(obj) = ask.as_object_mut() {
+                    obj.insert("reason".into(), reason.clone());
+                }
+                self.emit("tool.call.approval.requested", ask, Some(decided))?;
+                let cancel = self.ctx.cancel_token();
+                let answer = tokio::select! {
+                    () = cancel.cancelled() => None,
+                    answer = rx => answer.ok(),
+                };
+                match answer {
+                    Some((true, resolved)) => resolved,
+                    Some((false, resolved)) => {
+                        return finish(
+                            "denied",
+                            json!({ "message": "rejected by user" }),
+                            resolved,
+                        );
+                    }
+                    None => return finish("aborted_by_reload", json!({}), decided),
+                }
+            }
+            _ => {
+                let message = reason.as_str().unwrap_or("denied by policy").to_owned();
+                return finish("denied", json!({ "message": message }), decided);
+            }
+        };
+
+        let started = self.emit("tool.call.started", call.clone(), Some(approved_at))?;
+        let providers = self.ctx.inject_all(&svc("tool@1")).map_err(kernel_err)?;
+        let Some(tool) = providers.get(provider) else {
+            return finish(
+                "error",
+                json!({ "message": "tool provider went away" }),
+                started,
+            );
+        };
+        let mut invoke = call.clone();
+        if let Some(obj) = invoke.as_object_mut() {
+            obj.insert("cause".into(), started.into());
+        }
+        match tool.call("invoke", invoke).await {
+            Ok(out) => {
+                let result = &out["result"];
+                let status = result["status"].as_str().unwrap_or("error").to_owned();
+                let detail = match result.get("output") {
+                    Some(output) => json!({ "output": output }),
+                    None => json!({ "message": result["message"] }),
+                };
+                finish(&status, detail, started)
+            }
+            Err(ServiceError::Failed(message)) if message == "aborted_by_reload" => {
+                finish("aborted_by_reload", json!({}), started)
+            }
+            Err(error) => finish("error", json!({ "message": error.to_string() }), started),
+        }
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "model-claude-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "PDH model-provider that drives `claude -p` with PDH's tools over MCP (propose-only)"
+
+[[bin]]
+name = "model-claude-sdk"
+path = "src/main.rs"
+
+# Test fixture: stands in for `claude -p` (stream-json + MCP client).
+[[bin]]
+name = "fake-claude"
+path = "src/bin/fake_claude.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

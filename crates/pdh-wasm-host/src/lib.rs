@@ -12,18 +12,23 @@
 //!
 //! See docs/adr/0002-wasm-host.md.
 
+mod agent_loop;
 mod caps;
 mod engine;
 mod error;
 mod load;
 mod manifest;
+mod model;
+mod plugin;
+mod policy;
 mod reload;
+mod runtime;
 mod state;
 mod tool;
 
-pub use caps::{Grants, NetRule};
+pub use caps::{EnvVar, Grants, NetRule};
 pub use engine::{HostConfig, WasmHost};
 pub use error::{HostError, LoadError};
-pub use load::LoadedPlugin;
+pub use load::{LoadOptions, LoadedPlugin};
 pub use manifest::{Capabilities, Kind, Limits, PluginManifest, World};
 pub use reload::Reloader;

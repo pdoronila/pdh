@@ -1,0 +1,123 @@
+//! Test fixture standing in for `claude -p`: speaks stream-json on stdio and
+//! acts as an MCP client of the server named in `--mcp-config`. It never
+//! runs a tool itself; it asks MCP and reports what comes back.
+//!
+//! Turn 1: proposes `fs.read {path: "calc.sh"}` over MCP, then answers with
+//! what the file defines. Turn 2 (same process): answers "Still here.".
+
+use std::io::{BufRead, Read, Write};
+use std::net::TcpStream;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
+
+fn post(url: &str, body: &Value) -> Result<Value> {
+    let rest = url.strip_prefix("http://").context("http url")?;
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let mut stream = TcpStream::connect(authority)?;
+    let body = body.to_string();
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nhost: {authority}\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    let (_, body) = response.split_once("\r\n\r\n").context("http response")?;
+    Ok(serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+fn print(event: Value) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{event}");
+    let _ = out.flush();
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if arg_after(&args, "--tools") != Some("") {
+        bail!("fake-claude: built-in tools must be disabled with --tools \"\"");
+    }
+    if !arg_after(&args, "--system-prompt").is_some_and(|s| s.contains("PDH")) {
+        bail!("fake-claude: the system prompt must identify the agent as PDH");
+    }
+    let config: Value =
+        serde_json::from_str(arg_after(&args, "--mcp-config").context("--mcp-config")?)?;
+    let url = config["mcpServers"]["pdh"]["url"]
+        .as_str()
+        .context("pdh MCP url")?
+        .to_owned();
+
+    print(json!({ "type": "system", "subtype": "init", "tools": [] }));
+    let mut turn = 0;
+    for line in std::io::stdin().lock().lines() {
+        let line = line?;
+        let message: Value = serde_json::from_str(&line)?;
+        if message["type"] != "user" {
+            continue;
+        }
+        turn += 1;
+        if turn == 1 {
+            post(
+                &url,
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } }),
+            )?;
+            post(
+                &url,
+                &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            )?;
+            let tools = post(
+                &url,
+                &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            )?;
+            let names: Vec<&str> = tools["result"]["tools"]
+                .as_array()
+                .context("tools")?
+                .iter()
+                .filter_map(|t| t["name"].as_str())
+                .collect();
+            if !names.contains(&"fs__read") {
+                bail!("fake-claude: fs__read not offered: {names:?}");
+            }
+            print(json!({ "type": "assistant", "message": { "content": [
+                { "type": "text", "text": "Reading calc.sh. " },
+                { "type": "tool_use", "id": "toolu_1", "name": "mcp__pdh__fs__read", "input": { "path": "calc.sh" } }
+            ] } }));
+            // Blocks until PDH has run the tool through its own registry.
+            let result = post(
+                &url,
+                &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "fs__read", "arguments": { "path": "calc.sh" } } }),
+            )?;
+            let text = result["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            print(
+                json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": "toolu_1", "content": text }] } }),
+            );
+            let answer = if text.contains("add()") && text.contains("mul()") {
+                "calc.sh defines add() and mul()."
+            } else {
+                "I could not read calc.sh."
+            };
+            print(
+                json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": answer }] } }),
+            );
+        } else {
+            print(
+                json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": "Still here." }] } }),
+            );
+        }
+        print(
+            json!({ "type": "result", "subtype": "success", "is_error": false, "result": "", "usage": { "input_tokens": 10 * turn, "output_tokens": 5, "cache_read_input_tokens": 0 } }),
+        );
+    }
+    Ok(())
+}

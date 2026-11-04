@@ -2,15 +2,40 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pdh_kernel::{Manifest, Plugin};
-use pdh_wit::tool::ToolPluginPre;
 use serde_json::Value;
 use wasmtime::component::Component;
 
 use crate::caps::Grants;
 use crate::manifest::{Kind, PluginManifest, World};
+use crate::plugin::WasmPlugin;
 use crate::state::HostState;
-use crate::tool::WasmToolPlugin;
 use crate::{LoadError, WasmHost};
+
+/// The world-specific pre-instantiated component.
+pub(crate) enum Pre {
+    Tool(pdh_wit::tool::ToolPluginPre<HostState>),
+    Model(pdh_wit::model::ModelPluginPre<HostState>),
+    Policy(pdh_wit::policy::PolicyPluginPre<HostState>),
+    Loop(pdh_wit::agent_loop::LoopPluginPre<HostState>),
+}
+
+/// What the profile supplies when loading a plugin.
+#[derive(Debug, Clone, Default)]
+pub struct LoadOptions {
+    /// Plugin config, validated against the manifest's schema.
+    pub config: Value,
+    /// Env var names to pass in; each must match the manifest's `env` ceiling.
+    pub env: Vec<String>,
+}
+
+impl From<Value> for LoadOptions {
+    fn from(config: Value) -> Self {
+        Self {
+            config,
+            env: Vec::new(),
+        }
+    }
+}
 
 /// A validated, compiled plugin that has not touched the kernel yet.
 pub struct LoadedPlugin {
@@ -18,7 +43,8 @@ pub struct LoadedPlugin {
     pub(crate) dir: PathBuf,
     pub(crate) file: PluginManifest,
     pub(crate) manifest: Manifest,
-    pub(crate) pre: ToolPluginPre<HostState>,
+    pub(crate) pre: Pre,
+    pub(crate) options: LoadOptions,
     pub(crate) config: String,
     pub(crate) grants: Grants,
     pub(crate) fuel: u64,
@@ -30,6 +56,7 @@ impl std::fmt::Debug for LoadedPlugin {
         f.debug_struct("LoadedPlugin")
             .field("id", &self.manifest.id)
             .field("version", &self.manifest.version)
+            .field("world", &self.file.plugin.world)
             .field("artifact_hash", &hex::encode(self.artifact_hash()))
             .field("dir", &self.dir)
             .finish_non_exhaustive()
@@ -57,13 +84,18 @@ impl LoadedPlugin {
         &self.dir
     }
 
+    /// The options it was loaded with, for reloading it the same way.
+    pub fn options(&self) -> &LoadOptions {
+        &self.options
+    }
+
     /// Fuel per call and memory cap, after clamping to the host maximums.
     pub fn limits(&self) -> (u64, usize) {
         (self.fuel, self.memory_bytes)
     }
 
     pub fn into_plugin(self) -> Arc<dyn Plugin> {
-        Arc::new(WasmToolPlugin::new(self))
+        Arc::new(WasmPlugin::new(self))
     }
 }
 
@@ -72,19 +104,24 @@ impl WasmHost {
     /// and changes nothing outside the returned value.
     ///
     /// Compiling is CPU-heavy; call from a blocking context.
-    pub fn load(&self, dir: &Path, config: Value) -> Result<LoadedPlugin, LoadError> {
+    pub fn load(
+        &self,
+        dir: &Path,
+        options: impl Into<LoadOptions>,
+    ) -> Result<LoadedPlugin, LoadError> {
+        let options = options.into();
         let file = PluginManifest::read(dir)?;
         if file.plugin.kind != Kind::Wasm {
             return Err(LoadError::NotWasm(
                 format!("{:?}", file.plugin.kind).to_lowercase(),
             ));
         }
-        if file.plugin.world != World::ToolPlugin {
+        if file.plugin.world == World::UiPlugin {
             return Err(LoadError::UnsupportedWorld(file.plugin.world.to_string()));
         }
-        let grants = Grants::resolve(&file.capabilities, &self.config.workspace)?;
+        let grants = Grants::resolve(&file.capabilities, &self.config.workspace, &options.env)?;
         if let Some(schema) = &file.config.schema {
-            validate_config(&dir.join(schema), &config)?;
+            validate_config(&dir.join(schema), &options.config)?;
         }
 
         let artifact = dir.join(&file.plugin.artifact);
@@ -92,15 +129,30 @@ impl WasmHost {
         let hash = *blake3::hash(&bytes).as_bytes();
         let component = Component::new(&self.engine, &bytes)
             .map_err(|e| LoadError::Compile(format!("{e:#}")))?;
+        let world = file.plugin.world;
         let exports_err = |e: wasmtime::Error| LoadError::Exports {
-            world: file.plugin.world.to_string(),
+            world: world.to_string(),
             message: format!("{e:#}"),
         };
-        let pre = self
+        let instance_pre = self
             .linker
             .instantiate_pre(&component)
             .map_err(exports_err)?;
-        let pre = ToolPluginPre::new(pre).map_err(exports_err)?;
+        let pre = match world {
+            World::ToolPlugin => {
+                Pre::Tool(pdh_wit::tool::ToolPluginPre::new(instance_pre).map_err(exports_err)?)
+            }
+            World::ModelPlugin => {
+                Pre::Model(pdh_wit::model::ModelPluginPre::new(instance_pre).map_err(exports_err)?)
+            }
+            World::PolicyPlugin => Pre::Policy(
+                pdh_wit::policy::PolicyPluginPre::new(instance_pre).map_err(exports_err)?,
+            ),
+            World::LoopPlugin => Pre::Loop(
+                pdh_wit::agent_loop::LoopPluginPre::new(instance_pre).map_err(exports_err)?,
+            ),
+            World::UiPlugin => return Err(LoadError::UnsupportedWorld(world.to_string())),
+        };
 
         let limits = file.limits;
         let fuel = limits
@@ -117,7 +169,8 @@ impl WasmHost {
             manifest: file.kernel_manifest(hash),
             file,
             pre,
-            config: config.to_string(),
+            config: options.config.to_string(),
+            options,
             grants,
             fuel,
             memory_bytes: usize::try_from(memory_mb.saturating_mul(1 << 20)).unwrap_or(usize::MAX),

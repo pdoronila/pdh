@@ -1,0 +1,16 @@
+[plugin]
+id = "pdh.model.anthropic"
+version = "0.1.0"
+kind = "wasm"
+artifact = "model_anthropic.wasm"
+world = "model-plugin"
+
+[services]
+provide = ["model@1"]
+
+[capabilities]
+net = ["api.anthropic.com:443", "localhost:*", "127.0.0.1:*"]
+env = ["ANTHROPIC_*", "CLAUDE_CODE_OAUTH_TOKEN"]
+
+[config]
+schema = "config.schema.json"

@@ -1,3 +1,7 @@
 [alias]
 # cargo pdh new-plugin <name> --world tool-plugin
 pdh = "run -q -p xtask --"
+
+[env]
+# Fake credential for tests that exercise model plugins against local servers.
+PDH_TEST_API_KEY = "pdh-test-key"

@@ -110,9 +110,9 @@ fn non_wasm_and_unsupported_worlds_are_rejected() {
     assert!(
         matches!(host.load(process.path(), json!({})), Err(LoadError::NotWasm(k)) if k == "process")
     );
-    let model = write_plugin(&MANIFEST.replace("tool-plugin", "model-plugin"), b"", None);
+    let ui = write_plugin(&MANIFEST.replace("tool-plugin", "ui-plugin"), b"", None);
     assert!(
-        matches!(host.load(model.path(), json!({})), Err(LoadError::UnsupportedWorld(w)) if w == "model-plugin")
+        matches!(host.load(ui.path(), json!({})), Err(LoadError::UnsupportedWorld(w)) if w == "ui-plugin")
     );
 }
 
@@ -148,31 +148,42 @@ fn config_is_validated_against_its_schema() {
 #[test]
 fn capabilities_resolve_and_default_to_deny() {
     let ws = Path::new("/tmp/ws");
-    let none = Grants::resolve(&Capabilities::default(), ws).unwrap();
+    let none = Grants::resolve(&Capabilities::default(), ws, &[]).unwrap();
     assert_eq!(none.workspace, None);
     assert!(none.net.is_empty());
 
     let caps = Capabilities {
         fs: vec!["workspace:ro".into()],
         net: vec!["127.0.0.1:8080".into(), "*:443".into()],
+        env: vec!["*_API_KEY".into()],
         exec: true,
     };
-    let grants = Grants::resolve(&caps, ws).unwrap();
+    let grants = Grants::resolve(&caps, ws, &["PDH_TEST_UNSET_API_KEY".into()]).unwrap();
     assert_eq!(grants.workspace, Some((ws.to_owned(), FsPerms::ReadOnly)));
     assert_eq!(
         grants.net,
         [
             NetRule {
+                host: Some("127.0.0.1".into()),
                 ip: Some("127.0.0.1".parse().unwrap()),
                 port: Some(8080)
             },
             NetRule {
+                host: None,
                 ip: None,
                 port: Some(443)
             },
         ]
     );
     assert!(grants.exec);
+    assert!(
+        grants.env.is_empty(),
+        "unset vars are skipped, not invented"
+    );
+    assert!(matches!(
+        Grants::resolve(&caps, ws, &["HOME".into()]),
+        Err(LoadError::Capability(c)) if c.contains("HOME")
+    ));
 
     for bad in ["/etc:rw", "workspace:rwx"] {
         let caps = Capabilities {
@@ -180,7 +191,7 @@ fn capabilities_resolve_and_default_to_deny() {
             ..Default::default()
         };
         assert!(matches!(
-            Grants::resolve(&caps, ws),
+            Grants::resolve(&caps, ws, &[]),
             Err(LoadError::Capability(_))
         ));
     }
@@ -189,7 +200,7 @@ fn capabilities_resolve_and_default_to_deny() {
         ..Default::default()
     };
     assert!(matches!(
-        Grants::resolve(&caps, ws),
+        Grants::resolve(&caps, ws, &[]),
         Err(LoadError::Capability(_))
     ));
 }

@@ -8,7 +8,11 @@ description = "Loads WASM component plugins into the PDH kernel and hot-reloads 
 
 [dependencies]
 blake3.workspace = true
+bytes.workspace = true
 hex.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
 jsonschema.workspace = true
 notify.workspace = true
 pdh-kernel.workspace = true
@@ -21,6 +25,7 @@ toml.workspace = true
 tracing.workspace = true
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
+wasmtime-wasi-http.workspace = true
 
 [dev-dependencies]
 pdh-log.workspace = true

@@ -111,6 +111,7 @@ pub struct KernelBuilder {
     grace: Duration,
     debounce: Duration,
     subscriber_capacity: usize,
+    resume: bool,
 }
 
 impl KernelBuilder {
@@ -123,7 +124,15 @@ impl KernelBuilder {
             grace: Duration::from_secs(2),
             debounce: Duration::from_millis(100),
             subscriber_capacity: 256,
+            resume: false,
         }
+    }
+
+    /// Continue an existing session log instead of creating a new one. The
+    /// file is verified first; its session id wins over [`Self::session`].
+    pub fn resume(mut self, resume: bool) -> Self {
+        self.resume = resume;
+        self
     }
 
     pub fn session(mut self, session: SessionId) -> Self {
@@ -156,7 +165,11 @@ impl KernelBuilder {
     /// Creates the log and spawns the kernel task on the current runtime.
     pub fn start(self) -> Result<Kernel, KernelError> {
         let runtime = Handle::try_current().map_err(|_| KernelError::NoRuntime)?;
-        let sink = JsonlSink::create(&self.log_path, self.session)?;
+        let sink = if self.resume {
+            JsonlSink::open(&self.log_path)?
+        } else {
+            JsonlSink::create(&self.log_path, self.session)?
+        };
         let kernel_ref = PluginRef::new("pdh.kernel", env!("CARGO_PKG_VERSION"));
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -266,12 +279,27 @@ impl Kernel {
         Ok(Subscription { rx })
     }
 
-    /// Emits an event with the kernel as its source.
+    /// Emits an event with the kernel as its source (used by hosts and UIs).
     pub fn emit(&self, topic: &str, payload: Value) -> Result<u64, KernelError> {
+        self.emit_inner(topic, payload, None)
+    }
+
+    /// Like [`Kernel::emit`], recording the seq of the event that caused it.
+    pub fn emit_caused(&self, topic: &str, payload: Value, cause: u64) -> Result<u64, KernelError> {
+        self.emit_inner(topic, payload, Some(cause))
+    }
+
+    fn emit_inner(
+        &self,
+        topic: &str,
+        payload: Value,
+        cause: Option<u64>,
+    ) -> Result<u64, KernelError> {
         if !valid_topic(topic) {
             return Err(KernelError::InvalidTopic(topic.to_owned()));
         }
-        let draft = EventDraft::new(topic, self.shared.kernel_ref.clone(), ScopeId(0), payload);
+        let mut draft = EventDraft::new(topic, self.shared.kernel_ref.clone(), ScopeId(0), payload);
+        draft.cause = cause;
         self.shared.emit(draft)
     }
 

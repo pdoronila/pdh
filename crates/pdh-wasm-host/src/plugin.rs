@@ -1,0 +1,69 @@
+use std::sync::Arc;
+
+use pdh_kernel::{BoxError, Context, Manifest, Plugin, ServiceObj};
+use serde_json::json;
+use tokio::sync::Mutex;
+
+use crate::LoadedPlugin;
+use crate::load::Pre;
+
+/// A component of any supported world as a kernel plugin. Each mount gets a
+/// fresh instance, provided as every service in the manifest's `provide`.
+pub(crate) struct WasmPlugin {
+    loaded: Arc<LoadedPlugin>,
+}
+
+impl WasmPlugin {
+    pub(crate) fn new(loaded: LoadedPlugin) -> Self {
+        Self {
+            loaded: Arc::new(loaded),
+        }
+    }
+}
+
+/// Per-mount state shared by the world adapters.
+pub(crate) struct Service<B> {
+    pub(crate) loaded: Arc<LoadedPlugin>,
+    pub(crate) ctx: Context,
+    pub(crate) instance: Mutex<Option<crate::runtime::Instance<B>>>,
+}
+
+impl<B> Service<B> {
+    fn new(loaded: &Arc<LoadedPlugin>, ctx: &Context) -> Self {
+        Self {
+            loaded: Arc::clone(loaded),
+            ctx: ctx.clone(),
+            instance: Mutex::new(None),
+        }
+    }
+}
+
+impl Plugin for WasmPlugin {
+    fn manifest(&self) -> &Manifest {
+        &self.loaded.manifest
+    }
+
+    fn apply(&self, ctx: &Context) -> Result<(), BoxError> {
+        let grants = &self.loaded.grants;
+        ctx.emit(
+            "plugin.capabilities",
+            json!({
+                "workspace": grants.workspace.as_ref().map(|(_, perms)| format!("{perms:?}")),
+                "net": grants.net.len(),
+                "env": grants.env.iter().map(|v| v.name.clone()).collect::<Vec<_>>(),
+                "exec": grants.exec,
+            }),
+        )?;
+        let loaded = &self.loaded;
+        let service: Arc<dyn ServiceObj> = match &loaded.pre {
+            Pre::Tool(_) => Arc::new(Service::<pdh_wit::tool::ToolPlugin>::new(loaded, ctx)),
+            Pre::Model(_) => Arc::new(Service::<pdh_wit::model::ModelPlugin>::new(loaded, ctx)),
+            Pre::Policy(_) => Arc::new(Service::<pdh_wit::policy::PolicyPlugin>::new(loaded, ctx)),
+            Pre::Loop(_) => Arc::new(Service::<pdh_wit::agent_loop::LoopPlugin>::new(loaded, ctx)),
+        };
+        for name in &loaded.manifest.provide {
+            ctx.provide(name.clone(), Arc::clone(&service))?;
+        }
+        Ok(())
+    }
+}

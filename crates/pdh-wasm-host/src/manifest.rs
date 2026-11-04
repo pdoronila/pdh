@@ -85,8 +85,11 @@ pub struct Capabilities {
     /// `host:port` entries; `*` matches any host or port.
     #[serde(default)]
     pub net: Vec<String>,
-    /// Recorded only: WASI cannot spawn processes. Enforced by the sandbox
-    /// service once it exists (see ADR 0002).
+    /// Ceiling of env var name globs (`*` wildcard) a profile may grant.
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// WASI cannot spawn processes; this allows calling `exec@*` /
+    /// `sandbox@*` services instead (see ADR 0003).
     #[serde(default)]
     pub exec: bool,
 }

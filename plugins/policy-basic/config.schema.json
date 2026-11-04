@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "tool": { "type": "string" },
+          "action": { "enum": ["allow", "deny", "ask"] },
+          "reason": { "type": "string" }
+        },
+        "required": ["tool", "action"],
+        "additionalProperties": false
+      }
+    },
+    "default": { "enum": ["allow", "deny", "ask"] }
+  },
+  "additionalProperties": false
+}

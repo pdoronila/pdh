@@ -1,0 +1,3 @@
+[profile.default]
+# Fail hung tests instead of waiting forever (some tests drive child processes).
+slow-timeout = { period = "60s", terminate-after = 3 }

@@ -53,6 +53,9 @@ impl WasmHost {
         // imports; what they can reach is still decided by the WasiCtx.
         wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(engine_err)?;
         wasmtime_wasi::p3::add_to_linker(&mut linker).map_err(engine_err)?;
+        // HTTP is linked for every plugin; the `net` capability gates each request.
+        wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker).map_err(engine_err)?;
+        wasmtime_wasi_http::p3::add_to_linker(&mut linker).map_err(engine_err)?;
         pdh_wit::tool::ToolPlugin::add_to_linker::<HostState, HasSelf<HostState>>(
             &mut linker,
             |s| s,

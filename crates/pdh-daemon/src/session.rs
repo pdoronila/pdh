@@ -1,0 +1,344 @@
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use pdh_kernel::{
+    BoxError, Context, Kernel, KernelBuilder, Manifest, Plugin, PluginId, PluginState, ServiceName,
+};
+use pdh_native::NativeDeps;
+use pdh_wasm_host::{HostConfig, LoadOptions, WasmHost};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::profile::{Entry, Profile, Source};
+use crate::{DaemonError, printer};
+
+const DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// How tool approvals are answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approvals {
+    /// Ask on stderr, read y/N from stdin.
+    Stdin,
+    /// Answer every request the same way (tests, `--yes`).
+    Always(bool),
+}
+
+pub struct SessionOptions {
+    pub profile: PathBuf,
+    pub workspace: PathBuf,
+    /// The session's log file (created, or continued if `resume`).
+    pub log_path: PathBuf,
+    pub resume: bool,
+    pub approvals: Approvals,
+    /// Where to render the live transcript, if anywhere.
+    pub transcript: Option<Box<dyn Write + Send>>,
+}
+
+/// A running agent session: a kernel with the profile's plugins mounted, a
+/// driver plugin that calls the loop, and a watcher on the profile file.
+pub struct Session {
+    inner: Arc<Inner>,
+    printer: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
+    tasks: Vec<JoinHandle<()>>,
+    _watcher: RecommendedWatcher,
+}
+
+struct Inner {
+    kernel: Kernel,
+    host: WasmHost,
+    native: NativeDeps,
+    profile_path: PathBuf,
+    log_path: PathBuf,
+    /// Slot → (entry it was mounted from, plugin id).
+    slots: AsyncMutex<BTreeMap<String, (Entry, PluginId)>>,
+    driver: Arc<Mutex<Option<Context>>>,
+}
+
+fn svc(name: &str) -> ServiceName {
+    ServiceName::new(name).unwrap_or_else(|e| unreachable!("{e}"))
+}
+
+impl Session {
+    pub async fn start(options: SessionOptions) -> Result<Self, DaemonError> {
+        let mut builder = KernelBuilder::new(&options.log_path).resume(options.resume);
+        for collection in pdh_native::collections() {
+            builder = builder.collection(collection);
+        }
+        let kernel = builder.start()?;
+
+        let printer = match options.transcript {
+            Some(out) => {
+                let events = kernel.subscribe("*", 1 << 16)?;
+                let (stop_tx, stop_rx) = oneshot::channel();
+                Some((stop_tx, tokio::spawn(printer::print(events, out, stop_rx))))
+            }
+            None => None,
+        };
+        let approvals = tokio::spawn(answer_approvals(kernel.clone(), options.approvals)?);
+
+        let host = WasmHost::new(HostConfig::new(&options.workspace))?;
+        let native = NativeDeps {
+            kernel: kernel.clone(),
+            log_path: options.log_path.clone(),
+            workspace: options.workspace.clone(),
+        };
+        let inner = Arc::new(Inner {
+            kernel: kernel.clone(),
+            host,
+            native,
+            profile_path: options.profile.clone(),
+            log_path: options.log_path.clone(),
+            slots: AsyncMutex::new(BTreeMap::new()),
+            driver: Arc::default(),
+        });
+
+        let profile = Profile::read(&options.profile)?;
+        {
+            let mut slots = inner.slots.lock().await;
+            for entry in &profile.plugins {
+                let plugin = inner.load(entry).await?;
+                let id = plugin.manifest().id.clone();
+                kernel.mount(plugin).await?;
+                slots.insert(entry.slot.clone(), (entry.clone(), id));
+            }
+        }
+        kernel.mount(driver(Arc::clone(&inner.driver))).await?;
+        kernel.settle().await?;
+        inner.ensure_ready().await?;
+
+        let (watcher, changes) = watch(&options.profile)?;
+        let reloads = tokio::spawn(reload_on_change(Arc::clone(&inner), changes));
+        Ok(Self {
+            inner,
+            printer,
+            tasks: vec![approvals, reloads],
+            _watcher: watcher,
+        })
+    }
+
+    pub fn kernel(&self) -> &Kernel {
+        &self.inner.kernel
+    }
+
+    pub fn log_path(&self) -> &Path {
+        &self.inner.log_path
+    }
+
+    /// Runs one turn of the agent loop with `text` as the user's input.
+    pub async fn run_turn(&self, text: &str) -> Result<Value, DaemonError> {
+        self.inner.kernel.settle().await?;
+        self.inner.ensure_ready().await?;
+        let ctx = self
+            .inner
+            .driver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(DaemonError::NotReady("driver not mounted".into()))?;
+        let agent = ctx
+            .inject(&svc("agent-loop@1"))?
+            .ok_or(DaemonError::NotReady("no agent-loop@1 provider".into()))?;
+        Ok(agent
+            .call("run_turn", json!({ "session_id": "main", "input": text }))
+            .await?)
+    }
+
+    /// Re-reads the profile and swaps changed slots in place. Also runs
+    /// automatically when the profile file changes.
+    pub async fn reload_profile(&self) -> Result<(), DaemonError> {
+        self.inner.reload_profile().await
+    }
+
+    /// Disposes every plugin, flushes the log and finishes the transcript.
+    pub async fn shutdown(mut self) -> Result<(), DaemonError> {
+        for task in &self.tasks {
+            task.abort();
+        }
+        let result = self.inner.kernel.shutdown().await;
+        if let Some((stop, task)) = self.printer.take() {
+            let _ = stop.send(());
+            let _ = task.await;
+        }
+        Ok(result?)
+    }
+}
+
+impl Inner {
+    async fn load(&self, entry: &Entry) -> Result<Arc<dyn Plugin>, DaemonError> {
+        let base = self.profile_path.parent().unwrap_or(Path::new("."));
+        match entry.source(base)? {
+            Source::Wasm(dir) => {
+                let host = self.host.clone();
+                let options = LoadOptions {
+                    config: entry.config.clone(),
+                    env: entry.env.clone(),
+                };
+                let loaded = tokio::task::spawn_blocking(move || host.load(&dir, options))
+                    .await
+                    .map_err(|e| DaemonError::Profile(format!("load task failed: {e}")))??;
+                Ok(loaded.into_plugin())
+            }
+            Source::Native(name) => pdh_native::by_name(&name, &self.native)
+                .ok_or_else(|| DaemonError::Profile(format!("unknown native plugin {name:?}"))),
+            Source::Process(dir) => crate::process::load(&dir, entry, &self.native).await,
+        }
+    }
+
+    /// Fails with a readable list of what is still waiting, if the driver
+    /// (and so the loop and everything it needs) is not mounted.
+    async fn ensure_ready(&self) -> Result<(), DaemonError> {
+        let snapshot = self.kernel.snapshot().await?;
+        if snapshot.state("pdh.driver") == Some(PluginState::Active) {
+            return Ok(());
+        }
+        let waiting: Vec<String> = snapshot
+            .plugins
+            .iter()
+            .filter(|p| p.state != PluginState::Active)
+            .map(|p| {
+                let missing: Vec<&str> = p
+                    .require
+                    .iter()
+                    .filter(|s| !snapshot.providers.contains_key(*s))
+                    .map(ServiceName::as_str)
+                    .collect();
+                format!("{} ({:?}; missing {})", p.id, p.state, missing.join(", "))
+            })
+            .collect();
+        Err(DaemonError::NotReady(waiting.join("; ")))
+    }
+
+    async fn reload_profile(&self) -> Result<(), DaemonError> {
+        let profile = Profile::read(&self.profile_path)?;
+        let mut slots = self.slots.lock().await;
+        for entry in &profile.plugins {
+            match slots.get(&entry.slot) {
+                Some((current, _)) if current == entry => {}
+                Some((_, old_id)) => {
+                    let old_id = old_id.clone();
+                    let plugin = self.load(entry).await?;
+                    let new_id = plugin.manifest().id.clone();
+                    let state = self.kernel.replace(&old_id, plugin).await?;
+                    self.kernel.emit(
+                        "plugin.reloaded",
+                        json!({ "slot": entry.slot, "previous": old_id, "plugin": new_id, "state": state }),
+                    )?;
+                    slots.insert(entry.slot.clone(), (entry.clone(), new_id));
+                }
+                None => {
+                    let plugin = self.load(entry).await?;
+                    let id = plugin.manifest().id.clone();
+                    self.kernel.mount(plugin).await?;
+                    slots.insert(entry.slot.clone(), (entry.clone(), id));
+                }
+            }
+        }
+        let removed: Vec<String> = slots
+            .keys()
+            .filter(|s| profile.entry(s).is_none())
+            .cloned()
+            .collect();
+        for slot in removed {
+            if let Some((_, id)) = slots.remove(&slot) {
+                self.kernel.unmount(&id).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The session's own plugin: needs `agent-loop@1` and hands its context to
+/// [`Session::run_turn`]. Remounted (with a fresh context) whenever the loop
+/// or anything below it is swapped.
+fn driver(slot: Arc<Mutex<Option<Context>>>) -> Arc<dyn Plugin> {
+    struct Driver(Manifest, Arc<Mutex<Option<Context>>>);
+    impl Plugin for Driver {
+        fn manifest(&self) -> &Manifest {
+            &self.0
+        }
+        fn apply(&self, ctx: &Context) -> Result<(), BoxError> {
+            *self.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(ctx.clone());
+            Ok(())
+        }
+    }
+    let manifest =
+        Manifest::new("pdh.driver", env!("CARGO_PKG_VERSION")).requires(svc("agent-loop@1"));
+    Arc::new(Driver(manifest, slot))
+}
+
+fn answer_approvals(
+    kernel: Kernel,
+    mode: Approvals,
+) -> Result<impl Future<Output = ()> + Send + 'static, DaemonError> {
+    let mut requests = kernel.subscribe("tool.call.approval.requested", 64)?;
+    Ok(async move {
+        let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+        while let Some(request) = requests.recv().await {
+            let p = &request.payload;
+            let approved = match mode {
+                Approvals::Always(answer) => answer,
+                Approvals::Stdin => {
+                    eprint!(
+                        "approve {} {}? [y/N] ",
+                        p["name"].as_str().unwrap_or("?"),
+                        p["input"]
+                    );
+                    let _ = std::io::stderr().flush();
+                    matches!(stdin.next_line().await, Ok(Some(line)) if line.trim().eq_ignore_ascii_case("y"))
+                }
+            };
+            let payload = json!({ "call_id": p["call_id"], "approved": approved });
+            if let Err(error) =
+                kernel.emit_caused("tool.call.approval.resolved", payload, request.seq)
+            {
+                tracing::error!(%error, "could not record approval");
+            }
+        }
+    })
+}
+
+/// Watches the profile's directory (editors replace files) for changes to it.
+fn watch(profile: &Path) -> Result<(RecommendedWatcher, mpsc::UnboundedReceiver<()>), DaemonError> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let name = profile.file_name().map(ToOwned::to_owned);
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if let Ok(event) = event
+            && !event.kind.is_access()
+            && event.paths.iter().any(|p| p.file_name() == name.as_deref())
+        {
+            let _ = tx.send(());
+        }
+    })?;
+    let dir = profile
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    watcher.watch(dir, RecursiveMode::NonRecursive)?;
+    Ok((watcher, rx))
+}
+
+async fn reload_on_change(inner: Arc<Inner>, mut changes: mpsc::UnboundedReceiver<()>) {
+    while changes.recv().await.is_some() {
+        while let Ok(Some(())) = tokio::time::timeout(DEBOUNCE, changes.recv()).await {}
+        inner
+            .kernel
+            .emit("profile.changed", json!({ "path": inner.profile_path }))
+            .ok();
+        if let Err(error) = inner.reload_profile().await {
+            tracing::warn!(%error, "profile reload failed");
+            inner
+                .kernel
+                .emit(
+                    "profile.reload.failed",
+                    json!({ "error": error.to_string() }),
+                )
+                .ok();
+        }
+    }
+}

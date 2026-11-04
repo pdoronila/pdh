@@ -1,0 +1,58 @@
+# The smallest useful agent: one model, the ReAct loop, file and shell tools,
+# basic policy. Plugin paths are relative to this file; run `just plugins` first.
+#
+#   DEEPSEEK_API_KEY=... pdh run --profile minimal --workspace fixtures/sample-repo "Fix the failing test"
+#
+# Editing this file while `pdh run` is running swaps the changed slot in place.
+
+[[plugin]]
+slot = "model"
+wasm = "../plugins-dist/model-openai-compat"
+env = ["DEEPSEEK_API_KEY"]
+config = { base_url = "https://api.deepseek.com", model = "deepseek-chat", api_key_env = "DEEPSEEK_API_KEY" }
+
+# Other model slots (replace the one above):
+#
+# OpenRouter:
+#   wasm = "../plugins-dist/model-openai-compat"
+#   env = ["OPENROUTER_API_KEY"]
+#   config = { base_url = "https://openrouter.ai/api/v1", model = "anthropic/claude-sonnet-4.5", api_key_env = "OPENROUTER_API_KEY", headers = { "X-Title" = "PDH" } }
+#
+# Anthropic API key (or auth = "oauth" with CLAUDE_CODE_OAUTH_TOKEN; see plugins/model-anthropic/README.md):
+#   wasm = "../plugins-dist/model-anthropic"
+#   env = ["ANTHROPIC_API_KEY"]
+#   config = { model = "claude-sonnet-4-5", auth = "api_key" }
+#
+# Your Claude plan through `claude -p` (see proc-plugins/model-claude-sdk/README.md):
+#   process = "../plugins-dist/model-claude-sdk"
+#   config = { model = "sonnet" }
+
+[[plugin]]
+slot = "policy"
+wasm = "../plugins-dist/policy-basic"
+config = { rules = [{ tool = "fs.*", action = "allow" }, { tool = "shell.*", action = "ask", reason = "runs a command without a sandbox" }], default = "ask" }
+
+[[plugin]]
+slot = "fs"
+wasm = "../plugins-dist/tool-fs"
+
+[[plugin]]
+slot = "shell"
+wasm = "../plugins-dist/tool-shell"
+
+[[plugin]]
+slot = "loop"
+wasm = "../plugins-dist/loop-react"
+config = { max_steps = 24 }
+
+[[plugin]]
+slot = "registry"
+native = "tool-registry"
+
+[[plugin]]
+slot = "session"
+native = "session-store"
+
+[[plugin]]
+slot = "exec"
+native = "host-exec"

@@ -1,0 +1,169 @@
+//! Pieces every world adapter shares: store setup, lazy instances,
+//! cancellation and draining guest streams and futures.
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
+
+use pdh_kernel::{BoxFuture, Context, ServiceError};
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+use wasmtime::component::{
+    FutureConsumer, Lift, ResourceTable, Source, StreamConsumer, StreamResult,
+};
+use wasmtime::{Store, StoreContextMut, StoreLimitsBuilder};
+use wasmtime_wasi_http::WasiHttpCtx;
+
+use crate::LoadedPlugin;
+use crate::state::{HostState, HttpGate};
+
+/// A component instance with the world's typed bindings.
+pub(crate) struct Instance<B> {
+    pub(crate) store: Store<HostState>,
+    pub(crate) bindings: B,
+}
+
+pub(crate) fn failed(context: &str) -> impl FnOnce(wasmtime::Error) -> ServiceError + '_ {
+    move |e| ServiceError::Failed(format!("{context}: {e:#}"))
+}
+
+pub(crate) fn new_store(
+    loaded: &LoadedPlugin,
+    ctx: &Context,
+) -> Result<Store<HostState>, ServiceError> {
+    let wasi = loaded
+        .grants
+        .wasi_ctx()
+        .map_err(|e| ServiceError::Failed(e.to_string()))?;
+    let state = HostState {
+        ctx: ctx.clone(),
+        config: loaded.config.clone(),
+        exec: loaded.grants.exec,
+        cause: None,
+        wasi,
+        http: WasiHttpCtx::new(),
+        http_gate: HttpGate(Arc::new(loaded.grants.net.clone())),
+        table: ResourceTable::new(),
+        limits: StoreLimitsBuilder::new()
+            .memory_size(loaded.memory_bytes)
+            .build(),
+    };
+    let mut store = Store::new(&loaded.host.engine, state);
+    store.limiter(|s| &mut s.limits);
+    store
+        .set_fuel(loaded.fuel)
+        .map_err(failed("setting fuel"))?;
+    Ok(store)
+}
+
+/// Locks the service's instance slot, instantiating on first use, and
+/// refills fuel for the call. Evaluates to the slot guard.
+macro_rules! instance {
+    ($service:expr, $pre:expr) => {{
+        let mut slot = $service.instance.lock().await;
+        if slot.is_none() {
+            let mut store = $crate::runtime::new_store(&$service.loaded, &$service.ctx)?;
+            let bindings = $pre
+                .instantiate_async(&mut store)
+                .await
+                .map_err($crate::runtime::failed("instantiating"))?;
+            *slot = Some($crate::runtime::Instance { store, bindings });
+        }
+        if let Some(instance) = slot.as_mut() {
+            instance
+                .store
+                .set_fuel($service.loaded.fuel)
+                .map_err($crate::runtime::failed("setting fuel"))?;
+        }
+        slot
+    }};
+}
+pub(crate) use instance;
+
+/// Runs a service call unless the plugin's scope is disposed first, in which
+/// case the call ends with `aborted_by_reload`.
+pub(crate) fn guarded<'a>(
+    ctx: &Context,
+    call: impl Future<Output = Result<Value, ServiceError>> + Send + 'a,
+) -> BoxFuture<'a, Result<Value, ServiceError>> {
+    let cancel = ctx.cancel_token();
+    Box::pin(async move {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(ServiceError::Failed("aborted_by_reload".into())),
+            result = call => result,
+        }
+    })
+}
+
+/// Forwards every item a guest writes to a stream; dropped (closing the
+/// channel) when the guest closes its end.
+pub(crate) struct ChannelSink<T>(pub(crate) mpsc::UnboundedSender<T>);
+
+impl<T, D> StreamConsumer<D> for ChannelSink<T>
+where
+    T: Lift + Send + Sync + 'static,
+    D: 'static,
+{
+    type Item = T;
+
+    fn poll_consume(
+        self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+        mut store: StoreContextMut<D>,
+        mut source: Source<'_, T>,
+        finish: bool,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        let available = source.remaining(&mut store);
+        if available == 0 {
+            return Poll::Ready(Ok(if finish {
+                StreamResult::Cancelled
+            } else {
+                StreamResult::Completed
+            }));
+        }
+        let mut items = Vec::with_capacity(available);
+        source.read(&mut store, &mut items)?;
+        for item in items {
+            if self.0.send(item).is_err() {
+                return Poll::Ready(Ok(StreamResult::Dropped));
+            }
+        }
+        Poll::Ready(Ok(StreamResult::Completed))
+    }
+}
+
+/// Receives the single value a guest writes to a future.
+pub(crate) struct OnceSink<T>(pub(crate) Option<oneshot::Sender<T>>);
+
+impl<T, D> FutureConsumer<D> for OnceSink<T>
+where
+    T: Lift + Send + Sync + 'static,
+    D: 'static,
+{
+    type Item = T;
+
+    fn poll_consume(
+        mut self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+        mut store: StoreContextMut<D>,
+        mut source: Source<'_, T>,
+        _finish: bool,
+    ) -> Poll<wasmtime::Result<()>> {
+        let mut value = None;
+        source.read(&mut store, &mut value)?;
+        if let (Some(value), Some(tx)) = (value, self.0.take()) {
+            let _ = tx.send(value);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Text that should be JSON: parsed if it is, kept as a string if not.
+pub(crate) fn parse_or_string(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()))
+}
+
+pub(crate) fn bad_args(message: impl Into<String>) -> ServiceError {
+    ServiceError::Failed(message.into())
+}

@@ -6,7 +6,14 @@ interface types {
 
   /// An image stored in the session's blob store.
   record image-ref { blob: string, media-type: string }
-  variant content-part { text(string), image(image-ref) }
+  /// A tool's result as fed back to the model.
+  record tool-result-part { call-id: string, output: json, is-error: bool }
+  variant content-part {
+    text(string),
+    image(image-ref),
+    tool-call(tool-call),
+    tool-result(tool-result-part),
+  }
 
   record message { role: string, content: list<content-part> }
   record tool-spec { name: string, description: string, input-schema: json }
@@ -27,6 +34,8 @@ interface host {
 interface model-provider {
   use types.{message, tool-spec, usage, json};
   record request { model: string, messages: list<message>, tools: list<tool-spec>, params: json }
+  /// `tool-call-delta` carries one complete call as `{"call_id","name","input"}`;
+  /// providers assemble their own streamed deltas before emitting it.
   variant chunk { text(string), thinking(string), tool-call-delta(json) }
   /// Chunks stream in; the future resolves with usage or an error when the stream ends.
   complete: async func(req: request) -> result<tuple<stream<chunk>, future<result<usage, string>>>, string>;

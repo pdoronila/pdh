@@ -1,0 +1,534 @@
+//! `model@1` through the official `claude -p` CLI, signed in with your plan,
+//! with Claude only *proposing* tool calls.
+//!
+//! - `claude -p` runs with its built-in tools disabled (`--tools ""`) and only
+//!   one MCP server: an HTTP MCP server inside this process that lists
+//!   PDH's tools.
+//! - When Claude calls a tool, this plugin returns the call to PDH's loop as
+//!   the model's answer and leaves the MCP request open. PDH's registry,
+//!   policy and log run the tool; the next `complete` carries the result,
+//!   which answers the open MCP request, and Claude continues.
+//! - One `claude` process per PDH session. If PDH's history stops matching
+//!   what Claude has seen (resume, a model swap mid-session), the process
+//!   restarts, seeded with the transcript as context.
+//!
+//! The system prompt comes from PDH and identifies the agent as PDH.
+//! Speaks the PDH process-plugin protocol (JSON-RPC 2.0 lines) on stdio.
+
+mod mcp;
+
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result, anyhow};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, mpsc, oneshot};
+
+use crate::mcp::McpCall;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(message) = out_rx.recv().await {
+            let line = format!("{message}\n");
+            if stdout.write_all(line.as_bytes()).await.is_err() || stdout.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    let host = Host { out: out_tx };
+    let plugin = Arc::new(Plugin {
+        host: host.clone(),
+        config: Mutex::new(Value::Null),
+        session: Mutex::new(None),
+    });
+
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Some(line) = lines.next_line().await? {
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let plugin = Arc::clone(&plugin);
+        tokio::spawn(async move {
+            let id = message.get("id").cloned();
+            let result = plugin.handle(&message).await;
+            if let Some(id) = id {
+                let reply = match result {
+                    Ok(value) => json!({ "jsonrpc": "2.0", "id": id, "result": value }),
+                    Err(error) => {
+                        json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": format!("{error:#}") } })
+                    }
+                };
+                plugin.host.send(reply);
+            }
+        });
+    }
+    if let Some(mut session) = plugin.session.lock().await.take() {
+        let _ = session.child.kill().await;
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Host {
+    out: mpsc::UnboundedSender<Value>,
+}
+
+impl Host {
+    fn send(&self, message: Value) {
+        let _ = self.out.send(message);
+    }
+
+    fn emit(&self, topic: &str, payload: Value) {
+        self.send(json!({ "jsonrpc": "2.0", "method": "host.emit", "params": { "topic": topic, "payload": payload } }));
+    }
+}
+
+struct Plugin {
+    host: Host,
+    config: Mutex<Value>,
+    session: Mutex<Option<Session>>,
+}
+
+impl Plugin {
+    async fn handle(&self, message: &Value) -> Result<Value> {
+        let params = &message["params"];
+        match message["method"].as_str() {
+            Some("initialize") => {
+                *self.config.lock().await = params["config"].clone();
+                Ok(json!({}))
+            }
+            Some("service.call") => match (params["service"].as_str(), params["method"].as_str()) {
+                (Some("model@1"), Some("complete")) => self.complete(&params["args"]).await,
+                (service, method) => Err(anyhow!("unknown service method {service:?}.{method:?}")),
+            },
+            other => Err(anyhow!("unknown method {other:?}")),
+        }
+    }
+
+    async fn complete(&self, args: &Value) -> Result<Value> {
+        self.host.emit("model.request", args.clone());
+        let started = std::time::Instant::now();
+        let messages = args["messages"].as_array().cloned().unwrap_or_default();
+        let system = messages
+            .iter()
+            .filter(|m| m["role"] == "system")
+            .map(text_of)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let history: Vec<Value> = messages
+            .into_iter()
+            .filter(|m| m["role"] != "system")
+            .collect();
+        let tools = args["tools"].as_array().cloned().unwrap_or_default();
+        let tools_key = tools
+            .iter()
+            .map(|t| t["name"].to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let config = self.config.lock().await.clone();
+
+        let mut slot = self.session.lock().await;
+        let reuse = slot.as_ref().is_some_and(|s| {
+            s.system == system
+                && s.tools_key == tools_key
+                && history.len() >= s.seen.len()
+                && history
+                    .iter()
+                    .zip(&s.seen)
+                    .all(|(a, b)| fingerprint(a) == fingerprint(b))
+        });
+        if !reuse {
+            if let Some(mut old) = slot.take() {
+                let _ = old.child.kill().await;
+            }
+            let mut session = Session::start(&config, &system, &tools).await?;
+            session.send_user(&seed(&history)).await?;
+            session.seen = history.clone();
+            *slot = Some(session);
+        }
+        let Some(session) = slot.as_mut() else {
+            return Err(anyhow!("no claude session"));
+        };
+        if reuse {
+            let new = history[session.seen.len()..].to_vec();
+            for message in &new {
+                match message["role"].as_str() {
+                    Some("tool") => {
+                        for part in message["content"].as_array().into_iter().flatten() {
+                            session.deliver_result(part);
+                        }
+                    }
+                    Some("user") => session.send_user(&text_of(message)).await?,
+                    _ => {}
+                }
+            }
+            session.seen = history.clone();
+        }
+
+        let reply = session.drive(&self.host).await?;
+        // Record the assistant message the way PDH's session store will fold it.
+        let mut content = Vec::new();
+        if !reply.text.is_empty() {
+            content.push(json!({ "type": "text", "text": reply.text }));
+        }
+        for call in &reply.tool_calls {
+            content.push(json!({ "type": "tool_call", "call_id": call["call_id"], "name": call["name"], "input": call["input"] }));
+        }
+        session
+            .seen
+            .push(json!({ "role": "assistant", "content": content }));
+
+        let stop = if reply.tool_calls.is_empty() {
+            "end"
+        } else {
+            "tool_use"
+        };
+        self.host.emit(
+            "model.response",
+            json!({ "usage": reply.usage, "latency_ms": started.elapsed().as_millis() as u64, "stop": stop }),
+        );
+        Ok(
+            json!({ "text": reply.text, "thinking": reply.thinking, "tool_calls": reply.tool_calls, "usage": reply.usage, "stop": stop }),
+        )
+    }
+}
+
+fn text_of(message: &Value) -> String {
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["type"] == "text")
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What has to match for Claude's view and PDH's history to be the same.
+fn fingerprint(message: &Value) -> String {
+    let parts: Vec<String> = message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| match p["type"].as_str() {
+            Some("tool_call") => format!("call:{}", p["call_id"]),
+            Some("tool_result") => format!("result:{}", p["call_id"]),
+            _ => format!("text:{}", p["text"]),
+        })
+        .collect();
+    format!("{}|{}", message["role"], parts.join("|"))
+}
+
+/// The first user message of a fresh `claude` process: the last user message,
+/// prefixed with the earlier transcript if there is one.
+fn seed(history: &[Value]) -> String {
+    let last_user = history.iter().rposition(|m| m["role"] == "user");
+    let (before, current) = match last_user {
+        Some(i) if i + 1 == history.len() => (&history[..i], text_of(&history[i])),
+        _ => (
+            history,
+            "Continue from where the conversation left off.".to_owned(),
+        ),
+    };
+    if before.is_empty() {
+        return current;
+    }
+    let mut transcript = String::from("Conversation so far (tool calls were run by PDH):\n");
+    for message in before {
+        let role = message["role"].as_str().unwrap_or("?");
+        for part in message["content"].as_array().into_iter().flatten() {
+            let line = match part["type"].as_str() {
+                Some("text") => format!("[{role}] {}", part["text"].as_str().unwrap_or_default()),
+                Some("tool_call") => format!(
+                    "[{role} called {}] {}",
+                    part["name"].as_str().unwrap_or("?"),
+                    part["input"]
+                ),
+                Some("tool_result") => format!("[tool result] {}", part["output"]),
+                _ => continue,
+            };
+            transcript.push_str(&line);
+            transcript.push('\n');
+        }
+    }
+    format!("{transcript}\n{current}")
+}
+
+struct Reply {
+    text: String,
+    thinking: String,
+    tool_calls: Vec<Value>,
+    usage: Value,
+}
+
+/// A tool call Claude proposed and PDH has been handed.
+struct Proposed {
+    call_id: String,
+    name: String,
+    input: Value,
+    mcp: Option<oneshot::Sender<(String, bool)>>,
+    result: Option<(String, bool)>,
+}
+
+struct Session {
+    child: Child,
+    stdin: ChildStdin,
+    events: mpsc::UnboundedReceiver<Value>,
+    calls: mpsc::UnboundedReceiver<McpCall>,
+    _workdir: TempDir,
+    system: String,
+    tools_key: String,
+    seen: Vec<Value>,
+    proposed: Vec<Proposed>,
+    unmatched: Vec<McpCall>,
+}
+
+/// An empty working directory for `claude`, so no project settings,
+/// CLAUDE.md or hooks from anywhere are picked up. Removed on drop.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn encode_name(name: &str) -> String {
+    name.replace('.', "__")
+}
+
+fn decode_name(name: &str) -> String {
+    name.strip_prefix("mcp__pdh__")
+        .unwrap_or(name)
+        .replace("__", ".")
+}
+
+impl Session {
+    async fn start(config: &Value, system: &str, tools: &[Value]) -> Result<Self> {
+        let mcp_tools: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": encode_name(t["name"].as_str().unwrap_or_default()),
+                    "description": t["description"],
+                    "inputSchema": t.get("input_schema").cloned().unwrap_or_else(|| json!({ "type": "object" })),
+                })
+            })
+            .collect();
+        let (port, calls) = mcp::serve(mcp_tools).await?;
+        let mcp_config = json!({ "mcpServers": { "pdh": { "type": "http", "url": format!("http://127.0.0.1:{port}/mcp") } } });
+
+        let workdir =
+            std::env::temp_dir().join(format!("pdh-claude-{}-{port}", std::process::id()));
+        std::fs::create_dir_all(&workdir).context("creating claude workdir")?;
+        let bin = config["claude_bin"].as_str().unwrap_or("claude");
+        let mut command = Command::new(bin);
+        command
+            .current_dir(&workdir)
+            .args([
+                "-p",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+            ])
+            .args(["--tools", ""])
+            .args(["--strict-mcp-config", "--mcp-config"])
+            .arg(mcp_config.to_string())
+            .args(["--allowedTools", "mcp__pdh"])
+            .args(["--setting-sources", "project"])
+            .arg("--no-session-persistence")
+            .arg("--system-prompt")
+            .arg(system);
+        if let Some(model) = config["model"].as_str() {
+            command.args(["--model", model]);
+        }
+        for arg in config["extra_args"].as_array().into_iter().flatten() {
+            command.arg(arg.as_str().unwrap_or_default());
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("spawning {bin}"))?;
+        let stdin = child.stdin.take().context("claude stdin")?;
+        let stdout = child.stdout.take().context("claude stdout")?;
+        let (tx, events) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(event) = serde_json::from_str::<Value>(&line) {
+                    let _ = tx.send(event);
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            stdin,
+            events,
+            calls,
+            _workdir: TempDir(workdir),
+            system: system.to_owned(),
+            tools_key: tools
+                .iter()
+                .map(|t| t["name"].to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            seen: Vec::new(),
+            proposed: Vec::new(),
+            unmatched: Vec::new(),
+        })
+    }
+
+    async fn send_user(&mut self, text: &str) -> Result<()> {
+        let message = json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "text", "text": text }] } });
+        self.stdin
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .context("writing to claude")?;
+        self.stdin.flush().await.context("writing to claude")?;
+        Ok(())
+    }
+
+    /// PDH ran a proposed call: answer Claude's waiting MCP request.
+    fn deliver_result(&mut self, part: &Value) {
+        let Some(call_id) = part["call_id"].as_str() else {
+            return;
+        };
+        let output = match &part["output"] {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let is_error = part["is_error"].as_bool().unwrap_or(false);
+        if let Some(p) = self.proposed.iter_mut().find(|p| p.call_id == call_id) {
+            match p.mcp.take() {
+                Some(reply) => {
+                    let _ = reply.send((output, is_error));
+                }
+                None => p.result = Some((output, is_error)),
+            }
+        }
+        self.proposed
+            .retain(|p| p.mcp.is_some() || p.result.is_some());
+    }
+
+    /// Pairs an MCP request with the proposed call it belongs to.
+    fn attach(&mut self, call: McpCall) {
+        let name = decode_name(&call.name);
+        match self.proposed.iter_mut().find(|p| {
+            p.mcp.is_none() && p.result.is_none() && p.name == name && p.input == call.arguments
+        }) {
+            Some(p) => p.mcp = Some(call.reply),
+            None => match self
+                .proposed
+                .iter_mut()
+                .find(|p| p.mcp.is_none() && p.name == name && p.input == call.arguments)
+            {
+                Some(p) => {
+                    if let Some(result) = p.result.take() {
+                        let _ = call.reply.send(result);
+                    }
+                }
+                None => self.unmatched.push(call),
+            },
+        }
+    }
+
+    /// Reads Claude's output until it either proposes tool calls (it starts
+    /// calling the MCP server) or finishes the turn.
+    async fn drive(&mut self, host: &Host) -> Result<Reply> {
+        let mut reply = Reply {
+            text: String::new(),
+            thinking: String::new(),
+            tool_calls: Vec::new(),
+            usage: json!({}),
+        };
+        let mut fresh: Vec<Value> = Vec::new();
+        loop {
+            tokio::select! {
+                event = self.events.recv() => {
+                    let event = event.ok_or_else(|| anyhow!("claude exited"))?;
+                    match event["type"].as_str() {
+                        Some("assistant") => self.absorb(&event, host, &mut reply, &mut fresh),
+                        Some("result") => {
+                            let u = &event["usage"];
+                            reply.usage = json!({
+                                "input_tokens": u["input_tokens"],
+                                "output_tokens": u["output_tokens"],
+                                "cached_tokens": u["cache_read_input_tokens"],
+                            });
+                            if event["is_error"].as_bool().unwrap_or(false) {
+                                return Err(anyhow!("claude: {}", event["result"].as_str().unwrap_or("error")));
+                            }
+                            reply.tool_calls = fresh;
+                            return Ok(reply);
+                        }
+                        _ => {}
+                    }
+                }
+                call = self.calls.recv() => {
+                    let call = call.ok_or_else(|| anyhow!("MCP server stopped"))?;
+                    // Claude only executes tools after its whole message is out;
+                    // collect any tool_use blocks still queued, then hand off.
+                    while let Ok(event) = self.events.try_recv() {
+                        if event["type"] == "assistant" {
+                            self.absorb(&event, host, &mut reply, &mut fresh);
+                        }
+                    }
+                    self.attach(call);
+                    let unmatched = std::mem::take(&mut self.unmatched);
+                    for call in unmatched {
+                        self.attach(call);
+                    }
+                    if !fresh.is_empty() {
+                        reply.tool_calls = fresh;
+                        return Ok(reply);
+                    }
+                }
+            }
+        }
+    }
+
+    fn absorb(&mut self, event: &Value, host: &Host, reply: &mut Reply, fresh: &mut Vec<Value>) {
+        for block in event["message"]["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("text") => {
+                    let text = block["text"].as_str().unwrap_or_default();
+                    reply.text.push_str(text);
+                    host.emit("model.chunk", json!({ "text": text }));
+                }
+                Some("thinking") => {
+                    let text = block["thinking"].as_str().unwrap_or_default();
+                    reply.thinking.push_str(text);
+                    host.emit("model.chunk", json!({ "thinking": text }));
+                }
+                Some("tool_use") => {
+                    let call = json!({
+                        "call_id": block["id"],
+                        "name": decode_name(block["name"].as_str().unwrap_or_default()),
+                        "input": block["input"],
+                    });
+                    host.emit("model.chunk", json!({ "tool_call": call }));
+                    self.proposed.push(Proposed {
+                        call_id: block["id"].as_str().unwrap_or_default().to_owned(),
+                        name: call["name"].as_str().unwrap_or_default().to_owned(),
+                        input: block["input"].clone(),
+                        mcp: None,
+                        result: None,
+                    });
+                    fresh.push(call);
+                }
+                _ => {}
+            }
+        }
+    }
+}

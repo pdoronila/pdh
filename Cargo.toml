@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "xtask"]
+members = ["crates/*", "proc-plugins/*", "xtask"]
 exclude = ["plugins"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.97"  # wasmtime 50
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
@@ -14,6 +14,10 @@ anyhow = "1"
 blake3 = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 hex = "0.4"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+bytes = "1"
 jsonschema = { version = "0.60", default-features = false }
 notify = "8"
 proptest = "1"
@@ -26,13 +30,18 @@ tokio = "1"
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wasmtime = { version = "=50.0.1", default-features = false, features = ["async", "component-model", "component-model-async", "cranelift", "runtime", "std", "parallel-compilation", "cache"] }
 wasmtime-wasi = { version = "=50.0.1", default-features = false, features = ["p2", "p3"] }
+wasmtime-wasi-http = { version = "=50.0.1", default-features = false, features = ["default-send-request", "p2", "p3", "component-model-async"] }
 wat = "1"
 uuid = { version = "1", features = ["serde", "v7"] }
 
 pdh-kernel = { path = "crates/pdh-kernel" }
 pdh-log = { path = "crates/pdh-log" }
+pdh-native = { path = "crates/pdh-native" }
+pdh-proc-host = { path = "crates/pdh-proc-host" }
+pdh-wasm-host = { path = "crates/pdh-wasm-host" }
 pdh-wit = { path = "crates/pdh-wit" }
 
 [workspace.lints.rust]

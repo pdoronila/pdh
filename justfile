@@ -33,7 +33,19 @@ plugins:
       if [ -f "$dir/config.schema.json" ]; then cp "$dir/config.schema.json" "plugins-dist/$name/"; fi
       echo "plugins-dist/$name"
     done
+    # Process plugins: native binaries next to their manifest.
+    cargo build --release -q -p model-claude-sdk --bin model-claude-sdk
+    for dir in proc-plugins/*/; do
+      name=$(basename "$dir")
+      mkdir -p "plugins-dist/$name"
+      cp "$dir/pdh-plugin.toml" "target/release/$name" "plugins-dist/$name/"
+      if [ -f "$dir/config.schema.json" ]; then cp "$dir/config.schema.json" "plugins-dist/$name/"; fi
+      echo "plugins-dist/$name"
+    done
 
-# Run the daemon with the dev profile (Phase 3)
-dev:
-    @echo "no daemon yet (Phase 3)"
+# Run the agent on the sample repo with the scripted model (no API key)
+dev: plugins
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ws=$(mktemp -d) && cp -R fixtures/sample-repo/. "$ws"
+    cargo run -q -p pdh-daemon -- run --profile profiles/mock.toml --workspace "$ws" --yes "Fix the failing test"

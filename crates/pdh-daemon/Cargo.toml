@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+description = "The pdh binary: boots the kernel, loads a profile, runs the agent"
 
 [[bin]]
 name = "pdh"
@@ -11,7 +12,23 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+notify.workspace = true
+pdh-kernel.workspace = true
 pdh-log.workspace = true
+pdh-native.workspace = true
+pdh-proc-host.workspace = true
+pdh-wasm-host.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

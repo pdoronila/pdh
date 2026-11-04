@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "claude_bin": { "type": "string", "description": "Path to the claude CLI (default: claude on PATH)" },
+    "model": { "type": "string", "description": "Passed as --model" },
+    "extra_args": { "type": "array", "items": { "type": "string" } }
+  },
+  "additionalProperties": false
+}

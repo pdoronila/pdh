@@ -1,0 +1,15 @@
+[plugin]
+id = "pdh.model.mock"
+version = "0.1.0"
+kind = "wasm"
+artifact = "model_mock.wasm"
+world = "model-plugin"
+
+[services]
+provide = ["model@1"]
+
+[capabilities]
+fs = ["workspace:ro"]
+
+[config]
+schema = "config.schema.json"

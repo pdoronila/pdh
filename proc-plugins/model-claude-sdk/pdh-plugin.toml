@@ -1,0 +1,11 @@
+[plugin]
+id = "pdh.model.claude-sdk"
+version = "0.1.0"
+kind = "process"
+command = ["model-claude-sdk"]
+
+[services]
+provide = ["model@1"]
+
+[config]
+schema = "config.schema.json"

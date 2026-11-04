@@ -11,7 +11,10 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+pdh-guest = { path = "pdh-guest" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+wasip3 = { version = "=0.10.0", features = ["http-compat"] }
 wit-bindgen = { version = "=0.63.0", features = ["async-spawn"] }
 
 [profile.release]

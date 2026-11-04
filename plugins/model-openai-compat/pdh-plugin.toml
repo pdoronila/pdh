@@ -1,0 +1,17 @@
+[plugin]
+id = "pdh.model.openai-compat"
+version = "0.1.0"
+kind = "wasm"
+artifact = "model_openai_compat.wasm"
+world = "model-plugin"
+
+[services]
+provide = ["model@1"]
+
+[capabilities]
+# Any HTTPS endpoint (DeepSeek, OpenRouter, ...) plus local servers.
+net = ["*:443", "localhost:*", "127.0.0.1:*"]
+env = ["*_API_KEY", "*_TOKEN"]
+
+[config]
+schema = "config.schema.json"

@@ -6,33 +6,74 @@ use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder};
 
 use crate::{Capabilities, LoadError};
 
-/// Capabilities resolved against the host: what a plugin's WASI context
-/// will actually be allowed to do.
+/// Capabilities resolved against the host and the profile: what a plugin's
+/// WASI context will actually be allowed to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grants {
     /// Host workspace preopened as `/workspace`, if granted.
     pub workspace: Option<(PathBuf, FsPerms)>,
     pub net: Vec<NetRule>,
-    /// Recorded, not enforced by WASI (see ADR 0002).
+    /// Environment variables passed to the guest (names only in `Debug`).
+    pub env: Vec<EnvVar>,
+    /// Allows calls to `exec@*` / `sandbox@*` services (see ADR 0003).
     pub exec: bool,
 }
 
-/// One allowed socket address pattern. `None` matches anything.
+/// An environment variable granted to a guest. `Debug` hides the value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EnvVar {
+    pub name: String,
+    value: String,
+}
+
+impl std::fmt::Debug for EnvVar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "EnvVar({})", self.name)
+    }
+}
+
+/// One allowed destination. `None` fields match anything. `host` matches
+/// HTTP authorities by name; `ip` matches socket addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetRule {
+    pub host: Option<String>,
     pub ip: Option<IpAddr>,
     pub port: Option<u16>,
 }
 
 impl NetRule {
-    fn matches(&self, addr: SocketAddr) -> bool {
-        self.ip.is_none_or(|ip| ip == addr.ip()) && self.port.is_none_or(|p| p == addr.port())
+    fn matches_addr(&self, addr: SocketAddr) -> bool {
+        let ip_ok = match (&self.host, self.ip) {
+            (None, None) => true,
+            (_, Some(ip)) => ip == addr.ip(),
+            (Some(_), None) => false,
+        };
+        ip_ok && self.port.is_none_or(|p| p == addr.port())
+    }
+
+    pub(crate) fn matches_authority(&self, host: &str, port: u16) -> bool {
+        let host = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        let host_ok = match (&self.host, self.ip) {
+            (None, None) => true,
+            (Some(name), _) if *name == host => true,
+            (_, Some(ip)) => host.parse::<IpAddr>().is_ok_and(|h| h == ip),
+            _ => false,
+        };
+        host_ok && self.port.is_none_or(|p| p == port)
     }
 }
 
 impl Grants {
-    /// Validates `[capabilities]`. Host names in `net` are resolved now, once.
-    pub fn resolve(caps: &Capabilities, workspace: &std::path::Path) -> Result<Self, LoadError> {
+    /// Validates `[capabilities]` and the profile's env grant against it.
+    /// Host names in `net` are resolved now, best effort.
+    pub fn resolve(
+        caps: &Capabilities,
+        workspace: &std::path::Path,
+        env: &[String],
+    ) -> Result<Self, LoadError> {
         let mut grant_ws = None;
         for entry in &caps.fs {
             let perms = match entry.as_str() {
@@ -49,9 +90,24 @@ impl Grants {
         for entry in &caps.net {
             net.extend(parse_net(entry)?);
         }
+        let mut granted = Vec::new();
+        for name in env {
+            if !caps.env.iter().any(|pattern| glob_match(pattern, name)) {
+                return Err(LoadError::Capability(format!(
+                    "env {name} (not allowed by the manifest)"
+                )));
+            }
+            if let Ok(value) = std::env::var(name) {
+                granted.push(EnvVar {
+                    name: name.clone(),
+                    value,
+                });
+            }
+        }
         Ok(Self {
             workspace: grant_ws.map(|perms| (workspace.to_owned(), perms)),
             net,
+            env: granted,
             exec: caps.exec,
         })
     }
@@ -63,6 +119,9 @@ impl Grants {
                 .preopened_dir(dir, "/workspace", *perms)
                 .map_err(|e| LoadError::Engine(format!("preopening {}: {e:#}", dir.display())))?;
         }
+        for var in &self.env {
+            builder.env(&var.name, &var.value);
+        }
         if !self.net.is_empty() {
             let rules = Arc::new(self.net.clone());
             builder
@@ -70,12 +129,31 @@ impl Grants {
                 .allow_udp(true)
                 .allow_ip_name_lookup(true)
                 .socket_addr_check(move |addr, _use| {
-                    let allowed = rules.iter().any(|r| r.matches(addr));
+                    let allowed = rules.iter().any(|r| r.matches_addr(addr));
                     Box::pin(async move { allowed })
                 });
         }
         Ok(builder.build())
     }
+}
+
+/// `*` matches any run of characters; everything else is literal.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let (first, rest) = (parts[0], &parts[1..]);
+    let Some(mut remaining) = text.strip_prefix(first) else {
+        return false;
+    };
+    let Some((last, middle)) = rest.split_last() else {
+        return remaining.is_empty();
+    };
+    for part in middle {
+        match remaining.find(part) {
+            Some(i) => remaining = &remaining[i + part.len()..],
+            None => return false,
+        }
+    }
+    remaining.ends_with(last)
 }
 
 fn parse_net(entry: &str) -> Result<Vec<NetRule>, LoadError> {
@@ -85,20 +163,54 @@ fn parse_net(entry: &str) -> Result<Vec<NetRule>, LoadError> {
         "*" => None,
         p => Some(p.parse::<u16>().map_err(|_| bad())?),
     };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
     if host == "*" {
-        return Ok(vec![NetRule { ip: None, port }]);
+        return Ok(vec![NetRule {
+            host: None,
+            ip: None,
+            port,
+        }]);
+    }
+    if host.is_empty() {
+        return Err(bad());
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(vec![NetRule { ip: Some(ip), port }]);
+        return Ok(vec![NetRule {
+            host: Some(host),
+            ip: Some(ip),
+            port,
+        }]);
     }
-    let addrs = (host, port.unwrap_or(0))
-        .to_socket_addrs()
-        .map_err(|_| bad())?;
-    Ok(addrs
-        .map(|a| NetRule {
+    // The name rule covers HTTP; resolved addresses cover raw sockets.
+    let mut rules = vec![NetRule {
+        host: Some(host.clone()),
+        ip: None,
+        port,
+    }];
+    if let Ok(addrs) = (host.as_str(), port.unwrap_or(0)).to_socket_addrs() {
+        rules.extend(addrs.map(|a| NetRule {
+            host: None,
             ip: Some(a.ip()),
             port,
-        })
-        .collect())
+        }));
+    }
+    Ok(rules)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glob_match;
+
+    #[test]
+    fn globs() {
+        assert!(glob_match("*_API_KEY", "DEEPSEEK_API_KEY"));
+        assert!(glob_match("ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY"));
+        assert!(glob_match("A*B*C", "AxxBxxC"));
+        assert!(!glob_match("*_API_KEY", "HOME"));
+        assert!(!glob_match("ANTHROPIC_*", "XANTHROPIC_KEY"));
+        assert!(glob_match("*", "anything"));
+    }
 }
