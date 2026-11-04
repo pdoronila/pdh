@@ -22,6 +22,6 @@ pub use context::Context;
 pub use error::{BoxError, KernelError, ServiceError};
 pub use kernel::{Kernel, KernelBuilder, PluginInfo, PluginState, Snapshot};
 pub use manifest::{Manifest, Plugin, PluginId};
-pub use pdh_log::{Event, ScopeId, SessionId};
+pub use pdh_log::{Event, Redactor, ScopeId, SessionId, SinkStats};
 pub use scope::ScopeState;
 pub use service::{BoxFuture, ProviderRef, Service, ServiceName, ServiceObj};

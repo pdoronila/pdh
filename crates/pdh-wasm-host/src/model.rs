@@ -40,7 +40,13 @@ impl Service<ModelPlugin> {
             };
             result.map_err(|e| ServiceError::Failed(e.to_string()))
         };
-        let request_seq = emit("model.request", args.clone(), args["cause"].as_u64())?;
+        let (model_name, provider_name) = self.identity(&args);
+        let mut logged = args.clone();
+        if let Some(obj) = logged.as_object_mut() {
+            obj.insert("model".into(), model_name.clone().into());
+            obj.insert("provider".into(), provider_name.clone().into());
+        }
+        let request_seq = emit("model.request", logged, args["cause"].as_u64())?;
         let started = Instant::now();
 
         let mut slot = instance!(self, pre);
@@ -65,24 +71,62 @@ impl Service<ModelPlugin> {
                     .map_err(failed("reading model output"))?;
                 let (mut text, mut thinking, mut tool_calls) =
                     (String::new(), String::new(), Vec::new());
-                while let Some(chunk) = chunk_rx.recv().await {
-                    let payload = match chunk {
-                        Chunk::Text(t) => {
+                // Text and thinking are batched: one `model.chunk` per
+                // batch window of streaming (and at the end). Tool calls flush
+                // the batch and go out on their own.
+                let mut batch = Batch::default();
+                let batch_window = self.loaded.host.config.chunk_batch;
+                let mut deadline: Option<tokio::time::Instant> = None;
+                loop {
+                    let next = match deadline {
+                        Some(at) => tokio::select! {
+                            chunk = chunk_rx.recv() => Some(chunk),
+                            () = tokio::time::sleep_until(at) => None,
+                        },
+                        None => Some(chunk_rx.recv().await),
+                    };
+                    match next {
+                        None => {
+                            deadline = None;
+                            batch.flush(&emit, request_seq)?;
+                        }
+                        Some(None) => break,
+                        Some(Some(Chunk::Text(t))) => {
                             text.push_str(&t);
-                            json!({ "text": t })
+                            batch.text.push_str(&t);
+                            batch.chunks += 1;
+                            if batch_window.is_zero() {
+                                batch.flush(&emit, request_seq)?;
+                                continue;
+                            }
+                            deadline
+                                .get_or_insert_with(|| tokio::time::Instant::now() + batch_window);
                         }
-                        Chunk::Thinking(t) => {
+                        Some(Some(Chunk::Thinking(t))) => {
                             thinking.push_str(&t);
-                            json!({ "thinking": t })
+                            batch.thinking.push_str(&t);
+                            batch.chunks += 1;
+                            if batch_window.is_zero() {
+                                batch.flush(&emit, request_seq)?;
+                                continue;
+                            }
+                            deadline
+                                .get_or_insert_with(|| tokio::time::Instant::now() + batch_window);
                         }
-                        Chunk::ToolCallDelta(call) => {
+                        Some(Some(Chunk::ToolCallDelta(call))) => {
+                            batch.flush(&emit, request_seq)?;
+                            deadline = None;
                             let call = parse_or_string(&call);
                             tool_calls.push(call.clone());
-                            json!({ "tool_call": call })
+                            emit(
+                                "model.chunk",
+                                json!({ "tool_call": call }),
+                                Some(request_seq),
+                            )?;
                         }
-                    };
-                    emit("model.chunk", payload, Some(request_seq))?;
+                    }
                 }
+                batch.flush(&emit, request_seq)?;
                 let usage = usage_rx
                     .await
                     .unwrap_or_else(|_| Err("model dropped its usage future".into()))
@@ -100,12 +144,63 @@ impl Service<ModelPlugin> {
         let usage = usage_json(&usage);
         emit(
             "model.response",
-            json!({ "usage": usage, "latency_ms": started.elapsed().as_millis() as u64, "stop": stop }),
+            json!({ "usage": usage, "latency_ms": started.elapsed().as_millis() as u64, "stop": stop, "model": model_name, "provider": provider_name }),
             Some(request_seq),
         )?;
         Ok(
             json!({ "text": text, "thinking": thinking, "tool_calls": tool_calls, "usage": usage, "stop": stop }),
         )
+    }
+}
+
+#[derive(Default)]
+struct Batch {
+    text: String,
+    thinking: String,
+    chunks: u64,
+}
+
+impl Batch {
+    fn flush(
+        &mut self,
+        emit: &impl Fn(&str, Value, Option<u64>) -> Result<u64, ServiceError>,
+        cause: u64,
+    ) -> Result<(), ServiceError> {
+        if self.chunks == 0 {
+            return Ok(());
+        }
+        let mut payload = json!({ "chunks": self.chunks });
+        if !self.text.is_empty() {
+            payload["text"] = std::mem::take(&mut self.text).into();
+        }
+        if !self.thinking.is_empty() {
+            payload["thinking"] = std::mem::take(&mut self.thinking).into();
+        }
+        self.chunks = 0;
+        emit("model.chunk", payload, Some(cause)).map(drop)
+    }
+}
+
+impl Service<ModelPlugin> {
+    /// The model (request, else the plugin's config) and provider name for
+    /// the log and telemetry.
+    fn identity(&self, args: &Value) -> (String, String) {
+        let config: Value = serde_json::from_str(&self.loaded.config).unwrap_or_default();
+        let model = args["model"]
+            .as_str()
+            .filter(|m| !m.is_empty())
+            .or(config["model"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let id = self.loaded.manifest.id.as_str();
+        let provider = if id.contains("anthropic") {
+            "anthropic"
+        } else if id.contains("openai") {
+            "openai"
+        } else {
+            id
+        };
+        (model, provider.to_owned())
     }
 }
 

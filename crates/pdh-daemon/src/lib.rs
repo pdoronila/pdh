@@ -3,9 +3,12 @@
 //! Phase 3 runs headless and in-process (`pdh run`); the protocol server
 //! arrives in Phase 5. See docs/adr/0003-minimal-agent.md.
 
+pub mod export;
+pub mod logcli;
 mod printer;
 mod process;
 pub mod profile;
+pub mod replay;
 mod session;
 
 use std::path::PathBuf;

@@ -34,6 +34,8 @@ async fn start(profile: &Path, ws: &Path, log: &Path, resume: bool) -> Session {
         resume,
         approvals: Approvals::Always(true),
         transcript: None,
+        redaction_key: Some([1; 32]),
+        replay: None,
     })
     .await
     .unwrap()

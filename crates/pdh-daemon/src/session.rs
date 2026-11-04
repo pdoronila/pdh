@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use pdh_kernel::{
-    BoxError, Context, Kernel, KernelBuilder, Manifest, Plugin, PluginId, PluginState, ServiceName,
+    BoxError, Context, Kernel, KernelBuilder, Manifest, Plugin, PluginId, PluginState, Redactor,
+    ServiceName,
 };
 use pdh_native::NativeDeps;
 use pdh_wasm_host::{HostConfig, LoadOptions, WasmHost};
@@ -38,6 +39,12 @@ pub struct SessionOptions {
     pub approvals: Approvals,
     /// Where to render the live transcript, if anywhere.
     pub transcript: Option<Box<dyn Write + Send>>,
+    /// Key for redaction markers; `None` reads (or creates)
+    /// `$PDH_HOME/redaction.key`.
+    pub redaction_key: Option<[u8; 32]>,
+    /// Replay mode: the tool-registry answers from these instead of running
+    /// tools.
+    pub replay: Option<Vec<pdh_native::RecordedCall>>,
 }
 
 /// A running agent session: a kernel with the profile's plugins mounted, a
@@ -58,6 +65,32 @@ struct Inner {
     /// Slot → (entry it was mounted from, plugin id).
     slots: AsyncMutex<BTreeMap<String, (Entry, PluginId)>>,
     driver: Arc<Mutex<Option<Context>>>,
+    redactor: Arc<Redactor>,
+    replay: Option<Vec<pdh_native::RecordedCall>>,
+}
+
+fn hex_encode(bytes: [u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Built-in patterns, the profile's extra ones, keyed by the install key.
+fn redactor(profile: &Profile, key: Option<[u8; 32]>) -> Result<Redactor, DaemonError> {
+    let key = match key {
+        Some(key) => key,
+        None => {
+            let path = crate::pdh_home().join("redaction.key");
+            pdh_log::load_or_create_key(&path).map_err(|e| {
+                DaemonError::Profile(format!("redaction key {}: {e}", path.display()))
+            })?
+        }
+    };
+    let mut redactor = Redactor::new(key);
+    for p in &profile.redaction.patterns {
+        redactor = redactor
+            .with_pattern(&p.kind, &p.regex, p.group)
+            .map_err(|e| DaemonError::Profile(format!("redaction pattern {}: {e}", p.kind)))?;
+    }
+    Ok(redactor)
 }
 
 fn svc(name: &str) -> ServiceName {
@@ -66,7 +99,11 @@ fn svc(name: &str) -> ServiceName {
 
 impl Session {
     pub async fn start(options: SessionOptions) -> Result<Self, DaemonError> {
-        let mut builder = KernelBuilder::new(&options.log_path).resume(options.resume);
+        let profile = Profile::read(&options.profile)?;
+        let redactor = Arc::new(redactor(&profile, options.redaction_key)?);
+        let mut builder = KernelBuilder::new(&options.log_path)
+            .resume(options.resume)
+            .redactor(Arc::clone(&redactor));
         for collection in pdh_native::collections() {
             builder = builder.collection(collection);
         }
@@ -82,7 +119,15 @@ impl Session {
         };
         let approvals = tokio::spawn(answer_approvals(kernel.clone(), options.approvals)?);
 
-        let host = WasmHost::new(HostConfig::new(&options.workspace))?;
+        let mut host_config = HostConfig::new(&options.workspace);
+        // Measurement knob (see examples/log_overhead.rs); 0 disables batching.
+        if let Some(ms) = std::env::var("PDH_CHUNK_BATCH_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            host_config.chunk_batch = std::time::Duration::from_millis(ms);
+        }
+        let host = WasmHost::new(host_config)?;
         let native = NativeDeps {
             kernel: kernel.clone(),
             log_path: options.log_path.clone(),
@@ -96,18 +141,38 @@ impl Session {
             log_path: options.log_path.clone(),
             slots: AsyncMutex::new(BTreeMap::new()),
             driver: Arc::default(),
+            redactor,
+            replay: options.replay,
         });
 
-        let profile = Profile::read(&options.profile)?;
+        let mut started = Vec::new();
         {
             let mut slots = inner.slots.lock().await;
             for entry in &profile.plugins {
                 let plugin = inner.load(entry).await?;
-                let id = plugin.manifest().id.clone();
+                let manifest = plugin.manifest().clone();
+                started.push(json!({
+                    "slot": entry.slot,
+                    "source": entry.source(inner.base())?.describe(),
+                    "config": entry.config,
+                    "env": entry.env,
+                    "plugin": manifest.id,
+                    "version": manifest.version,
+                    "artifact_hash": manifest.artifact_hash.map(hex_encode),
+                }));
                 kernel.mount(plugin).await?;
-                slots.insert(entry.slot.clone(), (entry.clone(), id));
+                slots.insert(entry.slot.clone(), (entry.clone(), manifest.id));
             }
         }
+        kernel.emit(
+            "session.started",
+            json!({
+                "profile": options.profile,
+                "workspace": options.workspace,
+                "resumed": options.resume,
+                "slots": started,
+            }),
+        )?;
         kernel.mount(driver(Arc::clone(&inner.driver))).await?;
         kernel.settle().await?;
         inner.ensure_ready().await?;
@@ -170,9 +235,18 @@ impl Session {
 }
 
 impl Inner {
+    fn base(&self) -> &Path {
+        self.profile_path.parent().unwrap_or(Path::new("."))
+    }
+
     async fn load(&self, entry: &Entry) -> Result<Arc<dyn Plugin>, DaemonError> {
-        let base = self.profile_path.parent().unwrap_or(Path::new("."));
-        match entry.source(base)? {
+        // Granted secrets are redacted from the log wherever they show up.
+        for name in &entry.env {
+            if let Ok(value) = std::env::var(name) {
+                self.redactor.add_known(value);
+            }
+        }
+        match entry.source(self.base())? {
             Source::Wasm(dir) => {
                 let host = self.host.clone();
                 let options = LoadOptions {
@@ -184,6 +258,13 @@ impl Inner {
                     .map_err(|e| DaemonError::Profile(format!("load task failed: {e}")))??;
                 Ok(loaded.into_plugin())
             }
+            Source::Native(name) if name == "tool-registry" && self.replay.is_some() => {
+                let recorded = self.replay.clone().unwrap_or_default();
+                Ok(Arc::new(pdh_native::ToolRegistry::replaying(recorded)))
+            }
+            Source::Native(name) if name == "otel-exporter" => Ok(Arc::new(
+                pdh_otel::OtelExporter::new(pdh_otel::endpoint_from_config(&entry.config)),
+            )),
             Source::Native(name) => pdh_native::by_name(&name, &self.native)
                 .ok_or_else(|| DaemonError::Profile(format!("unknown native plugin {name:?}"))),
             Source::Process(dir) => crate::process::load(&dir, entry, &self.native).await,

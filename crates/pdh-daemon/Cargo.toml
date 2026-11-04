@@ -12,13 +12,17 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 notify.workspace = true
+pdh-index.workspace = true
 pdh-kernel.workspace = true
 pdh-log.workspace = true
 pdh-native.workspace = true
+pdh-otel.workspace = true
 pdh-proc-host.workspace = true
 pdh-wasm-host.workspace = true
 serde.workspace = true
+similar.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }

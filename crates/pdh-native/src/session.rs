@@ -122,8 +122,9 @@ impl Store {
     /// Re-folds the whole session file.
     fn rebuild(&self) -> Result<(), BoxError> {
         self.kernel.flush_log()?;
-        let events: Vec<Event> =
-            pdh_log::Reader::open(&self.log_path)?.collect::<Result<_, _>>()?;
+        let events: Vec<Event> = pdh_log::Reader::open(&self.log_path)?
+            .hydrated()
+            .collect::<Result<_, _>>()?;
         let mut state = self.lock();
         state.messages = fold_messages(&events);
         state.last_seq = events.last().map(|e| e.seq);

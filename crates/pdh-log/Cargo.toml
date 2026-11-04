@@ -10,6 +10,7 @@ description = "PDH event records, hash-chained JSONL sink and verifying reader"
 blake3.workspace = true
 chrono.workspace = true
 hex.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

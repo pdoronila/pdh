@@ -70,6 +70,8 @@ async fn claude_sdk_only_proposes_and_pdh_executes() {
         resume: false,
         approvals: Approvals::Always(true),
         transcript: None,
+        redaction_key: Some([1; 32]),
+        replay: None,
     })
     .await
     .unwrap();

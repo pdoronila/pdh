@@ -7,7 +7,7 @@ Rust agent harness. Tiny kernel; everything else is a hot-reloadable plugin.
 Read docs/design.md before changing architecture. Decisions live in docs/adr/.
 
 ## Current phase
-Phase 3: minimal working agent
+Phase 4: observability and replay
 
 ## Rules
 - The kernel (crates/pdh-kernel) knows nothing about models, tools, sessions or UI.
@@ -28,6 +28,7 @@ Phase 3: minimal working agent
 - cargo pdh new-plugin <name> --world tool-plugin   # scaffold a plugin in plugins/
 - just dev       # run daemon with the dev profile
 - pdh run --profile mock --workspace fixtures/sample-repo --yes "Fix the failing test"   # agent without an API key
+- pdh log tree|stats|search|export last ; pdh replay last --swap model=<profile.toml>
 ```
 
 ## Phase prompts

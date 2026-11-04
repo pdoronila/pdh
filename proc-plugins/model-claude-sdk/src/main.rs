@@ -112,7 +112,16 @@ impl Plugin {
     }
 
     async fn complete(&self, args: &Value) -> Result<Value> {
-        self.host.emit("model.request", args.clone());
+        let model = self.config.lock().await["model"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let mut logged = args.clone();
+        if let Some(obj) = logged.as_object_mut() {
+            obj.insert("model".into(), model.clone().into());
+            obj.insert("provider".into(), "anthropic".into());
+        }
+        self.host.emit("model.request", logged);
         let started = std::time::Instant::now();
         let messages = args["messages"].as_array().cloned().unwrap_or_default();
         let system = messages
@@ -191,7 +200,7 @@ impl Plugin {
         };
         self.host.emit(
             "model.response",
-            json!({ "usage": reply.usage, "latency_ms": started.elapsed().as_millis() as u64, "stop": stop }),
+            json!({ "usage": reply.usage, "latency_ms": started.elapsed().as_millis() as u64, "stop": stop, "model": model, "provider": "anthropic" }),
         );
         Ok(
             json!({ "text": reply.text, "thinking": reply.thinking, "tool_calls": reply.tool_calls, "usage": reply.usage, "stop": stop }),

@@ -15,6 +15,19 @@ use crate::svc;
 /// `context.injected`, all sharing a `call_id`, each caused by the one before.
 pub struct ToolRegistry {
     manifest: Manifest,
+    replay: Option<Recording>,
+}
+
+/// Recorded calls, each with whether replay has used it yet.
+type Recording = Arc<Mutex<Vec<(RecordedCall, bool)>>>;
+
+/// A tool call and its result, as recorded in an earlier session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedCall {
+    pub name: String,
+    pub input: Value,
+    /// `{status, output | message}` as `dispatch` returned it.
+    pub result: Value,
 }
 
 impl ToolRegistry {
@@ -24,8 +37,53 @@ impl ToolRegistry {
                 .provides(svc("tool-registry@1"))
                 .requires(svc("policy@1"))
                 .optionally(svc("tool@1")),
+            replay: None,
         }
     }
+
+    /// Replay mode: `dispatch` answers from `recorded` instead of running
+    /// tools (or asking policy). Each recorded call is used once, matched by
+    /// tool name and input; a call that was never recorded gets an error
+    /// result marked `diverged`. The lifecycle is still logged, marked
+    /// `replayed`.
+    pub fn replaying(recorded: Vec<RecordedCall>) -> Self {
+        let mut registry = Self::new();
+        registry.replay = Some(Arc::new(Mutex::new(
+            recorded.into_iter().map(|r| (r, false)).collect(),
+        )));
+        registry
+    }
+}
+
+/// The tool calls of a session log (hydrated), with their results.
+pub fn recorded_calls(events: &[pdh_kernel::Event]) -> Vec<RecordedCall> {
+    let mut out = Vec::new();
+    for requested in events.iter().filter(|e| e.topic == "tool.call.requested") {
+        let call_id = &requested.payload["call_id"];
+        let Some(finished) = events.iter().find(|e| {
+            e.seq > requested.seq
+                && e.topic == "tool.call.finished"
+                && &e.payload["call_id"] == call_id
+        }) else {
+            continue;
+        };
+        let p = &finished.payload;
+        let mut result = json!({ "status": p["status"] });
+        for key in ["output", "message"] {
+            if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
+                result[key] = v.clone();
+            }
+        }
+        out.push(RecordedCall {
+            name: requested.payload["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            input: requested.payload["input"].clone(),
+            result,
+        });
+    }
+    out
 }
 
 impl Default for ToolRegistry {
@@ -64,6 +122,7 @@ impl Plugin for ToolRegistry {
         let service = Arc::new(Registry {
             ctx: ctx.clone(),
             pending,
+            replay: self.replay.clone(),
         });
         ctx.provide(svc("tool-registry@1"), service)?;
         Ok(())
@@ -73,6 +132,7 @@ impl Plugin for ToolRegistry {
 struct Registry {
     ctx: Context,
     pending: Pending,
+    replay: Option<Recording>,
 }
 
 impl ServiceObj for Registry {
@@ -154,6 +214,43 @@ impl Registry {
             )?;
             Ok(result)
         };
+
+        if let Some(recording) = &self.replay {
+            let found = {
+                let mut calls = recording.lock().unwrap_or_else(PoisonError::into_inner);
+                calls
+                    .iter_mut()
+                    .find(|(r, used)| !*used && r.name == name && r.input == input)
+                    .map(|(r, used)| {
+                        *used = true;
+                        r.result.clone()
+                    })
+            };
+            let mut start = call.clone();
+            start["replayed"] = true.into();
+            let started = self.emit("tool.call.started", start, Some(requested))?;
+            return match found {
+                Some(result) => {
+                    let status = result["status"].as_str().unwrap_or("error").to_owned();
+                    let mut detail = json!({ "replayed": true });
+                    for key in ["output", "message"] {
+                        if let Some(v) = result.get(key) {
+                            detail[key] = v.clone();
+                        }
+                    }
+                    finish(&status, detail, started)
+                }
+                None => finish(
+                    "error",
+                    json!({
+                        "replayed": true,
+                        "diverged": true,
+                        "message": format!("replay: no recorded result for {name} {input}"),
+                    }),
+                    started,
+                ),
+            };
+        }
 
         let specs = self.specs().await?;
         let Some(provider) = specs

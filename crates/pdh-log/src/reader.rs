@@ -2,20 +2,34 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Lines};
 use std::path::Path;
 
+use crate::blob::{BlobStore, hydrate, refs};
 use crate::{ChainHash, Event, LogError, SessionId, event_hash};
 
 /// Streams events from a JSONL log without checking seq or chain.
 pub struct Reader {
     lines: Lines<BufReader<File>>,
     line: usize,
+    blobs: BlobStore,
+    hydrate: bool,
 }
 
 impl Reader {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LogError> {
+        let path = path.as_ref();
         Ok(Self {
             lines: BufReader::new(File::open(path)?).lines(),
             line: 0,
+            blobs: BlobStore::for_log(path),
+            hydrate: false,
         })
+    }
+
+    /// Inline blob references as events are read (checking each blob's
+    /// hash). Do not combine with [`Self::verifying`]: the chain covers the
+    /// stored form.
+    pub fn hydrated(mut self) -> Self {
+        self.hydrate = true;
+        self
     }
 
     pub fn verifying(self) -> VerifyingReader {
@@ -32,12 +46,16 @@ impl Iterator for Reader {
             Err(e) => return Some(Err(e.into())),
         };
         self.line += 1;
-        Some(
-            serde_json::from_str(&text).map_err(|source| LogError::Parse {
-                line: self.line,
-                source,
-            }),
-        )
+        let event = serde_json::from_str::<Event>(&text).map_err(|source| LogError::Parse {
+            line: self.line,
+            source,
+        });
+        Some(event.and_then(|mut event| {
+            if self.hydrate {
+                hydrate(&mut event.payload, &self.blobs)?;
+            }
+            Ok(event)
+        }))
     }
 }
 
@@ -138,6 +156,23 @@ pub fn verify(path: impl AsRef<Path>) -> Result<VerifyReport, LogError> {
         head: reader.prev_hash,
         session: reader.session,
     })
+}
+
+/// Checks that every blob the log references exists and matches its hash.
+/// Returns how many references were checked.
+pub fn verify_blobs(path: impl AsRef<Path>) -> Result<usize, LogError> {
+    let path = path.as_ref();
+    let store = BlobStore::for_log(path);
+    let mut checked = 0;
+    for event in Reader::open(path)? {
+        let mut hashes = Vec::new();
+        refs(&event?.payload, &mut hashes);
+        for hash in hashes {
+            store.get(&hash)?;
+            checked += 1;
+        }
+    }
+    Ok(checked)
 }
 
 /// [`verify`], then checks the last event's hash against `expected_head`.

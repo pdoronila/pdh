@@ -1,0 +1,27 @@
+[package]
+name = "pdh-otel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Maps PDH session events to OpenTelemetry GenAI spans; offline export and a live exporter plugin"
+
+[dependencies]
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
+pdh-kernel.workspace = true
+pdh-log.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+opentelemetry-proto.workspace = true
+prost.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "io-util", "rt-multi-thread"] }
+
+[lints]
+workspace = true

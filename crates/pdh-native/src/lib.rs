@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 pub use exec::HostExec;
 use pdh_kernel::{Kernel, Plugin, ServiceName};
-pub use registry::ToolRegistry;
+pub use registry::{RecordedCall, ToolRegistry, recorded_calls};
 pub use session::{SessionStore, fold_messages};
 
 /// What native plugins may need from the daemon.

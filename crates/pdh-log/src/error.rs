@@ -38,4 +38,7 @@ pub enum LogError {
 
     #[error("log file is empty")]
     Empty,
+
+    #[error("blob {hash}: {problem}")]
+    Blob { hash: String, problem: String },
 }

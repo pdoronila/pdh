@@ -136,12 +136,19 @@ impl Bus {
         Ok(seq)
     }
 
+    pub(crate) fn stats(&self) -> pdh_log::SinkStats {
+        self.sink.stats()
+    }
+
     pub(crate) fn flush(&mut self) -> Result<(), KernelError> {
         Ok(self.sink.flush()?)
     }
 
     fn write_and_dispatch(&mut self, draft: EventDraft) -> Result<u64, KernelError> {
-        let event = Arc::new(self.sink.append(draft)?);
+        // The log gets the stored form (redacted, blobs referenced);
+        // subscribers get it with blobs inlined.
+        let (_, live) = self.sink.append_full(draft)?;
+        let event = Arc::new(live);
         let notices = &mut self.lag_notices;
         self.subscribers.retain_mut(|sub| {
             if !sub.pattern.matches(&event.topic) {

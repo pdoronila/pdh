@@ -20,7 +20,15 @@ http-body-util = "0.1"
 bytes = "1"
 jsonschema = { version = "0.60", default-features = false }
 notify = "8"
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33", features = ["trace", "testing"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-client"] }
+opentelemetry-proto = { version = "0.33", features = ["gen-tonic-messages", "trace"] }
+prost = "0.14"
 proptest = "1"
+regex = "1"
+rusqlite = { version = "0.41", features = ["bundled"] }
+similar = "3"
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: re-parsed floats must be bit-identical or the hash chain breaks.
 serde_json = { version = "1", features = ["float_roundtrip"] }
@@ -35,11 +43,13 @@ wasmtime = { version = "=50.0.1", default-features = false, features = ["async",
 wasmtime-wasi = { version = "=50.0.1", default-features = false, features = ["p2", "p3"] }
 wasmtime-wasi-http = { version = "=50.0.1", default-features = false, features = ["default-send-request", "p2", "p3", "component-model-async"] }
 wat = "1"
-uuid = { version = "1", features = ["serde", "v7"] }
+uuid = { version = "1", features = ["serde", "v4", "v7"] }
 
+pdh-index = { path = "crates/pdh-index" }
 pdh-kernel = { path = "crates/pdh-kernel" }
 pdh-log = { path = "crates/pdh-log" }
 pdh-native = { path = "crates/pdh-native" }
+pdh-otel = { path = "crates/pdh-otel" }
 pdh-proc-host = { path = "crates/pdh-proc-host" }
 pdh-wasm-host = { path = "crates/pdh-wasm-host" }
 pdh-wit = { path = "crates/pdh-wit" }

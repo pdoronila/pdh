@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::DaemonError;
@@ -18,24 +18,45 @@ use crate::DaemonError;
 /// slot = "registry"
 /// native = "tool-registry"
 /// ```
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     #[serde(rename = "plugin", default)]
     pub plugins: Vec<Entry>,
+    #[serde(default)]
+    pub redaction: Redaction,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// Extra redaction patterns on top of the built-in ones:
+/// `[[redaction.patterns]] kind = "internal_token", regex = "itok_[a-z0-9]{24}"`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Redaction {
+    #[serde(default)]
+    pub patterns: Vec<RedactionPattern>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedactionPattern {
+    pub kind: String,
+    pub regex: String,
+    /// Capture group holding the secret (default: the whole match).
+    #[serde(default)]
+    pub group: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     /// Stable name for this position in the profile; changing what fills a
     /// slot swaps the plugin in place.
     pub slot: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wasm: Option<PathBuf>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<PathBuf>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<String>,
     #[serde(default = "empty_object")]
     pub config: Value,
@@ -56,7 +77,26 @@ pub enum Source {
     Native(String),
 }
 
+impl Source {
+    /// `wasm:<dir>`, `process:<dir>` or `native:<name>`.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Wasm(dir) => format!("wasm:{}", dir.display()),
+            Self::Process(dir) => format!("process:{}", dir.display()),
+            Self::Native(name) => format!("native:{name}"),
+        }
+    }
+}
+
 impl Entry {
+    fn absolute(&mut self, base: &Path) {
+        for path in [&mut self.wasm, &mut self.process].into_iter().flatten() {
+            if path.is_relative() {
+                *path = base.join(&*path);
+            }
+        }
+    }
+
     pub fn source(&self, base: &Path) -> Result<Source, DaemonError> {
         match (&self.wasm, &self.process, &self.native) {
             (Some(dir), None, None) => Ok(Source::Wasm(base.join(dir))),
@@ -90,6 +130,15 @@ impl Profile {
 
     pub fn entry(&self, slot: &str) -> Option<&Entry> {
         self.plugins.iter().find(|e| e.slot == slot)
+    }
+
+    /// The same profile with `wasm`/`process` paths made absolute, so it can
+    /// be written anywhere.
+    pub fn absolute(mut self, base: &Path) -> Self {
+        for entry in &mut self.plugins {
+            entry.absolute(base);
+        }
+        self
     }
 }
 

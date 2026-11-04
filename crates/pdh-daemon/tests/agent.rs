@@ -25,6 +25,8 @@ async fn agent_fixes_the_sample_repo() {
         resume: false,
         approvals: Approvals::Always(true),
         transcript: Some(Box::new(transcript.clone())),
+        redaction_key: Some([1; 32]),
+        replay: None,
     })
     .await
     .unwrap();

@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use pdh_log::{EventDraft, JsonlSink, PluginRef, ScopeId, SessionId};
+use pdh_log::{
+    BlobStore, DEFAULT_BLOB_THRESHOLD, EventDraft, JsonlSink, PluginRef, Redactor, ScopeId,
+    SessionId, SinkStats,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
@@ -112,6 +115,8 @@ pub struct KernelBuilder {
     debounce: Duration,
     subscriber_capacity: usize,
     resume: bool,
+    redactor: Option<Arc<Redactor>>,
+    blob_threshold: Option<usize>,
 }
 
 impl KernelBuilder {
@@ -125,7 +130,22 @@ impl KernelBuilder {
             debounce: Duration::from_millis(100),
             subscriber_capacity: 256,
             resume: false,
+            redactor: None,
+            blob_threshold: Some(DEFAULT_BLOB_THRESHOLD),
         }
+    }
+
+    /// Redacts every event before it is written or dispatched.
+    pub fn redactor(mut self, redactor: Arc<Redactor>) -> Self {
+        self.redactor = Some(redactor);
+        self
+    }
+
+    /// Payloads above this many bytes have their largest parts moved to the
+    /// session's blob store (`None` disables it). Default 8 KB.
+    pub fn blob_threshold(mut self, threshold: Option<usize>) -> Self {
+        self.blob_threshold = threshold;
+        self
     }
 
     /// Continue an existing session log instead of creating a new one. The
@@ -169,6 +189,14 @@ impl KernelBuilder {
             JsonlSink::open(&self.log_path)?
         } else {
             JsonlSink::create(&self.log_path, self.session)?
+        };
+        let sink = match self.blob_threshold {
+            Some(threshold) => sink.with_blobs(BlobStore::for_log(&self.log_path), threshold),
+            None => sink,
+        };
+        let sink = match self.redactor {
+            Some(redactor) => sink.with_redactor(redactor),
+            None => sink,
         };
         let kernel_ref = PluginRef::new("pdh.kernel", env!("CARGO_PKG_VERSION"));
         let shared = Arc::new(Shared {
@@ -304,6 +332,11 @@ impl Kernel {
     }
 
     /// Flushes and fsyncs the log.
+    /// Log overhead counters (events, bytes, blob bytes, append time).
+    pub fn log_stats(&self) -> SinkStats {
+        self.shared.lock().bus.stats()
+    }
+
     pub fn flush_log(&self) -> Result<(), KernelError> {
         self.shared.lock().bus.flush()
     }

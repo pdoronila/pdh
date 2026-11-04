@@ -16,6 +16,9 @@ pub struct HostConfig {
     pub max_fuel: u64,
     pub default_memory_mb: u64,
     pub max_memory_mb: u64,
+    /// How long streamed model text is collected into one `model.chunk`
+    /// event; zero logs every chunk on its own.
+    pub chunk_batch: std::time::Duration,
 }
 
 impl HostConfig {
@@ -26,6 +29,7 @@ impl HostConfig {
             max_fuel: 100_000_000_000,
             default_memory_mb: 64,
             max_memory_mb: 1024,
+            chunk_batch: std::time::Duration::from_millis(50),
         }
     }
 }
