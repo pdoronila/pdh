@@ -72,6 +72,8 @@ async fn claude_sdk_only_proposes_and_pdh_executes() {
         transcript: None,
         redaction_key: Some([1; 32]),
         replay: None,
+        session_id: None,
+        env: Default::default(),
     })
     .await
     .unwrap();

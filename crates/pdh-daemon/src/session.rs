@@ -28,6 +28,9 @@ pub enum Approvals {
     Stdin,
     /// Answer every request the same way (tests, `--yes`).
     Always(bool),
+    /// Leave requests pending until a protocol client answers them with
+    /// [`Session::respond`] (the daemon).
+    External,
 }
 
 pub struct SessionOptions {
@@ -45,14 +48,20 @@ pub struct SessionOptions {
     /// Replay mode: the tool-registry answers from these instead of running
     /// tools.
     pub replay: Option<Vec<pdh_native::RecordedCall>>,
+    /// The session id written into every event; a new one if `None`.
+    pub session_id: Option<pdh_log::SessionId>,
+    /// Values for env names the profile grants, overriding the process
+    /// environment (the daemon passes the creating client's values).
+    pub env: BTreeMap<String, String>,
 }
 
 /// A running agent session: a kernel with the profile's plugins mounted, a
 /// driver plugin that calls the loop, and a watcher on the profile file.
 pub struct Session {
     inner: Arc<Inner>,
-    printer: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
-    tasks: Vec<JoinHandle<()>>,
+    printer: Mutex<Option<(oneshot::Sender<()>, JoinHandle<()>)>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    pending: Pending,
     _watcher: RecommendedWatcher,
 }
 
@@ -67,6 +76,9 @@ struct Inner {
     driver: Arc<Mutex<Option<Context>>>,
     redactor: Arc<Redactor>,
     replay: Option<Vec<pdh_native::RecordedCall>>,
+    env: BTreeMap<String, String>,
+    /// Artifact hash (hex) of each loaded plugin, by plugin id.
+    hashes: Mutex<BTreeMap<String, String>>,
 }
 
 fn hex_encode(bytes: [u8; 32]) -> String {
@@ -104,6 +116,9 @@ impl Session {
         let mut builder = KernelBuilder::new(&options.log_path)
             .resume(options.resume)
             .redactor(Arc::clone(&redactor));
+        if let Some(id) = options.session_id {
+            builder = builder.session(id);
+        }
         for collection in pdh_native::collections() {
             builder = builder.collection(collection);
         }
@@ -117,7 +132,15 @@ impl Session {
             }
             None => None,
         };
-        let approvals = tokio::spawn(answer_approvals(kernel.clone(), options.approvals)?);
+        let pending: Pending = Arc::default();
+        let tracker = tokio::spawn(track_approvals(kernel.clone(), Arc::clone(&pending))?);
+        let mut tasks = vec![tracker];
+        if options.approvals != Approvals::External {
+            tasks.push(tokio::spawn(answer_approvals(
+                kernel.clone(),
+                options.approvals,
+            )?));
+        }
 
         let mut host_config = HostConfig::new(&options.workspace);
         // Measurement knob (see examples/log_overhead.rs); 0 disables batching.
@@ -143,6 +166,8 @@ impl Session {
             driver: Arc::default(),
             redactor,
             replay: options.replay,
+            env: options.env,
+            hashes: Mutex::default(),
         });
 
         let mut started = Vec::new();
@@ -179,10 +204,12 @@ impl Session {
 
         let (watcher, changes) = watch(&options.profile)?;
         let reloads = tokio::spawn(reload_on_change(Arc::clone(&inner), changes));
+        tasks.push(reloads);
         Ok(Self {
             inner,
-            printer,
-            tasks: vec![approvals, reloads],
+            printer: Mutex::new(printer),
+            tasks: Mutex::new(tasks),
+            pending,
             _watcher: watcher,
         })
     }
@@ -197,6 +224,12 @@ impl Session {
 
     /// Runs one turn of the agent loop with `text` as the user's input.
     pub async fn run_turn(&self, text: &str) -> Result<Value, DaemonError> {
+        self.run_turn_input(json!({ "text": text })).await
+    }
+
+    /// Runs one turn with structured input: `{text, images?}` where each
+    /// image is `{media_type, data}` (base64).
+    pub async fn run_turn_input(&self, input: Value) -> Result<Value, DaemonError> {
         self.inner.kernel.settle().await?;
         self.inner.ensure_ready().await?;
         let ctx = self
@@ -210,8 +243,88 @@ impl Session {
             .inject(&svc("agent-loop@1"))?
             .ok_or(DaemonError::NotReady("no agent-loop@1 provider".into()))?;
         Ok(agent
-            .call("run_turn", json!({ "session_id": "main", "input": text }))
+            .call("run_turn", json!({ "session_id": "main", "input": input }))
             .await?)
+    }
+
+    /// Approval requests no one has answered yet, oldest first.
+    pub fn pending_approvals(&self) -> Vec<pdh_kernel::Event> {
+        let mut pending: Vec<_> = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        pending.sort_by_key(|e| e.seq);
+        pending
+    }
+
+    /// Answers a pending approval (recorded as `tool.call.approval.resolved`,
+    /// caused by the request). Fails if `call_id` is not waiting.
+    pub fn respond(&self, call_id: &str, approved: bool) -> Result<u64, DaemonError> {
+        let request = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(call_id)
+            .ok_or_else(|| DaemonError::NotReady(format!("no approval pending for {call_id}")))?;
+        Ok(self.inner.kernel.emit_caused(
+            "tool.call.approval.resolved",
+            json!({ "call_id": call_id, "approved": approved }),
+            request.seq,
+        )?)
+    }
+
+    /// Artifact hash (hex) of each plugin loaded from an artifact, by id.
+    pub fn artifact_hashes(&self) -> BTreeMap<String, String> {
+        self.inner
+            .hashes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The profile file this session runs from (and watches).
+    pub fn profile_path(&self) -> &Path {
+        &self.inner.profile_path
+    }
+
+    /// Each slot's profile entry and the id of the plugin filling it.
+    pub async fn slots(&self) -> Vec<(Entry, PluginId)> {
+        self.inner.slots.lock().await.values().cloned().collect()
+    }
+
+    /// Puts `entry` in its slot: writes it to the profile file, then mounts
+    /// it, replacing whatever filled the slot (even an identical entry, which
+    /// reloads the plugin from its source). Returns the new plugin's id.
+    pub async fn set_slot(&self, entry: Entry) -> Result<PluginId, DaemonError> {
+        let mut profile = Profile::read(&self.inner.profile_path)?;
+        match profile.plugins.iter_mut().find(|e| e.slot == entry.slot) {
+            Some(existing) => *existing = entry.clone(),
+            None => profile.plugins.push(entry.clone()),
+        }
+        self.inner.write_profile(&profile)?;
+        self.inner.put(&entry).await
+    }
+
+    /// Removes a slot from the profile file and unmounts its plugin.
+    pub async fn remove_slot(&self, slot: &str) -> Result<(), DaemonError> {
+        let mut profile = Profile::read(&self.inner.profile_path)?;
+        let before = profile.plugins.len();
+        profile.plugins.retain(|e| e.slot != slot);
+        if profile.plugins.len() == before {
+            return Err(DaemonError::Profile(format!("no slot {slot:?}")));
+        }
+        self.inner.write_profile(&profile)?;
+        let removed = self.inner.slots.lock().await.remove(slot);
+        if let Some((_, id)) = removed {
+            self.inner.kernel.unmount(&id).await?;
+            self.inner
+                .kernel
+                .emit("plugin.slot.removed", json!({ "slot": slot, "plugin": id }))?;
+        }
+        Ok(())
     }
 
     /// Re-reads the profile and swaps changed slots in place. Also runs
@@ -221,12 +334,28 @@ impl Session {
     }
 
     /// Disposes every plugin, flushes the log and finishes the transcript.
-    pub async fn shutdown(mut self) -> Result<(), DaemonError> {
-        for task in &self.tasks {
+    pub async fn shutdown(self) -> Result<(), DaemonError> {
+        self.close().await
+    }
+
+    /// [`Session::shutdown`] through a shared reference (the daemon holds
+    /// sessions in `Arc`s). Calls after the first do nothing harmful.
+    pub async fn close(&self) -> Result<(), DaemonError> {
+        for task in self
+            .tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+        {
             task.abort();
         }
         let result = self.inner.kernel.shutdown().await;
-        if let Some((stop, task)) = self.printer.take() {
+        let printer = self
+            .printer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((stop, task)) = printer {
             let _ = stop.send(());
             let _ = task.await;
         }
@@ -235,14 +364,33 @@ impl Session {
 }
 
 impl Inner {
+    fn env_value(&self, name: &str) -> Option<String> {
+        self.env
+            .get(name)
+            .cloned()
+            .or_else(|| std::env::var(name).ok())
+    }
+
     fn base(&self) -> &Path {
         self.profile_path.parent().unwrap_or(Path::new("."))
     }
 
     async fn load(&self, entry: &Entry) -> Result<Arc<dyn Plugin>, DaemonError> {
+        let plugin = self.load_source(entry).await?;
+        let manifest = plugin.manifest();
+        if let Some(hash) = manifest.artifact_hash {
+            self.hashes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(manifest.id.as_str().to_owned(), hex_encode(hash));
+        }
+        Ok(plugin)
+    }
+
+    async fn load_source(&self, entry: &Entry) -> Result<Arc<dyn Plugin>, DaemonError> {
         // Granted secrets are redacted from the log wherever they show up.
         for name in &entry.env {
-            if let Ok(value) = std::env::var(name) {
+            if let Some(value) = self.env_value(name) {
                 self.redactor.add_known(value);
             }
         }
@@ -252,6 +400,7 @@ impl Inner {
                 let options = LoadOptions {
                     config: entry.config.clone(),
                     env: entry.env.clone(),
+                    env_values: self.env.clone(),
                 };
                 let loaded = tokio::task::spawn_blocking(move || host.load(&dir, options))
                     .await
@@ -293,6 +442,35 @@ impl Inner {
             })
             .collect();
         Err(DaemonError::NotReady(waiting.join("; ")))
+    }
+
+    fn write_profile(&self, profile: &Profile) -> Result<(), DaemonError> {
+        let text = toml::to_string(profile).map_err(|e| DaemonError::Profile(e.to_string()))?;
+        std::fs::write(&self.profile_path, text).map_err(|e| {
+            DaemonError::Profile(format!("writing {}: {e}", self.profile_path.display()))
+        })
+    }
+
+    /// Mounts `entry` into its slot, replacing the current plugin if any.
+    async fn put(&self, entry: &Entry) -> Result<PluginId, DaemonError> {
+        let mut slots = self.slots.lock().await;
+        let plugin = self.load(entry).await?;
+        let new_id = plugin.manifest().id.clone();
+        match slots.get(&entry.slot) {
+            Some((_, old_id)) => {
+                let old_id = old_id.clone();
+                let state = self.kernel.replace(&old_id, plugin).await?;
+                self.kernel.emit(
+                    "plugin.reloaded",
+                    json!({ "slot": entry.slot, "previous": old_id, "plugin": new_id, "state": state }),
+                )?;
+            }
+            None => {
+                self.kernel.mount(plugin).await?;
+            }
+        }
+        slots.insert(entry.slot.clone(), (entry.clone(), new_id.clone()));
+        Ok(new_id)
     }
 
     async fn reload_profile(&self) -> Result<(), DaemonError> {
@@ -353,6 +531,35 @@ fn driver(slot: Arc<Mutex<Option<Context>>>) -> Arc<dyn Plugin> {
     Arc::new(Driver(manifest, slot))
 }
 
+/// Approval requests waiting for an answer, by call id.
+type Pending = Arc<Mutex<BTreeMap<String, pdh_kernel::Event>>>;
+
+/// Keeps [`Pending`] in step with the bus: a request is added, and removed
+/// when it is resolved or its call finishes another way (cancelled, reload).
+fn track_approvals(
+    kernel: Kernel,
+    pending: Pending,
+) -> Result<impl Future<Output = ()> + Send + 'static, DaemonError> {
+    let mut events = kernel.subscribe("tool.call.*", 1 << 12)?;
+    Ok(async move {
+        while let Some(event) = events.recv().await {
+            let Some(call_id) = event.payload["call_id"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
+            match event.topic.as_str() {
+                "tool.call.approval.requested" => {
+                    pending.insert(call_id, (*event).clone());
+                }
+                "tool.call.approval.resolved" | "tool.call.finished" => {
+                    pending.remove(&call_id);
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
 fn answer_approvals(
     kernel: Kernel,
     mode: Approvals,
@@ -364,6 +571,7 @@ fn answer_approvals(
             let p = &request.payload;
             let approved = match mode {
                 Approvals::Always(answer) => answer,
+                Approvals::External => continue,
                 Approvals::Stdin => {
                     eprint!(
                         "approve {} {}? [y/N] ",

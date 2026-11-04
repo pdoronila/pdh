@@ -1,0 +1,637 @@
+//! `pdh-tui`: the terminal UI, a client of the PDH daemon.
+//!
+//! It attaches to every live session, so approvals and finished turns in any
+//! of them raise a notification. Killing it loses nothing: the daemon keeps
+//! the sessions, and a restart re-attaches from the log.
+
+mod app;
+mod input;
+mod notify;
+#[cfg(test)]
+mod tests;
+mod ui;
+mod vt;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use crossterm::event::{
+    DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+    Event as TermEvent, EventStream, KeyEventKind,
+};
+use crossterm::execute;
+use futures_util::StreamExt;
+use pdh_client::pdh_protocol::{self as proto, Notice};
+use pdh_client::{Client, Endpoint, Notices};
+use ratatui::DefaultTerminal;
+
+use crate::app::{Action, App, Tab};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let home = std::env::var_os("PDH_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pdh")))
+        .context("set PDH_HOME or HOME")?;
+    let mut endpoint = Endpoint::new(home.clone(), "pdh-tui");
+    endpoint.pdh_bin = std::env::var_os("PDH_BIN").map(PathBuf::from);
+    let cwd = std::env::current_dir()?.display().to_string();
+    let mut app = App::new("minimal", &cwd);
+
+    let mut terminal = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableFocusChange);
+    let result = run(&mut terminal, &mut app, &endpoint).await;
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableFocusChange);
+    ratatui::restore();
+    result
+}
+
+struct Conn {
+    client: Arc<Client>,
+    notices: Notices,
+    /// Sessions this connection is attached to.
+    attached: BTreeSet<String>,
+}
+
+/// Connects (starting the daemon if needed) in the background; the result
+/// arrives as [`Outcome::Connected`] or [`Outcome::ConnectFailed`].
+fn spawn_connect(endpoint: Endpoint, tx: tokio::sync::mpsc::UnboundedSender<Outcome>) {
+    tokio::spawn(async move {
+        let outcome = match pdh_client::connect_or_start(&endpoint).await {
+            Ok((client, notices)) => Outcome::Connected(Conn {
+                client: Arc::new(client),
+                notices,
+                attached: BTreeSet::new(),
+            }),
+            Err(e) => Outcome::ConnectFailed(e.to_string()),
+        };
+        let _ = tx.send(outcome);
+    });
+}
+
+async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint) -> Result<()> {
+    let mut keys = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(1500));
+    let mut conn: Option<Conn> = None;
+    let (result_tx, mut results) = tokio::sync::mpsc::unbounded_channel::<Outcome>();
+    let notifier = notify::Notifier::from_env();
+
+    let mut connecting = false;
+    loop {
+        // Reconnect (and start the daemon) when disconnected, in the
+        // background so keys keep working.
+        if conn.is_none() && !connecting {
+            app.connected = false;
+            connecting = true;
+            spawn_connect(endpoint.clone(), result_tx.clone());
+        }
+        terminal.draw(|f| ui::draw(f, app))?;
+        tokio::select! {
+            event = keys.next() => {
+                let Some(Ok(event)) = event else { break };
+                let actions = match event {
+                    TermEvent::Key(key) if key.kind != KeyEventKind::Release => app.on_key(key),
+                    TermEvent::Paste(text) => match app.on_paste(&text) {
+                        Some(path) => attach_image_file(app, &path),
+                        None => Vec::new(),
+                    },
+                    TermEvent::FocusGained => { app.focused = true; Vec::new() }
+                    TermEvent::FocusLost => { app.focused = false; Vec::new() }
+                    _ => Vec::new(),
+                };
+                for action in actions {
+                    if action == Action::Quit {
+                        return Ok(());
+                    }
+                    if let Action::EditConfig { session, slot, config } = &action {
+                        edit_config(terminal, app, conn.as_ref(), session, slot, config).await;
+                        continue;
+                    }
+                    if action == Action::PasteImage {
+                        paste_clipboard_image(app);
+                        continue;
+                    }
+                    perform(app, &mut conn, action, &result_tx).await;
+                }
+            }
+            notice = async {
+                match conn.as_mut() {
+                    Some(c) => c.notices.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match notice {
+                    Some(Notice::Event { session_id, event }) => {
+                        if let Some(text) = app.apply(&session_id, &event) {
+                            notifier.send("PDH", &text);
+                        }
+                        if event.topic.starts_with("plugin.") && app.tab == Tab::Plugins
+                            && app.current.as_deref() == Some(session_id.as_str())
+                            && let Some(c) = &conn
+                        {
+                            spawn_plugins(c.client.clone(), session_id, result_tx.clone());
+                        }
+                    }
+                    Some(Notice::Lagged { .. }) | None => {
+                        app.status = "connection lost; reconnecting…".into();
+                        conn = None;
+                    }
+                    Some(Notice::ViewUpdate { .. }) => {}
+                }
+            }
+            outcome = results.recv() => {
+                match outcome {
+                    Some(Outcome::Connected(c)) => {
+                        connecting = false;
+                        app.connected = true;
+                        app.status = format!("connected to daemon {}", c.client.info.daemon_version);
+                        conn = Some(c);
+                        refresh(&mut conn, app).await;
+                    }
+                    Some(Outcome::ConnectFailed(e)) => {
+                        app.status = format!("daemon unavailable: {e} (retrying)");
+                        // Retry after a pause; the tick re-arms it.
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        connecting = false;
+                    }
+                    Some(outcome) => handle_outcome(app, &mut conn, outcome).await,
+                    None => {}
+                }
+            }
+            _ = tick.tick() => {
+                refresh(&mut conn, app).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Results of requests run in the background.
+enum Outcome {
+    Connected(Conn),
+    ConnectFailed(String),
+    Status(String),
+    Plugins(String, Vec<proto::PluginInfo>),
+    Hits(Vec<proto::SearchHit>),
+    Created(String),
+}
+
+/// Refreshes the session list and attaches to every live session not yet
+/// attached (backfilling from what this TUI has already seen).
+async fn refresh(conn: &mut Option<Conn>, app: &mut App) {
+    let Some(c) = conn.as_mut() else { return };
+    match c.client.call(proto::SessionList {}).await {
+        Ok(list) => app.sessions = list,
+        Err(_) => {
+            *conn = None;
+            return;
+        }
+    }
+    let live: Vec<String> = app
+        .sessions
+        .iter()
+        .filter(|s| s.state != proto::SessionState::Stopped)
+        .map(|s| s.session_id.clone())
+        .chain(app.current.clone())
+        .collect();
+    for id in live {
+        if c.attached.contains(&id) {
+            continue;
+        }
+        if attach(c, app, &id).await.is_err() {
+            break;
+        }
+    }
+    if app.current.is_none()
+        && let Some(first) = app
+            .sessions
+            .iter()
+            .find(|s| s.state != proto::SessionState::Stopped)
+    {
+        let id = first.session_id.clone();
+        app.switch_to(&id);
+    }
+}
+
+async fn attach(c: &mut Conn, app: &mut App, id: &str) -> Result<(), pdh_client::ClientError> {
+    let from = app.transcripts.get(id).map_or(0, |t| t.next_seq());
+    let env = app
+        .sessions
+        .iter()
+        .find(|s| s.session_id == id)
+        .and_then(|s| s.profile.as_deref())
+        .map(pdh_client::granted_env)
+        .unwrap_or_default();
+    c.client
+        .call(proto::SessionAttach {
+            session_id: id.to_owned(),
+            topics: Vec::new(),
+            from_seq: Some(from),
+            env,
+        })
+        .await?;
+    c.attached.insert(id.to_owned());
+    Ok(())
+}
+
+async fn perform(
+    app: &mut App,
+    conn: &mut Option<Conn>,
+    action: Action,
+    results: &tokio::sync::mpsc::UnboundedSender<Outcome>,
+) {
+    let Some(c) = conn.as_mut() else {
+        app.status = "not connected".into();
+        return;
+    };
+    let client = c.client.clone();
+    let tx = results.clone();
+    match action {
+        Action::Attach(id) => {
+            if !c.attached.contains(&id) {
+                app.status = "attaching…".into();
+                if let Err(e) = attach(c, app, &id).await {
+                    app.status = format!("attach failed: {e}");
+                    return;
+                }
+            }
+            app.switch_to(&id);
+            app.status.clear();
+            if app.tab == Tab::Plugins {
+                spawn_plugins(client, id, tx);
+            }
+        }
+        Action::Submit {
+            session,
+            text,
+            images,
+        } => {
+            tokio::spawn(async move {
+                let r = client
+                    .call(proto::TurnSubmit {
+                        session_id: session,
+                        text,
+                        images,
+                    })
+                    .await;
+                if let Err(e) = r {
+                    let _ = tx.send(Outcome::Status(format!("submit failed: {e}")));
+                }
+            });
+        }
+        Action::Approve {
+            session,
+            call_id,
+            approved,
+        } => {
+            tokio::spawn(async move {
+                let r = client
+                    .call(proto::ApprovalRespond {
+                        session_id: session,
+                        call_id,
+                        approved,
+                    })
+                    .await;
+                if let Err(e) = r {
+                    let _ = tx.send(Outcome::Status(format!("approval failed: {e}")));
+                }
+            });
+        }
+        Action::Cancel(session) => {
+            tokio::spawn(async move {
+                let r = client
+                    .call(proto::TurnCancel {
+                        session_id: session,
+                    })
+                    .await;
+                let _ = tx.send(Outcome::Status(match r {
+                    Ok(c) if c.cancelled => "turn cancelled".into(),
+                    Ok(_) => "no turn running".into(),
+                    Err(e) => format!("cancel failed: {e}"),
+                }));
+            });
+        }
+        Action::Create { profile, workspace } => {
+            let profile_path = locate_profile(&profile, &client.info.home);
+            let workspace = PathBuf::from(shellexpand(&workspace));
+            let env = pdh_client::granted_env(&profile_path);
+            app.status = "starting session…".into();
+            tokio::spawn(async move {
+                let workspace = std::path::absolute(&workspace).unwrap_or(workspace);
+                let r = client
+                    .call(proto::SessionCreate {
+                        profile: profile_path,
+                        workspace,
+                        env,
+                        title: None,
+                    })
+                    .await;
+                let _ = tx.send(match r {
+                    Ok(created) => Outcome::Created(created.session_id),
+                    Err(e) => Outcome::Status(format!("could not start: {e}")),
+                });
+            });
+        }
+        Action::Fork { session, turn } => {
+            app.status = format!("forking at turn {turn}…");
+            tokio::spawn(async move {
+                let r = client
+                    .call(proto::SessionFork {
+                        session_id: session,
+                        turn,
+                        env: Default::default(),
+                    })
+                    .await;
+                let _ = tx.send(match r {
+                    Ok(created) => Outcome::Created(created.session_id),
+                    Err(e) => Outcome::Status(format!("fork failed: {e}")),
+                });
+            });
+        }
+        Action::Close(session) => {
+            c.attached.remove(&session);
+            tokio::spawn(async move {
+                let r = client
+                    .call(proto::SessionClose {
+                        session_id: session,
+                    })
+                    .await;
+                let _ = tx.send(Outcome::Status(match r {
+                    Ok(_) => "session stopped".into(),
+                    Err(e) => format!("stop failed: {e}"),
+                }));
+            });
+        }
+        Action::Search(query) => {
+            tokio::spawn(async move {
+                let r = client.call(proto::SessionSearch { query, limit: 50 }).await;
+                let _ = tx.send(match r {
+                    Ok(hits) => Outcome::Hits(hits),
+                    Err(e) => Outcome::Status(format!("search failed: {e}")),
+                });
+            });
+        }
+        Action::RefreshPlugins(session) => spawn_plugins(client, session, tx),
+        Action::Reload { session, slot } => {
+            tokio::spawn(async move {
+                let r = client
+                    .call(proto::PluginLoad {
+                        session_id: session.clone(),
+                        slot: slot.clone(),
+                        source: None,
+                        config: None,
+                        env: None,
+                    })
+                    .await;
+                let _ = tx.send(Outcome::Status(match r {
+                    Ok(l) => format!("reloaded {slot}: {} {}", l.plugin, l.state),
+                    Err(e) => format!("reload failed: {e}"),
+                }));
+                spawn_plugins(client, session, tx);
+            });
+        }
+        Action::Unload { session, slot } => {
+            tokio::spawn(async move {
+                let r = client
+                    .call(proto::PluginUnload {
+                        session_id: session.clone(),
+                        slot: slot.clone(),
+                    })
+                    .await;
+                let _ = tx.send(Outcome::Status(match r {
+                    Ok(_) => format!("unloaded {slot}"),
+                    Err(e) => format!("unload failed: {e}"),
+                }));
+                spawn_plugins(client, session, tx);
+            });
+        }
+        Action::LoadPlugin {
+            session,
+            slot,
+            source,
+        } => {
+            tokio::spawn(async move {
+                let r = client
+                    .call(proto::PluginLoad {
+                        session_id: session.clone(),
+                        slot: slot.clone(),
+                        source: Some(source),
+                        config: None,
+                        env: None,
+                    })
+                    .await;
+                let _ = tx.send(Outcome::Status(match r {
+                    Ok(l) => format!("loaded {slot}: {} {}", l.plugin, l.state),
+                    Err(e) => format!("load failed: {e}"),
+                }));
+                spawn_plugins(client, session, tx);
+            });
+        }
+        Action::EditConfig { .. } | Action::PasteImage | Action::Quit => {}
+    }
+}
+
+fn spawn_plugins(
+    client: Arc<Client>,
+    session: String,
+    tx: tokio::sync::mpsc::UnboundedSender<Outcome>,
+) {
+    tokio::spawn(async move {
+        if let Ok(list) = client
+            .call(proto::PluginList {
+                session_id: session.clone(),
+            })
+            .await
+        {
+            let _ = tx.send(Outcome::Plugins(session, list));
+        }
+    });
+}
+
+async fn handle_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome) {
+    match outcome {
+        Outcome::Status(s) => app.status = s,
+        Outcome::Plugins(session, list) => {
+            if app.current.as_deref() == Some(session.as_str()) {
+                // Slot-bearing plugins first, in slot order.
+                let mut list = list;
+                list.sort_by(|a, b| {
+                    (a.slot.is_none(), &a.slot, &a.plugin).cmp(&(
+                        b.slot.is_none(),
+                        &b.slot,
+                        &b.plugin,
+                    ))
+                });
+                app.plugins = list;
+                app.plugin_sel = app.plugin_sel.min(app.plugins.len().saturating_sub(1));
+            }
+        }
+        Outcome::Hits(hits) => {
+            if let Some(app::Modal::Search {
+                hits: h, selected, ..
+            }) = app.modal.as_mut()
+            {
+                *h = hits;
+                *selected = 0;
+            }
+        }
+        Outcome::Connected(_) | Outcome::ConnectFailed(_) => {}
+        Outcome::Created(id) => {
+            refresh(conn, app).await;
+            app.switch_to(&id);
+            if let Some(c) = conn.as_mut()
+                && !c.attached.contains(&id)
+                && let Err(e) = attach(c, app, &id).await
+            {
+                app.status = format!("attach failed: {e}");
+                return;
+            }
+            app.focus = app::Focus::Composer;
+            app.status = format!("session {}", app::short(&id));
+        }
+    }
+}
+
+/// A profile name (`minimal`) or path, as the daemon will read it.
+fn locate_profile(arg: &str, home: &Path) -> PathBuf {
+    let expanded = PathBuf::from(shellexpand(arg));
+    if expanded.extension().is_some() || expanded.components().count() > 1 {
+        return std::path::absolute(&expanded).unwrap_or(expanded);
+    }
+    let file = format!("{arg}.toml");
+    for candidate in [
+        home.join("profiles").join(&file),
+        PathBuf::from("profiles").join(&file),
+    ] {
+        if candidate.is_file() {
+            return std::path::absolute(&candidate).unwrap_or(candidate);
+        }
+    }
+    expanded
+}
+
+fn shellexpand(s: &str) -> String {
+    match (s.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+        _ => s.to_owned(),
+    }
+}
+
+/// Reads a clipboard image, PNG-encodes it and attaches it to the composer.
+fn paste_clipboard_image(app: &mut App) {
+    let image = arboard::Clipboard::new().and_then(|mut c| c.get_image());
+    match image {
+        Ok(img) => match encode_png(img.width as u32, img.height as u32, &img.bytes) {
+            Ok(png) => add_image(app, "image/png", &png),
+            Err(e) => app.status = format!("could not encode the image: {e}"),
+        },
+        Err(_) => app.status = "no image on the clipboard".into(),
+    }
+}
+
+fn attach_image_file(app: &mut App, path: &Path) -> Vec<Action> {
+    let media_type = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase)
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        _ => "image/webp",
+    };
+    match std::fs::read(path) {
+        Ok(bytes) => add_image(app, media_type, &bytes),
+        Err(e) => app.status = format!("{}: {e}", path.display()),
+    }
+    Vec::new()
+}
+
+fn add_image(app: &mut App, media_type: &str, bytes: &[u8]) {
+    use base64::Engine as _;
+    if bytes.len() > 5 * 1024 * 1024 {
+        app.status = "image larger than 5 MB".into();
+        return;
+    }
+    app.images.push(proto::Image {
+        media_type: media_type.to_owned(),
+        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+    });
+    app.status = format!("attached image ({} KB)", bytes.len() / 1024);
+}
+
+fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(rgba)?;
+    }
+    Ok(out)
+}
+
+/// Opens the slot's config in `$EDITOR` as TOML, then sends it.
+async fn edit_config(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    conn: Option<&Conn>,
+    session: &str,
+    slot: &str,
+    config: &serde_json::Value,
+) {
+    let Some(c) = conn else { return };
+    let text = toml::to_string_pretty(config).unwrap_or_default();
+    let path = std::env::temp_dir().join(format!("pdh-{slot}-config.toml"));
+    if std::fs::write(&path, &text).is_err() {
+        app.status = "could not write a temp file".into();
+        return;
+    }
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".into());
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableFocusChange);
+    ratatui::restore();
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("sh")
+        .arg(&path)
+        .status();
+    *terminal = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableFocusChange);
+    if !status.is_ok_and(|s| s.success()) {
+        app.status = "editor exited with an error; config unchanged".into();
+        return;
+    }
+    let edited = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    if edited == text {
+        app.status = "config unchanged".into();
+        return;
+    }
+    let value: serde_json::Value = match edited.parse::<toml::Table>() {
+        Ok(table) => serde_json::to_value(table).unwrap_or_default(),
+        Err(e) => {
+            app.status = format!("invalid TOML: {e}");
+            return;
+        }
+    };
+    app.status = match c
+        .client
+        .call(proto::PluginConfigSet {
+            session_id: session.to_owned(),
+            slot: slot.to_owned(),
+            config: value,
+        })
+        .await
+    {
+        Ok(l) => format!("{slot} reconfigured: {} {}", l.plugin, l.state),
+        Err(e) => format!("config rejected: {e}"),
+    };
+}

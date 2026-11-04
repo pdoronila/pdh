@@ -51,6 +51,7 @@ impl Service<PolicyPlugin> {
             .await
             .map_err(failed("decide"))?
             .map_err(failed("decide"))?;
+        slot.done();
         Ok(match decision {
             Decision::Allow => json!({ "decision": "allow" }),
             Decision::Deny(reason) => json!({ "decision": "deny", "reason": reason }),

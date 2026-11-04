@@ -27,6 +27,8 @@ async fn agent_fixes_the_sample_repo() {
         transcript: Some(Box::new(transcript.clone())),
         redaction_key: Some([1; 32]),
         replay: None,
+        session_id: None,
+        env: Default::default(),
     })
     .await
     .unwrap();
@@ -124,4 +126,59 @@ fn pdh_run_cli_works_end_to_end() {
     assert!(stdout.contains("│ PASS"), "{stdout}");
     assert!(stderr.contains("resume with --resume"), "{stderr}");
     pdh_log::verify(session_dir.path().join("s1/session.jsonl")).unwrap();
+}
+
+/// `pdh run` without `--session` is a protocol client: it starts a daemon
+/// (none is running in this fresh home), runs the turn there and leaves the
+/// session behind for `--resume`.
+#[test]
+fn pdh_run_starts_a_daemon_and_runs_as_a_client() {
+    let ws = workspace("sample-repo");
+    let home = TempDir::new().unwrap();
+    let profile = mock_profile(home.path());
+    let pdh = env!("CARGO_BIN_EXE_pdh");
+    let out = Command::new(pdh)
+        .env("PDH_HOME", home.path())
+        .args(["run", "--yes", "--profile"])
+        .arg(&profile)
+        .arg("--workspace")
+        .arg(ws.path())
+        .arg("Fix the failing test")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stop = || {
+        Command::new(pdh)
+            .env("PDH_HOME", home.path())
+            .args(["daemon", "stop"])
+            .output()
+            .unwrap()
+    };
+    if !out.status.success() {
+        stop();
+        panic!("stdout:\n{stdout}\nstderr:\n{stderr}");
+    }
+    assert!(stdout.contains("⚙ shell.exec"), "{stdout}");
+    assert!(stdout.contains("│ PASS"), "{stdout}");
+    assert!(stderr.contains("resume with --resume"), "{stderr}");
+    let info = pdh_client::pdh_protocol::runtime::read(home.path()).expect("daemon.json");
+    let id = stderr
+        .split("--resume ")
+        .nth(1)
+        .unwrap()
+        .trim_end_matches([')', '\n'])
+        .to_owned();
+    let log = home.path().join("sessions").join(&id).join("session.jsonl");
+    assert!(log.is_file(), "{}", log.display());
+    assert!(stop().status.success());
+    // The daemon removes its runtime files when it stops.
+    for _ in 0..50 {
+        if !info.socket.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(!info.socket.exists(), "daemon stopped");
+    pdh_log::verify(&log).unwrap();
 }

@@ -1,0 +1,682 @@
+//! The daemon protocol end to end: an in-process daemon on a temp socket,
+//! real clients, the mock profile.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use common::{mock_profile, workspace};
+use pdh_client::pdh_protocol::{self as proto, Event, Notice};
+use pdh_client::{Client, Notices, Transcript};
+use pdh_daemon::server::{Daemon, DaemonConfig, ServeOptions};
+use serde_json::json;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+const TOKEN: &str = "test-token";
+
+struct Harness {
+    daemon: Option<Daemon>,
+    home: TempDir,
+    socket: PathBuf,
+    profile: PathBuf,
+}
+
+impl Harness {
+    async fn start() -> Self {
+        let home = TempDir::new().unwrap();
+        let profile = mock_profile(home.path());
+        let socket = home.path().join("d.sock");
+        let daemon = Daemon::serve(ServeOptions {
+            config: DaemonConfig {
+                home: home.path().to_owned(),
+                token: TOKEN.into(),
+                redaction_key: Some([7; 32]),
+            },
+            socket: Some(socket.clone()),
+            websocket: true,
+            write_runtime_info: false,
+        })
+        .await
+        .unwrap();
+        Self {
+            daemon: Some(daemon),
+            home,
+            socket,
+            profile,
+        }
+    }
+
+    async fn client(&self) -> (Client, Notices) {
+        Client::connect(&self.socket, TOKEN, "test").await.unwrap()
+    }
+
+    async fn create(&self, client: &Client, ws: &Path) -> String {
+        client
+            .call(proto::SessionCreate {
+                profile: self.profile.clone(),
+                workspace: ws.to_owned(),
+                env: Default::default(),
+                title: None,
+            })
+            .await
+            .unwrap()
+            .session_id
+    }
+
+    fn log(&self, id: &str) -> PathBuf {
+        self.home
+            .path()
+            .join("sessions")
+            .join(id)
+            .join("session.jsonl")
+    }
+
+    async fn stop(mut self) {
+        if let Some(d) = self.daemon.take() {
+            d.shutdown().await;
+        }
+    }
+}
+
+async fn attach(client: &Client, id: &str, from: Option<u64>) -> proto::Attached {
+    client
+        .call(proto::SessionAttach {
+            session_id: id.into(),
+            topics: Vec::new(),
+            from_seq: from,
+            env: Default::default(),
+        })
+        .await
+        .unwrap()
+}
+
+async fn submit(client: &Client, id: &str, text: &str) -> u64 {
+    client
+        .call(proto::TurnSubmit {
+            session_id: id.into(),
+            text: text.into(),
+            images: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .turn
+}
+
+/// Collects events until one matches `stop` (inclusive), answering nothing.
+async fn until(notices: &mut Notices, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
+    let mut out = Vec::new();
+    loop {
+        let notice = tokio::time::timeout(Duration::from_secs(30), notices.recv())
+            .await
+            .expect("timed out waiting for events")
+            .expect("connection closed");
+        if let Notice::Event { event, .. } = notice {
+            let done = stop(&event);
+            out.push(*event);
+            if done {
+                return out;
+            }
+        }
+    }
+}
+
+async fn close(client: &Client, id: &str) {
+    client
+        .call(proto::SessionClose {
+            session_id: id.into(),
+        })
+        .await
+        .unwrap();
+}
+
+/// A transcript without seqs and timestamps: what the user reads.
+fn shape(t: &Transcript) -> Vec<String> {
+    let mut out = Vec::new();
+    for turn in &t.turns {
+        out.push(format!("user {} {:?}", turn.user, turn.status));
+        for item in &turn.items {
+            out.push(match item {
+                pdh_client::Item::Text { text, .. } => format!("text {text}"),
+                pdh_client::Item::Tool(c) => format!(
+                    "tool {} {:?} {:?} {}",
+                    c.name,
+                    c.status,
+                    c.approval.as_ref().and_then(|a| a.approved),
+                    c.output
+                ),
+                pdh_client::Item::Note(n) => format!("note {n}"),
+            });
+        }
+    }
+    out
+}
+
+fn topic(t: &'static str) -> impl Fn(&Event) -> bool {
+    move |e| e.topic == t
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_streams_every_event_in_order() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    let (client, mut notices) = h.client().await;
+    let id = h.create(&client, ws.path()).await;
+    let attached = attach(&client, &id, Some(0)).await;
+    assert_eq!(attached.state, proto::SessionState::Idle);
+    assert_eq!(submit(&client, &id, "Fix the failing test").await, 1);
+
+    let mut events = until(&mut notices, topic("tool.call.approval.requested")).await;
+    let ask = events.last().unwrap().payload.clone();
+    assert_eq!(ask["name"], "shell.exec");
+    client
+        .call(proto::ApprovalRespond {
+            session_id: id.clone(),
+            call_id: ask["call_id"].as_str().unwrap().into(),
+            approved: true,
+        })
+        .await
+        .unwrap();
+    events.extend(until(&mut notices, topic("session.turn.finished")).await);
+
+    // Gap-free from seq 0, and exactly what the log holds.
+    let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
+    let list = client.call(proto::SessionList {}).await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].title.as_deref(), Some("Fix the failing test"));
+    close(&client, &id).await;
+    assert_eq!(seqs, (0..seqs.len() as u64).collect::<Vec<_>>());
+    let log = common::events(&h.log(&id));
+    assert!(log.len() >= events.len());
+    assert_eq!(log[events.len() - 1].seq, events.last().unwrap().seq);
+    assert!(events.iter().any(|e| e.topic == "session.started"));
+    // The session id in the log is the daemon's id.
+    assert_eq!(log[0].session.0.to_string(), id);
+    let calc = std::fs::read_to_string(ws.path().join("calc.sh")).unwrap();
+    assert!(calc.contains("$1 + $2"));
+    pdh_log::verify(h.log(&id)).unwrap();
+    let list = client.call(proto::SessionList {}).await.unwrap();
+    assert_eq!(list[0].turns, 1);
+    assert_eq!(list[0].state, proto::SessionState::Stopped);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_token_and_the_handshake_are_enforced() {
+    let h = Harness::start().await;
+    assert!(Client::connect(&h.socket, "wrong", "test").await.is_err());
+
+    // Anything before initialize is refused and the connection closed.
+    let stream = tokio::net::UnixStream::connect(&h.socket).await.unwrap();
+    let (read, mut write) = stream.into_split();
+    let req = json!({"jsonrpc":"2.0","id":1,"method":"session.list","params":{}});
+    write
+        .write_all(format!("{req}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut lines = BufReader::new(read).lines();
+    let reply: serde_json::Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(reply["error"]["code"], proto::code::UNAUTHORIZED);
+    assert!(lines.next_line().await.unwrap().is_none(), "closed");
+
+    // A protocol version mismatch names both versions.
+    let stream = tokio::net::UnixStream::connect(&h.socket).await.unwrap();
+    let (read, mut write) = stream.into_split();
+    let req = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":99,"token":TOKEN,"client":{"name":"x","version":"0"}}});
+    write
+        .write_all(format!("{req}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut lines = BufReader::new(read).lines();
+    let reply: serde_json::Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(reply["error"]["code"], proto::code::VERSION_MISMATCH);
+    assert_eq!(reply["error"]["data"]["daemon"], 1);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_websocket_speaks_the_same_protocol() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let h = Harness::start().await;
+    let addr = h.daemon.as_ref().unwrap().ws_addr.unwrap();
+    assert!(addr.ip().is_loopback());
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+        .await
+        .unwrap();
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":1,"token":TOKEN,"client":{"name":"browser","version":"0"}}});
+    ws.send(Message::text(init.to_string())).await.unwrap();
+    let reply = ws.next().await.unwrap().unwrap();
+    let reply: serde_json::Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+    assert_eq!(reply["result"]["protocol"], 1);
+    let list = json!({"jsonrpc":"2.0","id":2,"method":"session.list","params":{}});
+    ws.send(Message::text(list.to_string())).await.unwrap();
+    let reply = ws.next().await.unwrap().unwrap();
+    let reply: serde_json::Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+    assert_eq!(reply["id"], 2);
+    assert_eq!(reply["result"], json!([]));
+    h.stop().await;
+}
+
+/// Acceptance: a client killed mid-turn (while an approval is pending) and
+/// a new one reattaching sees the whole history, can answer the approval,
+/// and ends with the same transcript as the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_client_reattaches_mid_turn_with_full_history() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    let id = {
+        let (client, mut notices) = h.client().await;
+        let id = h.create(&client, ws.path()).await;
+        attach(&client, &id, Some(0)).await;
+        submit(&client, &id, "Fix the failing test").await;
+        until(&mut notices, topic("tool.call.approval.requested")).await;
+        id
+        // Client and connection dropped here, approval unanswered.
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let (client, mut notices) = h.client().await;
+    let list = client.call(proto::SessionList {}).await.unwrap();
+    assert_eq!(list[0].state, proto::SessionState::Waiting);
+    let attached = attach(&client, &id, Some(0)).await;
+    assert_eq!(attached.state, proto::SessionState::Waiting);
+    assert_eq!(attached.pending_approvals.len(), 1);
+    let pending = &attached.pending_approvals[0];
+    assert_eq!(pending.name, "shell.exec");
+
+    let mut transcript = Transcript::new();
+    let backlog = until(&mut notices, |e| Some(e.seq) == attached.head).await;
+    for e in &backlog {
+        transcript.apply(e);
+    }
+    assert_eq!(transcript.pending.len(), 1, "the backlog shows the ask");
+    assert_eq!(transcript.turns[0].user, "Fix the failing test");
+
+    client
+        .call(proto::ApprovalRespond {
+            session_id: id.clone(),
+            call_id: pending.call_id.clone(),
+            approved: true,
+        })
+        .await
+        .unwrap();
+    for e in until(&mut notices, topic("session.turn.finished")).await {
+        transcript.apply(&e);
+    }
+    assert!(!transcript.running());
+    close(&client, &id).await;
+    let whole = Transcript::from_events(&common::events_hydrated(&h.log(&id)));
+    // The log may have a few events after turn.finished (none expected now).
+    assert_eq!(transcript.turns, whole.turns);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_closes_open_calls_and_the_session_continues() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    let (client, mut notices) = h.client().await;
+    let id = h.create(&client, ws.path()).await;
+    attach(&client, &id, Some(0)).await;
+    submit(&client, &id, "Fix the failing test").await;
+    until(&mut notices, topic("tool.call.approval.requested")).await;
+
+    // A second submit while busy is refused.
+    let busy = client
+        .call(proto::TurnSubmit {
+            session_id: id.clone(),
+            text: "again".into(),
+            images: Vec::new(),
+        })
+        .await;
+    assert!(matches!(busy, Err(pdh_client::ClientError::Rpc(e)) if e.code == proto::code::BUSY));
+
+    let cancelled = client
+        .call(proto::TurnCancel {
+            session_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(cancelled.cancelled);
+    let events = until(&mut notices, topic("session.turn.cancelled")).await;
+    let finished = events
+        .iter()
+        .find(|e| e.topic == "tool.call.finished")
+        .expect("the open call is closed");
+    assert_eq!(finished.payload["status"], "cancelled");
+    assert_eq!(finished.payload["name"], "shell.exec");
+
+    // The next turn runs: the loop instance was replaced, and the session
+    // store answered the orphaned call so the history is valid.
+    submit(&client, &id, "Carry on").await;
+    let events = until(&mut notices, |e| {
+        e.topic == "session.turn.finished" || e.topic == "session.turn.failed"
+    })
+    .await;
+    let last = events.last().unwrap();
+    assert_eq!(last.topic, "session.turn.finished", "{:?}", last.payload);
+    let request = events.iter().find(|e| e.topic == "model.request").unwrap();
+    let messages = request.payload["messages"].as_array().unwrap();
+    let orphan_answered = messages.iter().any(|m| {
+        m["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|c| c["type"] == "tool_result" && c["output"] == "cancelled by the user")
+    });
+    assert!(orphan_answered, "{messages:?}");
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_keeps_the_chosen_turns_and_continues() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    let (client, mut notices) = h.client().await;
+    let id = h.create(&client, ws.path()).await;
+    attach(&client, &id, Some(0)).await;
+    submit(&client, &id, "Fix the failing test").await;
+    let ask = until(&mut notices, topic("tool.call.approval.requested")).await;
+    let call_id = ask.last().unwrap().payload["call_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .call(proto::ApprovalRespond {
+            session_id: id.clone(),
+            call_id,
+            approved: true,
+        })
+        .await
+        .unwrap();
+    until(&mut notices, topic("session.turn.finished")).await;
+
+    let fork = client
+        .call(proto::SessionFork {
+            session_id: id.clone(),
+            turn: 1,
+            env: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert_ne!(fork.session_id, id);
+    pdh_log::verify(&fork.log).unwrap();
+    let forked = common::events_hydrated(&fork.log);
+    assert_eq!(forked[0].topic, "session.forked");
+    assert_eq!(forked[0].payload["of"], id.as_str());
+    close(&client, &id).await;
+    let original = Transcript::from_events(&common::events_hydrated(&h.log(&id)));
+    let copy = Transcript::from_events(&forked);
+    // Same conversation; seqs are renumbered in the fork.
+    assert_eq!(shape(&copy), shape(&original));
+    assert!(!copy.running());
+    assert_eq!(copy.forked_from.as_deref(), Some(id.as_str()));
+
+    let list = client.call(proto::SessionList {}).await.unwrap();
+    let info = list
+        .iter()
+        .find(|s| s.session_id == fork.session_id)
+        .unwrap();
+    assert_eq!(info.forked_from.as_deref(), Some(id.as_str()));
+    assert_eq!(info.turns, 1);
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_finds_text_across_sessions() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    let (client, mut notices) = h.client().await;
+    let a = h.create(&client, ws.path()).await;
+    let b = h.create(&client, ws.path()).await;
+    for (id, prompt) in [
+        (&a, "Explain zebracorn please"),
+        (&b, "Tell me about narwhals"),
+    ] {
+        attach(&client, id, None).await;
+        // The mock's first response asks for fs.read (allowed), then would
+        // ask for approval on later steps: cancel once the user line is in.
+        submit(&client, id, prompt).await;
+        until(&mut notices, topic("tool.call.finished")).await;
+        client
+            .call(proto::TurnCancel {
+                session_id: id.clone(),
+            })
+            .await
+            .unwrap();
+    }
+    let hits = client
+        .call(proto::SessionSearch {
+            query: "zebracorn".into(),
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits.iter().all(|h| h.session_id == a), "{hits:?}");
+    assert!(
+        hits[0].snippet.to_lowercase().contains("zebracorn"),
+        "{hits:?}"
+    );
+    let hits = client
+        .call(proto::SessionSearch {
+            query: "narwhals".into(),
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert!(hits.iter().any(|h| h.session_id == b));
+    h.stop().await;
+}
+
+/// Acceptance: reloading a tool plugin from a client shows the reload
+/// events live, in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn reloading_a_plugin_streams_the_reload_events() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    let (client, mut notices) = h.client().await;
+    let id = h.create(&client, ws.path()).await;
+    attach(&client, &id, None).await;
+
+    let plugins = client
+        .call(proto::PluginList {
+            session_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    let fs = plugins
+        .iter()
+        .find(|p| p.slot.as_deref() == Some("fs"))
+        .unwrap();
+    assert_eq!(fs.state, "active");
+    assert!(fs.artifact_hash.is_some());
+    assert!(fs.provides.contains(&"tool@1".to_string()));
+
+    let loaded = client
+        .call(proto::PluginLoad {
+            session_id: id.clone(),
+            slot: "fs".into(),
+            source: None,
+            config: None,
+            env: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(loaded.state, "active");
+    let events = until(&mut notices, topic("plugin.reloaded")).await;
+    let order: Vec<&str> = events
+        .iter()
+        .map(|e| e.topic.as_str())
+        .filter(|t| {
+            matches!(
+                *t,
+                "plugin.unmounted"
+                    | "plugin.mounted"
+                    | "service.provider.changed"
+                    | "plugin.reloaded"
+            )
+        })
+        .collect();
+    let pos = |t: &str| order.iter().position(|x| *x == t).unwrap();
+    assert!(pos("plugin.unmounted") < pos("plugin.mounted"), "{order:?}");
+    assert!(pos("plugin.mounted") < pos("plugin.reloaded"), "{order:?}");
+    assert!(order.contains(&"service.provider.changed"), "{order:?}");
+
+    // Config edits go through the same path and persist in the session's
+    // profile copy.
+    client
+        .call(proto::PluginConfigSet {
+            session_id: id.clone(),
+            slot: "loop".into(),
+            config: json!({ "max_steps": 3 }),
+        })
+        .await
+        .unwrap();
+    let profile = std::fs::read_to_string(
+        h.home
+            .path()
+            .join("sessions")
+            .join(&id)
+            .join("profile.toml"),
+    )
+    .unwrap();
+    assert!(profile.contains("max_steps = 3"), "{profile}");
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_session_resumes_on_attach_and_log_read_pages() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    let (client, _notices) = h.client().await;
+    let id = h.create(&client, ws.path()).await;
+    let closed = client
+        .call(proto::SessionClose {
+            session_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(closed, json!(true));
+    let list = client.call(proto::SessionList {}).await.unwrap();
+    assert_eq!(list[0].state, proto::SessionState::Stopped);
+
+    let page = client
+        .call(proto::LogRead {
+            session_id: id.clone(),
+            from_seq: 0,
+            limit: Some(3),
+            topics: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.events.len(), 3);
+    assert_eq!(page.next, Some(3));
+    let started = client
+        .call(proto::LogRead {
+            session_id: id.clone(),
+            from_seq: 0,
+            limit: None,
+            topics: vec!["session.*".into()],
+        })
+        .await
+        .unwrap();
+    assert!(
+        started
+            .events
+            .iter()
+            .all(|e| e.topic.starts_with("session."))
+    );
+
+    let attached = attach(&client, &id, None).await;
+    assert!(attached.resumed);
+    assert_eq!(attached.state, proto::SessionState::Idle);
+    pdh_log::verify(h.log(&id)).unwrap();
+    h.stop().await;
+}
+
+/// An image in `turn.submit` is stored in the blob store (not inline in the
+/// log), and reaches the provider as an image block. The API key comes from
+/// `session.create`'s env, not the daemon's environment.
+#[tokio::test(flavor = "multi_thread")]
+async fn images_go_to_the_blob_store_and_the_model() {
+    use common::{FakeServer, profile_with_model, sse};
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    let server = FakeServer::start(vec![sse::anthropic(&[
+        json!({ "type": "text", "text": "A red square." }),
+    ])])
+    .await;
+    let slot = format!(
+        "[[plugin]]\nslot = \"model\"\nwasm = \"{{dist}}/model-anthropic\"\nenv = [\"PDH_TEST_IMAGE_KEY\"]\nconfig = {{ base_url = \"{}\", model = \"claude-test\", auth = \"api_key\", api_key_env = \"PDH_TEST_IMAGE_KEY\" }}",
+        server.url
+    );
+    let profile = profile_with_model(h.home.path(), "vision.toml", &slot);
+    let (client, mut notices) = h.client().await;
+    // Assembled at runtime: no credential-shaped literal in the source.
+    let key = ["sk-test", "image", "only"].join("-");
+    let id = client
+        .call(proto::SessionCreate {
+            profile,
+            workspace: ws.path().to_owned(),
+            env: [("PDH_TEST_IMAGE_KEY".to_string(), key.clone())].into(),
+            title: None,
+        })
+        .await
+        .unwrap()
+        .session_id;
+    attach(&client, &id, None).await;
+    let data: String = (0..24_000)
+        .map(|i| (b'A' + (i * 7 % 26) as u8) as char)
+        .collect();
+    client
+        .call(proto::TurnSubmit {
+            session_id: id.clone(),
+            text: "What is this?".into(),
+            images: vec![proto::Image {
+                media_type: "image/png".into(),
+                data: data.clone(),
+            }],
+        })
+        .await
+        .unwrap();
+    let events = until(&mut notices, |e| {
+        e.topic == "session.turn.finished" || e.topic == "session.turn.failed"
+    })
+    .await;
+    assert_eq!(
+        events.last().unwrap().topic,
+        "session.turn.finished",
+        "{:?}",
+        events.last().unwrap().payload
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests[0].header("x-api-key"), Some(key.as_str()));
+    let content = &requests[0].body["messages"][0]["content"];
+    assert_eq!(content[0]["type"], "image", "{content}");
+    assert_eq!(content[0]["source"]["data"], data.as_str());
+    assert_eq!(content[1]["text"], "What is this?");
+
+    close(&client, &id).await;
+    // On disk the image is a blob ref; hydrated, it is the image.
+    let raw = std::fs::read_to_string(h.log(&id)).unwrap();
+    assert!(
+        !raw.contains(&data),
+        "image bytes are not inline in the log"
+    );
+    assert!(!raw.contains(&key), "the key never reaches the log");
+    let user = common::events_hydrated(&h.log(&id))
+        .into_iter()
+        .find(|e| e.topic == "session.user")
+        .unwrap();
+    assert_eq!(user.payload["images"][0]["data"], data.as_str());
+    assert!(pdh_log::verify_blobs(h.log(&id)).unwrap() >= 1);
+    h.stop().await;
+}

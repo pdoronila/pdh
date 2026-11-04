@@ -148,7 +148,7 @@ fn config_is_validated_against_its_schema() {
 #[test]
 fn capabilities_resolve_and_default_to_deny() {
     let ws = Path::new("/tmp/ws");
-    let none = Grants::resolve(&Capabilities::default(), ws, &[]).unwrap();
+    let none = Grants::resolve(&Capabilities::default(), ws, &[], &Default::default()).unwrap();
     assert_eq!(none.workspace, None);
     assert!(none.net.is_empty());
 
@@ -158,7 +158,13 @@ fn capabilities_resolve_and_default_to_deny() {
         env: vec!["*_API_KEY".into()],
         exec: true,
     };
-    let grants = Grants::resolve(&caps, ws, &["PDH_TEST_UNSET_API_KEY".into()]).unwrap();
+    let grants = Grants::resolve(
+        &caps,
+        ws,
+        &["PDH_TEST_UNSET_API_KEY".into()],
+        &Default::default(),
+    )
+    .unwrap();
     assert_eq!(grants.workspace, Some((ws.to_owned(), FsPerms::ReadOnly)));
     assert_eq!(
         grants.net,
@@ -181,7 +187,7 @@ fn capabilities_resolve_and_default_to_deny() {
         "unset vars are skipped, not invented"
     );
     assert!(matches!(
-        Grants::resolve(&caps, ws, &["HOME".into()]),
+        Grants::resolve(&caps, ws, &["HOME".into()], &Default::default()),
         Err(LoadError::Capability(c)) if c.contains("HOME")
     ));
 
@@ -191,7 +197,7 @@ fn capabilities_resolve_and_default_to_deny() {
             ..Default::default()
         };
         assert!(matches!(
-            Grants::resolve(&caps, ws, &[]),
+            Grants::resolve(&caps, ws, &[], &Default::default()),
             Err(LoadError::Capability(_))
         ));
     }
@@ -200,7 +206,7 @@ fn capabilities_resolve_and_default_to_deny() {
         ..Default::default()
     };
     assert!(matches!(
-        Grants::resolve(&caps, ws, &[]),
+        Grants::resolve(&caps, ws, &[], &Default::default()),
         Err(LoadError::Capability(_))
     ));
 }

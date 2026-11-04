@@ -1,3 +1,662 @@
-//! Client/daemon message types shared with UIs.
+//! The client/daemon protocol (v1): JSON-RPC 2.0 messages, typed.
 //!
-//! Stub: implemented in a later phase (see docs/design.md).
+//! Every UI is a client of this protocol (docs/design.md, "Daemon protocol
+//! and UI"). Transports frame one JSON message per line (Unix socket) or per
+//! text frame (WebSocket); this crate only defines the messages.
+//!
+//! - [`Request`] carries a [`Call`]: one variant per method, with typed params.
+//! - [`Response`] carries a result as JSON; [`Method`] ties each params type
+//!   to its method name and result type, for typed clients.
+//! - [`Notification`] carries a [`Notice`] (daemon → client).
+//!
+//! The first request on every connection must be `initialize` with the
+//! daemon's token and [`PROTOCOL_VERSION`].
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+pub use pdh_log::Event;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Major protocol version. A client and daemon must agree on it.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Error codes beyond the JSON-RPC 2.0 standard ones.
+pub mod code {
+    pub const PARSE_ERROR: i64 = -32700;
+    pub const INVALID_REQUEST: i64 = -32600;
+    pub const METHOD_NOT_FOUND: i64 = -32601;
+    pub const INVALID_PARAMS: i64 = -32602;
+    pub const INTERNAL: i64 = -32603;
+    /// Protocol version mismatch in `initialize`.
+    pub const VERSION_MISMATCH: i64 = -32001;
+    /// Missing or wrong token, or a request before `initialize`.
+    pub const UNAUTHORIZED: i64 = -32002;
+    pub const NO_SUCH_SESSION: i64 = -32003;
+    /// A turn is already running in that session.
+    pub const BUSY: i64 = -32004;
+    /// The session or plugin operation failed (message says why).
+    pub const FAILED: i64 = -32005;
+}
+
+/// The literal `"2.0"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct V2;
+
+impl Serialize for V2 {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str("2.0")
+    }
+}
+
+impl<'de> Deserialize<'de> for V2 {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        if s == "2.0" {
+            Ok(V2)
+        } else {
+            Err(serde::de::Error::custom(format!(
+                "jsonrpc must be \"2.0\", got {s:?}"
+            )))
+        }
+    }
+}
+
+/// A request id: number or string, echoed in the response.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Id {
+    Num(u64),
+    Str(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Request {
+    pub jsonrpc: V2,
+    pub id: Id,
+    #[serde(flatten)]
+    pub call: Call,
+}
+
+impl Request {
+    pub fn new(id: u64, call: Call) -> Self {
+        Self {
+            jsonrpc: V2,
+            id: Id::Num(id),
+            call,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+impl RpcError {
+    pub fn new(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (code {})", self.message, self.code)
+    }
+}
+
+impl std::error::Error for RpcError {}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Response {
+    pub jsonrpc: V2,
+    /// `None` only for errors about a request whose id could not be read.
+    pub id: Option<Id>,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Outcome {
+    #[serde(rename = "result")]
+    Ok(Value),
+    #[serde(rename = "error")]
+    Err(RpcError),
+}
+
+impl Response {
+    pub fn ok(id: Id, result: Value) -> Self {
+        Self {
+            jsonrpc: V2,
+            id: Some(id),
+            outcome: Outcome::Ok(result),
+        }
+    }
+
+    pub fn err(id: Option<Id>, error: RpcError) -> Self {
+        Self {
+            jsonrpc: V2,
+            id,
+            outcome: Outcome::Err(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Notification {
+    pub jsonrpc: V2,
+    #[serde(flatten)]
+    pub notice: Notice,
+}
+
+impl Notification {
+    pub fn new(notice: Notice) -> Self {
+        Self {
+            jsonrpc: V2,
+            notice,
+        }
+    }
+}
+
+/// Anything the daemon sends.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ServerMessage {
+    Response(Response),
+    Notification(Notification),
+}
+
+/// A session id (UUIDv7, as text).
+pub type SessionRef = String;
+
+// ---- methods ----------------------------------------------------------------
+
+/// One variant per method; `method` and `params` on the wire.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params")]
+pub enum Call {
+    #[serde(rename = "initialize")]
+    Initialize(Initialize),
+    #[serde(rename = "session.create")]
+    SessionCreate(SessionCreate),
+    #[serde(rename = "session.list")]
+    SessionList(SessionList),
+    #[serde(rename = "session.attach")]
+    SessionAttach(SessionAttach),
+    #[serde(rename = "session.detach")]
+    SessionDetach(SessionDetach),
+    #[serde(rename = "session.close")]
+    SessionClose(SessionClose),
+    #[serde(rename = "session.fork")]
+    SessionFork(SessionFork),
+    #[serde(rename = "session.search")]
+    SessionSearch(SessionSearch),
+    #[serde(rename = "turn.submit")]
+    TurnSubmit(TurnSubmit),
+    #[serde(rename = "turn.cancel")]
+    TurnCancel(TurnCancel),
+    #[serde(rename = "approval.respond")]
+    ApprovalRespond(ApprovalRespond),
+    #[serde(rename = "plugin.list")]
+    PluginList(PluginList),
+    #[serde(rename = "plugin.load")]
+    PluginLoad(PluginLoad),
+    #[serde(rename = "plugin.unload")]
+    PluginUnload(PluginUnload),
+    #[serde(rename = "plugin.config.set")]
+    PluginConfigSet(PluginConfigSet),
+    #[serde(rename = "log.read")]
+    LogRead(LogRead),
+}
+
+impl Call {
+    pub fn method(&self) -> &'static str {
+        match self {
+            Call::Initialize(_) => Initialize::NAME,
+            Call::SessionCreate(_) => SessionCreate::NAME,
+            Call::SessionList(_) => SessionList::NAME,
+            Call::SessionAttach(_) => SessionAttach::NAME,
+            Call::SessionDetach(_) => SessionDetach::NAME,
+            Call::SessionClose(_) => SessionClose::NAME,
+            Call::SessionFork(_) => SessionFork::NAME,
+            Call::SessionSearch(_) => SessionSearch::NAME,
+            Call::TurnSubmit(_) => TurnSubmit::NAME,
+            Call::TurnCancel(_) => TurnCancel::NAME,
+            Call::ApprovalRespond(_) => ApprovalRespond::NAME,
+            Call::PluginList(_) => PluginList::NAME,
+            Call::PluginLoad(_) => PluginLoad::NAME,
+            Call::PluginUnload(_) => PluginUnload::NAME,
+            Call::PluginConfigSet(_) => PluginConfigSet::NAME,
+            Call::LogRead(_) => LogRead::NAME,
+        }
+    }
+}
+
+/// Ties a params type to its method name and result type.
+pub trait Method: Serialize + DeserializeOwned + Into<Call> {
+    const NAME: &'static str;
+    type Result: Serialize + DeserializeOwned;
+}
+
+macro_rules! method {
+    ($ty:ident, $variant:ident, $name:literal, $result:ty) => {
+        impl Method for $ty {
+            const NAME: &'static str = $name;
+            type Result = $result;
+        }
+        impl From<$ty> for Call {
+            fn from(params: $ty) -> Self {
+                Call::$variant(params)
+            }
+        }
+    };
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Initialize {
+    pub protocol: u32,
+    pub token: String,
+    pub client: ClientInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientInfo {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Initialized {
+    pub protocol: u32,
+    pub daemon_version: String,
+    pub home: PathBuf,
+}
+method!(Initialize, Initialize, "initialize", Initialized);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionCreate {
+    pub profile: PathBuf,
+    pub workspace: PathBuf,
+    /// Values for env names the profile grants, from the client's
+    /// environment. Never logged.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Created {
+    pub session_id: SessionRef,
+    pub log: PathBuf,
+}
+method!(SessionCreate, SessionCreate, "session.create", Created);
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionList {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    /// Loaded in the daemon, no turn running.
+    Idle,
+    /// A turn is running.
+    Running,
+    /// A turn is waiting on a tool approval.
+    Waiting,
+    /// Not loaded; attaching resumes it from its log.
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub session_id: SessionRef,
+    pub title: Option<String>,
+    pub profile: Option<PathBuf>,
+    pub workspace: Option<PathBuf>,
+    pub state: SessionState,
+    /// Seq of the last event, if any.
+    pub head: Option<u64>,
+    pub updated: Option<String>,
+    pub turns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<SessionRef>,
+}
+method!(SessionList, SessionList, "session.list", Vec<SessionInfo>);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionAttach {
+    pub session_id: SessionRef,
+    /// Topic globs to stream (`*`, `tool.call.*`); empty means all.
+    #[serde(default)]
+    pub topics: Vec<String>,
+    /// Backfill from this seq before streaming live; `None` streams only new
+    /// events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_seq: Option<u64>,
+    /// Settings: env values for a stopped session that resumes on attach.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Attached {
+    /// Last seq at attach time; backfill covers `from_seq..=head`.
+    pub head: Option<u64>,
+    pub state: SessionState,
+    pub pending_approvals: Vec<PendingApproval>,
+    /// The session was stopped and has been resumed by this attach.
+    pub resumed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingApproval {
+    pub call_id: String,
+    pub name: String,
+    pub input: Value,
+    /// Seq of the `tool.call.approval.requested` event.
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+method!(SessionAttach, SessionAttach, "session.attach", Attached);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionDetach {
+    pub session_id: SessionRef,
+}
+method!(SessionDetach, SessionDetach, "session.detach", Value);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionClose {
+    pub session_id: SessionRef,
+}
+method!(SessionClose, SessionClose, "session.close", Value);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionFork {
+    pub session_id: SessionRef,
+    /// Keep turns `1..=turn`; the fork continues from there.
+    pub turn: u64,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+method!(SessionFork, SessionFork, "session.fork", Created);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSearch {
+    /// FTS5 query syntax.
+    pub query: String,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+fn default_limit() -> usize {
+    20
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub session_id: SessionRef,
+    pub seq: u64,
+    pub topic: String,
+    pub ts: String,
+    pub snippet: String,
+    pub rank: f64,
+}
+method!(
+    SessionSearch,
+    SessionSearch,
+    "session.search",
+    Vec<SearchHit>
+);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnSubmit {
+    pub session_id: SessionRef,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Image>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Image {
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub media_type: String,
+    /// Base64 (standard alphabet).
+    pub data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Submitted {
+    /// 1-based turn number.
+    pub turn: u64,
+}
+method!(TurnSubmit, TurnSubmit, "turn.submit", Submitted);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnCancel {
+    pub session_id: SessionRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Cancelled {
+    /// False if no turn was running.
+    pub cancelled: bool,
+}
+method!(TurnCancel, TurnCancel, "turn.cancel", Cancelled);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalRespond {
+    pub session_id: SessionRef,
+    pub call_id: String,
+    pub approved: bool,
+}
+method!(ApprovalRespond, ApprovalRespond, "approval.respond", Value);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginList {
+    pub session_id: SessionRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginInfo {
+    /// Profile slot, or `None` for plugins the session mounts itself.
+    pub slot: Option<String>,
+    pub plugin: String,
+    pub version: String,
+    /// `pending`, `active`, `disposing`, `disposed` or `failed`.
+    pub state: String,
+    pub source: Option<PluginSource>,
+    pub config: Value,
+    pub artifact_hash: Option<String>,
+    pub provides: Vec<String>,
+    pub requires: Vec<String>,
+}
+
+/// Where a slot's plugin comes from, as in a profile entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginSource {
+    Wasm(PathBuf),
+    Native(String),
+    Process(PathBuf),
+}
+method!(PluginList, PluginList, "plugin.list", Vec<PluginInfo>);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginLoad {
+    pub session_id: SessionRef,
+    pub slot: String,
+    /// `None` reloads the slot from its current source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PluginSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Loaded {
+    pub plugin: String,
+    pub state: String,
+}
+method!(PluginLoad, PluginLoad, "plugin.load", Loaded);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginUnload {
+    pub session_id: SessionRef,
+    pub slot: String,
+}
+method!(PluginUnload, PluginUnload, "plugin.unload", Value);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginConfigSet {
+    pub session_id: SessionRef,
+    pub slot: String,
+    pub config: Value,
+}
+method!(
+    PluginConfigSet,
+    PluginConfigSet,
+    "plugin.config.set",
+    Loaded
+);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogRead {
+    pub session_id: SessionRef,
+    #[serde(default)]
+    pub from_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Topic globs; empty means all.
+    #[serde(default)]
+    pub topics: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LogPage {
+    pub events: Vec<Event>,
+    /// Seq to pass as `from_seq` for the next page, if there is more.
+    pub next: Option<u64>,
+}
+method!(LogRead, LogRead, "log.read", LogPage);
+
+// ---- notifications -------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params")]
+pub enum Notice {
+    /// A log event from an attached session (backfill and live alike).
+    #[serde(rename = "event")]
+    Event {
+        session_id: SessionRef,
+        event: Box<Event>,
+    },
+    /// A view tree from a UI-contribution plugin (producers in Phase 6).
+    #[serde(rename = "view.update")]
+    ViewUpdate {
+        session_id: SessionRef,
+        view_id: String,
+        tree: Value,
+    },
+    /// The client fell behind; the daemon closes the connection after this.
+    /// Reconnect and attach with `from_seq = last_seq + 1`.
+    #[serde(rename = "lagged")]
+    Lagged {
+        session_id: SessionRef,
+        last_seq: Option<u64>,
+    },
+}
+
+/// Where a running daemon advertises itself: `$PDH_HOME/run/daemon.json`
+/// (mode 0600, in a 0700 directory), next to `daemon.sock`.
+pub mod runtime {
+    use std::path::{Path, PathBuf};
+
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct RuntimeInfo {
+        pub pid: u32,
+        pub socket: PathBuf,
+        pub ws_url: Option<String>,
+        pub token: String,
+        pub protocol: u32,
+    }
+
+    /// `$PDH_HOME/run`.
+    pub fn run_dir(home: &Path) -> PathBuf {
+        home.join("run")
+    }
+
+    pub fn info_path(home: &Path) -> PathBuf {
+        run_dir(home).join("daemon.json")
+    }
+
+    /// `$PDH_HOME/run/daemon.sock`, or, when that is too long for a Unix
+    /// socket address (104 bytes on macOS), `/tmp/pdh-<uid>/<hash>.sock`.
+    /// Clients read the real path from `daemon.json`.
+    pub fn socket_path(home: &Path) -> PathBuf {
+        let preferred = run_dir(home).join("daemon.sock");
+        if preferred.as_os_str().len() < MAX_SOCKET_PATH {
+            return preferred;
+        }
+        use std::hash::{Hash, Hasher};
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata(home).map(|m| m.uid()).unwrap_or(0);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        home.hash(&mut hasher);
+        PathBuf::from(format!("/tmp/pdh-{uid}")).join(format!("{:016x}.sock", hasher.finish()))
+    }
+
+    /// Longest socket path that fits `sockaddr_un` on every supported OS.
+    pub const MAX_SOCKET_PATH: usize = 100;
+
+    pub fn read(home: &Path) -> Option<RuntimeInfo> {
+        let text = std::fs::read_to_string(info_path(home)).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+}
+
+/// Does `topic` match a glob where `*` matches any run of characters?
+/// An empty list of globs matches everything.
+pub fn topic_matches(globs: &[String], topic: &str) -> bool {
+    globs.is_empty() || globs.iter().any(|g| glob_match(g, topic))
+}
+
+fn glob_match(glob: &str, text: &str) -> bool {
+    let (g, t): (Vec<char>, Vec<char>) = (glob.chars().collect(), text.chars().collect());
+    let (mut gi, mut ti, mut star, mut mark) = (0, 0, None, 0);
+    while ti < t.len() {
+        if gi < g.len() && g[gi] == '*' {
+            star = Some(gi);
+            gi += 1;
+            mark = ti;
+        } else if gi < g.len() && g[gi] == t[ti] {
+            gi += 1;
+            ti += 1;
+        } else if let Some(s) = star {
+            gi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while gi < g.len() && g[gi] == '*' {
+        gi += 1;
+    }
+    gi == g.len()
+}

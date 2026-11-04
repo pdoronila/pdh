@@ -43,6 +43,7 @@ impl Service<LoopPlugin> {
             .map_err(failed("run_turn"))?
             .map_err(failed("run_turn"))?
             .map_err(ServiceError::Failed)?;
+        slot.done();
         Ok(parse_or_string(&output))
     }
 }

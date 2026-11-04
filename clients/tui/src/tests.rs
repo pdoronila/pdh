@@ -1,0 +1,244 @@
+//! Render and key-handling tests on a real (Phase 3) session's events.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use pdh_client::pdh_protocol::{self as proto, Event};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+use crate::app::{Action, App, Focus, Tab};
+use crate::ui;
+
+const ID: &str = "0199aaaa-0000-7000-8000-000000000001";
+
+fn fixture() -> Vec<Event> {
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/sessions/phase3-mock/session.jsonl"),
+    )
+    .unwrap();
+    text.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn app_with(events: &[Event]) -> App {
+    let mut app = App::new("mock", "/ws");
+    app.sessions = vec![proto::SessionInfo {
+        session_id: ID.into(),
+        title: Some("Fix the failing test".into()),
+        profile: None,
+        workspace: None,
+        state: proto::SessionState::Idle,
+        head: None,
+        updated: None,
+        turns: 1,
+        forked_from: None,
+    }];
+    app.switch_to(ID);
+    for e in events {
+        app.apply(ID, e);
+    }
+    app
+}
+
+fn screen(app: &App, w: u16, h: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| ui::draw(f, app)).unwrap();
+    let buf = term.backend().buffer().clone();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+#[test]
+fn the_transcript_shows_turns_tool_calls_and_the_answer() {
+    let app = app_with(&fixture());
+    let s = screen(&app, 120, 40);
+    assert!(s.contains("› Fix the failing test"), "{s}");
+    assert!(s.contains("▸ fs.read calc.sh"), "{s}");
+    assert!(s.contains("▸ shell.exec"), "{s}");
+    assert!(s.contains("✓"), "{s}");
+    assert!(s.contains("sh test.sh passes"), "{s}");
+    assert!(s.contains("── turn 1"), "{s}");
+    assert!(!s.contains("┌ output"), "collapsed by default:\n{s}");
+}
+
+#[test]
+fn a_selected_tool_call_expands_with_rendered_output() {
+    let mut app = app_with(&fixture());
+    app.focus = Focus::Main;
+    // Picks: turn 1, fs.read, fs.write, shell.exec.
+    for _ in 0..3 {
+        app.on_key(key(KeyCode::Down));
+    }
+    app.on_key(key(KeyCode::Enter));
+    let s = screen(&app, 120, 50);
+    assert!(s.contains("▾ shell.exec"), "{s}");
+    assert!(s.contains("policy: ask"), "{s}");
+    assert!(s.contains("approval: approved"), "{s}");
+    assert!(s.contains("┌ output"), "{s}");
+    assert!(s.contains("│ PASS"), "{s}");
+}
+
+#[test]
+fn a_pending_approval_pops_up_and_y_answers_it() {
+    let events = fixture();
+    let ask = events
+        .iter()
+        .position(|e| e.topic == "tool.call.approval.requested")
+        .unwrap();
+    let mut app = app_with(&events[..=ask]);
+    let s = screen(&app, 120, 40);
+    assert!(s.contains("Approval needed"), "{s}");
+    assert!(s.contains("shell.exec"), "{s}");
+    assert!(s.contains("runs a command without a sandbox"), "{s}");
+    let call_id = events[ask].payload["call_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('y'))),
+        vec![Action::Approve {
+            session: ID.into(),
+            call_id: call_id.clone(),
+            approved: true
+        }]
+    );
+    // Esc puts it off; it no longer captures keys.
+    app.on_key(key(KeyCode::Esc));
+    assert!(app.approval().is_none());
+    assert!(!screen(&app, 120, 40).contains("Approval needed"));
+}
+
+#[test]
+fn rebuilding_from_a_backlog_draws_the_same_screen() {
+    let events = fixture();
+    let live = app_with(&events);
+    // A restarted TUI gets the backlog in one go, overlapping what it saw.
+    let mut restarted = app_with(&events[..50]);
+    for e in &events[30..] {
+        restarted.apply(ID, e);
+    }
+    assert_eq!(screen(&restarted, 100, 40), screen(&live, 100, 40));
+}
+
+#[test]
+fn the_plugin_table_lists_slots_and_activity() {
+    let mut app = app_with(&fixture());
+    app.tab = Tab::Plugins;
+    app.plugins = vec![proto::PluginInfo {
+        slot: Some("fs".into()),
+        plugin: "pdh.tool.fs".into(),
+        version: "0.1.0".into(),
+        state: "active".into(),
+        source: Some(proto::PluginSource::Wasm("/dist/tool-fs".into())),
+        config: serde_json::json!({}),
+        artifact_hash: Some("ab12cd34ef56ab12cd34".into()),
+        provides: vec!["tool@1".into()],
+        requires: vec![],
+    }];
+    let s = screen(&app, 120, 30);
+    assert!(s.contains("pdh.tool.fs"), "{s}");
+    assert!(s.contains("ab12cd34ef56"), "{s}");
+    assert!(s.contains("tool@1"), "{s}");
+    assert!(s.contains("activity (live)"), "{s}");
+    app.focus = Focus::Main;
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('r'))),
+        vec![Action::Reload {
+            session: ID.into(),
+            slot: "fs".into()
+        }]
+    );
+}
+
+#[test]
+fn keys_drive_the_composer_focus_and_turns() {
+    let events = fixture();
+    let mut app = app_with(&events);
+    assert_eq!(app.focus, Focus::Composer);
+    for c in "hello".chars() {
+        app.on_key(key(KeyCode::Char(c)));
+    }
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        vec![Action::Submit {
+            session: ID.into(),
+            text: "hello".into(),
+            images: vec![]
+        }]
+    );
+    assert!(app.composer.is_empty());
+    app.on_key(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::Sessions);
+    app.on_key(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::Main);
+    // `f` on the turn header forks at turn 1.
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('f'))),
+        vec![Action::Fork {
+            session: ID.into(),
+            turn: 1
+        }]
+    );
+    // Ctrl-C on a running turn cancels; twice quits.
+    let user = events
+        .iter()
+        .position(|e| e.topic == "session.user")
+        .unwrap();
+    let mut running = app_with(&events[..user + 3]);
+    assert!(running.transcript().unwrap().running());
+    assert_eq!(running.on_key(ctrl('c')), vec![Action::Cancel(ID.into())]);
+    assert_eq!(running.on_key(ctrl('c')), vec![Action::Quit]);
+    assert_eq!(
+        app.on_key(ctrl('t')),
+        vec![Action::RefreshPlugins(ID.into())]
+    );
+    assert_eq!(app.tab, Tab::Plugins);
+}
+
+#[test]
+fn notifications_fire_only_when_you_are_not_watching() {
+    let events = fixture();
+    let ask = events
+        .iter()
+        .position(|e| e.topic == "tool.call.approval.requested")
+        .unwrap();
+    let mut app = app_with(&events[..ask]);
+    app.focused = false;
+    let note = app.apply(ID, &events[ask]);
+    assert_eq!(
+        note.as_deref(),
+        Some("Fix the failing test: approve shell.exec?")
+    );
+    let mut watching = app_with(&events[..ask]);
+    assert!(watching.apply(ID, &events[ask]).is_none());
+}
+
+#[test]
+fn pasting_an_image_path_attaches_it() {
+    let dir = std::env::temp_dir().join(format!("pdh-tui-paste-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shot.png");
+    std::fs::write(&path, b"\x89PNG fake").unwrap();
+    let mut app = App::new("mock", "/ws");
+    assert_eq!(
+        app.on_paste(&format!("'{}'\n", path.display())),
+        Some(path.clone())
+    );
+    assert_eq!(app.on_paste("plain text"), None);
+    assert_eq!(app.composer.text(), "plain text");
+    let _ = std::fs::remove_dir_all(dir);
+}

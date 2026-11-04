@@ -1,0 +1,432 @@
+//! The transcript a UI shows, folded from session events.
+//!
+//! [`Transcript::apply`] takes events in seq order and ignores any it has
+//! already seen, so feeding it a backlog and then a live stream (with
+//! overlap) gives the same result as feeding it the whole log once.
+
+use std::collections::{BTreeMap, HashMap};
+
+use chrono::{DateTime, Utc};
+use pdh_protocol::Event;
+use serde_json::Value;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Transcript {
+    pub turns: Vec<Turn>,
+    /// Approval requests not yet answered, by call id.
+    pub pending: BTreeMap<String, Approval>,
+    /// Plugin and profile activity: mounts, reloads, failures (seq, line).
+    pub plugin_log: Vec<(u64, String)>,
+    pub profile: Option<String>,
+    pub workspace: Option<String>,
+    /// Seq of the last event applied.
+    pub last_seq: Option<u64>,
+    pub forked_from: Option<String>,
+    /// Where each call sits: (turn index, item index).
+    calls: HashMap<String, (usize, usize)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Turn {
+    /// 1-based.
+    pub number: usize,
+    pub user: String,
+    pub images: usize,
+    pub items: Vec<Item>,
+    pub status: TurnStatus,
+    pub started: DateTime<Utc>,
+    pub finished: Option<DateTime<Utc>>,
+    /// Seq of the `session.user` event.
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnStatus {
+    Running,
+    Finished,
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    /// Model output for one step; `streaming` until the step's
+    /// `session.assistant` arrives.
+    Text {
+        text: String,
+        thinking: String,
+        streaming: bool,
+        model: Option<String>,
+    },
+    Tool(Box<ToolCall>),
+    Note(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    pub call_id: String,
+    pub name: String,
+    pub input: Value,
+    pub requested: DateTime<Utc>,
+    /// (`allow`/`deny`/`ask`, reason).
+    pub policy: Option<(String, Option<String>)>,
+    pub approval: Option<Approval>,
+    pub started: Option<DateTime<Utc>>,
+    /// Streamed output, concatenated.
+    pub output: String,
+    /// `ok`, `error`, `denied`, `cancelled`, `aborted_by_reload`; `None`
+    /// while running.
+    pub status: Option<String>,
+    /// The result's output (ok) or message (otherwise).
+    pub result: Value,
+    pub finished: Option<DateTime<Utc>>,
+    pub replayed: bool,
+}
+
+impl ToolCall {
+    pub fn duration_ms(&self) -> Option<i64> {
+        let start = self.started.unwrap_or(self.requested);
+        self.finished.map(|f| (f - start).num_milliseconds())
+    }
+
+    /// The shell command, for `shell.exec`-style tools; else compact input.
+    pub fn summary(&self) -> String {
+        ["cmd", "command", "path", "pattern", "url", "query"]
+            .iter()
+            .find_map(|k| self.input.get(*k).and_then(Value::as_str))
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.input.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Approval {
+    pub call_id: String,
+    pub name: String,
+    pub input: Value,
+    pub reason: Option<String>,
+    /// Seq of the request.
+    pub seq: u64,
+    /// `None` while waiting.
+    pub approved: Option<bool>,
+}
+
+fn stop_streaming(turn: &mut Turn) {
+    for item in &mut turn.items {
+        if let Item::Text { streaming, .. } = item {
+            *streaming = false;
+        }
+    }
+}
+
+impl Transcript {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_events<'a>(events: impl IntoIterator<Item = &'a Event>) -> Self {
+        let mut t = Self::new();
+        for e in events {
+            t.apply(e);
+        }
+        t
+    }
+
+    /// The seq to attach from to continue this transcript.
+    pub fn next_seq(&self) -> u64 {
+        self.last_seq.map_or(0, |s| s + 1)
+    }
+
+    pub fn running(&self) -> bool {
+        self.turns
+            .last()
+            .is_some_and(|t| t.status == TurnStatus::Running)
+    }
+
+    /// Applies one event. Returns false if it was already applied.
+    pub fn apply(&mut self, event: &Event) -> bool {
+        if self.last_seq.is_some_and(|l| event.seq <= l) {
+            return false;
+        }
+        self.last_seq = Some(event.seq);
+        let p = &event.payload;
+        let str_of = |v: &Value| v.as_str().map(str::to_owned);
+        match event.topic.as_str() {
+            "session.started" => {
+                self.profile = str_of(&p["profile"]);
+                self.workspace = str_of(&p["workspace"]);
+            }
+            "session.forked" => {
+                self.forked_from = str_of(&p["of"]);
+                self.plugin_log.push((
+                    event.seq,
+                    format!(
+                        "forked from {} at turn {}",
+                        p["of"].as_str().unwrap_or("?"),
+                        p["turn"]
+                    ),
+                ));
+            }
+            "session.user" => {
+                let number = self.turns.len() + 1;
+                self.turns.push(Turn {
+                    number,
+                    user: str_of(&p["text"]).unwrap_or_default(),
+                    images: p["images"].as_array().map_or(0, Vec::len),
+                    items: Vec::new(),
+                    status: TurnStatus::Running,
+                    started: event.ts,
+                    finished: None,
+                    seq: event.seq,
+                });
+            }
+            "model.request" => {
+                let model = str_of(&p["model"]);
+                self.items().push(Item::Text {
+                    text: String::new(),
+                    thinking: String::new(),
+                    streaming: true,
+                    model,
+                });
+            }
+            "model.chunk" => {
+                if let Some(Item::Text { text, thinking, .. }) = self.streaming_text() {
+                    if let Some(t) = p["text"].as_str() {
+                        text.push_str(t);
+                    }
+                    if let Some(t) = p["thinking"].as_str() {
+                        thinking.push_str(t);
+                    }
+                }
+            }
+            "session.assistant" => {
+                let final_text = str_of(&p["text"]).unwrap_or_default();
+                match self.streaming_text() {
+                    Some(Item::Text {
+                        text, streaming, ..
+                    }) => {
+                        if !final_text.is_empty() {
+                            *text = final_text;
+                        }
+                        *streaming = false;
+                    }
+                    _ if !final_text.is_empty() => self.items().push(Item::Text {
+                        text: final_text,
+                        thinking: String::new(),
+                        streaming: false,
+                        model: None,
+                    }),
+                    _ => {}
+                }
+                // Drop a step that produced no text (only tool calls).
+                let items = self.items();
+                if let Some(Item::Text { text, thinking, .. }) = items.last()
+                    && text.is_empty()
+                    && thinking.is_empty()
+                {
+                    items.pop();
+                }
+            }
+            "tool.call.requested" => {
+                let call = ToolCall {
+                    call_id: str_of(&p["call_id"]).unwrap_or_default(),
+                    name: str_of(&p["name"]).unwrap_or_default(),
+                    input: p["input"].clone(),
+                    requested: event.ts,
+                    policy: None,
+                    approval: None,
+                    started: None,
+                    output: String::new(),
+                    status: None,
+                    result: Value::Null,
+                    finished: None,
+                    replayed: false,
+                };
+                let id = call.call_id.clone();
+                // A step's streaming text ends where its tool calls begin.
+                if let Some(Item::Text { streaming, .. }) = self.streaming_text() {
+                    *streaming = false;
+                }
+                let items = self.items();
+                items.push(Item::Tool(Box::new(call)));
+                let at = (self.turns.len().saturating_sub(1), self.items().len() - 1);
+                self.calls.insert(id, at);
+            }
+            "tool.call.policy" => {
+                if let Some(call) = self.call(&p["call_id"]) {
+                    call.policy = Some((
+                        str_of(&p["decision"]).unwrap_or_default(),
+                        str_of(&p["reason"]),
+                    ));
+                }
+            }
+            "tool.call.approval.requested" => {
+                let approval = Approval {
+                    call_id: str_of(&p["call_id"]).unwrap_or_default(),
+                    name: str_of(&p["name"]).unwrap_or_default(),
+                    input: p["input"].clone(),
+                    reason: str_of(&p["reason"]),
+                    seq: event.seq,
+                    approved: None,
+                };
+                self.pending
+                    .insert(approval.call_id.clone(), approval.clone());
+                if let Some(call) = self.call(&p["call_id"]) {
+                    call.approval = Some(approval);
+                }
+            }
+            "tool.call.approval.resolved" => {
+                let approved = p["approved"].as_bool().unwrap_or(false);
+                if let Some(id) = p["call_id"].as_str() {
+                    self.pending.remove(id);
+                }
+                if let Some(call) = self.call(&p["call_id"])
+                    && let Some(a) = call.approval.as_mut()
+                {
+                    a.approved = Some(approved);
+                }
+            }
+            "tool.call.started" => {
+                if let Some(call) = self.call(&p["call_id"]) {
+                    call.started = Some(event.ts);
+                    call.replayed = p["replayed"] == true;
+                }
+            }
+            "tool.call.output" => {
+                if let Some(call) = self.call(&p["call_id"])
+                    && let Some(text) = p["text"].as_str()
+                {
+                    call.output.push_str(text);
+                    if !text.ends_with('\n') {
+                        call.output.push('\n');
+                    }
+                }
+            }
+            "tool.call.finished" => {
+                if let Some(id) = p["call_id"].as_str() {
+                    self.pending.remove(id);
+                }
+                if let Some(call) = self.call(&p["call_id"]) {
+                    call.status = str_of(&p["status"]);
+                    call.result = match p.get("output") {
+                        Some(o) if !o.is_null() => o.clone(),
+                        _ => p["message"].clone(),
+                    };
+                    call.finished = Some(event.ts);
+                }
+            }
+            "session.turn.finished" => {
+                if let Some(turn) = self.turns.last_mut() {
+                    stop_streaming(turn);
+                    turn.status = match p["error"].as_str() {
+                        Some(error) => TurnStatus::Failed(error.to_owned()),
+                        None => TurnStatus::Finished,
+                    };
+                    turn.finished = Some(event.ts);
+                }
+            }
+            "session.turn.failed" => {
+                if let Some(turn) = self.turns.last_mut() {
+                    stop_streaming(turn);
+                    // A failed step that streamed nothing leaves no text.
+                    turn.items.retain(|i| {
+                        !matches!(i, Item::Text { text, thinking, .. } if text.is_empty() && thinking.is_empty())
+                    });
+                    let error = str_of(&p["error"]).unwrap_or_default();
+                    turn.status = TurnStatus::Failed(error);
+                    turn.finished = Some(event.ts);
+                }
+            }
+            "session.turn.cancelled" => {
+                self.pending.clear();
+                if let Some(turn) = self.turns.last_mut() {
+                    turn.status = TurnStatus::Cancelled;
+                    turn.finished = Some(event.ts);
+                    for item in &mut turn.items {
+                        match item {
+                            Item::Tool(call) if call.status.is_none() => {
+                                call.status = Some("cancelled".into());
+                                call.finished = Some(event.ts);
+                            }
+                            Item::Text { streaming, .. } => *streaming = false,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "plugin.reloaded" => self.plugin_log.push((
+                event.seq,
+                format!(
+                    "reloaded slot {}: {} → {} ({})",
+                    p["slot"].as_str().unwrap_or("?"),
+                    p["previous"].as_str().unwrap_or("?"),
+                    p["plugin"].as_str().unwrap_or("?"),
+                    p["state"].as_str().unwrap_or("?")
+                ),
+            )),
+            "plugin.mounted"
+            | "plugin.unmounted"
+            | "plugin.failed"
+            | "plugin.reload.failed"
+            | "plugin.slot.removed"
+            | "profile.changed"
+            | "profile.reload.failed" => {
+                let who = p["plugin"]
+                    .as_str()
+                    .or_else(|| p["id"].as_str())
+                    .unwrap_or("");
+                let mut line = format!("{} {who}", event.topic);
+                if let Some(error) = p["error"].as_str() {
+                    line.push_str(": ");
+                    line.push_str(error);
+                }
+                if let Some(hash) = p["artifact_hash"].as_str() {
+                    line.push_str(&format!(" [{}]", &hash[..hash.len().min(12)]));
+                }
+                self.plugin_log
+                    .push((event.seq, line.trim_end().to_owned()));
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// The current turn's items (a turn 0 holds anything before the first
+    /// user message).
+    fn items(&mut self) -> &mut Vec<Item> {
+        if self.turns.is_empty() {
+            self.turns.push(Turn {
+                number: 0,
+                user: String::new(),
+                images: 0,
+                items: Vec::new(),
+                status: TurnStatus::Finished,
+                started: DateTime::<Utc>::MIN_UTC,
+                finished: None,
+                seq: 0,
+            });
+        }
+        let last = self.turns.len() - 1;
+        &mut self.turns[last].items
+    }
+
+    fn streaming_text(&mut self) -> Option<&mut Item> {
+        self.items().iter_mut().rev().find(|i| {
+            matches!(
+                i,
+                Item::Text {
+                    streaming: true,
+                    ..
+                }
+            )
+        })
+    }
+
+    fn call(&mut self, call_id: &Value) -> Option<&mut ToolCall> {
+        let (t, i) = *self.calls.get(call_id.as_str()?)?;
+        match self.turns.get_mut(t)?.items.get_mut(i)? {
+            Item::Tool(call) => Some(call),
+            _ => None,
+        }
+    }
+}

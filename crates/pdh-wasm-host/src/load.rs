@@ -26,13 +26,17 @@ pub struct LoadOptions {
     pub config: Value,
     /// Env var names to pass in; each must match the manifest's `env` ceiling.
     pub env: Vec<String>,
+    /// Values for those names; a name missing here falls back to the
+    /// process environment. The daemon fills this from the client that
+    /// created the session.
+    pub env_values: std::collections::BTreeMap<String, String>,
 }
 
 impl From<Value> for LoadOptions {
     fn from(config: Value) -> Self {
         Self {
             config,
-            env: Vec::new(),
+            ..Self::default()
         }
     }
 }
@@ -119,7 +123,12 @@ impl WasmHost {
         if file.plugin.world == World::UiPlugin {
             return Err(LoadError::UnsupportedWorld(file.plugin.world.to_string()));
         }
-        let grants = Grants::resolve(&file.capabilities, &self.config.workspace, &options.env)?;
+        let grants = Grants::resolve(
+            &file.capabilities,
+            &self.config.workspace,
+            &options.env,
+            &options.env_values,
+        )?;
         if let Some(schema) = &file.config.schema {
             validate_config(&dir.join(schema), &options.config)?;
         }

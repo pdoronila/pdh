@@ -16,6 +16,9 @@ use serde_json::Value;
 /// Cap on the text indexed per event (after inlining blobs).
 const MAX_TEXT: usize = 64 * 1024;
 
+/// Bumped when the tables change; an index with another version is rebuilt.
+const SCHEMA: &str = "2";
+
 #[derive(Debug, thiserror::Error)]
 pub enum IndexError {
     #[error("index database: {0}")]
@@ -74,13 +77,30 @@ impl Index {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS events (
+",
+        )?;
+        let version: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if version.as_deref() != Some(SCHEMA) {
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS events; DROP TABLE IF EXISTS text_fts; DELETE FROM meta;",
+            )?;
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS events (
                seq INTEGER PRIMARY KEY, ts TEXT NOT NULL, topic TEXT NOT NULL,
-               source TEXT NOT NULL, call_id TEXT, cause INTEGER);
+               source TEXT NOT NULL, call_id TEXT, cause INTEGER, offset INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS events_topic ON events(topic);
              CREATE INDEX IF NOT EXISTS events_source ON events(source);
              CREATE INDEX IF NOT EXISTS events_call ON events(call_id);
              CREATE VIRTUAL TABLE IF NOT EXISTS text_fts USING fts5(body, content='', contentless_delete=1);",
+        )?;
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('schema', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [SCHEMA],
         )?;
         let mut index = Self {
             conn,
@@ -98,8 +118,9 @@ impl Index {
     }
 
     fn clear(&self) -> Result<(), IndexError> {
-        self.conn
-            .execute_batch("DELETE FROM events; DELETE FROM text_fts; DELETE FROM meta;")?;
+        self.conn.execute_batch(
+            "DELETE FROM events; DELETE FROM text_fts; DELETE FROM meta WHERE key <> 'schema';",
+        )?;
         Ok(())
     }
 
@@ -168,14 +189,15 @@ impl Index {
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             tx.execute(
-                "INSERT INTO events (seq, ts, topic, source, call_id, cause) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO events (seq, ts, topic, source, call_id, cause, offset) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     event.seq as i64,
                     event.ts.to_rfc3339(),
                     event.topic,
                     event.source.id,
                     call_id,
-                    event.cause.map(|c| c as i64)
+                    event.cause.map(|c| c as i64),
+                    offset as i64
                 ],
             )?;
             let mut payload = event.payload.clone();
@@ -248,13 +270,52 @@ impl Index {
 
     /// Full-text search (FTS5 query syntax), best matches first.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Row>, IndexError> {
+        Ok(self
+            .search_ranked(query, limit)?
+            .into_iter()
+            .map(|(row, _)| row)
+            .collect())
+    }
+
+    /// [`Index::search`] with each hit's FTS5 rank (lower is better), so hits
+    /// from several sessions' indexes can be merged.
+    pub fn search_ranked(&self, query: &str, limit: usize) -> Result<Vec<(Row, f64)>, IndexError> {
         let mut stmt = self.conn.prepare(
-            "SELECT e.seq, e.ts, e.topic, e.source, e.call_id, e.cause
+            "SELECT e.seq, e.ts, e.topic, e.source, e.call_id, e.cause, text_fts.rank
              FROM text_fts JOIN events e ON e.seq = text_fts.rowid
              WHERE text_fts MATCH ?1 ORDER BY rank LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![query, limit as i64], row)?;
+        let rows = stmt.query_map(params![query, limit as i64], |r| {
+            Ok((row(r)?, r.get::<_, f64>(6)?))
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The indexed event `seq`, read from the log at its recorded offset,
+    /// with blobs inlined.
+    pub fn event(&self, seq: u64) -> Result<Option<Event>, IndexError> {
+        let offset: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT offset FROM events WHERE seq = ?1",
+                [seq as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(offset) = offset else {
+            return Ok(None);
+        };
+        let mut file = File::open(&self.log_path)?;
+        file.seek(SeekFrom::Start(offset as u64))?;
+        let mut line = String::new();
+        BufReader::new(file).read_line(&mut line)?;
+        let mut event: Event =
+            serde_json::from_str(line.trim_end()).map_err(|source| IndexError::Parse {
+                line: seq + 1,
+                source,
+            })?;
+        let _ = hydrate(&mut event.payload, &BlobStore::for_log(&self.log_path));
+        Ok(Some(event))
     }
 }
 

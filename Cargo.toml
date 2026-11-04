@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "proc-plugins/*", "xtask"]
+members = ["crates/*", "clients/*", "proc-plugins/*", "xtask"]
 exclude = ["plugins"]
 
 [workspace.package]
@@ -14,6 +14,8 @@ anyhow = "1"
 blake3 = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 hex = "0.4"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+getrandom = "0.4"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
@@ -36,6 +38,7 @@ tempfile = "3"
 thiserror = "2"
 tokio = "1"
 tokio-util = { version = "0.7", features = ["rt"] }
+tokio-tungstenite = "0.30"
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -45,11 +48,13 @@ wasmtime-wasi-http = { version = "=50.0.1", default-features = false, features =
 wat = "1"
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
 
+pdh-client = { path = "crates/pdh-client" }
 pdh-index = { path = "crates/pdh-index" }
 pdh-kernel = { path = "crates/pdh-kernel" }
 pdh-log = { path = "crates/pdh-log" }
 pdh-native = { path = "crates/pdh-native" }
 pdh-otel = { path = "crates/pdh-otel" }
+pdh-protocol = { path = "crates/pdh-protocol" }
 pdh-proc-host = { path = "crates/pdh-proc-host" }
 pdh-wasm-host = { path = "crates/pdh-wasm-host" }
 pdh-wit = { path = "crates/pdh-wit" }

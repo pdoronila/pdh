@@ -1,14 +1,17 @@
 //! The `pdh` daemon as a library: profiles and agent sessions.
 //!
-//! Phase 3 runs headless and in-process (`pdh run`); the protocol server
-//! arrives in Phase 5. See docs/adr/0003-minimal-agent.md.
+//! [`Session`] is one agent session (a kernel with a profile's plugins).
+//! [`server`] hosts many of them behind the client protocol (Phase 5;
+//! docs/adr/0005-daemon-protocol.md); `pdh run --in-process` still drives a
+//! [`Session`] directly.
 
 pub mod export;
 pub mod logcli;
-mod printer;
+pub mod printer;
 mod process;
 pub mod profile;
 pub mod replay;
+pub mod server;
 mod session;
 
 use std::path::PathBuf;

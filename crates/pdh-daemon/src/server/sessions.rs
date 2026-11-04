@@ -1,0 +1,756 @@
+//! The daemon's sessions: create, resume, fork, list, search; turns and
+//! plugin management for each running one.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use pdh_kernel::Event;
+use pdh_log::{BlobStore, EventDraft, JsonlSink, SessionId};
+use pdh_protocol as proto;
+use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinHandle;
+
+use crate::profile::{Entry, Profile};
+use crate::{Approvals, DaemonError, Session, SessionOptions};
+
+/// Daemon-wide settings.
+#[derive(Clone)]
+pub struct DaemonConfig {
+    /// `$PDH_HOME`: sessions live in `<home>/sessions/<id>/`.
+    pub home: PathBuf,
+    /// Every connection must present this in `initialize`.
+    pub token: String,
+    /// Key for redaction markers; `None` uses `$PDH_HOME/redaction.key`.
+    pub redaction_key: Option<[u8; 32]>,
+}
+
+/// A session loaded in the daemon.
+pub struct Running {
+    pub id: String,
+    pub dir: PathBuf,
+    pub session: Session,
+    turn: Mutex<Option<JoinHandle<()>>>,
+    turns: AtomicU64,
+}
+
+impl Running {
+    pub fn log(&self) -> PathBuf {
+        self.dir.join("session.jsonl")
+    }
+
+    fn turn_running(&self) -> bool {
+        self.turn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|t| !t.is_finished())
+    }
+
+    pub fn state(&self) -> proto::SessionState {
+        if !self.turn_running() {
+            proto::SessionState::Idle
+        } else if self.session.pending_approvals().is_empty() {
+            proto::SessionState::Running
+        } else {
+            proto::SessionState::Waiting
+        }
+    }
+
+    pub fn pending(&self) -> Vec<proto::PendingApproval> {
+        self.session
+            .pending_approvals()
+            .into_iter()
+            .map(|e| proto::PendingApproval {
+                call_id: e.payload["call_id"].as_str().unwrap_or_default().to_owned(),
+                name: e.payload["name"].as_str().unwrap_or_default().to_owned(),
+                input: e.payload["input"].clone(),
+                seq: e.seq,
+                reason: e.payload["reason"].as_str().map(str::to_owned),
+            })
+            .collect()
+    }
+
+    /// Starts a turn in the background; progress is on the bus.
+    pub fn submit(
+        self: &Arc<Self>,
+        text: String,
+        images: Vec<proto::Image>,
+    ) -> Result<u64, proto::RpcError> {
+        let mut slot = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|t| !t.is_finished()) {
+            return Err(proto::RpcError::new(
+                proto::code::BUSY,
+                "a turn is already running in this session",
+            ));
+        }
+        for image in &images {
+            if image.data.len() > MAX_IMAGE_BASE64 {
+                return Err(proto::RpcError::new(
+                    proto::code::INVALID_PARAMS,
+                    "image larger than 5 MB",
+                ));
+            }
+        }
+        let turn = self.turns.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut input = json!({ "text": text });
+        if !images.is_empty() {
+            input["images"] = serde_json::to_value(&images).unwrap_or_default();
+        }
+        let running = Arc::clone(self);
+        *slot = Some(tokio::spawn(async move {
+            if let Err(error) = running.session.run_turn_input(input).await {
+                let _ = running.session.kernel().emit(
+                    "session.turn.failed",
+                    json!({ "turn": turn, "error": error.to_string() }),
+                );
+            }
+        }));
+        Ok(turn)
+    }
+
+    /// Aborts the running turn. Everything it was doing is dropped: open tool
+    /// calls are closed as `cancelled`, plugin instances mid-call are
+    /// discarded, and `session.turn.cancelled` tells the session store to
+    /// answer unanswered tool calls.
+    pub async fn cancel(&self) -> Result<bool, DaemonError> {
+        let task = self
+            .turn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(task) = task.filter(|t| !t.is_finished()) else {
+            return Ok(false);
+        };
+        task.abort();
+        let _ = task.await;
+        self.session.kernel().emit(
+            "session.turn.cancelled",
+            json!({ "turn": self.turns.load(Ordering::SeqCst) }),
+        )?;
+        Ok(true)
+    }
+
+    pub async fn close(&self) -> Result<(), DaemonError> {
+        if let Some(task) = self
+            .turn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
+        self.session.close().await
+    }
+
+    pub async fn plugins(&self) -> Result<Vec<proto::PluginInfo>, DaemonError> {
+        let snapshot = self.session.kernel().snapshot().await?;
+        let slots = self.session.slots().await;
+        let hashes = self.session.artifact_hashes();
+        let mut out = Vec::new();
+        for p in &snapshot.plugins {
+            let slot = slots.iter().find(|(_, id)| id == &p.id);
+            let provides: Vec<String> = snapshot
+                .providers
+                .iter()
+                .filter(|(_, ids)| ids.contains(&p.id))
+                .map(|(s, _)| s.as_str().to_owned())
+                .collect();
+            out.push(proto::PluginInfo {
+                slot: slot.map(|(e, _)| e.slot.clone()),
+                plugin: p.id.as_str().to_owned(),
+                version: p.version.clone(),
+                state: format!("{:?}", p.state).to_lowercase(),
+                source: slot.and_then(|(e, _)| source_of(e)),
+                config: slot.map(|(e, _)| e.config.clone()).unwrap_or(Value::Null),
+                artifact_hash: hashes.get(p.id.as_str()).cloned(),
+                provides,
+                requires: p.require.iter().map(|s| s.as_str().to_owned()).collect(),
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn load_plugin(&self, req: proto::PluginLoad) -> Result<proto::Loaded, DaemonError> {
+        let current = self
+            .session
+            .slots()
+            .await
+            .into_iter()
+            .find(|(e, _)| e.slot == req.slot)
+            .map(|(e, _)| e);
+        let mut entry = match (&req.source, current) {
+            (Some(_), current) => Entry {
+                slot: req.slot.clone(),
+                wasm: None,
+                process: None,
+                native: None,
+                config: current
+                    .as_ref()
+                    .map(|c| c.config.clone())
+                    .unwrap_or_else(|| json!({})),
+                env: current.map(|c| c.env).unwrap_or_default(),
+            },
+            (None, Some(current)) => current,
+            (None, None) => {
+                return Err(DaemonError::Profile(format!(
+                    "no slot {:?}; give a source to add one",
+                    req.slot
+                )));
+            }
+        };
+        match req.source {
+            Some(proto::PluginSource::Wasm(dir)) => entry.wasm = Some(dir),
+            Some(proto::PluginSource::Process(dir)) => entry.process = Some(dir),
+            Some(proto::PluginSource::Native(name)) => entry.native = Some(name),
+            None => {}
+        }
+        if let Some(config) = req.config {
+            entry.config = config;
+        }
+        if let Some(env) = req.env {
+            entry.env = env;
+        }
+        self.put(entry).await
+    }
+
+    pub async fn set_config(
+        &self,
+        slot: &str,
+        config: Value,
+    ) -> Result<proto::Loaded, DaemonError> {
+        let mut entry = self
+            .session
+            .slots()
+            .await
+            .into_iter()
+            .find(|(e, _)| e.slot == slot)
+            .map(|(e, _)| e)
+            .ok_or_else(|| DaemonError::Profile(format!("no slot {slot:?}")))?;
+        entry.config = config;
+        self.put(entry).await
+    }
+
+    async fn put(&self, entry: Entry) -> Result<proto::Loaded, DaemonError> {
+        let id = self.session.set_slot(entry).await?;
+        self.session.kernel().settle().await?;
+        let state = self
+            .session
+            .kernel()
+            .snapshot()
+            .await?
+            .state(id.as_str())
+            .map(|s| format!("{s:?}").to_lowercase())
+            .unwrap_or_else(|| "unknown".into());
+        Ok(proto::Loaded {
+            plugin: id.as_str().to_owned(),
+            state,
+        })
+    }
+}
+
+/// 5 MB of image, base64-encoded.
+const MAX_IMAGE_BASE64: usize = 5 * 1024 * 1024 * 4 / 3 + 4;
+
+fn source_of(entry: &Entry) -> Option<proto::PluginSource> {
+    match (&entry.wasm, &entry.process, &entry.native) {
+        (Some(d), _, _) => Some(proto::PluginSource::Wasm(d.clone())),
+        (_, Some(d), _) => Some(proto::PluginSource::Process(d.clone())),
+        (_, _, Some(n)) => Some(proto::PluginSource::Native(n.clone())),
+        _ => None,
+    }
+}
+
+/// All sessions the daemon has loaded.
+pub struct Sessions {
+    pub config: DaemonConfig,
+    running: AsyncMutex<HashMap<String, Arc<Running>>>,
+}
+
+impl Sessions {
+    pub fn new(config: DaemonConfig) -> Self {
+        Self {
+            config,
+            running: AsyncMutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.config.home.join("sessions")
+    }
+
+    fn dir(&self, id: &str) -> Result<PathBuf, proto::RpcError> {
+        uuid_of(id)?;
+        Ok(self.sessions_dir().join(id))
+    }
+
+    pub async fn get(&self, id: &str) -> Option<Arc<Running>> {
+        self.running.lock().await.get(id).cloned()
+    }
+
+    /// The running session, or an error saying it is not loaded.
+    pub async fn running(&self, id: &str) -> Result<Arc<Running>, proto::RpcError> {
+        self.get(id).await.ok_or_else(|| {
+            proto::RpcError::new(
+                proto::code::NO_SUCH_SESSION,
+                format!("session {id} is not running; attach to resume it"),
+            )
+        })
+    }
+
+    pub async fn create(&self, req: proto::SessionCreate) -> Result<proto::Created, DaemonError> {
+        let id = SessionId::new();
+        let dir = self.sessions_dir().join(id.0.to_string());
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| DaemonError::Profile(format!("{}: {e}", dir.display())))?;
+        let base = absolute_parent(&req.profile);
+        let profile = Profile::read(&req.profile)?.absolute(&base);
+        write_profile(&dir, &profile)?;
+        if let Some(title) = &req.title {
+            let _ = std::fs::write(dir.join("title"), title);
+        }
+        let running = self.start(id, &dir, &req.workspace, false, req.env).await?;
+        Ok(proto::Created {
+            session_id: running.id.clone(),
+            log: running.log(),
+        })
+    }
+
+    /// Loads a stopped session from its log, or returns the running one.
+    /// The bool says whether it was resumed by this call.
+    pub async fn resume(
+        &self,
+        id: &str,
+        env: BTreeMap<String, String>,
+    ) -> Result<(Arc<Running>, bool), DaemonError> {
+        if let Some(running) = self.get(id).await {
+            return Ok((running, false));
+        }
+        let dir = self.dir(id).map_err(|e| DaemonError::Profile(e.message))?;
+        let log = dir.join("session.jsonl");
+        let meta =
+            read_meta(&log).ok_or_else(|| DaemonError::Profile(format!("no session {id}")))?;
+        if !dir.join("profile.toml").is_file() {
+            let profile = meta.profile.clone().ok_or_else(|| {
+                DaemonError::Profile(format!("session {id} has no profile to resume with"))
+            })?;
+            let profile = Profile::read(&profile)?.absolute(&absolute_parent(&profile));
+            write_profile(&dir, &profile)?;
+        }
+        let workspace = meta
+            .workspace
+            .clone()
+            .ok_or_else(|| DaemonError::Profile(format!("session {id} has no workspace")))?;
+        let running = self
+            .start(meta.session, &dir, &workspace, true, env)
+            .await?;
+        Ok((running, true))
+    }
+
+    async fn start(
+        &self,
+        id: SessionId,
+        dir: &Path,
+        workspace: &Path,
+        resume: bool,
+        env: BTreeMap<String, String>,
+    ) -> Result<Arc<Running>, DaemonError> {
+        let mut running = self.running.lock().await;
+        let key = id.0.to_string();
+        if let Some(existing) = running.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        let log = dir.join("session.jsonl");
+        let turns = if resume { count_turns(&log) } else { 0 };
+        let session = Session::start(SessionOptions {
+            profile: dir.join("profile.toml"),
+            workspace: workspace.to_owned(),
+            log_path: log,
+            resume,
+            approvals: Approvals::External,
+            transcript: None,
+            redaction_key: self.config.redaction_key,
+            replay: None,
+            session_id: Some(id),
+            env,
+        })
+        .await?;
+        let r = Arc::new(Running {
+            id: key.clone(),
+            dir: dir.to_owned(),
+            session,
+            turn: Mutex::new(None),
+            turns: AtomicU64::new(turns),
+        });
+        running.insert(key, Arc::clone(&r));
+        Ok(r)
+    }
+
+    pub async fn close(&self, id: &str) -> Result<bool, DaemonError> {
+        let removed = self.running.lock().await.remove(id);
+        match removed {
+            Some(r) => {
+                r.close().await?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Flushes every running session's log to disk.
+    pub async fn flush_all(&self) {
+        let running: Vec<_> = self.running.lock().await.values().cloned().collect();
+        for r in running {
+            if let Err(error) = r.session.kernel().flush_log() {
+                tracing::warn!(id = %r.id, %error, "flushing a session log");
+            }
+        }
+    }
+
+    pub async fn close_all(&self) {
+        let all: Vec<_> = self.running.lock().await.drain().collect();
+        for (id, r) in all {
+            if let Err(error) = r.close().await {
+                tracing::warn!(%id, %error, "closing session");
+            }
+        }
+    }
+
+    pub async fn list(&self) -> Vec<proto::SessionInfo> {
+        self.flush_all().await;
+        let running = self.running.lock().await.clone();
+        let mut out = Vec::new();
+        let Ok(entries) = std::fs::read_dir(self.sessions_dir()) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            let log = dir.join("session.jsonl");
+            let Some(meta) = read_meta(&log) else {
+                continue;
+            };
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let state = running
+                .get(&id)
+                .map(|r| r.state())
+                .unwrap_or(proto::SessionState::Stopped);
+            let title = std::fs::read_to_string(dir.join("title"))
+                .ok()
+                .or(meta.title);
+            out.push(proto::SessionInfo {
+                session_id: id,
+                title,
+                profile: meta.profile,
+                workspace: meta.workspace,
+                state,
+                head: meta.head,
+                updated: meta.updated,
+                turns: meta.turns,
+                forked_from: meta.forked_from,
+            });
+        }
+        out.sort_by(|a, b| b.updated.cmp(&a.updated));
+        out
+    }
+
+    /// Full-text search over every session's index, best matches first.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<proto::SearchHit> {
+        let mut hits = Vec::new();
+        let Ok(entries) = std::fs::read_dir(self.sessions_dir()) else {
+            return hits;
+        };
+        for entry in entries.flatten() {
+            let log = entry.path().join("session.jsonl");
+            if !log.is_file() {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let index = match pdh_index::Index::open(&log) {
+                Ok(index) => index,
+                Err(error) => {
+                    tracing::warn!(%id, %error, "indexing for search");
+                    continue;
+                }
+            };
+            match index.search_ranked(query, limit) {
+                Ok(rows) => {
+                    for (row, rank) in rows {
+                        let snippet = index
+                            .event(row.seq)
+                            .ok()
+                            .flatten()
+                            .map(|e| snippet(&e.payload, query))
+                            .unwrap_or_default();
+                        hits.push(proto::SearchHit {
+                            session_id: id.clone(),
+                            seq: row.seq,
+                            topic: row.topic,
+                            ts: row.ts,
+                            snippet,
+                            rank,
+                        });
+                    }
+                }
+                Err(error) => tracing::debug!(%id, %error, "search"),
+            }
+        }
+        // FTS5 rank: lower is better.
+        hits.sort_by(|a, b| a.rank.total_cmp(&b.rank));
+        hits.truncate(limit);
+        hits
+    }
+
+    /// A new session holding turns `1..=turn` of `id`, ready to continue.
+    pub async fn fork(&self, req: proto::SessionFork) -> Result<proto::Created, DaemonError> {
+        let src_dir = self
+            .dir(&req.session_id)
+            .map_err(|e| DaemonError::Profile(e.message))?;
+        let src_log = src_dir.join("session.jsonl");
+        if let Some(running) = self.get(&req.session_id).await {
+            running.session.kernel().flush_log()?;
+        }
+        let meta = read_meta(&src_log)
+            .ok_or_else(|| DaemonError::Profile(format!("no session {}", req.session_id)))?;
+        let events = read_events(&src_log, 0)?;
+        let cut = events
+            .iter()
+            .filter(|e| e.topic == "session.user")
+            .nth(req.turn as usize)
+            .map(|e| e.seq)
+            .unwrap_or(u64::MAX);
+
+        let id = SessionId::new();
+        let dir = self.sessions_dir().join(id.0.to_string());
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| DaemonError::Profile(format!("{}: {e}", dir.display())))?;
+        let profile_src = src_dir.join("profile.toml");
+        let profile = if profile_src.is_file() {
+            Profile::read(&profile_src)?
+        } else {
+            let path = meta
+                .profile
+                .clone()
+                .ok_or_else(|| DaemonError::Profile("source session has no profile".into()))?;
+            Profile::read(&path)?.absolute(&absolute_parent(&path))
+        };
+        write_profile(&dir, &profile)?;
+
+        let log = dir.join("session.jsonl");
+        let mut sink = JsonlSink::create(&log, id)
+            .map_err(|e| DaemonError::Profile(e.to_string()))?
+            .with_blobs(BlobStore::for_log(&log), pdh_log::DEFAULT_BLOB_THRESHOLD);
+        let mut copied = 0u64;
+        let mut seqs: HashMap<u64, u64> = HashMap::new();
+        let header = EventDraft::new(
+            "session.forked",
+            pdh_log::PluginRef::new("pdh.daemon", env!("CARGO_PKG_VERSION")),
+            pdh_log::ScopeId(0),
+            json!({ "of": req.session_id, "turn": req.turn, "at_seq": cut }),
+        );
+        sink.append(header)
+            .map_err(|e| DaemonError::Profile(e.to_string()))?;
+        for e in events.iter().filter(|e| e.seq < cut && forkable(&e.topic)) {
+            let mut draft = EventDraft::new(
+                e.topic.clone(),
+                e.source.clone(),
+                e.scope,
+                e.payload.clone(),
+            );
+            draft.ts = e.ts;
+            draft.cause = e.cause.and_then(|c| seqs.get(&c).copied());
+            let written = sink
+                .append(draft)
+                .map_err(|e| DaemonError::Profile(e.to_string()))?;
+            seqs.insert(e.seq, written.seq);
+            copied += 1;
+        }
+        sink.flush()
+            .map_err(|e| DaemonError::Profile(e.to_string()))?;
+        drop(sink);
+        tracing::info!(from = %req.session_id, turn = req.turn, copied, "forked session");
+
+        let workspace = meta
+            .workspace
+            .ok_or_else(|| DaemonError::Profile("source session has no workspace".into()))?;
+        let running = self.start(id, &dir, &workspace, true, req.env).await?;
+        Ok(proto::Created {
+            session_id: running.id.clone(),
+            log,
+        })
+    }
+}
+
+/// What a fork carries over: the conversation and its lifecycle, not the
+/// plugin mounts of the original process.
+fn forkable(topic: &str) -> bool {
+    let conversation = topic.starts_with("session.")
+        || topic.starts_with("tool.call.")
+        || topic.starts_with("model.")
+        || topic.starts_with("context.");
+    conversation
+        && !matches!(
+            topic,
+            "session.started" | "session.replay" | "session.forked"
+        )
+}
+
+fn uuid_of(id: &str) -> Result<uuid::Uuid, proto::RpcError> {
+    uuid::Uuid::parse_str(id).map_err(|_| {
+        proto::RpcError::new(
+            proto::code::NO_SUCH_SESSION,
+            format!("{id:?} is not a session id"),
+        )
+    })
+}
+
+fn absolute_parent(path: &Path) -> PathBuf {
+    std::path::absolute(path)
+        .unwrap_or_else(|_| path.to_owned())
+        .parent()
+        .map(Path::to_owned)
+        .unwrap_or_default()
+}
+
+fn write_profile(dir: &Path, profile: &Profile) -> Result<(), DaemonError> {
+    let text = toml::to_string(profile).map_err(|e| DaemonError::Profile(e.to_string()))?;
+    std::fs::write(dir.join("profile.toml"), text)
+        .map_err(|e| DaemonError::Profile(format!("writing profile: {e}")))
+}
+
+/// Facts about a session read from its log without loading it.
+struct Meta {
+    session: SessionId,
+    profile: Option<PathBuf>,
+    workspace: Option<PathBuf>,
+    title: Option<String>,
+    head: Option<u64>,
+    updated: Option<String>,
+    turns: u64,
+    forked_from: Option<String>,
+}
+
+fn read_meta(log: &Path) -> Option<Meta> {
+    let file = std::fs::File::open(log).ok()?;
+    let mut meta: Option<Meta> = None;
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else { break };
+        // A partial last line (being written) or a damaged one: stop there.
+        let Ok(event) = serde_json::from_str::<Event>(&line) else {
+            break;
+        };
+        let m = meta.get_or_insert(Meta {
+            session: event.session,
+            profile: None,
+            workspace: None,
+            title: None,
+            head: None,
+            updated: None,
+            turns: 0,
+            forked_from: None,
+        });
+        match event.topic.as_str() {
+            "session.started" => {
+                if m.profile.is_none() {
+                    m.profile = event.payload["profile"].as_str().map(PathBuf::from);
+                }
+                if m.workspace.is_none() {
+                    m.workspace = event.payload["workspace"].as_str().map(PathBuf::from);
+                }
+            }
+            "session.forked" => {
+                m.forked_from = event.payload["of"].as_str().map(str::to_owned);
+            }
+            "session.user" => {
+                m.turns += 1;
+                if m.title.is_none() {
+                    m.title = event.payload["text"].as_str().map(|t| {
+                        t.lines()
+                            .next()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(80)
+                            .collect()
+                    });
+                }
+            }
+            _ => {}
+        }
+        m.head = Some(event.seq);
+        m.updated = Some(event.ts.to_rfc3339());
+    }
+    meta
+}
+
+fn count_turns(log: &Path) -> u64 {
+    read_meta(log).map(|m| m.turns).unwrap_or(0)
+}
+
+/// Events from `from_seq` on, hydrated, stopping at a partial last line.
+pub fn read_events(log: &Path, from_seq: u64) -> Result<Vec<Event>, DaemonError> {
+    let file = std::fs::File::open(log)
+        .map_err(|e| DaemonError::Profile(format!("{}: {e}", log.display())))?;
+    let blobs = BlobStore::for_log(log);
+    let mut reader = BufReader::new(file);
+    let mut out = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| DaemonError::Profile(e.to_string()))?;
+        if n == 0 || !line.ends_with('\n') {
+            break;
+        }
+        let mut event: Event = serde_json::from_str(line.trim_end())
+            .map_err(|e| DaemonError::Profile(format!("{}: {e}", log.display())))?;
+        if event.seq < from_seq {
+            continue;
+        }
+        if let Err(error) = pdh_log::hydrate(&mut event.payload, &blobs) {
+            tracing::warn!(seq = event.seq, %error, "blob missing");
+        }
+        out.push(event);
+    }
+    Ok(out)
+}
+
+/// A short excerpt of the payload's text around the first query term.
+fn snippet(payload: &Value, query: &str) -> String {
+    let mut text = String::new();
+    collect_text(payload, &mut text);
+    let lower = text.to_lowercase();
+    let term = query
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .find(|t| !t.is_empty() && !matches!(*t, "AND" | "OR" | "NOT" | "NEAR"))
+        .unwrap_or("")
+        .to_lowercase();
+    let at = if term.is_empty() {
+        0
+    } else {
+        lower.find(&term).unwrap_or(0)
+    };
+    let start = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .filter(|&i| i <= at)
+        .rev()
+        .nth(40)
+        .unwrap_or(0);
+    let excerpt: String = text[start..].chars().take(120).collect();
+    excerpt.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn collect_text(value: &Value, out: &mut String) {
+    match value {
+        Value::String(s) => {
+            out.push_str(s);
+            out.push(' ');
+        }
+        Value::Array(items) => items.iter().for_each(|v| collect_text(v, out)),
+        Value::Object(map) => map.values().for_each(|v| collect_text(v, out)),
+        _ => {}
+    }
+}

@@ -56,8 +56,50 @@ pub(crate) fn new_store(
     Ok(store)
 }
 
+/// The locked instance slot for one call. If the call does not reach
+/// [`CallSlot::done`] (its future was dropped by a cancelled turn, or it
+/// failed part-way), the instance is discarded: a store abandoned mid-call
+/// cannot be re-entered safely, and plugin state lives in the log anyway.
+/// The next call instantiates a fresh one.
+pub(crate) struct CallSlot<'a, B> {
+    guard: tokio::sync::MutexGuard<'a, Option<Instance<B>>>,
+    done: bool,
+}
+
+impl<'a, B> CallSlot<'a, B> {
+    pub(crate) fn new(guard: tokio::sync::MutexGuard<'a, Option<Instance<B>>>) -> Self {
+        Self { guard, done: false }
+    }
+
+    /// The call completed; keep the instance for the next one.
+    pub(crate) fn done(&mut self) {
+        self.done = true;
+    }
+}
+
+impl<B> std::ops::Deref for CallSlot<'_, B> {
+    type Target = Option<Instance<B>>;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<B> std::ops::DerefMut for CallSlot<'_, B> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<B> Drop for CallSlot<'_, B> {
+    fn drop(&mut self) {
+        if !self.done {
+            *self.guard = None;
+        }
+    }
+}
+
 /// Locks the service's instance slot, instantiating on first use, and
-/// refills fuel for the call. Evaluates to the slot guard.
+/// refills fuel for the call. Evaluates to a [`CallSlot`].
 macro_rules! instance {
     ($service:expr, $pre:expr) => {{
         let mut slot = $service.instance.lock().await;
@@ -75,7 +117,7 @@ macro_rules! instance {
                 .set_fuel($service.loaded.fuel)
                 .map_err($crate::runtime::failed("setting fuel"))?;
         }
-        slot
+        $crate::runtime::CallSlot::new(slot)
     }};
 }
 pub(crate) use instance;

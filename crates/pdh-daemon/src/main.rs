@@ -1,8 +1,10 @@
-//! `pdh`: run the agent headless, or verify a session log.
+//! `pdh`: the daemon, and command-line clients of it.
 //!
 //! ```text
-//! pdh run --profile <name|path> [--workspace <dir>] [--session <dir> | --resume <dir>] [--yes] "prompt"
-//! pdh verify <session.jsonl>
+//! pdh daemon [stop|status]
+//! pdh run --profile <name|path> [--workspace <dir>] [--resume <id>] [--yes] "prompt"
+//! pdh tui
+//! pdh log ... ; pdh replay ... ; pdh verify <session.jsonl>
 //! ```
 
 use std::path::PathBuf;
@@ -10,9 +12,13 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use pdh_daemon::logcli::{self, TreeRoot};
 use pdh_daemon::{Approvals, Session, SessionOptions, pdh_home, profile};
+use tokio::io::AsyncBufReadExt;
 
 const USAGE: &str = "usage:
-  pdh run --profile <name|path> [--workspace <dir>] [--session <dir> | --resume <dir>] [--yes] \"prompt\"
+  pdh daemon [stop|status]
+  pdh run --profile <name|path> [--workspace <dir>] [--resume <id>] [--yes] \"prompt\"
+  pdh run --in-process [--session <dir> | --resume <dir>] ...   (no daemon)
+  pdh tui
   pdh log tail|tree|list|search|stats|verify|export [<session>|last] ...   (pdh log help)
   pdh replay <session> [--profile <p>] [--swap <slot>=<profile.toml>]... [--live-tools --workspace <dir>] [--yes]
   pdh verify <session.jsonl>";
@@ -35,6 +41,8 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("run") => run(&args[1..]).await,
+        Some("daemon") => daemon(&args[1..]).await,
+        Some("tui") => tui(&args[1..]),
         Some("log") => log(&args[1..]).await,
         Some("replay") => replay(&args[1..]).await,
         Some("verify") => {
@@ -51,59 +59,308 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn run(args: &[String]) -> Result<()> {
-    let mut profile_arg = None;
-    let mut workspace = std::env::current_dir()?;
-    let mut session_dir = None;
-    let mut resume = false;
-    let mut approvals = Approvals::Stdin;
+struct RunArgs {
+    profile: Option<String>,
+    workspace: PathBuf,
+    session_dir: Option<PathBuf>,
+    resume: Option<String>,
+    yes: bool,
+    in_process: bool,
+    prompt: String,
+}
+
+fn run_args(args: &[String]) -> Result<RunArgs> {
+    let mut out = RunArgs {
+        profile: None,
+        workspace: std::env::current_dir()?,
+        session_dir: None,
+        resume: None,
+        yes: false,
+        in_process: false,
+        prompt: String::new(),
+    };
     let mut prompt = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || it.next().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
-            "--profile" => profile_arg = Some(value()?.clone()),
-            "--workspace" => workspace = PathBuf::from(value()?),
-            "--session" => session_dir = Some(PathBuf::from(value()?)),
-            "--resume" => {
-                session_dir = Some(PathBuf::from(value()?));
-                resume = true;
+            "--profile" => out.profile = Some(value()?.clone()),
+            "--workspace" => out.workspace = PathBuf::from(value()?),
+            // A session dir of your choosing means running in this process.
+            "--session" => {
+                out.session_dir = Some(PathBuf::from(value()?));
+                out.in_process = true;
             }
-            "--yes" => approvals = Approvals::Always(true),
+            "--resume" => out.resume = Some(value()?.clone()),
+            "--yes" => out.yes = true,
+            "--in-process" => out.in_process = true,
             flag if flag.starts_with("--") => bail!("unknown flag {flag}\n{USAGE}"),
             text if prompt.is_none() => prompt = Some(text.to_owned()),
             extra => bail!("unexpected argument {extra:?}\n{USAGE}"),
         }
     }
-    let home = pdh_home();
-    let profile = profile::locate(profile_arg.as_deref().unwrap_or("minimal"), &home)?;
-    let prompt = prompt.context(USAGE)?;
-    let workspace = workspace
+    out.prompt = prompt.context(USAGE)?;
+    out.workspace = out
+        .workspace
         .canonicalize()
-        .with_context(|| format!("workspace {}", workspace.display()))?;
-    let session_dir = session_dir.unwrap_or_else(|| {
-        home.join("sessions")
-            .join(pdh_log::SessionId::new().to_string())
-    });
+        .with_context(|| format!("workspace {}", out.workspace.display()))?;
+    Ok(out)
+}
+
+async fn run(args: &[String]) -> Result<()> {
+    let args = run_args(args)?;
+    if args.in_process {
+        run_in_process(args).await
+    } else {
+        run_client(args).await
+    }
+}
+
+/// Phase 3's path: the session lives in this process.
+async fn run_in_process(args: RunArgs) -> Result<()> {
+    let home = pdh_home();
+    let profile = profile::locate(args.profile.as_deref().unwrap_or("minimal"), &home)?;
+    let (session_dir, resume) = match (&args.resume, args.session_dir) {
+        (Some(dir), _) => (PathBuf::from(dir), true),
+        (None, Some(dir)) => (dir, false),
+        (None, None) => (
+            home.join("sessions")
+                .join(pdh_log::SessionId::new().to_string()),
+            false,
+        ),
+    };
     std::fs::create_dir_all(&session_dir)
         .with_context(|| format!("creating {}", session_dir.display()))?;
-
     let session = Session::start(SessionOptions {
         profile,
-        workspace,
+        workspace: args.workspace,
         log_path: session_dir.join("session.jsonl"),
         resume,
-        approvals,
+        approvals: if args.yes {
+            Approvals::Always(true)
+        } else {
+            Approvals::Stdin
+        },
         transcript: Some(Box::new(std::io::stdout())),
         redaction_key: None,
         replay: None,
+        session_id: None,
+        env: Default::default(),
     })
     .await?;
-    let outcome = session.run_turn(&prompt).await;
+    let outcome = session.run_turn(&args.prompt).await;
     session.shutdown().await?;
     eprintln!("session: {} (resume with --resume)", session_dir.display());
     outcome?;
     Ok(())
+}
+
+/// A thin protocol client: the session lives in the daemon (started if
+/// needed) and outlives this process.
+async fn run_client(args: RunArgs) -> Result<()> {
+    use pdh_client::pdh_protocol as proto;
+    let home = pdh_home();
+    let mut endpoint = pdh_client::Endpoint::new(home.clone(), "pdh-run");
+    endpoint.pdh_bin = std::env::current_exe().ok();
+    let (client, mut notices) = pdh_client::connect_or_start(&endpoint).await?;
+
+    let profile = match &args.profile {
+        Some(p) => Some(std::path::absolute(profile::locate(p, &home)?)?),
+        None if args.resume.is_none() => {
+            Some(std::path::absolute(profile::locate("minimal", &home)?)?)
+        }
+        None => None,
+    };
+    let env = profile
+        .as_deref()
+        .map(pdh_client::granted_env)
+        .unwrap_or_default();
+    let session_id = match &args.resume {
+        Some(arg) => {
+            // An id, or a session dir named by its id.
+            PathBuf::from(arg)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| arg.clone())
+        }
+        None => {
+            let created = client
+                .call(proto::SessionCreate {
+                    profile: profile.clone().context("a profile is needed")?,
+                    workspace: args.workspace.clone(),
+                    env: env.clone(),
+                    title: None,
+                })
+                .await?;
+            created.session_id
+        }
+    };
+    let attached = client
+        .call(proto::SessionAttach {
+            session_id: session_id.clone(),
+            topics: Vec::new(),
+            from_seq: None,
+            env,
+        })
+        .await?;
+    let submitted = client
+        .call(proto::TurnSubmit {
+            session_id: session_id.clone(),
+            text: args.prompt.clone(),
+            images: Vec::new(),
+        })
+        .await?;
+    tracing::debug!(turn = submitted.turn, head = ?attached.head, "turn submitted");
+
+    let mut printer = pdh_daemon::printer::Printer::new(Box::new(std::io::stdout()));
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let outcome: Result<()> = loop {
+        let notice = tokio::select! {
+            notice = notices.recv() => notice,
+            _ = tokio::signal::ctrl_c() => {
+                printer.finish();
+                eprintln!("cancelling the turn…");
+                let _ = client.call(proto::TurnCancel { session_id: session_id.clone() }).await;
+                continue;
+            }
+        };
+        let Some(notice) = notice else {
+            break Err(anyhow::anyhow!("the daemon closed the connection"));
+        };
+        let proto::Notice::Event { event, .. } = notice else {
+            continue;
+        };
+        printer.event(&event);
+        let p = &event.payload;
+        match event.topic.as_str() {
+            "tool.call.approval.requested" => {
+                let approved = if args.yes {
+                    true
+                } else {
+                    printer.finish();
+                    eprint!(
+                        "approve {} {}? [y/N] ",
+                        p["name"].as_str().unwrap_or("?"),
+                        p["input"]
+                    );
+                    use std::io::Write as _;
+                    let _ = std::io::stderr().flush();
+                    matches!(stdin.next_line().await, Ok(Some(line)) if line.trim().eq_ignore_ascii_case("y"))
+                };
+                let call_id = p["call_id"].as_str().unwrap_or_default().to_owned();
+                if let Err(error) = client
+                    .call(proto::ApprovalRespond {
+                        session_id: session_id.clone(),
+                        call_id,
+                        approved,
+                    })
+                    .await
+                {
+                    tracing::warn!(%error, "answering an approval");
+                }
+            }
+            "session.turn.finished" => match p["error"].as_str() {
+                Some(error) => break Err(anyhow::anyhow!("turn stopped: {error}")),
+                None => break Ok(()),
+            },
+            "session.turn.failed" => {
+                break Err(anyhow::anyhow!(
+                    "{}",
+                    p["error"].as_str().unwrap_or("the turn failed")
+                ));
+            }
+            "session.turn.cancelled" => break Err(anyhow::anyhow!("turn cancelled")),
+            _ => {}
+        }
+    };
+    printer.finish();
+    let _ = client
+        .call(proto::SessionDetach {
+            session_id: session_id.clone(),
+        })
+        .await;
+    eprintln!("session: {session_id} (resume with --resume {session_id})");
+    outcome
+}
+
+/// `pdh daemon` runs it in the foreground until Ctrl-C or SIGTERM;
+/// `pdh daemon stop` stops the running one; `pdh daemon status` reports it.
+async fn daemon(args: &[String]) -> Result<()> {
+    use pdh_daemon::server::{Daemon, DaemonConfig, ServeOptions, new_token};
+    let home = pdh_home();
+    match args.first().map(String::as_str) {
+        None => {}
+        Some("status") => {
+            match pdh_client::pdh_protocol::runtime::read(&home) {
+                Some(info) => println!(
+                    "pid {}\nsocket {}\nwebsocket {}",
+                    info.pid,
+                    info.socket.display(),
+                    info.ws_url.as_deref().unwrap_or("-")
+                ),
+                None => println!("no daemon running ({})", home.display()),
+            }
+            return Ok(());
+        }
+        Some("stop") => {
+            let info =
+                pdh_client::pdh_protocol::runtime::read(&home).context("no daemon is running")?;
+            let status = std::process::Command::new("kill")
+                .arg(info.pid.to_string())
+                .status()?;
+            if !status.success() {
+                bail!("could not signal pid {}", info.pid);
+            }
+            println!("stopped pid {}", info.pid);
+            return Ok(());
+        }
+        Some(other) => bail!("unknown daemon command {other:?}\n{USAGE}"),
+    }
+    let daemon = Daemon::serve(ServeOptions {
+        config: DaemonConfig {
+            home: home.clone(),
+            token: new_token()?,
+            redaction_key: None,
+        },
+        socket: None,
+        websocket: true,
+        write_runtime_info: true,
+    })
+    .await?;
+    eprintln!(
+        "pdh daemon {} listening on {}{}",
+        std::process::id(),
+        daemon.socket.display(),
+        daemon
+            .ws_addr
+            .map(|a| format!(" and ws://{a}"))
+            .unwrap_or_default()
+    );
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+    eprintln!("pdh daemon stopping");
+    daemon.shutdown().await;
+    Ok(())
+}
+
+/// Runs the TUI (`pdh-tui`, next to this binary or on PATH).
+fn tui(args: &[String]) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let exe = std::env::current_exe()?;
+    let sibling = exe.with_file_name("pdh-tui");
+    let bin = if sibling.is_file() {
+        sibling
+    } else {
+        PathBuf::from("pdh-tui")
+    };
+    let error = std::process::Command::new(&bin)
+        .args(args)
+        .env("PDH_BIN", &exe)
+        .exec();
+    bail!("running {}: {error}", bin.display())
 }
 
 /// Splits `pdh log <cmd> [<session>] rest...` where the session is optional

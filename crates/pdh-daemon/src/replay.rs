@@ -104,6 +104,8 @@ pub async fn replay(options: ReplayOptions) -> Result<ReplayReport, DaemonError>
         transcript: None,
         redaction_key: options.redaction_key,
         replay: (!options.live_tools).then(|| pdh_native::recorded_calls(&original)),
+        session_id: None,
+        env: Default::default(),
     })
     .await?;
     let swaps: Vec<String> = options

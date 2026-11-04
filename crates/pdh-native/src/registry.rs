@@ -153,6 +153,41 @@ impl ServiceObj for Registry {
     }
 }
 
+/// Closes a tool call with `status: "cancelled"` if `dispatch` is dropped
+/// before it finishes (a cancelled turn aborts the loop's call mid-flight).
+struct Unfinished {
+    ctx: Context,
+    call_id: String,
+    name: String,
+    /// Seq of the call's latest lifecycle event (the cause of `finished`).
+    last: std::sync::atomic::AtomicU64,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl Unfinished {
+    fn at(&self, seq: u64) {
+        self.last.store(seq, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let cause = self.last.load(std::sync::atomic::Ordering::SeqCst);
+        let payload = json!({
+            "call_id": self.call_id,
+            "name": self.name,
+            "status": "cancelled",
+            "message": "cancelled by the user",
+        });
+        if let Err(error) = self.ctx.emit_caused("tool.call.finished", payload, cause) {
+            tracing::warn!(%error, "could not record a cancelled tool call");
+        }
+    }
+}
+
 fn kernel_err(e: pdh_kernel::KernelError) -> ServiceError {
     ServiceError::Failed(e.to_string())
 }
@@ -192,7 +227,19 @@ impl Registry {
         let call = json!({ "call_id": call_id, "name": name, "input": input });
 
         let requested = self.emit("tool.call.requested", call.clone(), args["cause"].as_u64())?;
+        // If this future is dropped before `finish` (the turn was cancelled),
+        // the guard still closes the call in the log.
+        let unfinished = Unfinished {
+            ctx: self.ctx.clone(),
+            call_id: call_id.clone(),
+            name: name.clone(),
+            last: std::sync::atomic::AtomicU64::new(requested),
+            armed: std::sync::atomic::AtomicBool::new(true),
+        };
         let finish = |status: &str, detail: Value, cause: u64| -> Result<Value, ServiceError> {
+            unfinished
+                .armed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             let mut payload = json!({ "call_id": call_id, "name": name, "status": status });
             let mut result = json!({ "status": status });
             if let (Some(p), Some(r), Some(d)) = (
@@ -265,12 +312,23 @@ impl Registry {
             );
         };
 
-        let policy = self
-            .ctx
-            .inject(&svc("policy@1"))
-            .map_err(kernel_err)?
-            .ok_or_else(|| ServiceError::Failed("no policy@1 provider".into()))?;
-        let verdict = policy.call("decide", json!({ "call": call })).await?;
+        let Some(policy) = self.ctx.inject(&svc("policy@1")).ok().flatten() else {
+            return finish(
+                "error",
+                json!({ "message": "no policy@1 provider" }),
+                requested,
+            );
+        };
+        let verdict = match policy.call("decide", json!({ "call": call })).await {
+            Ok(verdict) => verdict,
+            Err(error) => {
+                return finish(
+                    "error",
+                    json!({ "message": format!("policy: {error}") }),
+                    requested,
+                );
+            }
+        };
         let decision = verdict["decision"].as_str().unwrap_or("deny").to_owned();
         let reason = verdict["reason"].clone();
         let decided = self.emit(
@@ -278,6 +336,7 @@ impl Registry {
             json!({ "call_id": call_id, "decision": decision, "reason": reason }),
             Some(requested),
         )?;
+        unfinished.at(decided);
 
         let approved_at = match decision.as_str() {
             "allow" => decided,
@@ -291,7 +350,7 @@ impl Registry {
                 if let Some(obj) = ask.as_object_mut() {
                     obj.insert("reason".into(), reason.clone());
                 }
-                self.emit("tool.call.approval.requested", ask, Some(decided))?;
+                unfinished.at(self.emit("tool.call.approval.requested", ask, Some(decided))?);
                 let cancel = self.ctx.cancel_token();
                 let answer = tokio::select! {
                     () = cancel.cancelled() => None,
@@ -316,6 +375,7 @@ impl Registry {
         };
 
         let started = self.emit("tool.call.started", call.clone(), Some(approved_at))?;
+        unfinished.at(started);
         let providers = self.ctx.inject_all(&svc("tool@1")).map_err(kernel_err)?;
         let Some(tool) = providers.get(provider) else {
             return finish(

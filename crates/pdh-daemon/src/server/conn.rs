@@ -1,0 +1,443 @@
+//! One client connection: handshake, request dispatch, attached sessions.
+//!
+//! Transport-agnostic: messages come in on a channel and go out on a bounded
+//! one (the Unix socket and WebSocket adapters bridge to them). Requests run
+//! concurrently, so a slow `session.create` never holds up an
+//! `approval.respond`.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use pdh_kernel::Event;
+use pdh_protocol::{self as proto, Call, Id, Notice, Notification, Response, RpcError, code};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use super::sessions::{Running, Sessions, read_events};
+use crate::DaemonError;
+
+/// Messages a connection may have queued before it counts as lagging.
+pub const OUTBOUND_CAPACITY: usize = 8192;
+
+pub struct Connection {
+    sessions: Arc<Sessions>,
+    out: mpsc::Sender<String>,
+    /// Cancelled to close the connection (lagging, or the daemon stopping).
+    pub closed: CancellationToken,
+    ready: AtomicBool,
+    attached: Mutex<HashMap<String, JoinHandle<()>>>,
+}
+
+impl Connection {
+    pub fn new(sessions: Arc<Sessions>, out: mpsc::Sender<String>) -> Arc<Self> {
+        Arc::new(Self {
+            sessions,
+            out,
+            closed: CancellationToken::new(),
+            ready: AtomicBool::new(false),
+            attached: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Handles incoming messages until the client goes away.
+    pub async fn run(self: Arc<Self>, mut incoming: mpsc::Receiver<String>) {
+        loop {
+            let message = tokio::select! {
+                () = self.closed.cancelled() => break,
+                message = incoming.recv() => message,
+            };
+            let Some(message) = message else { break };
+            let request: proto::Request = match serde_json::from_str(&message) {
+                Ok(request) => request,
+                Err(error) => {
+                    let id = serde_json::from_str::<Value>(&message)
+                        .ok()
+                        .and_then(|v| serde_json::from_value::<Id>(v["id"].clone()).ok());
+                    let code = if id.is_some() {
+                        code::INVALID_PARAMS
+                    } else {
+                        code::PARSE_ERROR
+                    };
+                    self.reply(Response::err(id, RpcError::new(code, error.to_string())))
+                        .await;
+                    continue;
+                }
+            };
+            if !self.ready.load(Ordering::SeqCst) {
+                // The handshake runs inline: nothing else may start before it.
+                let response = self.handshake(request);
+                let ok = matches!(response.outcome, proto::Outcome::Ok(_));
+                self.reply(response).await;
+                if !ok {
+                    break;
+                }
+                continue;
+            }
+            let conn = Arc::clone(&self);
+            tokio::spawn(async move {
+                let id = request.id.clone();
+                // Attach replies first, then starts streaming, so the
+                // response always precedes the session's events.
+                let (result, go) = match request.call {
+                    Call::SessionAttach(req) => match conn.attach(req).await {
+                        Ok((attached, go)) => (Ok(to_value(attached)), Some(go)),
+                        Err(error) => (Err(error), None),
+                    },
+                    call => (conn.handle(call).await, None),
+                };
+                let response = match result {
+                    Ok(result) => Response::ok(id, result),
+                    Err(error) => Response::err(Some(id), error),
+                };
+                conn.reply(response).await;
+                if let Some(go) = go {
+                    let _ = go.send(());
+                }
+            });
+        }
+        self.closed.cancel();
+        for (_, task) in self
+            .attached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain()
+        {
+            task.abort();
+        }
+    }
+
+    async fn reply(&self, response: Response) {
+        if let Ok(text) = serde_json::to_string(&response) {
+            let _ = self.out.send(text).await;
+        }
+    }
+
+    fn handshake(&self, request: proto::Request) -> Response {
+        let Call::Initialize(init) = request.call else {
+            return Response::err(
+                Some(request.id),
+                RpcError::new(code::UNAUTHORIZED, "the first request must be initialize"),
+            );
+        };
+        if init.protocol != proto::PROTOCOL_VERSION {
+            let mut error = RpcError::new(
+                code::VERSION_MISMATCH,
+                format!(
+                    "protocol {} is not supported; this daemon speaks {}",
+                    init.protocol,
+                    proto::PROTOCOL_VERSION
+                ),
+            );
+            error.data = Some(
+                serde_json::json!({ "daemon": proto::PROTOCOL_VERSION, "client": init.protocol }),
+            );
+            return Response::err(Some(request.id), error);
+        }
+        if !constant_time_eq(init.token.as_bytes(), self.sessions.config.token.as_bytes()) {
+            return Response::err(
+                Some(request.id),
+                RpcError::new(code::UNAUTHORIZED, "wrong token"),
+            );
+        }
+        self.ready.store(true, Ordering::SeqCst);
+        tracing::debug!(client = %init.client.name, "client connected");
+        let result = proto::Initialized {
+            protocol: proto::PROTOCOL_VERSION,
+            daemon_version: env!("CARGO_PKG_VERSION").into(),
+            home: self.sessions.config.home.clone(),
+        };
+        Response::ok(request.id, to_value(result))
+    }
+
+    async fn handle(self: &Arc<Self>, call: Call) -> Result<Value, RpcError> {
+        let s = &self.sessions;
+        Ok(match call {
+            Call::Initialize(_) => {
+                return Err(RpcError::new(code::INVALID_REQUEST, "already initialized"));
+            }
+            Call::SessionCreate(req) => to_value(s.create(req).await.map_err(failed)?),
+            Call::SessionList(_) => to_value(s.list().await),
+            Call::SessionAttach(_) => {
+                return Err(RpcError::new(
+                    code::INTERNAL,
+                    "attach is handled by the connection",
+                ));
+            }
+            Call::SessionDetach(req) => {
+                let task = self
+                    .attached
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&req.session_id);
+                if let Some(task) = &task {
+                    task.abort();
+                }
+                Value::Bool(task.is_some())
+            }
+            Call::SessionClose(req) => Value::Bool(s.close(&req.session_id).await.map_err(failed)?),
+            Call::SessionFork(req) => to_value(s.fork(req).await.map_err(failed)?),
+            Call::SessionSearch(req) => {
+                // Running sessions buffer their last events; index what
+                // they have written so far.
+                s.flush_all().await;
+                let sessions = Arc::clone(s);
+                let hits =
+                    tokio::task::spawn_blocking(move || sessions.search(&req.query, req.limit))
+                        .await
+                        .map_err(|e| RpcError::new(code::INTERNAL, e.to_string()))?;
+                to_value(hits)
+            }
+            Call::TurnSubmit(req) => {
+                let running = s.running(&req.session_id).await?;
+                to_value(proto::Submitted {
+                    turn: running.submit(req.text, req.images)?,
+                })
+            }
+            Call::TurnCancel(req) => {
+                let running = s.running(&req.session_id).await?;
+                to_value(proto::Cancelled {
+                    cancelled: running.cancel().await.map_err(failed)?,
+                })
+            }
+            Call::ApprovalRespond(req) => {
+                let running = s.running(&req.session_id).await?;
+                let seq = running
+                    .session
+                    .respond(&req.call_id, req.approved)
+                    .map_err(failed)?;
+                serde_json::json!({ "seq": seq })
+            }
+            Call::PluginList(req) => {
+                let running = s.running(&req.session_id).await?;
+                to_value(running.plugins().await.map_err(failed)?)
+            }
+            Call::PluginLoad(req) => {
+                let running = s.running(&req.session_id).await?;
+                to_value(running.load_plugin(req).await.map_err(failed)?)
+            }
+            Call::PluginUnload(req) => {
+                let running = s.running(&req.session_id).await?;
+                running
+                    .session
+                    .remove_slot(&req.slot)
+                    .await
+                    .map_err(failed)?;
+                Value::Bool(true)
+            }
+            Call::PluginConfigSet(req) => {
+                let running = s.running(&req.session_id).await?;
+                to_value(
+                    running
+                        .set_config(&req.slot, req.config)
+                        .await
+                        .map_err(failed)?,
+                )
+            }
+            Call::LogRead(req) => to_value(self.log_read(req).await?),
+        })
+    }
+
+    async fn log_read(&self, req: proto::LogRead) -> Result<proto::LogPage, RpcError> {
+        let log = match self.sessions.get(&req.session_id).await {
+            Some(running) => {
+                running.session.kernel().flush_log().map_err(failed)?;
+                running.log()
+            }
+            None => self
+                .sessions
+                .sessions_dir()
+                .join(&req.session_id)
+                .join("session.jsonl"),
+        };
+        if uuid::Uuid::parse_str(&req.session_id).is_err() || !log.is_file() {
+            return Err(RpcError::new(
+                code::NO_SUCH_SESSION,
+                format!("no session {}", req.session_id),
+            ));
+        }
+        let from = req.from_seq;
+        let topics = req.topics;
+        let limit = req.limit.unwrap_or(usize::MAX);
+        tokio::task::spawn_blocking(move || {
+            let events = read_events(&log, from).map_err(failed)?;
+            let mut page = Vec::new();
+            let mut next = None;
+            for event in events {
+                if !proto::topic_matches(&topics, &event.topic) {
+                    continue;
+                }
+                if page.len() == limit {
+                    next = Some(event.seq);
+                    break;
+                }
+                page.push(event);
+            }
+            Ok(proto::LogPage { events: page, next })
+        })
+        .await
+        .map_err(|e| RpcError::new(code::INTERNAL, e.to_string()))?
+    }
+
+    /// Subscribes first, then reads the backlog, so nothing falls between.
+    /// The response goes out before any `event` notification.
+    async fn attach(
+        self: &Arc<Self>,
+        req: proto::SessionAttach,
+    ) -> Result<(proto::Attached, tokio::sync::oneshot::Sender<()>), RpcError> {
+        let (running, resumed) = self
+            .sessions
+            .resume(&req.session_id, req.env)
+            .await
+            .map_err(failed)?;
+        let kernel = running.session.kernel().clone();
+        let live = kernel.subscribe("*", 1 << 14).map_err(failed)?;
+        kernel.flush_log().map_err(failed)?;
+        let backlog = match req.from_seq {
+            Some(from) => {
+                let log = running.log();
+                tokio::task::spawn_blocking(move || read_events(&log, from))
+                    .await
+                    .map_err(|e| RpcError::new(code::INTERNAL, e.to_string()))?
+                    .map_err(failed)?
+            }
+            None => Vec::new(),
+        };
+        let head = match backlog.last() {
+            Some(e) => Some(e.seq),
+            None => {
+                let log = running.log();
+                tokio::task::spawn_blocking(move || read_events(&log, 0))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(|events| events.last().map(|e| e.seq))
+            }
+        };
+        let attached = proto::Attached {
+            head,
+            state: running.state(),
+            pending_approvals: running.pending(),
+            resumed,
+        };
+        // Reply now; the forwarder starts after the reply is queued.
+        let conn = Arc::clone(self);
+        let topics = req.topics;
+        let id = req.session_id.clone();
+        let response = attached.clone();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            if go_rx.await.is_err() {
+                return;
+            }
+            conn.forward(running, id, topics, backlog, head, live).await;
+        });
+        if let Some(old) = self
+            .attached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(req.session_id.clone(), task)
+        {
+            old.abort();
+        }
+        Ok((response, go_tx))
+    }
+
+    /// Sends the backlog, then live events, gap-free and in seq order. A gap
+    /// in the live stream (this subscriber lagged on the bus) is filled from
+    /// the log file.
+    async fn forward(
+        &self,
+        running: Arc<Running>,
+        session_id: String,
+        topics: Vec<String>,
+        backlog: Vec<Event>,
+        head: Option<u64>,
+        mut live: pdh_kernel::Subscription,
+    ) {
+        let mut last = head;
+        for event in backlog {
+            if !self.send_event(&session_id, &topics, event) {
+                return self.lagged(&session_id, last);
+            }
+        }
+        while let Some(event) = live.recv().await {
+            if last.is_some_and(|l| event.seq <= l) {
+                continue;
+            }
+            let expected = last.map_or(0, |l| l + 1);
+            if event.seq > expected {
+                // Missed some on the bus: read them back from the log.
+                let _ = running.session.kernel().flush_log();
+                let missing = read_events(&running.log(), expected).unwrap_or_default();
+                for e in missing.into_iter().filter(|e| e.seq < event.seq) {
+                    let seq = e.seq;
+                    if !self.send_event(&session_id, &topics, e) {
+                        return self.lagged(&session_id, Some(seq.saturating_sub(1)));
+                    }
+                }
+            }
+            let seq = event.seq;
+            if !self.send_event(&session_id, &topics, (*event).clone()) {
+                return self.lagged(&session_id, last);
+            }
+            last = Some(seq);
+        }
+    }
+
+    /// Queues an event if its topic is wanted. False if the queue is full.
+    fn send_event(&self, session_id: &str, topics: &[String], event: Event) -> bool {
+        if !proto::topic_matches(topics, &event.topic) {
+            return true;
+        }
+        let note = Notification::new(Notice::Event {
+            session_id: session_id.to_owned(),
+            event: Box::new(event),
+        });
+        match serde_json::to_string(&note) {
+            Ok(text) => self.out.try_send(text).is_ok(),
+            Err(_) => true,
+        }
+    }
+
+    fn lagged(&self, session_id: &str, last_seq: Option<u64>) {
+        tracing::warn!(%session_id, ?last_seq, "client lagged; closing its connection");
+        let note = Notification::new(Notice::Lagged {
+            session_id: session_id.to_owned(),
+            last_seq,
+        });
+        if let Ok(text) = serde_json::to_string(&note) {
+            let _ = self.out.try_send(text);
+        }
+        self.closed.cancel();
+    }
+}
+
+fn to_value(value: impl serde::Serialize) -> Value {
+    serde_json::to_value(value).unwrap_or(Value::Null)
+}
+
+fn failed(error: impl Into<FailedError>) -> RpcError {
+    let FailedError(code, message) = error.into();
+    RpcError::new(code, message)
+}
+
+struct FailedError(i64, String);
+
+impl From<DaemonError> for FailedError {
+    fn from(e: DaemonError) -> Self {
+        Self(code::FAILED, e.to_string())
+    }
+}
+
+impl From<pdh_kernel::KernelError> for FailedError {
+    fn from(e: pdh_kernel::KernelError) -> Self {
+        Self(code::FAILED, e.to_string())
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}

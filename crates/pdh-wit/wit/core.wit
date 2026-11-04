@@ -4,8 +4,9 @@ interface types {
   /// Serialized JSON; typed later.
   type json = string;
 
-  /// An image stored in the session's blob store.
-  record image-ref { blob: string, media-type: string }
+  /// An image, base64-encoded. The log keeps the bytes in the session's
+  /// blob store; plugins get them inline.
+  record image-ref { media-type: string, data: string }
   /// A tool's result as fed back to the model.
   record tool-result-part { call-id: string, output: json, is-error: bool }
   variant content-part {

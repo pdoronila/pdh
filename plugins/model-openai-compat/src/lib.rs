@@ -73,7 +73,26 @@ fn to_openai(messages: &[Message]) -> Vec<Value> {
                     }
                 }
             }
-            role => out.push(json!({ "role": role, "content": text_of(message) })),
+            role => {
+                let images: Vec<Value> = message
+                    .content
+                    .iter()
+                    .filter_map(|p| match p {
+                        ContentPart::Image(i) => Some(json!({
+                            "type": "image_url",
+                            "image_url": { "url": format!("data:{};base64,{}", i.media_type, i.data) },
+                        })),
+                        _ => None,
+                    })
+                    .collect();
+                if images.is_empty() {
+                    out.push(json!({ "role": role, "content": text_of(message) }));
+                } else {
+                    let mut parts = vec![json!({ "type": "text", "text": text_of(message) })];
+                    parts.extend(images);
+                    out.push(json!({ "role": role, "content": parts }));
+                }
+            }
         }
     }
     out

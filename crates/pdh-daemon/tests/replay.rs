@@ -30,6 +30,8 @@ async fn original(ws: &Path) -> (TempDir, PathBuf, PathBuf) {
         transcript: None,
         redaction_key: Some([1; 32]),
         replay: None,
+        session_id: None,
+        env: Default::default(),
     })
     .await
     .unwrap();

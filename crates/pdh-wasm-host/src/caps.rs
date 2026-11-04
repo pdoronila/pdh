@@ -73,6 +73,7 @@ impl Grants {
         caps: &Capabilities,
         workspace: &std::path::Path,
         env: &[String],
+        values: &std::collections::BTreeMap<String, String>,
     ) -> Result<Self, LoadError> {
         let mut grant_ws = None;
         for entry in &caps.fs {
@@ -97,7 +98,11 @@ impl Grants {
                     "env {name} (not allowed by the manifest)"
                 )));
             }
-            if let Ok(value) = std::env::var(name) {
+            if let Some(value) = values
+                .get(name)
+                .cloned()
+                .or_else(|| std::env::var(name).ok())
+            {
                 granted.push(EnvVar {
                     name: name.clone(),
                     value,

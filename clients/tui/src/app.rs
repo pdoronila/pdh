@@ -1,0 +1,770 @@
+//! TUI state. Keys become [`Action`]s (the main loop performs them against
+//! the daemon); daemon events update [`Transcript`]s. No I/O here, so the
+//! whole thing is testable without a terminal.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::time::Instant;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use pdh_client::Transcript;
+use pdh_client::pdh_protocol::{self as proto, Event};
+
+use crate::input::TextInput;
+
+/// Events kept per session for the Log tab.
+const LOG_CAP: usize = 20_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Transcript,
+    Plugins,
+    Log,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 3] = [Tab::Transcript, Tab::Plugins, Tab::Log];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Transcript => "Transcript",
+            Tab::Plugins => "Plugins",
+            Tab::Log => "Log",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Sessions,
+    Main,
+    Composer,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Modal {
+    NewSession {
+        profile: TextInput,
+        workspace: TextInput,
+        field: usize,
+    },
+    Search {
+        query: TextInput,
+        hits: Vec<proto::SearchHit>,
+        selected: usize,
+    },
+    /// `slot source` where source is `wasm:<dir>`, `process:<dir>` or
+    /// `native:<name>`.
+    LoadPlugin {
+        input: TextInput,
+    },
+    LogFilter {
+        input: TextInput,
+    },
+    Help,
+}
+
+/// Something for the main loop to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Submit {
+        session: String,
+        text: String,
+        images: Vec<proto::Image>,
+    },
+    Approve {
+        session: String,
+        call_id: String,
+        approved: bool,
+    },
+    Cancel(String),
+    Attach(String),
+    Create {
+        profile: String,
+        workspace: String,
+    },
+    Fork {
+        session: String,
+        turn: u64,
+    },
+    Close(String),
+    Search(String),
+    RefreshPlugins(String),
+    Reload {
+        session: String,
+        slot: String,
+    },
+    Unload {
+        session: String,
+        slot: String,
+    },
+    LoadPlugin {
+        session: String,
+        slot: String,
+        source: proto::PluginSource,
+    },
+    EditConfig {
+        session: String,
+        slot: String,
+        config: serde_json::Value,
+    },
+    PasteImage,
+    Quit,
+}
+
+/// Selectable rows of a transcript: a turn header or a tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pick {
+    Turn(usize),
+    Call(String),
+}
+
+pub struct App {
+    pub sessions: Vec<proto::SessionInfo>,
+    pub transcripts: HashMap<String, Transcript>,
+    pub logs: HashMap<String, VecDeque<Event>>,
+    pub current: Option<String>,
+    pub tab: Tab,
+    pub focus: Focus,
+    pub composer: TextInput,
+    pub images: Vec<proto::Image>,
+    pub modal: Option<Modal>,
+    /// Tool calls shown expanded.
+    pub expanded: BTreeSet<String>,
+    /// Selected row in the transcript (index into [`App::picks`]).
+    pub pick: usize,
+    /// Lines scrolled up from the bottom (0 follows the tail).
+    pub scroll: u16,
+    pub plugins: Vec<proto::PluginInfo>,
+    pub plugin_sel: usize,
+    pub log_sel: usize,
+    pub log_filter: String,
+    pub session_sel: usize,
+    /// Approvals the user put off with Esc (shown again on next request).
+    pub deferred: BTreeSet<String>,
+    pub status: String,
+    pub connected: bool,
+    pub focused: bool,
+    pub defaults: (String, String),
+    ctrl_c: Option<Instant>,
+}
+
+impl App {
+    pub fn new(profile: &str, workspace: &str) -> Self {
+        Self {
+            sessions: Vec::new(),
+            transcripts: HashMap::new(),
+            logs: HashMap::new(),
+            current: None,
+            tab: Tab::Transcript,
+            focus: Focus::Composer,
+            composer: TextInput::default(),
+            images: Vec::new(),
+            modal: None,
+            expanded: BTreeSet::new(),
+            pick: 0,
+            scroll: 0,
+            plugins: Vec::new(),
+            plugin_sel: 0,
+            log_sel: 0,
+            log_filter: String::new(),
+            session_sel: 0,
+            deferred: BTreeSet::new(),
+            status: String::new(),
+            connected: false,
+            focused: true,
+            defaults: (profile.to_owned(), workspace.to_owned()),
+            ctrl_c: None,
+        }
+    }
+
+    pub fn transcript(&self) -> Option<&Transcript> {
+        self.transcripts.get(self.current.as_deref()?)
+    }
+
+    /// Applies a daemon event. Returns a notification to raise, if any.
+    pub fn apply(&mut self, session: &str, event: &Event) -> Option<String> {
+        let t = self.transcripts.entry(session.to_owned()).or_default();
+        if !t.apply(event) {
+            return None;
+        }
+        let log = self.logs.entry(session.to_owned()).or_default();
+        log.push_back(event.clone());
+        if log.len() > LOG_CAP {
+            log.pop_front();
+        }
+        let watching = self.focused && self.current.as_deref() == Some(session);
+        let title = self.title_of(session);
+        match event.topic.as_str() {
+            "tool.call.approval.requested" if !watching => Some(format!(
+                "{title}: approve {}?",
+                event.payload["name"].as_str().unwrap_or("a tool")
+            )),
+            "session.turn.finished" if !watching => Some(format!("{title}: turn finished")),
+            "session.turn.failed" if !watching => Some(format!("{title}: turn failed")),
+            _ => None,
+        }
+    }
+
+    pub fn title_of(&self, session: &str) -> String {
+        self.sessions
+            .iter()
+            .find(|s| s.session_id == session)
+            .and_then(|s| s.title.clone())
+            .unwrap_or_else(|| short(session))
+    }
+
+    /// The approval to show: the oldest pending one in the current session
+    /// that the user has not put off.
+    pub fn approval(&self) -> Option<&pdh_client::Approval> {
+        self.transcript()?
+            .pending
+            .values()
+            .find(|a| !self.deferred.contains(&a.call_id))
+    }
+
+    pub fn picks(&self) -> Vec<Pick> {
+        let mut out = Vec::new();
+        if let Some(t) = self.transcript() {
+            for (i, turn) in t.turns.iter().enumerate() {
+                if turn.number > 0 {
+                    out.push(Pick::Turn(i));
+                }
+                for item in &turn.items {
+                    if let pdh_client::Item::Tool(c) = item {
+                        out.push(Pick::Call(c.call_id.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn log_events(&self) -> Vec<&Event> {
+        let Some(id) = &self.current else {
+            return Vec::new();
+        };
+        let globs: Vec<String> = self
+            .log_filter
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        self.logs
+            .get(id)
+            .map(|l| {
+                l.iter()
+                    .filter(|e| proto::topic_matches(&globs, &e.topic))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Handles a key; returns what to do about it.
+    pub fn on_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // Global keys first.
+        match key.code {
+            KeyCode::Char('q') if ctrl => return vec![Action::Quit],
+            KeyCode::Char('c') if ctrl => return self.ctrl_c(),
+            _ => {}
+        }
+        if self.modal.is_some() {
+            return self.modal_key(key);
+        }
+        if let (Some(approval), Some(session)) = (self.approval().cloned(), self.current.clone()) {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    return vec![Action::Approve {
+                        session,
+                        call_id: approval.call_id,
+                        approved: true,
+                    }];
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    return vec![Action::Approve {
+                        session,
+                        call_id: approval.call_id,
+                        approved: false,
+                    }];
+                }
+                KeyCode::Esc => {
+                    self.deferred.insert(approval.call_id);
+                    return Vec::new();
+                }
+                _ => {}
+            }
+        }
+        match key.code {
+            KeyCode::Char('n') if ctrl => {
+                self.open_new_session();
+                return Vec::new();
+            }
+            KeyCode::Char('f') if ctrl => {
+                self.modal = Some(Modal::Search {
+                    query: TextInput::default(),
+                    hits: Vec::new(),
+                    selected: 0,
+                });
+                return Vec::new();
+            }
+            KeyCode::Char('t') if ctrl => {
+                self.next_tab();
+                return self.on_tab_change();
+            }
+            KeyCode::Char('v') if ctrl && self.focus == Focus::Composer => {
+                return vec![Action::PasteImage];
+            }
+            KeyCode::Tab => {
+                self.focus = match self.focus {
+                    Focus::Sessions => Focus::Main,
+                    Focus::Main => Focus::Composer,
+                    Focus::Composer => Focus::Sessions,
+                };
+                return Vec::new();
+            }
+            KeyCode::BackTab => {
+                self.focus = match self.focus {
+                    Focus::Sessions => Focus::Composer,
+                    Focus::Main => Focus::Sessions,
+                    Focus::Composer => Focus::Main,
+                };
+                return Vec::new();
+            }
+            KeyCode::F(1) => {
+                self.modal = Some(Modal::Help);
+                return Vec::new();
+            }
+            _ => {}
+        }
+        match self.focus {
+            Focus::Composer => self.composer_key(key),
+            Focus::Sessions => self.sessions_key(key),
+            Focus::Main => match self.tab {
+                Tab::Transcript => self.transcript_key(key),
+                Tab::Plugins => self.plugins_key(key),
+                Tab::Log => self.log_key(key),
+            },
+        }
+    }
+
+    /// Ctrl-C: cancel a running turn; twice within a second quits.
+    fn ctrl_c(&mut self) -> Vec<Action> {
+        let now = Instant::now();
+        if self
+            .ctrl_c
+            .is_some_and(|t| now.duration_since(t).as_millis() < 1000)
+        {
+            return vec![Action::Quit];
+        }
+        self.ctrl_c = Some(now);
+        match (
+            &self.current,
+            self.transcript().is_some_and(Transcript::running),
+        ) {
+            (Some(id), true) => {
+                self.status = "cancelling the turn (Ctrl-C again to quit)".into();
+                vec![Action::Cancel(id.clone())]
+            }
+            _ => {
+                self.status = "press Ctrl-C again to quit".into();
+                Vec::new()
+            }
+        }
+    }
+
+    fn next_tab(&mut self) {
+        let i = Tab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0);
+        self.tab = Tab::ALL[(i + 1) % Tab::ALL.len()];
+    }
+
+    fn on_tab_change(&self) -> Vec<Action> {
+        match (&self.current, self.tab) {
+            (Some(id), Tab::Plugins) => vec![Action::RefreshPlugins(id.clone())],
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn open_new_session(&mut self) {
+        self.modal = Some(Modal::NewSession {
+            profile: TextInput::new(&self.defaults.0),
+            workspace: TextInput::new(&self.defaults.1),
+            field: 0,
+        });
+    }
+
+    fn composer_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        match key.code {
+            KeyCode::Enter if !key.modifiers.contains(KeyModifiers::ALT) => {
+                if self.composer.text().trim().is_empty() && self.images.is_empty() {
+                    return Vec::new();
+                }
+                let Some(session) = self.current.clone() else {
+                    self.status = "no session: Ctrl-N to start one".into();
+                    self.open_new_session();
+                    return Vec::new();
+                };
+                if self.transcript().is_some_and(Transcript::running) {
+                    self.status = "a turn is running (Ctrl-C cancels it)".into();
+                    return Vec::new();
+                }
+                self.scroll = 0;
+                vec![Action::Submit {
+                    session,
+                    text: self.composer.take(),
+                    images: std::mem::take(&mut self.images),
+                }]
+            }
+            KeyCode::Esc => {
+                self.focus = Focus::Main;
+                Vec::new()
+            }
+            KeyCode::PageUp => {
+                self.scroll = self.scroll.saturating_add(10);
+                Vec::new()
+            }
+            KeyCode::PageDown => {
+                self.scroll = self.scroll.saturating_sub(10);
+                Vec::new()
+            }
+            KeyCode::Backspace if self.composer.is_empty() && !self.images.is_empty() => {
+                self.images.pop();
+                Vec::new()
+            }
+            _ => {
+                self.composer.handle(key, true);
+                Vec::new()
+            }
+        }
+    }
+
+    fn sessions_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let n = self.sessions.len();
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') if n > 0 => {
+                self.session_sel = (self.session_sel + 1).min(n - 1);
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.session_sel = self.session_sel.saturating_sub(1)
+            }
+            KeyCode::Enter => {
+                if let Some(s) = self.sessions.get(self.session_sel) {
+                    let id = s.session_id.clone();
+                    self.switch_to(&id);
+                    self.focus = Focus::Composer;
+                    return vec![Action::Attach(id)];
+                }
+            }
+            KeyCode::Char('n') => self.open_new_session(),
+            KeyCode::Char('x') => {
+                if let Some(s) = self.sessions.get(self.session_sel) {
+                    return vec![Action::Close(s.session_id.clone())];
+                }
+            }
+            KeyCode::Char('/') => {
+                self.modal = Some(Modal::Search {
+                    query: TextInput::default(),
+                    hits: Vec::new(),
+                    selected: 0,
+                })
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// Makes `id` the current session (resetting per-session view state).
+    pub fn switch_to(&mut self, id: &str) {
+        if self.current.as_deref() != Some(id) {
+            self.current = Some(id.to_owned());
+            self.pick = 0;
+            self.scroll = 0;
+            self.plugins.clear();
+            self.plugin_sel = 0;
+            self.log_sel = 0;
+        }
+        if let Some(i) = self.sessions.iter().position(|s| s.session_id == id) {
+            self.session_sel = i;
+        }
+    }
+
+    fn transcript_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let picks = self.picks();
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') if !picks.is_empty() => {
+                self.pick = (self.pick + 1).min(picks.len() - 1);
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.pick = self.pick.saturating_sub(1),
+            KeyCode::Char('G') | KeyCode::End => {
+                self.pick = picks.len().saturating_sub(1);
+                self.scroll = 0;
+            }
+            KeyCode::Char('g') | KeyCode::Home => self.pick = 0,
+            KeyCode::PageUp => self.scroll = self.scroll.saturating_add(10),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(Pick::Call(id)) = picks.get(self.pick)
+                    && !self.expanded.remove(id)
+                {
+                    self.expanded.insert(id.clone());
+                }
+            }
+            KeyCode::Char('f') => {
+                let turn = match picks.get(self.pick) {
+                    Some(Pick::Turn(i)) => self.transcript().map(|t| t.turns[*i].number),
+                    Some(Pick::Call(id)) => self.turn_of_call(id),
+                    None => None,
+                };
+                if let (Some(turn), Some(session)) = (turn, self.current.clone()) {
+                    return vec![Action::Fork {
+                        session,
+                        turn: turn as u64,
+                    }];
+                }
+            }
+            KeyCode::Char('i') | KeyCode::Esc => self.focus = Focus::Composer,
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn turn_of_call(&self, call_id: &str) -> Option<usize> {
+        self.transcript()?
+            .turns
+            .iter()
+            .find(|t| {
+                t.items
+                    .iter()
+                    .any(|i| matches!(i, pdh_client::Item::Tool(c) if c.call_id == call_id))
+            })
+            .map(|t| t.number)
+    }
+
+    fn plugins_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let Some(session) = self.current.clone() else {
+            return Vec::new();
+        };
+        let n = self.plugins.len();
+        let slot = self
+            .plugins
+            .get(self.plugin_sel)
+            .and_then(|p| p.slot.clone());
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') if n > 0 => {
+                self.plugin_sel = (self.plugin_sel + 1).min(n - 1)
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.plugin_sel = self.plugin_sel.saturating_sub(1),
+            KeyCode::Char('r') => {
+                if let Some(slot) = slot {
+                    self.status = format!("reloading {slot}…");
+                    return vec![Action::Reload { session, slot }];
+                }
+                self.status = "that plugin has no profile slot".into();
+            }
+            KeyCode::Char('u') => {
+                if let Some(slot) = slot {
+                    return vec![Action::Unload { session, slot }];
+                }
+            }
+            KeyCode::Char('e') => {
+                if let (Some(slot), Some(p)) = (slot, self.plugins.get(self.plugin_sel)) {
+                    return vec![Action::EditConfig {
+                        session,
+                        slot,
+                        config: p.config.clone(),
+                    }];
+                }
+            }
+            KeyCode::Char('l') => {
+                self.modal = Some(Modal::LoadPlugin {
+                    input: TextInput::default(),
+                })
+            }
+            KeyCode::Char('g') => return vec![Action::RefreshPlugins(session)],
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn log_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let n = self.log_events().len();
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') if n > 0 => {
+                self.log_sel = (self.log_sel + 1).min(n - 1)
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.log_sel = self.log_sel.saturating_sub(1),
+            KeyCode::Char('G') | KeyCode::End => self.log_sel = n.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => self.log_sel = 0,
+            KeyCode::PageDown => self.log_sel = (self.log_sel + 20).min(n.saturating_sub(1)),
+            KeyCode::PageUp => self.log_sel = self.log_sel.saturating_sub(20),
+            KeyCode::Char('/') => {
+                self.modal = Some(Modal::LogFilter {
+                    input: TextInput::new(&self.log_filter),
+                })
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn modal_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let Some(modal) = self.modal.as_mut() else {
+            return Vec::new();
+        };
+        if key.code == KeyCode::Esc {
+            self.modal = None;
+            return Vec::new();
+        }
+        match modal {
+            Modal::Help => {
+                self.modal = None;
+            }
+            Modal::NewSession {
+                profile,
+                workspace,
+                field,
+            } => match key.code {
+                KeyCode::Tab | KeyCode::Down | KeyCode::Up | KeyCode::BackTab => {
+                    *field = 1 - *field
+                }
+                KeyCode::Enter => {
+                    let action = Action::Create {
+                        profile: profile.text().trim().to_owned(),
+                        workspace: workspace.text().trim().to_owned(),
+                    };
+                    self.defaults = (profile.text().to_owned(), workspace.text().to_owned());
+                    self.modal = None;
+                    return vec![action];
+                }
+                _ => {
+                    let input = if *field == 0 { profile } else { workspace };
+                    input.handle(key, false);
+                }
+            },
+            Modal::Search {
+                query,
+                hits,
+                selected,
+            } => match key.code {
+                KeyCode::Enter => {
+                    // A typed query runs; Enter again on a hit jumps to it.
+                    if let Some(hit) = hits.get(*selected).filter(|_| query.is_empty()) {
+                        let id = hit.session_id.clone();
+                        self.modal = None;
+                        self.switch_to(&id);
+                        return vec![Action::Attach(id)];
+                    }
+                    let q = query.take();
+                    return vec![Action::Search(q)];
+                }
+                KeyCode::Down if !hits.is_empty() => {
+                    *selected = (*selected + 1).min(hits.len() - 1)
+                }
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Right if query.is_empty() => {
+                    if let Some(hit) = hits.get(*selected) {
+                        let id = hit.session_id.clone();
+                        self.modal = None;
+                        self.switch_to(&id);
+                        return vec![Action::Attach(id)];
+                    }
+                }
+                _ => {
+                    query.handle(key, false);
+                }
+            },
+            Modal::LoadPlugin { input } => match key.code {
+                KeyCode::Enter => {
+                    let text = input.text().trim().to_owned();
+                    let Some(session) = self.current.clone() else {
+                        self.modal = None;
+                        return Vec::new();
+                    };
+                    match parse_load(&text) {
+                        Some((slot, source)) => {
+                            self.modal = None;
+                            return vec![Action::LoadPlugin {
+                                session,
+                                slot,
+                                source,
+                            }];
+                        }
+                        None => {
+                            self.status =
+                                "expected: <slot> wasm:<dir> | process:<dir> | native:<name>".into()
+                        }
+                    }
+                }
+                _ => {
+                    input.handle(key, false);
+                }
+            },
+            Modal::LogFilter { input } => match key.code {
+                KeyCode::Enter => {
+                    self.log_filter = input.text().trim().to_owned();
+                    self.log_sel = 0;
+                    self.modal = None;
+                }
+                _ => {
+                    input.handle(key, false);
+                }
+            },
+        }
+        Vec::new()
+    }
+
+    /// Text pasted into the composer: an image file path attaches the image.
+    pub fn on_paste(&mut self, text: &str) -> Option<std::path::PathBuf> {
+        let trimmed = text.trim().trim_matches('\'').trim_matches('"');
+        let path = std::path::PathBuf::from(trimmed.replace("\\ ", " "));
+        let is_image = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            matches!(
+                e.to_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp"
+            )
+        });
+        if self.focus == Focus::Composer && is_image && path.is_file() {
+            return Some(path);
+        }
+        match self.modal.as_mut() {
+            Some(Modal::NewSession {
+                profile,
+                workspace,
+                field,
+            }) => {
+                if *field == 0 {
+                    profile.insert_str(text)
+                } else {
+                    workspace.insert_str(text)
+                }
+            }
+            Some(Modal::Search { query, .. }) => query.insert_str(text),
+            Some(Modal::LoadPlugin { input } | Modal::LogFilter { input }) => {
+                input.insert_str(text)
+            }
+            _ => self.composer.insert_str(text),
+        }
+        None
+    }
+}
+
+fn parse_load(text: &str) -> Option<(String, proto::PluginSource)> {
+    let (slot, source) = text.split_once(char::is_whitespace)?;
+    let source = source.trim();
+    let source = if let Some(dir) = source.strip_prefix("wasm:") {
+        proto::PluginSource::Wasm(dir.into())
+    } else if let Some(dir) = source.strip_prefix("process:") {
+        proto::PluginSource::Process(dir.into())
+    } else {
+        proto::PluginSource::Native(source.strip_prefix("native:")?.into())
+    };
+    Some((slot.to_owned(), source))
+}
+
+pub fn short(id: &str) -> String {
+    id.chars()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}

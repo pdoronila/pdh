@@ -44,10 +44,11 @@ impl Guest for Loop {
             .or_else(|| input["text"].as_str().map(str::to_owned))
             .ok_or("run_turn needs text input")?;
 
-        emit(
-            "session.user",
-            json!({ "session": session_id, "text": text }),
-        );
+        let mut user = json!({ "session": session_id, "text": text });
+        if let Some(images) = input.get("images").filter(|i| i.is_array()) {
+            user["images"] = images.clone();
+        }
+        emit("session.user", user);
         for step in 0..max_steps {
             let history = call("session-store@1", "messages", json!({})).await?;
             let mut messages =

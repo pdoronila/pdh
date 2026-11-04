@@ -157,7 +157,8 @@ impl Plugin {
                 let _ = old.child.kill().await;
             }
             let mut session = Session::start(&config, &system, &tools).await?;
-            session.send_user(&seed(&history)).await?;
+            let images = history.last().map(images_of).unwrap_or_default();
+            session.send_user(&seed(&history), images).await?;
             session.seen = history.clone();
             *slot = Some(session);
         }
@@ -173,7 +174,11 @@ impl Plugin {
                             session.deliver_result(part);
                         }
                     }
-                    Some("user") => session.send_user(&text_of(message)).await?,
+                    Some("user") => {
+                        session
+                            .send_user(&text_of(message), images_of(message))
+                            .await?
+                    }
                     _ => {}
                 }
             }
@@ -217,6 +222,25 @@ fn text_of(message: &Value) -> String {
         .filter_map(|p| p["text"].as_str())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// A user message's images as Anthropic image blocks (stream-json input).
+fn images_of(message: &Value) -> Vec<Value> {
+    if message["role"] != "user" {
+        return Vec::new();
+    }
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["type"] == "image")
+        .map(|p| {
+            json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": p["media_type"], "data": p["data"] },
+            })
+        })
+        .collect()
 }
 
 /// What has to match for Claude's view and PDH's history to be the same.
@@ -398,8 +422,10 @@ impl Session {
         })
     }
 
-    async fn send_user(&mut self, text: &str) -> Result<()> {
-        let message = json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "text", "text": text }] } });
+    async fn send_user(&mut self, text: &str, images: Vec<Value>) -> Result<()> {
+        let mut content = images;
+        content.push(json!({ "type": "text", "text": text }));
+        let message = json!({ "type": "user", "message": { "role": "user", "content": content } });
         self.stdin
             .write_all(format!("{message}\n").as_bytes())
             .await

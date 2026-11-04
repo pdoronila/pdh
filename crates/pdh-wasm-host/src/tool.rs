@@ -36,6 +36,7 @@ impl Service<ToolPlugin> {
                     .call_specs(&mut *store)
                     .await
                     .map_err(failed("specs"))?;
+                slot.done();
                 Ok(Value::Array(specs.iter().map(spec_json).collect()))
             }
             "invoke" => {
@@ -44,7 +45,7 @@ impl Service<ToolPlugin> {
                 let call_id = call.call_id.clone();
                 let ctx = self.ctx.clone();
                 store.data_mut().cause = cause;
-                store
+                let output = store
                     .run_concurrent(async |accessor| {
                         let (stream, future) = tool
                             .call_invoke(accessor, call)
@@ -75,7 +76,9 @@ impl Service<ToolPlugin> {
                         Ok(json!({ "result": result_json(result), "chunks": chunks }))
                     })
                     .await
-                    .map_err(failed("invoke"))?
+                    .map_err(failed("invoke"))??;
+                slot.done();
+                Ok(output)
             }
             other => Err(ServiceError::UnknownMethod(other.to_owned())),
         }

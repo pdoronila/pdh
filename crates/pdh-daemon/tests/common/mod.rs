@@ -372,3 +372,12 @@ pub fn profile_with_model(dir: &Path, name: &str, model: &str) -> PathBuf {
     std::fs::write(&path, text).unwrap();
     path
 }
+
+/// The log's events with blobs inlined.
+pub fn events_hydrated(path: &Path) -> Vec<pdh_kernel::Event> {
+    pdh_log::Reader::open(path)
+        .unwrap()
+        .hydrated()
+        .map(Result::unwrap)
+        .collect()
+}

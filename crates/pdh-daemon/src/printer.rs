@@ -9,33 +9,56 @@ use tokio::sync::oneshot;
 /// `stop`, drains what is queued and returns.
 pub(crate) async fn print(
     mut events: Subscription,
-    mut out: Box<dyn Write + Send>,
+    out: Box<dyn Write + Send>,
     mut stop: oneshot::Receiver<()>,
 ) {
-    let mut mid_line = false;
-    let mut write = |event: &Event, mid_line: &mut bool| {
-        let lines = render(event, mid_line);
-        if !lines.is_empty() {
-            let _ = out.write_all(lines.as_bytes());
-            let _ = out.flush();
-        }
-    };
+    let mut printer = Printer::new(out);
     loop {
         tokio::select! {
             event = events.recv() => match event {
-                Some(event) => write(&event, &mut mid_line),
+                Some(event) => printer.event(&event),
                 None => break,
             },
             _ = &mut stop => {
                 while let Some(event) = events.try_recv() {
-                    write(&event, &mut mid_line);
+                    printer.event(&event);
                 }
                 break;
             }
         }
     }
-    if mid_line {
-        write_newline(&mut out);
+    printer.finish();
+}
+
+/// The transcript renderer, one event at a time (`pdh run` feeds it events
+/// from the daemon).
+pub struct Printer {
+    out: Box<dyn Write + Send>,
+    mid_line: bool,
+}
+
+impl Printer {
+    pub fn new(out: Box<dyn Write + Send>) -> Self {
+        Self {
+            out,
+            mid_line: false,
+        }
+    }
+
+    pub fn event(&mut self, event: &Event) {
+        let lines = render(event, &mut self.mid_line);
+        if !lines.is_empty() {
+            let _ = self.out.write_all(lines.as_bytes());
+            let _ = self.out.flush();
+        }
+    }
+
+    /// Ends a half-written line.
+    pub fn finish(&mut self) {
+        if self.mid_line {
+            write_newline(&mut self.out);
+            self.mid_line = false;
+        }
     }
 }
 

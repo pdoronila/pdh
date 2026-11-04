@@ -13,24 +13,32 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
 notify.workspace = true
+pdh-client.workspace = true
 pdh-index.workspace = true
 pdh-kernel.workspace = true
 pdh-log.workspace = true
 pdh-native.workspace = true
 pdh-otel.workspace = true
 pdh-proc-host.workspace = true
+pdh-protocol.workspace = true
 pdh-wasm-host.workspace = true
 serde.workspace = true
 similar.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
+pdh-client.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "macros", "rt-multi-thread"] }
 

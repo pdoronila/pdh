@@ -44,10 +44,47 @@ pub fn fold_messages<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<Val
 fn fold(messages: &mut Vec<Value>, event: &Event) {
     let p = &event.payload;
     match event.topic.as_str() {
-        "session.user" => messages.push(json!({
-            "role": "user",
-            "content": [{ "type": "text", "text": p["text"] }],
-        })),
+        "session.user" => {
+            let mut content = Vec::new();
+            for image in p["images"].as_array().into_iter().flatten() {
+                content.push(json!({
+                    "type": "image",
+                    "media_type": image["media_type"],
+                    "data": image["data"],
+                }));
+            }
+            content.push(json!({ "type": "text", "text": p["text"] }));
+            messages.push(json!({ "role": "user", "content": content }));
+        }
+        // A cancelled turn can leave tool calls without results, which
+        // providers reject on the next request: answer them.
+        "session.turn.cancelled" => {
+            let start = messages
+                .iter()
+                .rposition(|m| m["role"] == "user")
+                .unwrap_or(0);
+            let mut open: Vec<Value> = Vec::new();
+            for m in &messages[start..] {
+                for block in m["content"].as_array().into_iter().flatten() {
+                    match block["type"].as_str() {
+                        Some("tool_call") => open.push(block["call_id"].clone()),
+                        Some("tool_result") => open.retain(|id| *id != block["call_id"]),
+                        _ => {}
+                    }
+                }
+            }
+            for call_id in open {
+                messages.push(json!({
+                    "role": "tool",
+                    "content": [{
+                        "type": "tool_result",
+                        "call_id": call_id,
+                        "output": "cancelled by the user",
+                        "is_error": true,
+                    }],
+                }));
+            }
+        }
         "session.assistant" => {
             let mut content = Vec::new();
             if let Some(text) = p["text"].as_str().filter(|t| !t.is_empty()) {

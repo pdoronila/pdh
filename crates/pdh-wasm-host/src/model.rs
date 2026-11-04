@@ -135,6 +135,9 @@ impl Service<ModelPlugin> {
             })
             .await
             .map_err(failed("complete"))?;
+        // The guest finished the call; an error it returned leaves the
+        // instance usable.
+        slot.done();
         let (text, thinking, tool_calls, usage) = outcome?;
         let stop = if tool_calls.is_empty() {
             "end"
@@ -262,8 +265,8 @@ pub(crate) fn message_from_json(message: &Value) -> Result<Message, ServiceError
         .map(|part| match part["type"].as_str() {
             Some("text") => Ok(ContentPart::Text(str_of(part, "text"))),
             Some("image") => Ok(ContentPart::Image(ImageRef {
-                blob: str_of(part, "blob"),
                 media_type: str_of(part, "media_type"),
+                data: str_of(part, "data"),
             })),
             Some("tool_call") => Ok(ContentPart::ToolCall(ToolCall {
                 call_id: str_of(part, "call_id"),

@@ -62,6 +62,8 @@ async fn turn(name: &str, fixture: Value, prompt: &str) -> Value {
         transcript: None,
         redaction_key: Some([3; 32]),
         replay: None,
+        session_id: None,
+        env: Default::default(),
     })
     .await
     .unwrap();

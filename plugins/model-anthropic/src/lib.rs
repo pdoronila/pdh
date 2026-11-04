@@ -60,6 +60,10 @@ fn to_anthropic(messages: &[Message]) -> (String, Vec<Value>) {
             .iter()
             .filter_map(|part| match part {
                 ContentPart::Text(t) if !t.is_empty() => Some(json!({ "type": "text", "text": t })),
+                ContentPart::Image(i) => Some(json!({
+                    "type": "image",
+                    "source": { "type": "base64", "media_type": i.media_type, "data": i.data },
+                })),
                 ContentPart::ToolCall(c) => Some(json!({
                     "type": "tool_use",
                     "id": c.call_id,
