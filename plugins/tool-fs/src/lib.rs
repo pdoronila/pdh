@@ -8,6 +8,7 @@ wit_bindgen::generate!({
 });
 
 use exports::pdh::core::tool::{Guest, ToolCall, ToolResult, ToolSpec};
+use pdh::core::host;
 use serde_json::{Value, json};
 
 const MAX_READ: usize = 256 * 1024;
@@ -63,6 +64,14 @@ fn write(input: &Value) -> Result<Value, String> {
     let content = input["content"]
         .as_str()
         .ok_or("fs.write needs `content`")?;
+    let overwrite =
+        serde_json::from_str::<Value>(&host::config()).unwrap_or_default()["overwrite"] != false;
+    if !overwrite && std::path::Path::new(&path).exists() {
+        return Err(format!(
+            "{} exists; change it with edit.replace or edit.patch (fs.write only creates new files here)",
+            relative(&path)
+        ));
+    }
     if let Some(parent) = std::path::Path::new(&path).parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }

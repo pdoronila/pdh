@@ -1,0 +1,10 @@
+# After any edit to a Rust file, run cargo check and hand its errors to the
+# model with the edit's result.
+#   pdh run --profile coding --patch profiles/patches/rust-hooks.toml ...
+
+[[plugin]]
+slot = "hooks"
+native = "hooks"
+config = { hooks = [
+  { name = "cargo-check", on = "after_edit", paths = ["**/*.rs"], command = "cargo check --quiet --message-format short 2>&1 | grep -E '^(error|warning)|^[^ ]+:[0-9]+:[0-9]+: (error|warning)' | head -40; exit 0", mode = "annotate", timeout_s = 300 },
+] }

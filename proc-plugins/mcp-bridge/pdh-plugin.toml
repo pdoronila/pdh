@@ -1,0 +1,13 @@
+# MCP servers' tools as PDH tools, named <server>.<tool>. Every call goes
+# through the registry (policy, approvals, the log) and is marked untrusted.
+[plugin]
+id = "pdh.mcp-bridge"
+version = "0.1.0"
+kind = "process"
+command = ["mcp-bridge"]
+
+[services]
+provide = ["tool@1"]
+
+[config]
+schema = "config.schema.json"

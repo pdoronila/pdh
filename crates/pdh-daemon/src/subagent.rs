@@ -1,0 +1,501 @@
+//! Native subagents: the `agent.run` tool runs tasks as child sessions,
+//! concurrently, each optionally in a fresh git worktree.
+//!
+//! ```text
+//! agent.run {tasks: [{task, profile?, worktree?, max_steps?, max_tokens?}]}
+//! ```
+//!
+//! - **Each child** is a real session (its own log under `sessions/<id>`)
+//!   whose `session.started` carries `parent {session, call_id}`. Its
+//!   profile is the task's `profile`, or the parent's minus the `subagent`
+//!   slot (no recursion). `max_steps` overrides the loop's; `max_tokens`
+//!   cancels the child's turn once its model calls pass it.
+//! - **With `worktree: true`**, the child works in
+//!   `$PDH_HOME/worktrees/<id>` on a new branch `pdh/sub-<id8>` from the
+//!   parent workspace's HEAD; whatever it changed is committed there, so the
+//!   branch carries its work.
+//! - **The parent logs** `subagent.started {child, call_id, task, workspace,
+//!   branch}` and `subagent.finished {child, status, summary, branch, commit,
+//!   files}`, caused by the tool call.
+//! - **Where children run** is the [`Children`] the session was started
+//!   with: the daemon's session registry (so clients list them and answer
+//!   their approvals), or in-process sessions inheriting the parent's
+//!   approval mode.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use pdh_kernel::{
+    BoxError, BoxFuture, Context, Manifest, Plugin, ServiceError, ServiceName, ServiceObj,
+};
+use serde_json::{Value, json};
+
+use crate::profile::Profile;
+use crate::{Approvals, DaemonError, Session, SessionOptions};
+
+/// What a child session is started from.
+pub struct ChildSpec {
+    pub profile: Profile,
+    pub workspace: PathBuf,
+    /// `{session, call_id}` of the parent's tool call.
+    pub parent: Value,
+    pub env: BTreeMap<String, String>,
+    pub approvals: Approvals,
+}
+
+/// A started child session.
+pub struct Child {
+    pub id: String,
+    pub log: PathBuf,
+    pub session: ChildRef,
+}
+
+pub enum ChildRef {
+    Own(Arc<Session>),
+    Daemon(Arc<crate::server::sessions::Running>),
+}
+
+impl ChildRef {
+    pub fn session(&self) -> &Session {
+        match self {
+            Self::Own(s) => s,
+            Self::Daemon(r) => &r.session,
+        }
+    }
+}
+
+/// Starts and finishes child sessions.
+pub trait Children: Send + Sync {
+    fn start(&self, spec: ChildSpec) -> BoxFuture<'_, Result<Child, DaemonError>>;
+    fn finish(&self, child: Child) -> BoxFuture<'_, ()>;
+}
+
+/// In-process children under `<home>/sessions/<id>`.
+pub struct LocalChildren {
+    pub home: PathBuf,
+}
+
+impl Children for LocalChildren {
+    fn start(&self, spec: ChildSpec) -> BoxFuture<'_, Result<Child, DaemonError>> {
+        Box::pin(async move {
+            let id = pdh_log::SessionId::new();
+            let key = id.0.to_string();
+            let dir = self.home.join("sessions").join(&key);
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| DaemonError::Profile(format!("{}: {e}", dir.display())))?;
+            let profile_path = dir.join("profile.toml");
+            let text =
+                toml::to_string(&spec.profile).map_err(|e| DaemonError::Profile(e.to_string()))?;
+            std::fs::write(&profile_path, text)
+                .map_err(|e| DaemonError::Profile(format!("writing child profile: {e}")))?;
+            let log = dir.join("session.jsonl");
+            let session = Session::start_with(
+                SessionOptions {
+                    profile: profile_path,
+                    workspace: spec.workspace,
+                    log_path: log.clone(),
+                    resume: false,
+                    approvals: spec.approvals,
+                    transcript: None,
+                    redaction_key: None,
+                    replay: None,
+                    session_id: Some(id),
+                    env: spec.env,
+                    layers: None,
+                },
+                crate::session::Links {
+                    parent: Some(spec.parent),
+                    children: Some(Arc::new(LocalChildren {
+                        home: self.home.clone(),
+                    })),
+                },
+            )
+            .await?;
+            Ok(Child {
+                id: key,
+                log,
+                session: ChildRef::Own(Arc::new(session)),
+            })
+        })
+    }
+
+    fn finish(&self, child: Child) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Err(error) = child.session.session().close().await {
+                tracing::warn!(child = %child.id, %error, "closing a child session");
+            }
+        })
+    }
+}
+
+/// What the tool knows about its own session.
+#[derive(Clone)]
+pub struct ParentInfo {
+    pub session_id: String,
+    pub workspace: PathBuf,
+    pub profile_path: PathBuf,
+    pub env: BTreeMap<String, String>,
+    pub approvals: Approvals,
+    pub children: Arc<dyn Children>,
+    pub home: PathBuf,
+}
+
+pub struct Subagent {
+    manifest: Manifest,
+    parent: ParentInfo,
+}
+
+impl Subagent {
+    pub fn new(parent: ParentInfo) -> Self {
+        Self {
+            manifest: Manifest::new("pdh.subagent", env!("CARGO_PKG_VERSION"))
+                .provides(svc("tool@1")),
+            parent,
+        }
+    }
+}
+
+fn svc(name: &str) -> ServiceName {
+    ServiceName::new(name).unwrap_or_else(|e| unreachable!("{e}"))
+}
+
+impl Plugin for Subagent {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+    fn apply(&self, ctx: &Context) -> Result<(), BoxError> {
+        ctx.provide(
+            svc("tool@1"),
+            Arc::new(Service {
+                ctx: ctx.clone(),
+                parent: self.parent.clone(),
+            }),
+        )?;
+        Ok(())
+    }
+}
+
+struct Service {
+    ctx: Context,
+    parent: ParentInfo,
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    } else {
+        Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+struct Task {
+    task: String,
+    profile: Option<String>,
+    worktree: bool,
+    max_steps: Option<u64>,
+    max_tokens: Option<u64>,
+}
+
+impl Service {
+    /// The child's profile: the task's, or the parent's without `subagent`.
+    fn child_profile(&self, t: &Task) -> Result<Profile, String> {
+        let mut profile = match &t.profile {
+            Some(p) => {
+                let path = Path::new(p);
+                let path = if path.is_absolute() {
+                    path.to_owned()
+                } else {
+                    self.parent.workspace.join(path)
+                };
+                crate::profile::compose_with(&path, &self.parent.home, &[], false)
+                    .map_err(|e| e.to_string())?
+                    .profile
+            }
+            None => {
+                let base = self
+                    .parent
+                    .profile_path
+                    .parent()
+                    .unwrap_or(Path::new("."))
+                    .to_owned();
+                Profile::read(&self.parent.profile_path)
+                    .map_err(|e| e.to_string())?
+                    .absolute(&base)
+            }
+        };
+        profile
+            .plugins
+            .retain(|e| e.native.as_deref() != Some("subagent"));
+        if let (Some(n), Some(entry)) = (
+            t.max_steps,
+            profile.plugins.iter_mut().find(|e| e.slot == "loop"),
+        ) {
+            if !entry.config.is_object() {
+                entry.config = json!({});
+            }
+            entry.config["max_steps"] = json!(n);
+        }
+        Ok(profile)
+    }
+
+    async fn run_one(&self, t: Task, call_id: String, cause: Option<u64>) -> Value {
+        // UUIDv7 starts with the time; the random tail tells tasks apart.
+        let uuid = pdh_log::SessionId::new().0.simple().to_string();
+        let short = uuid[uuid.len() - 8..].to_owned();
+        let mut branch = None;
+        let mut workspace = self.parent.workspace.clone();
+        if t.worktree {
+            let dir = self.parent.home.join("worktrees").join(&short);
+            let name = format!("pdh/sub-{short}");
+            let (ws, d, n) = (self.parent.workspace.clone(), dir.clone(), name.clone());
+            let made = blocking(move || {
+                std::fs::create_dir_all(d.parent().unwrap_or(Path::new(".")))
+                    .map_err(|e| e.to_string())?;
+                git(
+                    &ws,
+                    &[
+                        "worktree",
+                        "add",
+                        "-q",
+                        "-b",
+                        &n,
+                        &d.to_string_lossy(),
+                        "HEAD",
+                    ],
+                )
+            })
+            .await
+            .and_then(|r| r);
+            if let Err(e) = made {
+                return json!({ "task": t.task, "status": "error", "error": format!("creating a worktree: {e}") });
+            }
+            workspace = dir;
+            branch = Some(name);
+        }
+        let profile = match self.child_profile(&t) {
+            Ok(p) => p,
+            Err(e) => {
+                return json!({ "task": t.task, "status": "error", "error": format!("child profile: {e}") });
+            }
+        };
+        let spec = ChildSpec {
+            profile,
+            workspace: workspace.clone(),
+            parent: json!({ "session": self.parent.session_id, "call_id": call_id }),
+            env: self.parent.env.clone(),
+            approvals: self.parent.approvals,
+        };
+        let child = match self.parent.children.start(spec).await {
+            Ok(c) => c,
+            Err(e) => {
+                return json!({ "task": t.task, "status": "error", "error": format!("starting the child: {e}") });
+            }
+        };
+        let emit = |topic: &str, payload: Value| {
+            let r = match cause {
+                Some(c) => self.ctx.emit_caused(topic, payload, c),
+                None => self.ctx.emit(topic, payload),
+            };
+            if let Err(error) = r {
+                tracing::warn!(%error, "subagent: emitting {topic}");
+            }
+        };
+        emit(
+            "subagent.started",
+            json!({ "child": child.id, "call_id": call_id, "task": t.task, "workspace": workspace, "branch": branch, "log": child.log }),
+        );
+
+        let session = child.session.session();
+        let (status, text, tokens) = run_with_budget(session, &t.task, t.max_tokens).await;
+
+        // Commit what the child changed on its branch.
+        let (mut commit, mut files) = (None, Vec::new());
+        if branch.is_some() {
+            let (ws, msg) = (
+                workspace.clone(),
+                format!(
+                    "pdh subagent: {}",
+                    t.task.lines().next().unwrap_or_default()
+                ),
+            );
+            if let Ok(Ok((c, f))) =
+                blocking(move || -> Result<(Option<String>, Vec<String>), String> {
+                    let changed = git(&ws, &["status", "--porcelain"])?;
+                    let files: Vec<String> = changed
+                        .lines()
+                        .filter(|l| l.len() > 3)
+                        .map(|l| l[3..].to_owned())
+                        .collect();
+                    if files.is_empty() {
+                        return Ok((None, files));
+                    }
+                    git(&ws, &["add", "-A"])?;
+                    git(
+                        &ws,
+                        &[
+                            "-c",
+                            "user.name=PDH subagent",
+                            "-c",
+                            "user.email=pdh@localhost",
+                            "commit",
+                            "-q",
+                            "-m",
+                            &msg,
+                        ],
+                    )?;
+                    Ok((Some(git(&ws, &["rev-parse", "HEAD"])?), files))
+                })
+                .await
+            {
+                commit = c;
+                files = f;
+            }
+        }
+        let summary: String = text.chars().take(4000).collect();
+        emit(
+            "subagent.finished",
+            json!({ "child": child.id, "call_id": call_id, "status": status, "summary": summary,
+                    "branch": branch, "commit": commit, "files": files, "tokens": tokens }),
+        );
+        let id = child.id.clone();
+        self.parent.children.finish(child).await;
+        json!({ "task": t.task, "status": status, "summary": summary, "child_session": id,
+                "workspace": workspace, "branch": branch, "commit": commit, "files": files, "tokens": tokens })
+    }
+}
+
+/// Runs one turn, cancelling it if the model calls pass `max_tokens`.
+async fn run_with_budget(
+    session: &Session,
+    task: &str,
+    max_tokens: Option<u64>,
+) -> (&'static str, String, u64) {
+    let mut responses = match session.kernel().subscribe("model.response", 1024) {
+        Ok(s) => s,
+        Err(e) => return ("error", e.to_string(), 0),
+    };
+    let mut used = 0u64;
+    // Boxed so that dropping it really ends the turn.
+    let mut turn = Box::pin(session.run_turn(task));
+    loop {
+        tokio::select! {
+            out = &mut turn => {
+                while let Some(e) = responses.try_recv() {
+                    used += tokens_of(&e.payload);
+                }
+                return match out {
+                    Ok(v) => ("ok", v["text"].as_str().unwrap_or_default().to_owned(), used),
+                    Err(e) => ("error", e.to_string(), used),
+                };
+            }
+            Some(e) = responses.recv() => {
+                used += tokens_of(&e.payload);
+                if max_tokens.is_some_and(|max| used > max) {
+                    break;
+                }
+            }
+        }
+    }
+    // Over budget: dropping the turn cancels it (open tool calls are closed).
+    drop(turn);
+    let _ = session.kernel().emit(
+        "session.turn.cancelled",
+        json!({ "reason": "budget", "tokens": used }),
+    );
+    (
+        "budget_exceeded",
+        format!(
+            "stopped after {used} tokens (budget {})",
+            max_tokens.unwrap_or(0)
+        ),
+        used,
+    )
+}
+
+fn tokens_of(p: &Value) -> u64 {
+    p["usage"]["input_tokens"].as_u64().unwrap_or(0)
+        + p["usage"]["output_tokens"].as_u64().unwrap_or(0)
+}
+
+impl ServiceObj for Service {
+    fn call<'a>(
+        &'a self,
+        method: &'a str,
+        args: Value,
+    ) -> BoxFuture<'a, Result<Value, ServiceError>> {
+        Box::pin(async move {
+            match method {
+                "specs" => Ok(json!([{
+                    "name": "agent.run",
+                    "description": "Run tasks with subagents, concurrently. Each subagent is a separate session with its own tools and budget; with worktree=true it works on its own git branch, so parallel tasks don't touch each other's files. Returns each task's final answer, changed files and branch.",
+                    "input_schema": { "type": "object", "properties": { "tasks": { "type": "array", "items": {
+                        "type": "object", "properties": {
+                            "task": { "type": "string", "description": "complete instructions; the subagent sees nothing else" },
+                            "profile": { "type": "string", "description": "agent profile file; default this session's" },
+                            "worktree": { "type": "boolean", "description": "work in a fresh git worktree and branch" },
+                            "max_steps": { "type": "integer" },
+                            "max_tokens": { "type": "integer" } },
+                        "required": ["task"] } } }, "required": ["tasks"] },
+                }])),
+                "invoke" => {
+                    let call_id = args["call_id"].as_str().unwrap_or_default().to_owned();
+                    let cause = args["cause"].as_u64();
+                    let tasks: Vec<Task> = args["input"]["tasks"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|t| {
+                            Some(Task {
+                                task: t["task"]
+                                    .as_str()
+                                    .filter(|s| !s.trim().is_empty())?
+                                    .to_owned(),
+                                profile: t["profile"].as_str().map(str::to_owned),
+                                worktree: t["worktree"] == true,
+                                max_steps: t["max_steps"].as_u64(),
+                                max_tokens: t["max_tokens"].as_u64(),
+                            })
+                        })
+                        .collect();
+                    if tasks.is_empty() {
+                        return Ok(
+                            json!({ "result": { "status": "error", "message": "agent.run needs `tasks` with a `task` each" } }),
+                        );
+                    }
+                    let results = futures_util::future::join_all(
+                        tasks
+                            .into_iter()
+                            .map(|t| self.run_one(t, call_id.clone(), cause)),
+                    )
+                    .await;
+                    let all_ok = results.iter().all(|r| r["status"] == "ok");
+                    let output = json!({ "results": results });
+                    Ok(json!({ "result": if all_ok {
+                        json!({ "status": "ok", "output": output })
+                    } else {
+                        json!({ "status": "ok", "output": output, "note": "some tasks did not finish" })
+                    } }))
+                }
+                other => Err(ServiceError::UnknownMethod(other.to_owned())),
+            }
+        })
+    }
+}

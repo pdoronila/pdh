@@ -1,0 +1,16 @@
+[plugin]
+id = "pdh.web.search"
+version = "0.1.0"
+kind = "wasm"
+artifact = "web_search.wasm"
+world = "tool-plugin"
+
+[services]
+provide = ["tool@1"]
+
+[capabilities]
+net = ["api.tavily.com:443", "api.exa.ai:443", "localhost:*", "127.0.0.1:*"]
+env = ["TAVILY_API_KEY", "EXA_API_KEY"]
+
+[config]
+schema = "config.schema.json"

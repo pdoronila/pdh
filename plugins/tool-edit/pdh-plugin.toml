@@ -1,0 +1,12 @@
+[plugin]
+id = "pdh.tool.edit"
+version = "0.1.0"
+kind = "wasm"
+artifact = "tool_edit.wasm"
+world = "tool-plugin"
+
+[services]
+provide = ["tool@1"]
+
+[capabilities]
+fs = ["workspace:rw"]

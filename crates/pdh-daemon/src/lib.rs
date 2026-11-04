@@ -13,10 +13,11 @@ pub mod profile;
 pub mod replay;
 pub mod server;
 mod session;
+pub mod subagent;
 
 use std::path::PathBuf;
 
-pub use session::{Approvals, Session, SessionOptions};
+pub use session::{Approvals, Links, Session, SessionOptions};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {

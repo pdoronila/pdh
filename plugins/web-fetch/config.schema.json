@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "providers": { "type": "array", "items": { "enum": ["local", "jina", "firecrawl"] }, "description": "Tried in order (default local, jina, firecrawl)" },
+    "jina_base": { "type": "string", "description": "Default https://r.jina.ai/" },
+    "firecrawl_base": { "type": "string", "description": "Default https://api.firecrawl.dev" },
+    "allow_local": { "type": "boolean", "description": "Allow fetching localhost/private addresses (default false)" },
+    "max_chars": { "type": "integer", "minimum": 1000, "description": "Default cap on returned text (50,000)" }
+  }
+}

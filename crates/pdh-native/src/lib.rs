@@ -9,9 +9,16 @@
 //! - [`HostExec`] (`exec@1`): runs shell commands in the workspace with no
 //!   sandbox, streaming output to the log. Replaced by `sandbox@1` later.
 //!
+//! - [`compactor::Compactor`] (`compactor@1`): replaces old messages in the
+//!   model's view with a summary near the context window.
+//! - [`hooks::Hooks`] (`hook@1`): user shell commands bound to tool calls
+//!   and turn ends, annotating or blocking.
+//!
 //! See docs/adr/0003-minimal-agent.md for the service contracts.
 
+pub mod compactor;
 mod exec;
+pub mod hooks;
 pub mod prompt;
 mod registry;
 mod session;
@@ -23,7 +30,7 @@ use std::sync::Arc;
 pub use exec::HostExec;
 use pdh_kernel::{Kernel, Plugin, ServiceName};
 pub use registry::{RecordedCall, ToolRegistry, recorded_calls};
-pub use session::{SessionStore, fold_messages};
+pub use session::{SessionStore, View, fold_messages};
 
 /// What native plugins may need from the daemon.
 #[derive(Clone)]
@@ -50,6 +57,15 @@ pub fn by_name(
             Arc::new(prompt::PromptAssembler::new(deps.workspace.clone(), config))
         }
         "skills" => Arc::new(skills::Skills::new(config)),
+        "hooks" => Arc::new(hooks::Hooks::new(config)),
+        "compactor-summarize" => Arc::new(compactor::Compactor::new(
+            compactor::Strategy::Summarize,
+            config,
+        )),
+        "compactor-truncate" => Arc::new(compactor::Compactor::new(
+            compactor::Strategy::Truncate,
+            config,
+        )),
         _ => return None,
     })
 }

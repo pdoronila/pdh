@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "providers": { "type": "array", "items": { "enum": ["tavily", "exa"] }, "description": "Tried in order (default tavily, exa)" },
+    "tavily_base": { "type": "string", "description": "Default https://api.tavily.com" },
+    "exa_base": { "type": "string", "description": "Default https://api.exa.ai" }
+  }
+}

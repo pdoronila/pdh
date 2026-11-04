@@ -138,7 +138,7 @@ fn the_shipped_patches_compose_onto_the_shipped_profiles() {
         .collect();
     patches.sort();
     assert!(patches.len() >= 4);
-    for profile in ["minimal", "mock", "commandcode"] {
+    for profile in ["minimal", "mock", "commandcode", "coding"] {
         let c = compose(
             &root.join(format!("profiles/{profile}.toml")),
             home.path(),
@@ -160,5 +160,21 @@ fn the_shipped_patches_compose_onto_the_shipped_profiles() {
             cost.display()
         );
         assert!(c.profile.entry("pytool").is_some() && c.profile.entry("subagent").is_some());
+        assert_eq!(
+            c.profile.entry("hooks").unwrap().native.as_deref(),
+            Some("hooks")
+        );
+        let mcp = c.profile.entry("mcp").unwrap().process.clone().unwrap();
+        assert!(
+            mcp.ends_with("plugins-dist/mcp-bridge"),
+            "{}",
+            mcp.display()
+        );
     }
+    // The coding profile keeps its native subagents beside the Claude one.
+    let coding = compose(&root.join("profiles/coding.toml"), home.path(), &patches).unwrap();
+    assert_eq!(
+        coding.profile.entry("agents").unwrap().native.as_deref(),
+        Some("subagent")
+    );
 }

@@ -187,7 +187,7 @@ enum Outcome {
 async fn refresh(conn: &mut Option<Conn>, app: &mut App) {
     let Some(c) = conn.as_mut() else { return };
     match c.client.call(proto::SessionList {}).await {
-        Ok(list) => app.sessions = list,
+        Ok(list) => app.sessions = app::nest(list),
         Err(_) => {
             *conn = None;
             return;

@@ -195,6 +195,10 @@ impl Service {
             .unwrap_or(DEFAULT_TIMEOUT);
         let call_id = args["call_id"].as_str().unwrap_or_default().to_owned();
         let cause = args["cause"].as_u64();
+        let quiet = args["quiet"].as_bool().unwrap_or(false);
+        let max_bytes = args["max_bytes"]
+            .as_u64()
+            .map_or(16 * 1024, |n| (n as usize).min(4 << 20));
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let ctx = self.ctx.clone();
         let streamer = tokio::spawn(async move {
@@ -210,7 +214,15 @@ impl Service {
         });
         let result = self
             .sandboxes
-            .exec(&id, &argv, &cwd, &env, timeout, Some(tx))
+            .exec_capped(
+                &id,
+                &argv,
+                &cwd,
+                &env,
+                timeout,
+                (!quiet).then_some(tx),
+                max_bytes,
+            )
             .await
             .map_err(failed)?;
         let _ = streamer.await;
@@ -283,6 +295,8 @@ impl ServiceObj for Exec {
                         "call_id": args["call_id"],
                         "cause": args["cause"],
                         "timeout_s": args["timeout_s"],
+                        "quiet": args["quiet"],
+                        "max_bytes": args["max_bytes"],
                     }),
                 )
                 .await

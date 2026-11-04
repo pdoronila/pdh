@@ -57,6 +57,15 @@ pub struct SessionOptions {
     pub layers: Option<Value>,
 }
 
+/// How a session relates to others: the parent that started it (a
+/// subagent's `{session, call_id}`, recorded in `session.started`) and where
+/// its own subagents run.
+#[derive(Default)]
+pub struct Links {
+    pub parent: Option<Value>,
+    pub children: Option<Arc<dyn crate::subagent::Children>>,
+}
+
 /// A running agent session: a kernel with the profile's plugins mounted, a
 /// driver plugin that calls the loop, and a watcher on the profile file.
 pub struct Session {
@@ -89,6 +98,9 @@ struct Inner {
     session_id: String,
     /// A handle to itself, for plugins that need the session (Creator).
     me: std::sync::OnceLock<std::sync::Weak<Inner>>,
+    approvals: Approvals,
+    /// Where subagents run (in-process when not set).
+    children: Option<Arc<dyn crate::subagent::Children>>,
 }
 
 fn hex_encode(bytes: [u8; 32]) -> String {
@@ -162,6 +174,11 @@ fn svc(name: &str) -> ServiceName {
 
 impl Session {
     pub async fn start(options: SessionOptions) -> Result<Self, DaemonError> {
+        Self::start_with(options, Links::default()).await
+    }
+
+    /// [`Session::start`] with links to a parent session and children.
+    pub async fn start_with(options: SessionOptions, links: Links) -> Result<Self, DaemonError> {
         let profile = Profile::read(&options.profile)?;
         let redactor = Arc::new(redactor(&profile, options.redaction_key)?);
         let session_key = options
@@ -234,6 +251,8 @@ impl Session {
             plugin_network,
             session_id: session_key.clone(),
             me: std::sync::OnceLock::new(),
+            approvals: options.approvals,
+            children: links.children,
         });
         let _ = inner.me.set(Arc::downgrade(&inner));
 
@@ -264,6 +283,7 @@ impl Session {
                 "resumed": options.resume,
                 "slots": started,
                 "layers": options.layers,
+                "parent": links.parent,
             }),
         )?;
         kernel.mount(driver(Arc::clone(&inner.driver))).await?;
@@ -531,18 +551,44 @@ impl Inner {
                     target,
                 )))
             }
+            Source::Native(name) if name == "subagent" => {
+                let home = entry.config["home"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(crate::pdh_home);
+                let children = self.children.clone().unwrap_or_else(|| {
+                    Arc::new(crate::subagent::LocalChildren { home: home.clone() })
+                });
+                Ok(Arc::new(crate::subagent::Subagent::new(
+                    crate::subagent::ParentInfo {
+                        session_id: self.session_id.clone(),
+                        workspace: self.native.workspace.clone(),
+                        profile_path: self.profile_path.clone(),
+                        env: self.env.clone(),
+                        approvals: self.approvals,
+                        children,
+                        home,
+                    },
+                )))
+            }
             Source::Native(name) if name == "otel-exporter" => Ok(Arc::new(
                 pdh_otel::OtelExporter::new(pdh_otel::endpoint_from_config(&entry.config)),
             )),
             Source::Native(name) => pdh_native::by_name(&name, &self.native, &entry.config)
                 .ok_or_else(|| DaemonError::Profile(format!("unknown native plugin {name:?}"))),
             Source::Process(dir) => {
+                let granted = entry
+                    .env
+                    .iter()
+                    .filter_map(|name| self.env_value(name).map(|v| (name.clone(), v)))
+                    .collect();
                 crate::process::load(
                     &dir,
                     entry,
                     &self.native,
                     self.sandboxes.as_ref(),
                     self.plugin_network,
+                    granted,
                 )
                 .await
             }

@@ -1,0 +1,133 @@
+# The coding agent (Phase 8): precise edits, ripgrep search, structured cargo
+# diagnostics, git, web search and fetch, subagents in worktrees, and context
+# compaction. Model: Command Code (set COMMAND_CODE_API_KEY); swap the model
+# slot for any other provider.
+#
+#   pdh tui      then Ctrl-N, profile: coding
+#   pdh run --profile coding --workspace <repo> "Fix the failing test"
+#
+# Optional keys (from your shell or Keychain, never this file):
+#   TAVILY_API_KEY / EXA_API_KEY        web.search (Tavily first, then Exa)
+#   JINA_API_KEY / FIRECRAWL_API_KEY    web.fetch fallbacks for hard pages
+# Patches: profiles/patches/rust-hooks.toml (cargo check after Rust edits),
+#          profiles/patches/mcp-github.toml (GitHub tools over MCP),
+#          profiles/patches/sandbox-apple.toml (commands in a container).
+
+[[plugin]]
+slot = "model"
+wasm = "../plugins-dist/model-openai-compat"
+env = ["COMMAND_CODE_API_KEY"]
+config = { base_url = "https://api.commandcode.ai/provider/v1", model = "deepseek/deepseek-v4-flash", api_key_env = "COMMAND_CODE_API_KEY" }
+
+[[plugin]]
+slot = "policy"
+wasm = "../plugins-dist/policy-basic"
+
+[plugin.config]
+default = "ask"
+rules = [
+  # Reading and searching are free.
+  { tool = "fs.read", action = "allow" },
+  { tool = "fs.list", action = "allow" },
+  { tool = "fs.search", action = "allow" },
+  { tool = "search.*", action = "allow" },
+  { tool = "git.status", action = "allow" },
+  { tool = "git.diff", action = "allow" },
+  { tool = "git.log", action = "allow" },
+  { tool = "web.*", action = "allow" },
+  { tool = "load_skill", action = "allow" },
+  # Changing the workspace and checking it.
+  { tool = "edit.*", action = "allow" },
+  { tool = "fs.write", action = "allow" },
+  { tool = "cargo.*", action = "allow" },
+  { tool = "git.branch", action = "allow" },
+  { tool = "git.commit", action = "allow" },
+  # Everything else asks: shell, subagents, MCP tools. (git.push always
+  # asks a human: it is a guarded tool.)
+  { tool = "shell.*", action = "ask", reason = "runs a command (no sandbox unless patched in)" },
+  { tool = "agent.run", action = "ask", reason = "starts subagent sessions" },
+]
+
+[[plugin]]
+slot = "fs"
+wasm = "../plugins-dist/tool-fs"
+# Existing files change only through edit.* (exact, reviewable edits).
+config = { overwrite = false }
+
+[[plugin]]
+slot = "edit"
+wasm = "../plugins-dist/tool-edit"
+
+[[plugin]]
+slot = "search"
+wasm = "../plugins-dist/tool-search"
+
+[[plugin]]
+slot = "diagnostics"
+wasm = "../plugins-dist/tool-diagnostics"
+
+[[plugin]]
+slot = "git"
+wasm = "../plugins-dist/tool-git"
+
+[[plugin]]
+slot = "shell"
+wasm = "../plugins-dist/tool-shell"
+
+[[plugin]]
+slot = "web-fetch"
+wasm = "../plugins-dist/web-fetch"
+env = ["JINA_API_KEY", "FIRECRAWL_API_KEY"]
+
+[[plugin]]
+slot = "web-search"
+wasm = "../plugins-dist/web-search"
+env = ["TAVILY_API_KEY", "EXA_API_KEY"]
+
+[[plugin]]
+slot = "agents"
+native = "subagent"
+
+[[plugin]]
+slot = "compactor"
+native = "compactor-summarize"
+# Swap to "compactor-truncate" to drop old turns without a model call.
+config = { context_window = 128000, threshold = 0.75, keep_turns = 2 }
+
+[[plugin]]
+slot = "loop"
+wasm = "../plugins-dist/loop-react"
+config = { max_steps = 60 }
+
+[[plugin]]
+slot = "registry"
+native = "tool-registry"
+
+[[plugin]]
+slot = "session"
+native = "session-store"
+
+[[plugin]]
+slot = "exec"
+native = "host-exec"
+
+[[plugin]]
+slot = "prompt"
+native = "prompt-assembler"
+
+[[plugin]]
+slot = "prompt-base"
+wasm = "../plugins-dist/prompt-base"
+
+[[plugin]]
+slot = "rules"
+wasm = "../plugins-dist/prompt-project-rules"
+
+[[plugin]]
+slot = "skills"
+native = "skills"
+config = { dirs = ["../skills"] }
+
+[[plugin]]
+slot = "cost"
+wasm = "../plugins-dist/cost-panel"

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "servers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "pattern": "^[A-Za-z0-9_-]+$", "description": "Tool prefix: <name>.<tool>" },
+          "command": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "stdio server: program and arguments" },
+          "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Env for a stdio server; \"${NAME}\" takes a value granted to the plugin (profile entry env)" },
+          "cwd": { "type": "string" },
+          "url": { "type": "string", "description": "Streamable HTTP server endpoint" },
+          "headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "HTTP headers; \"${NAME}\" substitutes granted values" },
+          "timeout_s": { "type": "integer", "minimum": 1 },
+          "trusted": { "type": "boolean", "description": "Don't mark this server's output untrusted (default false)" }
+        },
+        "required": ["name"]
+      }
+    }
+  }
+}

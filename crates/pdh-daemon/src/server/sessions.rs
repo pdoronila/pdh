@@ -270,14 +270,17 @@ fn source_of(entry: &Entry) -> Option<proto::PluginSource> {
 pub struct Sessions {
     pub config: DaemonConfig,
     running: AsyncMutex<HashMap<String, Arc<Running>>>,
+    /// A handle to itself: sessions start their subagents here.
+    me: std::sync::Weak<Sessions>,
 }
 
 impl Sessions {
-    pub fn new(config: DaemonConfig) -> Self {
-        Self {
+    pub fn shared(config: DaemonConfig) -> Arc<Self> {
+        Arc::new_cyclic(|me| Self {
             config,
             running: AsyncMutex::new(HashMap::new()),
-        }
+            me: me.clone(),
+        })
     }
 
     pub fn sessions_dir(&self) -> PathBuf {
@@ -365,6 +368,21 @@ impl Sessions {
         env: BTreeMap<String, String>,
         layers: Option<Value>,
     ) -> Result<Arc<Running>, DaemonError> {
+        self.start_linked(id, dir, workspace, resume, env, layers, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_linked(
+        &self,
+        id: SessionId,
+        dir: &Path,
+        workspace: &Path,
+        resume: bool,
+        env: BTreeMap<String, String>,
+        layers: Option<Value>,
+        parent: Option<Value>,
+    ) -> Result<Arc<Running>, DaemonError> {
         let mut running = self.running.lock().await;
         let key = id.0.to_string();
         if let Some(existing) = running.get(&key) {
@@ -372,19 +390,27 @@ impl Sessions {
         }
         let log = dir.join("session.jsonl");
         let turns = if resume { count_turns(&log) } else { 0 };
-        let session = Session::start(SessionOptions {
-            profile: dir.join("profile.toml"),
-            workspace: workspace.to_owned(),
-            log_path: log,
-            resume,
-            approvals: Approvals::External,
-            transcript: None,
-            redaction_key: self.config.redaction_key,
-            replay: None,
-            session_id: Some(id),
-            env,
-            layers,
-        })
+        let children: Arc<dyn crate::subagent::Children> =
+            Arc::new(DaemonChildren(self.me.clone()));
+        let session = Session::start_with(
+            SessionOptions {
+                profile: dir.join("profile.toml"),
+                workspace: workspace.to_owned(),
+                log_path: log,
+                resume,
+                approvals: Approvals::External,
+                transcript: None,
+                redaction_key: self.config.redaction_key,
+                replay: None,
+                session_id: Some(id),
+                env,
+                layers,
+            },
+            crate::session::Links {
+                parent,
+                children: Some(children),
+            },
+        )
         .await?;
         let r = Arc::new(Running {
             id: key.clone(),
@@ -458,6 +484,7 @@ impl Sessions {
                 updated: meta.updated,
                 turns: meta.turns,
                 forked_from: meta.forked_from,
+                parent: meta.parent,
             });
         }
         out.sort_by(|a, b| b.updated.cmp(&a.updated));
@@ -640,6 +667,7 @@ struct Meta {
     updated: Option<String>,
     turns: u64,
     forked_from: Option<String>,
+    parent: Option<String>,
 }
 
 fn read_meta(log: &Path) -> Option<Meta> {
@@ -660,6 +688,7 @@ fn read_meta(log: &Path) -> Option<Meta> {
             updated: None,
             turns: 0,
             forked_from: None,
+            parent: None,
         });
         match event.topic.as_str() {
             "session.started" => {
@@ -668,6 +697,11 @@ fn read_meta(log: &Path) -> Option<Meta> {
                 }
                 if m.workspace.is_none() {
                     m.workspace = event.payload["workspace"].as_str().map(PathBuf::from);
+                }
+                if m.parent.is_none() {
+                    m.parent = event.payload["parent"]["session"]
+                        .as_str()
+                        .map(str::to_owned);
                 }
             }
             "session.forked" => {
@@ -762,5 +796,56 @@ fn collect_text(value: &Value, out: &mut String) {
         Value::Array(items) => items.iter().for_each(|v| collect_text(v, out)),
         Value::Object(map) => map.values().for_each(|v| collect_text(v, out)),
         _ => {}
+    }
+}
+
+/// Subagents of daemon sessions are daemon sessions too: clients list them
+/// (nested under their parent), attach to them and answer their approvals.
+struct DaemonChildren(std::sync::Weak<Sessions>);
+
+impl crate::subagent::Children for DaemonChildren {
+    fn start(
+        &self,
+        spec: crate::subagent::ChildSpec,
+    ) -> pdh_kernel::BoxFuture<'_, Result<crate::subagent::Child, DaemonError>> {
+        Box::pin(async move {
+            let sessions = self
+                .0
+                .upgrade()
+                .ok_or_else(|| DaemonError::NotReady("the daemon is shutting down".into()))?;
+            let id = SessionId::new();
+            let dir = sessions.sessions_dir().join(id.0.to_string());
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| DaemonError::Profile(format!("{}: {e}", dir.display())))?;
+            write_profile(&dir, &spec.profile)?;
+            let running = sessions
+                .start_linked(
+                    id,
+                    &dir,
+                    &spec.workspace,
+                    false,
+                    spec.env,
+                    None,
+                    Some(spec.parent),
+                )
+                .await?;
+            Ok(crate::subagent::Child {
+                id: running.id.clone(),
+                log: running.log(),
+                session: crate::subagent::ChildRef::Daemon(running),
+            })
+        })
+    }
+
+    fn finish(&self, child: crate::subagent::Child) -> pdh_kernel::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            // Children stay listed (stopped) with their logs; only the
+            // running instance goes.
+            if let Some(sessions) = self.0.upgrade()
+                && let Err(error) = sessions.close(&child.id).await
+            {
+                tracing::warn!(child = %child.id, %error, "closing a child session");
+            }
+        })
     }
 }

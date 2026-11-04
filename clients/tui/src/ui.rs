@@ -74,7 +74,12 @@ fn sessions(f: &mut Frame, app: &App, area: Rect) {
             };
             let current = app.current.as_deref() == Some(s.session_id.as_str());
             let title = s.title.clone().unwrap_or_else(|| "(new session)".into());
+            let indent = match crate::app::depth(&app.sessions, s) {
+                0 => String::new(),
+                d => format!("{}└ ", "  ".repeat(d - 1)),
+            };
             let mut line = vec![
+                Span::styled(indent.clone(), DIM),
                 Span::styled(format!("{mark} "), Style::new().fg(color)),
                 Span::styled(
                     title,
@@ -90,7 +95,8 @@ fn sessions(f: &mut Frame, app: &App, area: Rect) {
             }
             let meta = Line::from(Span::styled(
                 format!(
-                    "  {} · {} turn{}",
+                    "  {}{} · {} turn{}",
+                    " ".repeat(indent.chars().count()),
                     short(&s.session_id),
                     s.turns,
                     if s.turns == 1 { "" } else { "s" }

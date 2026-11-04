@@ -1,5 +1,6 @@
-//! Tokens and spend for the session, per model: a `ui-plugin` that folds
-//! `model.response` events and renders a panel. Prices come from config
+//! Tokens and spend for the session, per model, plus web search credits per
+//! provider: a `ui-plugin` that folds `model.response` and `web.credits`
+//! events and renders a panel. Prices come from config
 //! (`prices = { "<model>" = { input_per_mtok, output_per_mtok,
 //! cached_per_mtok } }`) until a model catalog exists; models without a
 //! price show tokens and "price unknown".
@@ -24,9 +25,18 @@ struct Totals {
     cached: u64,
 }
 
+/// Web search usage per provider (`web.credits`).
+#[derive(Default, Clone)]
+struct Search {
+    searches: u64,
+    credits: f64,
+    dollars: f64,
+}
+
 #[derive(Default)]
 struct State {
     models: BTreeMap<String, Totals>,
+    search: BTreeMap<String, Search>,
     turns: u64,
     /// Totals before the last `reset` (shown as "since reset").
     hidden: BTreeMap<String, Totals>,
@@ -77,7 +87,11 @@ impl Guest for Panel {
     }
 
     fn subscriptions() -> Vec<String> {
-        vec!["model.response".into(), "session.turn.finished".into()]
+        vec![
+            "model.response".into(),
+            "session.turn.finished".into(),
+            "web.credits".into(),
+        ]
     }
 
     fn on_event(event: String) -> bool {
@@ -104,6 +118,14 @@ impl Guest for Panel {
                 }
                 Some("session.turn.finished") => {
                     s.turns += 1;
+                    true
+                }
+                Some("web.credits") => {
+                    let provider = p["provider"].as_str().unwrap_or("unknown").to_owned();
+                    let w = s.search.entry(provider).or_default();
+                    w.searches += 1;
+                    w.credits += p["credits"].as_f64().unwrap_or(0.0);
+                    w.dollars += p["cost_dollars"].as_f64().unwrap_or(0.0);
                     true
                 }
                 _ => false,
@@ -163,6 +185,20 @@ impl Guest for Panel {
                     "rows": rows,
                 }));
             }
+            if !s.search.is_empty() {
+                let credits: f64 = s.search.values().map(|w| w.credits).sum();
+                children.push(json!({ "type": "stat", "label": "Search credits", "value": format!("{credits}") }));
+                children.push(json!({
+                    "type": "table",
+                    "columns": ["search provider", "searches", "credits", "spend"],
+                    "rows": s.search.iter().map(|(p, w)| json!([
+                        p,
+                        w.searches.to_string(),
+                        format!("{}", w.credits),
+                        if w.dollars > 0.0 { money(&currency, w.dollars) } else { "-".into() },
+                    ])).collect::<Vec<_>>(),
+                }));
+            }
             if unpriced {
                 children.push(json!({
                     "type": "markdown",
@@ -190,6 +226,7 @@ impl Guest for Panel {
                     h.cached += t.cached;
                 }
                 s.turns = 0;
+                s.search.clear();
                 Ok("{}".into())
             }),
             other => Err(format!("unknown command {other}")),

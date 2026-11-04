@@ -2,8 +2,18 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
-    "fixture": { "type": "string", "description": "Fixture path relative to the workspace" },
-    "script": { "type": "array", "description": "Inline responses, used if no fixture" }
+    "fixture": {
+      "type": "string",
+      "description": "Fixture path relative to the workspace"
+    },
+    "script": {
+      "type": "array",
+      "description": "Inline responses, used if no fixture"
+    },
+    "summary": {
+      "type": "string",
+      "description": "Text returned for compaction (summarize) requests"
+    }
   },
   "additionalProperties": false
 }

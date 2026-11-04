@@ -5,6 +5,7 @@ check:
 
 test:
     cargo nextest run --workspace
+    cd plugins && cargo test -q --target "$(rustc -vV | sed -n 's/host: //p')" -p tool-edit -p tool-search -p tool-diagnostics -p tool-git -p web-fetch -p web-search
 
 lint:
     cargo fmt --all --check
@@ -34,7 +35,7 @@ plugins:
       echo "plugins-dist/$name"
     done
     # Process plugins: native binaries next to their manifest.
-    cargo build --release -q -p model-claude-sdk --bin model-claude-sdk
+    cargo build --release -q -p model-claude-sdk --bin model-claude-sdk -p mcp-bridge
     for dir in proc-plugins/*/; do
       name=$(basename "$dir")
       mkdir -p "plugins-dist/$name"

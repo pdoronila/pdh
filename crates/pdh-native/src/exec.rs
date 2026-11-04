@@ -68,8 +68,13 @@ impl ServiceObj for Exec {
 }
 
 impl Exec {
-    /// `{cmd, call_id?, cause?, timeout_s?}` → `{exit_code, timed_out, output}`.
-    /// Each output line is emitted as `tool.call.output` as it arrives.
+    /// `{cmd, call_id?, cause?, timeout_s?, quiet?, max_bytes?}` →
+    /// `{exit_code, timed_out, output, stdout, stderr, truncated}`.
+    ///
+    /// Each output line is emitted as `tool.call.output` as it arrives,
+    /// unless `quiet` (tools that parse machine output, like `rg --json`).
+    /// `output` is the last 8 KB of both streams; with `max_bytes` (≤ 4 MB),
+    /// `stdout`/`stderr` keep their *first* `max_bytes` each instead.
     async fn run(&self, args: Value) -> Result<Value, ServiceError> {
         let cmd = args["cmd"]
             .as_str()
@@ -79,6 +84,10 @@ impl Exec {
         let timeout = args["timeout_s"]
             .as_u64()
             .map_or(DEFAULT_TIMEOUT, Duration::from_secs);
+        let quiet = args["quiet"].as_bool().unwrap_or(false);
+        let max_bytes = args["max_bytes"]
+            .as_u64()
+            .map_or(TAIL_BYTES, |n| (n as usize).min(4 << 20));
 
         let mut child = Command::new("sh")
             .arg("-c")
@@ -102,18 +111,31 @@ impl Exec {
 
         let cancel = self.ctx.cancel_token();
         let mut tail = String::new();
+        let (mut stdout, mut stderr, mut truncated) = (String::new(), String::new(), false);
         let mut seq = 0u64;
         let collect = async {
             while let Some((stream, line)) = rx.recv().await {
-                let payload =
-                    json!({ "call_id": call_id, "seq": seq, "stream": stream, "text": line });
-                seq += 1;
-                let emitted = match cause {
-                    Some(cause) => self.ctx.emit_caused("tool.call.output", payload, cause),
-                    None => self.ctx.emit("tool.call.output", payload),
+                if !quiet {
+                    let payload =
+                        json!({ "call_id": call_id, "seq": seq, "stream": stream, "text": line });
+                    seq += 1;
+                    let emitted = match cause {
+                        Some(cause) => self.ctx.emit_caused("tool.call.output", payload, cause),
+                        None => self.ctx.emit("tool.call.output", payload),
+                    };
+                    if let Err(error) = emitted {
+                        tracing::warn!(%error, "dropping exec output");
+                    }
+                }
+                let head = if stream == "stdout" {
+                    &mut stdout
+                } else {
+                    &mut stderr
                 };
-                if let Err(error) = emitted {
-                    tracing::warn!(%error, "dropping exec output");
+                if head.len() + line.len() <= max_bytes {
+                    head.push_str(&line);
+                } else {
+                    truncated = true;
                 }
                 tail.push_str(&line);
                 if tail.len() > TAIL_BYTES {
@@ -135,7 +157,14 @@ impl Exec {
             Ok(Err(e)) => return Err(ServiceError::Failed(format!("waiting for sh: {e}"))),
             Err(_) => (-1, true),
         };
-        Ok(json!({ "exit_code": exit_code, "timed_out": timed_out, "output": tail }))
+        Ok(json!({
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "output": tail,
+            "stdout": stdout,
+            "stderr": stderr,
+            "truncated": truncated,
+        }))
     }
 }
 

@@ -103,12 +103,26 @@ fn tool_call(args: &Value) -> Result<ToolCall, ServiceError> {
     })
 }
 
+/// Spec flags a WASM tool can't express in the WIT record ride in its input
+/// schema as `"x-pdh": {"requires_approval": true, "untrusted": true}`; they
+/// are lifted to the spec and removed from the schema the model sees.
 fn spec_json(spec: &ToolSpec) -> Value {
-    json!({
+    let mut schema = parse_or_string(&spec.input_schema);
+    let flags = schema
+        .as_object_mut()
+        .and_then(|o| o.remove("x-pdh"))
+        .unwrap_or(Value::Null);
+    let mut out = json!({
         "name": spec.name,
         "description": spec.description,
-        "input_schema": parse_or_string(&spec.input_schema),
-    })
+        "input_schema": schema,
+    });
+    for flag in ["requires_approval", "untrusted"] {
+        if flags[flag] == true {
+            out[flag] = Value::Bool(true);
+        }
+    }
+    out
 }
 
 pub(crate) fn result_json(result: ToolResult) -> Value {

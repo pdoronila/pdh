@@ -111,6 +111,13 @@ pub struct ExecResult {
     pub timed_out: bool,
     /// Combined output, tail-truncated.
     pub output: String,
+    /// Each stream's first `max_bytes` (see [`Sandboxes::exec_capped`]).
+    #[serde(default)]
+    pub stdout: String,
+    #[serde(default)]
+    pub stderr: String,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 const TAIL_BYTES: usize = 16 * 1024;
@@ -260,6 +267,23 @@ impl Sandboxes {
         timeout: Duration,
         lines: Option<mpsc::UnboundedSender<String>>,
     ) -> Result<ExecResult, SandboxError> {
+        self.exec_capped(id, argv, cwd, env, timeout, lines, TAIL_BYTES)
+            .await
+    }
+
+    /// [`Sandboxes::exec`], also keeping the first `max_bytes` of stdout and
+    /// of stderr separately (for tools that parse machine output).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exec_capped(
+        &self,
+        id: &str,
+        argv: &[String],
+        cwd: &str,
+        env: &BTreeMap<String, String>,
+        timeout: Duration,
+        lines: Option<mpsc::UnboundedSender<String>>,
+        max_bytes: usize,
+    ) -> Result<ExecResult, SandboxError> {
         let mut child = self
             .backend
             .command(id, argv, cwd, env, false)
@@ -272,19 +296,27 @@ impl Sandboxes {
                 what: format!("{} exec", self.backend.name()),
                 source,
             })?;
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(bool, String)>();
         if let Some(out) = child.stdout.take() {
-            tokio::spawn(forward(out, tx.clone()));
+            tokio::spawn(forward(out, true, tx.clone()));
         }
         if let Some(err) = child.stderr.take() {
-            tokio::spawn(forward(err, tx.clone()));
+            tokio::spawn(forward(err, false, tx.clone()));
         }
         drop(tx);
         let mut output = String::new();
+        let (mut stdout, mut stderr, mut truncated) = (String::new(), String::new(), false);
         let collect = async {
-            while let Some(line) = rx.recv().await {
+            while let Some((is_out, line)) = rx.recv().await {
                 if let Some(lines) = &lines {
                     let _ = lines.send(line.clone());
+                }
+                let head = if is_out { &mut stdout } else { &mut stderr };
+                if head.len() + line.len() < max_bytes {
+                    head.push_str(&line);
+                    head.push('\n');
+                } else {
+                    truncated = true;
                 }
                 output.push_str(&line);
                 output.push('\n');
@@ -308,12 +340,18 @@ impl Sandboxes {
                     exit_code: status.code(),
                     timed_out: false,
                     output,
+                    stdout,
+                    stderr,
+                    truncated,
                 })
             }
             Err(_) => Ok(ExecResult {
                 exit_code: None,
                 timed_out: true,
                 output: String::new(),
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
             }),
         }
     }
@@ -528,10 +566,14 @@ fn check(out: std::io::Result<std::process::Output>, what: &str) -> Result<(), S
     }
 }
 
-async fn forward(stream: impl AsyncRead + Unpin, tx: mpsc::UnboundedSender<String>) {
+async fn forward(
+    stream: impl AsyncRead + Unpin,
+    is_out: bool,
+    tx: mpsc::UnboundedSender<(bool, String)>,
+) {
     let mut lines = BufReader::new(stream).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        if tx.send(line).is_err() {
+        if tx.send((is_out, line)).is_err() {
             break;
         }
     }

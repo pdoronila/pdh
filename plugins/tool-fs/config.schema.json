@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "overwrite": {
+      "type": "boolean",
+      "description": "Let fs.write replace existing files (default true). The coding profile sets false so existing files change only through edit.*."
+    }
+  },
+  "additionalProperties": false
+}

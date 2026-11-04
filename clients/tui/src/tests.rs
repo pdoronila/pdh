@@ -35,6 +35,7 @@ fn app_with(events: &[Event]) -> App {
         updated: None,
         turns: 1,
         forked_from: None,
+        parent: None,
     }];
     app.switch_to(ID);
     for e in events {
@@ -287,4 +288,32 @@ fn the_panels_tab_renders_a_view_tree_and_runs_its_button() {
             args: serde_json::Value::Null,
         }]
     );
+}
+
+#[test]
+fn subagent_sessions_nest_under_their_parent() {
+    let info = |id: &str, parent: Option<&str>| proto::SessionInfo {
+        session_id: id.into(),
+        title: Some(id.into()),
+        profile: None,
+        workspace: None,
+        state: proto::SessionState::Idle,
+        head: None,
+        updated: None,
+        turns: 0,
+        forked_from: None,
+        parent: parent.map(Into::into),
+    };
+    let list = vec![
+        info("c1", Some("p")),
+        info("other", None),
+        info("p", None),
+        info("g", Some("c1")),
+        info("c2", Some("p")),
+    ];
+    let nested = crate::app::nest(list);
+    let order: Vec<&str> = nested.iter().map(|s| s.session_id.as_str()).collect();
+    assert_eq!(order, ["other", "p", "c1", "g", "c2"]);
+    assert_eq!(crate::app::depth(&nested, &nested[3]), 2);
+    assert_eq!(crate::app::depth(&nested, &nested[0]), 0);
 }

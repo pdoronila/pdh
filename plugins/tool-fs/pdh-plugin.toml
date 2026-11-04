@@ -10,3 +10,6 @@ provide = ["tool@1"]
 
 [capabilities]
 fs = ["workspace:rw"]
+
+[config]
+schema = "config.schema.json"

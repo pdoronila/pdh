@@ -1,0 +1,18 @@
+[plugin]
+id = "pdh.web.fetch"
+version = "0.1.0"
+kind = "wasm"
+artifact = "web_fetch.wasm"
+world = "tool-plugin"
+
+[services]
+provide = ["tool@1"]
+
+[capabilities]
+# Any web page, plus the reader services. Local addresses are refused for
+# the page itself unless config allow_local = true (tests, intranets).
+net = ["*:443", "*:80", "localhost:*", "127.0.0.1:*"]
+env = ["JINA_API_KEY", "FIRECRAWL_API_KEY"]
+
+[config]
+schema = "config.schema.json"

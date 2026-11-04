@@ -1,6 +1,9 @@
 //! A plain tool-use loop: ask the model, run the tools it calls, repeat until
 //! it answers without tools or `max_steps` is reached.
 //!
+//! Before each model request it asks `compactor@1` (when there is one) to
+//! shrink the view near the context window.
+//!
 //! The loop keeps no conversation state. Every step reads the transcript from
 //! `session-store@1` and records what happened as `session.*` events, so the
 //! model or the loop itself can be swapped between steps without losing
@@ -45,6 +48,13 @@ impl Guest for Loop {
         }
         emit("session.user", user);
         for step in 0..max_steps {
+            // Shrink the model's view first if it nears the context window
+            // (optional; the log keeps everything either way).
+            if let Err(error) = call("compactor@1", "maybe_compact", json!({})).await
+                && !error.starts_with("no provider for")
+            {
+                host::log("warn", &format!("compaction failed: {error}"));
+            }
             let history = call("session-store@1", "messages", json!({})).await?;
             // The system prompt is assembled from prompt-section plugins; the
             // loop owns no prompt text. Without an assembler there is none.

@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use crate::svc;
 
 /// `session-store@1`: the transcript, folded from `session.user`,
-/// `session.assistant` and `session.tool_result` events.
+/// `session.assistant`, `session.tool_result`, `session.note` and
+/// `context.compacted` events. A compaction only shrinks this view; the log
+/// keeps every event, and a resumed session refolds to the same view.
 ///
 /// The log is the session: on every mount the store re-reads the session
 /// file, so remounting the loop, swapping the model or resuming in a new
@@ -34,11 +36,68 @@ impl SessionStore {
 
 /// Folds session events, in log order, into message JSON (ADR 0003).
 pub fn fold_messages<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<Value> {
-    let mut messages = Vec::new();
+    let mut view = View::default();
     for event in events {
-        fold(&mut messages, event);
+        view.fold(event);
     }
-    messages
+    view.messages
+}
+
+/// The model's view of the session: messages, each with the seq of the
+/// event that started it (so a compaction can say where to cut).
+#[derive(Default, Clone)]
+pub struct View {
+    pub messages: Vec<Value>,
+    pub seqs: Vec<u64>,
+}
+
+impl View {
+    pub fn fold(&mut self, event: &Event) {
+        if event.topic == "context.compacted" {
+            self.compact(&event.payload);
+            return;
+        }
+        fold(&mut self.messages, event);
+        // New messages get this event's seq; merged ones keep theirs.
+        self.seqs.truncate(self.messages.len().min(self.seqs.len()));
+        while self.seqs.len() < self.messages.len() {
+            self.seqs.push(event.seq);
+        }
+    }
+
+    /// `context.compacted {summary, keep_from_seq}`: everything before
+    /// `keep_from_seq` becomes one summary, which leads the first kept
+    /// message (or stands alone as a user message before an assistant one).
+    fn compact(&mut self, p: &Value) {
+        let Some(keep_from) = p["keep_from_seq"].as_u64() else {
+            return;
+        };
+        let cut = self
+            .seqs
+            .iter()
+            .position(|s| *s >= keep_from)
+            .unwrap_or(self.seqs.len());
+        let summary_seq = self.seqs.first().copied().unwrap_or(keep_from);
+        self.messages.drain(..cut);
+        self.seqs.drain(..cut);
+        let text = format!(
+            "[Summary of the earlier conversation, compacted to fit the context window]\n{}",
+            p["summary"].as_str().unwrap_or_default()
+        );
+        let block = json!({ "type": "text", "text": text });
+        match self.messages.first_mut() {
+            Some(first) if first["role"] == "user" => {
+                if let Some(blocks) = first["content"].as_array_mut() {
+                    blocks.insert(0, block);
+                }
+            }
+            _ => {
+                self.messages
+                    .insert(0, json!({ "role": "user", "content": [block] }));
+                self.seqs.insert(0, summary_seq);
+            }
+        }
+    }
 }
 
 fn fold(messages: &mut Vec<Value>, event: &Event) {
@@ -54,7 +113,33 @@ fn fold(messages: &mut Vec<Value>, event: &Event) {
                 }));
             }
             content.push(json!({ "type": "text", "text": p["text"] }));
-            messages.push(json!({ "role": "user", "content": content }));
+            // Notes since the last turn (end-of-turn hooks) lead this message.
+            match messages.last_mut() {
+                Some(last) if last["note"] == true => {
+                    if let Some(blocks) = last["content"].as_array_mut() {
+                        blocks.extend(content);
+                    }
+                    if let Some(obj) = last.as_object_mut() {
+                        obj.remove("note");
+                    }
+                }
+                _ => messages.push(json!({ "role": "user", "content": content })),
+            }
+        }
+        "session.note" => {
+            let text = format!(
+                "[note from {}]\n{}",
+                p["source"].as_str().unwrap_or("pdh"),
+                p["text"].as_str().unwrap_or_default()
+            );
+            match messages.last_mut() {
+                Some(last) if last["note"] == true => {
+                    if let Some(blocks) = last["content"].as_array_mut() {
+                        blocks.push(json!({ "type": "text", "text": text }));
+                    }
+                }
+                _ => messages.push(json!({ "role": "user", "note": true, "content": [{ "type": "text", "text": text }] })),
+            }
         }
         // A cancelled turn can leave tool calls without results, which
         // providers reject on the next request: answer them.
@@ -127,7 +212,7 @@ impl Plugin for SessionStore {
             log_path: self.log_path.clone(),
             state: Mutex::new(State {
                 live,
-                messages: Vec::new(),
+                view: View::default(),
                 last_seq: None,
             }),
         });
@@ -147,7 +232,7 @@ struct State {
     /// Every bus event since mount; drained on each query. Lives as long as
     /// the service, so it goes away with the scope.
     live: Subscription,
-    messages: Vec<Value>,
+    view: View,
     last_seq: Option<u64>,
 }
 
@@ -162,8 +247,12 @@ impl Store {
         let events: Vec<Event> = pdh_log::Reader::open(&self.log_path)?
             .hydrated()
             .collect::<Result<_, _>>()?;
+        let mut view = View::default();
+        for event in &events {
+            view.fold(event);
+        }
         let mut state = self.lock();
-        state.messages = fold_messages(&events);
+        state.view = view;
         state.last_seq = events.last().map(|e| e.seq);
         Ok(())
     }
@@ -181,7 +270,7 @@ impl Store {
                     Some(last) if event.seq != last + 1 => gap = true,
                     _ => {}
                 }
-                fold(&mut state.messages, &event);
+                state.view.fold(&event);
                 state.last_seq = Some(event.seq);
             }
             gap
@@ -205,7 +294,14 @@ impl ServiceObj for Store {
                 "messages" => {
                     self.catch_up()
                         .map_err(|e| ServiceError::Failed(e.to_string()))?;
-                    Ok(Value::Array(self.lock().messages.clone()))
+                    Ok(Value::Array(self.lock().view.messages.clone()))
+                }
+                // The messages with the seq that started each (compactors).
+                "view" => {
+                    self.catch_up()
+                        .map_err(|e| ServiceError::Failed(e.to_string()))?;
+                    let state = self.lock();
+                    Ok(json!({ "messages": state.view.messages, "seqs": state.view.seqs }))
                 }
                 other => Err(ServiceError::UnknownMethod(other.to_owned())),
             }

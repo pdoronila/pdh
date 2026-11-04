@@ -1,6 +1,7 @@
 //! Helpers shared by PDH guest plugins.
 //!
-//! - [`http::post`]: a POST over `wasi:http` 0.3 with a streamed response body.
+//! - [`http::post`] / [`http::get`]: requests over `wasi:http` 0.3 with a
+//!   streamed response body.
 //!   The host only lets it through to authorities in the plugin's `net`
 //!   capability.
 //! - [`sse::Parser`]: incremental server-sent-events parsing.
@@ -13,6 +14,8 @@ pub mod http {
     /// A response whose body is still streaming in.
     pub struct Streaming {
         pub status: u16,
+        /// Response headers, names lowercased.
+        pub headers: Vec<(String, String)>,
         body: StreamReader<u8>,
         done: bool,
     }
@@ -76,18 +79,46 @@ pub mod http {
         headers: &[(String, String)],
         body: Vec<u8>,
     ) -> Result<Streaming, String> {
+        request(Method::Post, url, headers, Some(body)).await
+    }
+
+    /// GETs `url`; returns as soon as the response head arrives.
+    pub async fn get(url: &str, headers: &[(String, String)]) -> Result<Streaming, String> {
+        request(Method::Get, url, headers, None).await
+    }
+
+    /// The first value of response header `name` (lowercase).
+    pub fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    async fn request(
+        method: Method,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<Vec<u8>>,
+    ) -> Result<Streaming, String> {
         let (scheme, authority, path) = split(url)?;
         let entries: Vec<(String, Vec<u8>)> = headers
             .iter()
             .map(|(k, v)| (k.to_ascii_lowercase(), v.clone().into_bytes()))
             .collect();
         let fields = Fields::from_list(&entries).map_err(|e| format!("bad header: {e:?}"))?;
-        let (mut body_tx, body_rx) = wit_stream::new::<u8>();
         let (trailers_tx, trailers_rx) =
             wit_future::new::<Result<Option<Fields>, ErrorCode>>(|| Ok(None));
-        let (request, _sent) = Request::new(fields, Some(body_rx), trailers_rx, None);
+        let (body_rx, body_tx) = match body {
+            Some(bytes) => {
+                let (tx, rx) = wit_stream::new::<u8>();
+                (Some(rx), Some((tx, bytes)))
+            }
+            None => (None, None),
+        };
+        let (request, _sent) = Request::new(fields, body_rx, trailers_rx, None);
         request
-            .set_method(&Method::Post)
+            .set_method(&method)
             .map_err(|()| "bad method".to_owned())?;
         request
             .set_scheme(Some(&scheme))
@@ -99,18 +130,32 @@ pub mod http {
             .set_path_with_query(Some(&path))
             .map_err(|()| format!("bad path {path}"))?;
         wit_bindgen::spawn_local(async move {
-            body_tx.write_all(body).await;
-            drop(body_tx);
+            if let Some((mut tx, bytes)) = body_tx {
+                tx.write_all(bytes).await;
+                drop(tx);
+            }
             let _ = trailers_tx.write(Ok(None)).await;
         });
         let response = wasip3::http::client::send(request)
             .await
             .map_err(describe)?;
         let status = response.get_status_code();
+        let headers = response
+            .get_headers()
+            .copy_all()
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.to_ascii_lowercase(),
+                    String::from_utf8_lossy(&v).into_owned(),
+                )
+            })
+            .collect();
         let (_res_tx, res_rx) = wit_future::new::<Result<(), ErrorCode>>(|| Ok(()));
         let (body, _trailers) = Response::consume_body(response, res_rx);
         Ok(Streaming {
             status,
+            headers,
             body,
             done: false,
         })

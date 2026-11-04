@@ -6,7 +6,7 @@
 //! connection must present. See docs/adr/0005-daemon-protocol.md.
 
 mod conn;
-mod sessions;
+pub(crate) mod sessions;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -84,7 +84,7 @@ impl Daemon {
             .map_err(|e| DaemonError::Process(format!("binding {}: {e}", socket.display())))?;
         set_mode(&socket, 0o600)?;
 
-        let sessions = Arc::new(Sessions::new(options.config.clone()));
+        let sessions = Sessions::shared(options.config.clone());
         let stop = CancellationToken::new();
         let mut tasks = vec![tokio::spawn(accept_unix(
             listener,

@@ -18,15 +18,20 @@ use crate::profile::Entry;
 /// asks for it and the sandbox slot sets `plugin_network = true`. A `host`
 /// plugin, or any plugin without a sandbox, runs on the host;
 /// `mode = "required"` without a sandbox is an error.
+///
+/// The entry's granted env names (`env = [...]`) are set in the process,
+/// with the session's values (the creating client's) over the daemon's.
 pub(crate) async fn load(
     dir: &Path,
     entry: &Entry,
     deps: &NativeDeps,
     sandboxes: Option<&Arc<pdh_sandbox::Sandboxes>>,
     plugin_network: bool,
+    granted: BTreeMap<String, String>,
 ) -> Result<Arc<dyn Plugin>, DaemonError> {
     let plugin = pdh_proc_host::load(dir, entry.config.clone())
-        .map_err(|e| DaemonError::Process(e.to_string()))?;
+        .map_err(|e| DaemonError::Process(e.to_string()))?
+        .with_env(granted);
     let spec = plugin.sandbox().clone();
     let sandbox = match (spec.mode, sandboxes) {
         (SandboxMode::Host, _) | (SandboxMode::Preferred, None) => None,
@@ -57,11 +62,11 @@ pub(crate) async fn load(
         deps.workspace.clone()
     };
     let cwd = mount.guest.clone();
-    let env: BTreeMap<String, String> =
-        [("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned())].into();
     let launcher: pdh_proc_host::Launcher = Arc::new(move |launch| {
         // The manifest's command as written: a relative program is found in
         // the plugin directory (the container's cwd) or on the image's PATH.
+        let mut env = launch.env.clone();
+        env.insert("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned());
         backend.command(&id, &launch.command, &cwd, &env, true)
     });
     Ok(Arc::new(

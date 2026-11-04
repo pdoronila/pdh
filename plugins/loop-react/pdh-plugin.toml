@@ -8,7 +8,7 @@ world = "loop-plugin"
 [services]
 provide = ["agent-loop@1"]
 require = ["model@1", "tool-registry@1", "session-store@1"]
-optional = ["prompt@1"]
+optional = ["prompt@1", "compactor@1"]
 
 [config]
 schema = "config.schema.json"

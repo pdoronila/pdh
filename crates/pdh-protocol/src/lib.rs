@@ -342,6 +342,9 @@ pub struct SessionInfo {
     pub turns: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<SessionRef>,
+    /// The session whose subagent this is (`agent.run`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<SessionRef>,
 }
 method!(SessionList, SessionList, "session.list", Vec<SessionInfo>);
 

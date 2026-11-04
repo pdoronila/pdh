@@ -1,0 +1,13 @@
+# GitHub's MCP server through the bridge: tools named github.<tool>, each
+# asked before use (policy default) and marked untrusted. Needs Docker and a
+# token in your environment (never in this file):
+#   export GITHUB_PERSONAL_ACCESS_TOKEN=...   (or from the Keychain)
+#   pdh run --profile coding --patch profiles/patches/mcp-github.toml ...
+
+[[plugin]]
+slot = "mcp"
+process = "../../plugins-dist/mcp-bridge"
+env = ["GITHUB_PERSONAL_ACCESS_TOKEN"]
+config = { servers = [
+  { name = "github", command = ["docker", "run", "-i", "--rm", "-e", "GITHUB_PERSONAL_ACCESS_TOKEN", "ghcr.io/github/github-mcp-server"], env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_PERSONAL_ACCESS_TOKEN}" } },
+] }

@@ -88,7 +88,12 @@ async fn the_system_prompt_comes_from_section_plugins() {
     let sections = injected(&events, "prompt_section");
     assert_eq!(
         sections,
-        ["persona", "tool-guidance", "project-rules"],
+        [
+            "persona",
+            "tool-guidance",
+            "untrusted-content",
+            "project-rules"
+        ],
         "{sections:?}"
     );
     let persona = events
@@ -120,7 +125,7 @@ async fn an_over_budget_prompt_drops_optional_sections_first() {
     assert_eq!(dropped.payload["section"], "project-rules");
     assert_eq!(
         injected(&events, "prompt_section"),
-        ["persona", "tool-guidance"]
+        ["persona", "tool-guidance", "untrusted-content"]
     );
 }
 

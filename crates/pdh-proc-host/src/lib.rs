@@ -164,6 +164,7 @@ pub fn load(dir: &Path, config: Value) -> Result<ProcPlugin, ProcError> {
         launcher: None,
         restart: RestartPolicy::default(),
         workspace: None,
+        env: Default::default(),
     })
 }
 
@@ -205,6 +206,8 @@ pub struct LaunchSpec {
     pub args: Vec<String>,
     /// The plugin directory.
     pub dir: PathBuf,
+    /// Env values granted to the plugin (the profile entry's `env`).
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 /// When to give up restarting.
@@ -241,10 +244,17 @@ pub struct ProcPlugin {
     launcher: Option<Launcher>,
     restart: RestartPolicy,
     workspace: Option<PathBuf>,
+    env: std::collections::BTreeMap<String, String>,
 }
 
 impl ProcPlugin {
     /// The workspace path as the process sees it, sent in `initialize`.
+    /// Env values to set in the plugin's process (granted by the profile).
+    pub fn with_env(mut self, env: std::collections::BTreeMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
     pub fn with_workspace(mut self, path: impl Into<PathBuf>) -> Self {
         self.workspace = Some(path.into());
         self
@@ -277,12 +287,13 @@ impl ProcPlugin {
             program: self.program.clone(),
             args: self.args.clone(),
             dir: self.dir.clone(),
+            env: self.env.clone(),
         };
         Arc::new(move || match &launcher {
             Some(launch) => launch(&spec),
             None => {
                 let mut c = Command::new(&spec.program);
-                c.args(&spec.args).current_dir(&spec.dir);
+                c.args(&spec.args).current_dir(&spec.dir).envs(&spec.env);
                 c
             }
         })

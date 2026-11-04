@@ -163,6 +163,19 @@ string; `call.input` is JSON text. Write streamed output to the stream and
 the final result to the future. `ToolResult::Ok` carries JSON text (a
 string is fine), `Error`/`Denied` a message.
 
+Two spec flags ride in the input schema as `"x-pdh": {...}` (the host lifts
+them out before the model sees the schema):
+- `"requires_approval": true`: a human must approve every call, whatever
+  the policy says (used by `git.push`, `plugin_promote`).
+- `"untrusted": true`: the output is outside content (web pages, search
+  results); the registry wraps it in `<untrusted source="...">` so the model
+  treats it as data.
+
+A tool that needs a process (cargo, git, rg) declares `exec = true` and
+`require = ["exec@1"]`, then calls `exec@1.run {cmd, call_id, timeout_s,
+quiet, max_bytes}`; it gets back `{exit_code, stdout, stderr, truncated,
+timed_out}` (sandboxed when the profile has a sandbox).
+
 ### prompt-plugin: sections of the system prompt
 
 ```wit

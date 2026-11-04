@@ -808,3 +808,51 @@ pub fn short(id: &str) -> String {
         .rev()
         .collect()
 }
+
+/// Orders sessions so each subagent session follows its parent (and its
+/// siblings), keeping the given order otherwise.
+pub fn nest(list: Vec<proto::SessionInfo>) -> Vec<proto::SessionInfo> {
+    let ids: std::collections::HashSet<String> =
+        list.iter().map(|s| s.session_id.clone()).collect();
+    let is_root = |s: &proto::SessionInfo| s.parent.as_ref().is_none_or(|p| !ids.contains(p));
+    let mut out = Vec::with_capacity(list.len());
+    fn visit(
+        id: &str,
+        list: &[proto::SessionInfo],
+        out: &mut Vec<proto::SessionInfo>,
+        seen: &mut std::collections::HashSet<String>,
+    ) {
+        for child in list.iter().filter(|c| c.parent.as_deref() == Some(id)) {
+            if seen.insert(child.session_id.clone()) {
+                out.push(child.clone());
+                visit(&child.session_id, list, out, seen);
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for root in list.iter().filter(|s| is_root(s)) {
+        if seen.insert(root.session_id.clone()) {
+            out.push(root.clone());
+            visit(&root.session_id, &list, &mut out, &mut seen);
+        }
+    }
+    // Anything left (a parent cycle) goes last rather than vanishing.
+    out.extend(list.into_iter().filter(|s| !seen.contains(&s.session_id)));
+    out
+}
+
+/// How deep a session is nested under parents present in `list`.
+pub fn depth(list: &[proto::SessionInfo], s: &proto::SessionInfo) -> usize {
+    let mut depth = 0;
+    let mut parent = s.parent.clone();
+    while let Some(p) = parent.filter(|_| depth < 8) {
+        match list.iter().find(|x| x.session_id == p) {
+            Some(x) => {
+                depth += 1;
+                parent = x.parent.clone();
+            }
+            None => break,
+        }
+    }
+    depth
+}

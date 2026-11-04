@@ -1,0 +1,15 @@
+[plugin]
+id = "pdh.tool.diagnostics"
+version = "0.1.0"
+kind = "wasm"
+artifact = "tool_diagnostics.wasm"
+world = "tool-plugin"
+
+[services]
+provide = ["tool@1"]
+require = ["exec@1"]
+
+[capabilities]
+# WASI cannot spawn processes; commands go through exec@1 (ADR 0003),
+# which is sandboxed when the profile has a sandbox.
+exec = true

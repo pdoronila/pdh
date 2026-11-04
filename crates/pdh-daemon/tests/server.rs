@@ -685,3 +685,76 @@ async fn images_go_to_the_blob_store_and_the_model() {
     assert!(pdh_log::verify_blobs(h.log(&id)).unwrap() >= 1);
     h.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subagent_sessions_are_listed_under_their_parent() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    // The parent runs one agent.run task with a child profile whose script
+    // just answers.
+    let base = std::fs::read_to_string(&h.profile).unwrap();
+    let child = base.replace(".pdh/mock-fix.json", ".pdh/child.json");
+    std::fs::write(ws.path().join(".pdh/child.toml"), child).unwrap();
+    std::fs::write(
+        ws.path().join(".pdh/child.json"),
+        json!({ "responses": [{ "text": "child done" }] }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join(".pdh/parent.json"),
+        json!({ "responses": [
+            { "tool_calls": [{ "name": "agent.run", "input": { "tasks": [{ "task": "say done", "profile": ".pdh/child.toml" }] } }] },
+            { "text": "parent done" }
+        ] })
+        .to_string(),
+    )
+    .unwrap();
+    let parent_profile = h.home.path().join("parent.toml");
+    std::fs::write(
+        &parent_profile,
+        format!(
+            "{}\n[[plugin]]\nslot = \"subagent\"\nnative = \"subagent\"\nconfig = {{ home = \"{}\" }}\n",
+            base.replace(".pdh/mock-fix.json", ".pdh/parent.json")
+                .replace(r#"{ tool = "fs.*", action = "allow" }"#, r#"{ tool = "fs.*", action = "allow" }, { tool = "agent.*", action = "allow" }"#),
+            h.home.path().display()
+        ),
+    )
+    .unwrap();
+    let (client, mut notices) = h.client().await;
+    let id = client
+        .call(proto::SessionCreate {
+            profile: parent_profile,
+            workspace: ws.path().to_owned(),
+            env: Default::default(),
+            title: None,
+            patches: Vec::new(),
+            safe: false,
+        })
+        .await
+        .unwrap()
+        .session_id;
+    attach(&client, &id, None).await;
+    submit(&client, &id, "delegate").await;
+    let events = until(&mut notices, topic("session.turn.finished")).await;
+    let finished = events
+        .iter()
+        .find(|e| e.topic == "subagent.finished")
+        .unwrap();
+    assert_eq!(finished.payload["status"], "ok", "{:?}", finished.payload);
+    assert_eq!(finished.payload["summary"], "child done");
+
+    let list = client.call(proto::SessionList {}).await.unwrap();
+    let child_id = finished.payload["child"].as_str().unwrap();
+    let child = list.iter().find(|s| s.session_id == child_id).unwrap();
+    assert_eq!(child.parent.as_deref(), Some(id.as_str()));
+    assert_eq!(
+        child.state,
+        proto::SessionState::Stopped,
+        "closed after its task"
+    );
+    assert_eq!(
+        list.iter().find(|s| s.session_id == id).unwrap().parent,
+        None
+    );
+    h.stop().await;
+}
