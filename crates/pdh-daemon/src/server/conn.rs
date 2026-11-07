@@ -387,6 +387,7 @@ impl Connection {
             .map_err(failed)?;
         let kernel = running.session.kernel().clone();
         let live = kernel.subscribe("*", 1 << 14).map_err(failed)?;
+        let head_at_subscribe = kernel.head_seq();
         kernel.flush_log().map_err(failed)?;
         let backlog = match req.from_seq {
             Some(from) => {
@@ -398,17 +399,9 @@ impl Connection {
             }
             None => Vec::new(),
         };
-        let head = match backlog.last() {
-            Some(e) => Some(e.seq),
-            None => {
-                let log = running.log();
-                tokio::task::spawn_blocking(move || read_events(&log, 0))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .and_then(|events| events.last().map(|e| e.seq))
-            }
-        };
+        // Anything after head_at_subscribe arrives on `live`, so it is a safe
+        // head when there is no backlog; never read it later than the subscribe.
+        let head = backlog.last().map(|e| e.seq).or(head_at_subscribe);
         let attached = proto::Attached {
             head,
             state: running.state(),

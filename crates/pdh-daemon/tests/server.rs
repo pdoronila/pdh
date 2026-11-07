@@ -602,6 +602,23 @@ async fn a_stopped_session_resumes_on_attach_and_log_read_pages() {
     let attached = attach(&client, &id, None).await;
     assert!(attached.resumed);
     assert_eq!(attached.state, proto::SessionState::Idle);
+    assert!(attached.head.is_some());
+
+    // Attaching without from_seq reports the log's last seq as head.
+    let page = client
+        .call(proto::LogRead {
+            session_id: id.clone(),
+            from_seq: 0,
+            limit: None,
+            topics: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let last = page.events.last().map(|e| e.seq);
+    assert!(last >= attached.head);
+    let again = attach(&client, &id, None).await;
+    assert!(!again.resumed);
+    assert_eq!(again.head, last);
     pdh_log::verify(h.log(&id)).unwrap();
     h.stop().await;
 }

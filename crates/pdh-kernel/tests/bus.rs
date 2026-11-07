@@ -113,6 +113,36 @@ async fn events_are_logged_with_source_scope_and_cause() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn head_seq_tracks_emits() {
+    let h = harness();
+    let before = h.kernel.head_seq();
+    for i in 0..3 {
+        let seq = h.kernel.emit("test.x", json!({})).unwrap();
+        assert!(before.is_none_or(|b| seq > b), "{i}");
+        assert_eq!(h.kernel.head_seq(), Some(seq));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn head_seq_survives_resume() {
+    let h = harness();
+    h.kernel.emit("test.x", json!({})).unwrap();
+    let last = h.kernel.emit("test.x", json!({})).unwrap();
+    h.kernel.shutdown().await.unwrap();
+
+    let kernel = pdh_kernel::KernelBuilder::new(&h.path)
+        .resume(true)
+        .start()
+        .unwrap();
+    let head = kernel.head_seq().unwrap();
+    assert!(head >= last);
+    let seq = kernel.emit("test.x", json!({})).unwrap();
+    assert_eq!(seq, head + 1);
+    assert_eq!(kernel.head_seq(), Some(seq));
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn resumed_kernel_continues_the_log() {
     let h = harness();
     h.kernel.emit("test.first", json!(1)).unwrap();

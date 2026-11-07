@@ -331,12 +331,19 @@ impl Kernel {
         self.shared.emit(draft)
     }
 
-    /// Flushes and fsyncs the log.
     /// Log overhead counters (events, bytes, blob bytes, append time).
     pub fn log_stats(&self) -> SinkStats {
         self.shared.lock().bus.stats()
     }
 
+    /// The seq of the last event written to the log (`None` if the log is empty).
+    /// Read under the kernel lock, so it is consistent with emits: every event
+    /// emitted after this call has a greater seq.
+    pub fn head_seq(&self) -> Option<u64> {
+        self.shared.lock().bus.head_seq()
+    }
+
+    /// Flushes and fsyncs the log.
     pub fn flush_log(&self) -> Result<(), KernelError> {
         self.shared.lock().bus.flush()
     }

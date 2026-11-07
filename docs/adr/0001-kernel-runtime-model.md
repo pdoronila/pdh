@@ -55,6 +55,11 @@ deterministic.
 8. **`Failed` is terminal until the plugin is mounted again.** Failure
    disposes the partial scope so nothing it registered survives.
 
+9. **`Kernel::head_seq()`** exposes the last written seq under the kernel
+   lock, so hosts (the daemon's `session.attach`) get the log head without
+   re-reading the file; a value read right after `subscribe` splits events
+   into <= head (already in the log) and > head (delivered live).
+
 ## Deferred
 
 - **Service-call logging.** design.md says the kernel logs every service call.

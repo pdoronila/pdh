@@ -140,6 +140,10 @@ impl Bus {
         self.sink.stats()
     }
 
+    pub(crate) fn head_seq(&self) -> Option<u64> {
+        self.sink.next_seq().checked_sub(1)
+    }
+
     pub(crate) fn flush(&mut self) -> Result<(), KernelError> {
         Ok(self.sink.flush()?)
     }
