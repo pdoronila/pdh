@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use pdh_client::Transcript;
 use pdh_client::pdh_protocol::{self as proto, Event};
+use pdh_client::{Transcript, TurnStatus};
 
 use crate::input::TextInput;
 
@@ -201,7 +201,21 @@ pub struct App {
     pub connected: bool,
     pub focused: bool,
     pub defaults: (String, String),
+    /// Sessions whose turn ended while you were looking elsewhere, and
+    /// how (`true` = failed). Cleared when you switch to them.
+    pub unread: BTreeMap<String, bool>,
     ctrl_c: Option<Instant>,
+}
+
+/// What a session is doing right now, from its live transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activity {
+    Running,
+    /// A turn is waiting on an approval.
+    Waiting,
+    Idle,
+    Failed,
+    Stopped,
 }
 
 impl App {
@@ -232,6 +246,7 @@ impl App {
             connected: false,
             focused: true,
             defaults: (profile.to_owned(), workspace.to_owned()),
+            unread: BTreeMap::new(),
             ctrl_c: None,
         }
     }
@@ -275,8 +290,30 @@ impl App {
             }
             _ => {}
         }
-        let watching = self.focused && self.current.as_deref() == Some(session);
+        let current = self.current.as_deref() == Some(session);
+        let watching = self.focused && current;
         let title = self.title_of(session);
+        let ended = match event.topic.as_str() {
+            "session.turn.finished" => Some(false),
+            "session.turn.failed" => Some(true),
+            _ => None,
+        };
+        if let Some(failed) = ended
+            && !current
+        {
+            self.unread.insert(session.to_owned(), failed);
+            let (mark, what) = if failed {
+                ("✗", "failed")
+            } else {
+                ("✓", "finished")
+            };
+            let who = if self.is_subagent_of_current(session) {
+                format!("subagent {title}")
+            } else {
+                title.clone()
+            };
+            self.status = format!("{mark} {who} {what}");
+        }
         match event.topic.as_str() {
             "tool.call.approval.requested" if !watching => Some(format!(
                 "{title}: approve {}?",
@@ -286,6 +323,75 @@ impl App {
             "session.turn.failed" if !watching => Some(format!("{title}: turn failed")),
             _ => None,
         }
+    }
+
+    /// Whether `session` is an `agent.run` child (at any depth) of
+    /// `ancestor`.
+    pub fn descends_from(&self, session: &str, ancestor: &str) -> bool {
+        let mut id = session;
+        for _ in 0..8 {
+            match self
+                .sessions
+                .iter()
+                .find(|x| x.session_id == id)
+                .and_then(|x| x.parent.as_deref())
+            {
+                Some(p) if p == ancestor => return true,
+                Some(p) => id = p,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    fn is_subagent_of_current(&self, session: &str) -> bool {
+        self.current
+            .as_deref()
+            .is_some_and(|c| self.descends_from(session, c))
+    }
+
+    /// What `session` is doing: from its live transcript when attached,
+    /// else from the daemon's session list.
+    pub fn activity(&self, session: &str) -> Activity {
+        if let Some(t) = self.transcripts.get(session)
+            && let Some(turn) = t.turns.last()
+        {
+            return match turn.status {
+                TurnStatus::Running if !t.pending.is_empty() => Activity::Waiting,
+                TurnStatus::Running => Activity::Running,
+                TurnStatus::Failed(_) => Activity::Failed,
+                TurnStatus::Finished | TurnStatus::Cancelled => Activity::Idle,
+            };
+        }
+        match self
+            .sessions
+            .iter()
+            .find(|s| s.session_id == session)
+            .map(|s| s.state)
+        {
+            Some(proto::SessionState::Running) => Activity::Running,
+            Some(proto::SessionState::Waiting) => Activity::Waiting,
+            Some(proto::SessionState::Idle) => Activity::Idle,
+            _ => Activity::Stopped,
+        }
+    }
+
+    /// The current session's subagents (any depth) that are still working.
+    pub fn busy_subagents(&self) -> Vec<String> {
+        let Some(cur) = self.current.as_deref() else {
+            return Vec::new();
+        };
+        self.sessions
+            .iter()
+            .filter(|s| self.descends_from(&s.session_id, cur))
+            .filter(|s| {
+                matches!(
+                    self.activity(&s.session_id),
+                    Activity::Running | Activity::Waiting
+                )
+            })
+            .map(|s| self.title_of(&s.session_id))
+            .collect()
     }
 
     pub fn title_of(&self, session: &str) -> String {
@@ -307,23 +413,7 @@ impl App {
     /// depth), whose turns the current one is waiting on.
     pub fn approval_in(&self) -> Option<(&str, &pdh_client::Approval)> {
         let current = self.current.as_deref()?;
-        let under = |s: &proto::SessionInfo| {
-            let mut parent = s.parent.as_deref();
-            for _ in 0..8 {
-                match parent {
-                    Some(p) if p == current => return true,
-                    Some(p) => {
-                        parent = self
-                            .sessions
-                            .iter()
-                            .find(|x| x.session_id == p)
-                            .and_then(|x| x.parent.as_deref());
-                    }
-                    None => return false,
-                }
-            }
-            false
-        };
+        let under = |s: &proto::SessionInfo| self.descends_from(&s.session_id, current);
         std::iter::once(current)
             .chain(
                 self.sessions
@@ -609,6 +699,7 @@ impl App {
 
     /// Makes `id` the current session (resetting per-session view state).
     pub fn switch_to(&mut self, id: &str) {
+        self.unread.remove(id);
         if self.current.as_deref() != Some(id) {
             self.current = Some(id.to_owned());
             self.pick = 0;

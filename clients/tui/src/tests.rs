@@ -374,3 +374,40 @@ fn a_subagent_approval_pops_up_in_its_parent() {
         }]
     );
 }
+
+#[test]
+fn a_finished_subagent_is_marked_done_in_the_parent() {
+    const CHILD: &str = "0199aaaa-0000-7000-8000-0000000000c1";
+    let events = fixture();
+    let done = events
+        .iter()
+        .position(|e| e.topic == "session.turn.finished")
+        .unwrap();
+    let mut app = app_with(&events);
+    let mut child = app.sessions[0].clone();
+    child.session_id = CHILD.into();
+    child.title = Some("worker".into());
+    child.parent = Some(ID.into());
+    app.sessions.push(child);
+    // The parent is done; its subagent is still working.
+    let ask = events
+        .iter()
+        .position(|e| e.topic == "tool.call.approval.requested")
+        .unwrap();
+    for e in &events[..ask] {
+        app.apply(CHILD, e);
+    }
+    let s = screen(&app, 140, 40);
+    assert!(s.contains("subagent worker working"), "{s}");
+    for e in &events[ask..=done] {
+        app.apply(CHILD, e);
+    }
+    let s = screen(&app, 140, 40);
+    assert!(s.contains("✓ subagent worker finished"), "{s}");
+    assert!(s.contains("✓ worker"), "{s}");
+    assert!(s.contains("Fix the failing test: done"), "{s}");
+    assert!(!s.contains("working"), "{s}");
+    // Looking at it clears the mark.
+    app.switch_to(CHILD);
+    assert!(app.unread.is_empty());
+}

@@ -1,6 +1,5 @@
 //! Rendering: a pure function of [`App`].
 
-use pdh_client::pdh_protocol::SessionState;
 use pdh_client::{Item, ToolCall, Transcript, TurnStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -11,7 +10,7 @@ use ratatui::widgets::{
     TableState, Tabs, Wrap,
 };
 
-use crate::app::{App, Focus, Modal, Pick, Tab, short};
+use crate::app::{Activity, App, Focus, Modal, Pick, Tab, short};
 use crate::vt;
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -67,11 +66,13 @@ fn sessions(f: &mut Frame, app: &App, area: Rect) {
         .sessions
         .iter()
         .map(|s| {
-            let (mark, color) = match s.state {
-                SessionState::Running => ("●", Color::Green),
-                SessionState::Waiting => ("?", Color::Yellow),
-                SessionState::Idle => ("○", Color::Cyan),
-                SessionState::Stopped => ("·", Color::DarkGray),
+            let (mark, color) = match (app.activity(&s.session_id), app.unread.get(&s.session_id)) {
+                (Activity::Running, _) => ("●", Color::Green),
+                (Activity::Waiting, _) => ("?", Color::Yellow),
+                (_, Some(true)) | (Activity::Failed, _) => ("✗", Color::Red),
+                (_, Some(false)) => ("✓", Color::Green),
+                (Activity::Idle, None) => ("○", Color::Cyan),
+                (Activity::Stopped, None) => ("·", Color::DarkGray),
             };
             let current = app.current.as_deref() == Some(s.session_id.as_str());
             let title = s.title.clone().unwrap_or_else(|| "(new session)".into());
@@ -587,13 +588,32 @@ fn composer_height(app: &App) -> u16 {
 
 fn composer(f: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == Focus::Composer;
-    let running = app.transcript().is_some_and(Transcript::running);
-    let title = if running {
-        "turn running · Ctrl-C cancels"
-    } else {
-        "message · Enter send · Ctrl-J newline · Ctrl-V paste image"
+    let name = app
+        .current
+        .as_deref()
+        .map(|c| clip(&app.title_of(c), 30))
+        .unwrap_or_default();
+    let subs = app.busy_subagents();
+    let waiting_on = match subs.as_slice() {
+        [] => String::new(),
+        [one] => format!(" · subagent {} working", clip(one, 20)),
+        many => format!(" · {} subagents working", many.len()),
     };
-    let b = block(title, focused);
+    let title = match app.current.as_deref().map(|c| app.activity(c)) {
+        Some(Activity::Waiting) => format!("{name}: waiting for approval{waiting_on}"),
+        Some(Activity::Running) => format!("{name}: turn running{waiting_on} · Ctrl-C cancels"),
+        Some(Activity::Failed) => {
+            format!("{name}: last turn failed{waiting_on} · Enter send · Ctrl-J newline")
+        }
+        Some(_) if !subs.is_empty() => {
+            format!("{name}: done{waiting_on} · Enter send · Ctrl-J newline")
+        }
+        Some(_) => {
+            format!("{name}: done · message · Enter send · Ctrl-J newline · Ctrl-V paste image")
+        }
+        None => "message · Enter send · Ctrl-J newline · Ctrl-V paste image".to_owned(),
+    };
+    let b = block(&title, focused);
     let inner = b.inner(area);
     f.render_widget(b, area);
     let mut lines: Vec<Line> = Vec::new();
@@ -932,4 +952,15 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
         out.pop();
     }
     out
+}
+
+/// `s` cut to at most `max` characters, with an ellipsis.
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
 }
