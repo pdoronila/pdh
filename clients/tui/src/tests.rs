@@ -342,3 +342,35 @@ fn slash_commands_parse() {
     assert_eq!(parse_slash("/unknown thing"), None);
     assert_eq!(parse_slash("fix the /agent bug"), None);
 }
+
+#[test]
+fn a_subagent_approval_pops_up_in_its_parent() {
+    const CHILD: &str = "0199aaaa-0000-7000-8000-0000000000c1";
+    let events = fixture();
+    let ask = events
+        .iter()
+        .position(|e| e.topic == "tool.call.approval.requested")
+        .unwrap();
+    // Nothing is pending in the parent; its subagent is asking.
+    let mut app = app_with(&[]);
+    let mut child = app.sessions[0].clone();
+    child.session_id = CHILD.into();
+    child.title = Some("worker".into());
+    child.parent = Some(ID.into());
+    app.sessions.push(child);
+    for e in &events[..=ask] {
+        app.apply(CHILD, e);
+    }
+    let s = screen(&app, 120, 40);
+    assert!(s.contains("Approval needed"), "{s}");
+    assert!(s.contains("Subagent worker wants to run"), "{s}");
+    let call_id = events[ask].payload["call_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('y'))),
+        vec![Action::Approve {
+            session: CHILD.into(),
+            call_id,
+            approved: true
+        }]
+    );
+}

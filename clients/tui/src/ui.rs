@@ -37,8 +37,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     status(f, app, rows[2]);
     if let Some(modal) = &app.modal {
         draw_modal(f, app, modal, area);
-    } else if let Some(approval) = app.approval() {
-        approval_modal(f, approval, area);
+    } else if let Some((session, approval)) = app.approval_in() {
+        let from = (app.current.as_deref() != Some(session)).then(|| app.title_of(session));
+        approval_modal(f, approval, from.as_deref(), area);
     }
 }
 
@@ -658,12 +659,16 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     )
 }
 
-fn approval_modal(f: &mut Frame, a: &pdh_client::Approval, area: Rect) {
+fn approval_modal(f: &mut Frame, a: &pdh_client::Approval, from: Option<&str>, area: Rect) {
     let r = centered(area, 70, 12);
     f.render_widget(Clear, r);
+    let who = match from {
+        Some(sub) => format!("Subagent {sub} wants to run "),
+        None => "The agent wants to run ".to_owned(),
+    };
     let mut lines = vec![
         Line::from(vec![
-            Span::raw("The agent wants to run "),
+            Span::raw(who),
             Span::styled(a.name.clone(), Style::new().fg(Color::Magenta).bold()),
         ]),
         Line::from(""),

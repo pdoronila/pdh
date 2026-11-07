@@ -299,10 +299,47 @@ impl App {
     /// The approval to show: the oldest pending one in the current session
     /// that the user has not put off.
     pub fn approval(&self) -> Option<&pdh_client::Approval> {
-        self.transcript()?
-            .pending
-            .values()
-            .find(|a| !self.deferred.contains(&a.call_id))
+        self.approval_in().map(|(_, a)| a)
+    }
+
+    /// The approval to show and the session asking it: the current session
+    /// first, then its subagent sessions (`agent.run` children, at any
+    /// depth), whose turns the current one is waiting on.
+    pub fn approval_in(&self) -> Option<(&str, &pdh_client::Approval)> {
+        let current = self.current.as_deref()?;
+        let under = |s: &proto::SessionInfo| {
+            let mut parent = s.parent.as_deref();
+            for _ in 0..8 {
+                match parent {
+                    Some(p) if p == current => return true,
+                    Some(p) => {
+                        parent = self
+                            .sessions
+                            .iter()
+                            .find(|x| x.session_id == p)
+                            .and_then(|x| x.parent.as_deref());
+                    }
+                    None => return false,
+                }
+            }
+            false
+        };
+        std::iter::once(current)
+            .chain(
+                self.sessions
+                    .iter()
+                    .filter(|s| under(s))
+                    .map(|s| s.session_id.as_str()),
+            )
+            .find_map(|id| {
+                let a = self
+                    .transcripts
+                    .get(id)?
+                    .pending
+                    .values()
+                    .find(|a| !self.deferred.contains(&a.call_id))?;
+                Some((id, a))
+            })
     }
 
     pub fn picks(&self) -> Vec<Pick> {
@@ -353,7 +390,9 @@ impl App {
         if self.modal.is_some() {
             return self.modal_key(key);
         }
-        if let (Some(approval), Some(session)) = (self.approval().cloned(), self.current.clone()) {
+        if let Some((session, approval)) =
+            self.approval_in().map(|(s, a)| (s.to_owned(), a.clone()))
+        {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     return vec![Action::Approve {
