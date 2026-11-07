@@ -220,6 +220,14 @@ pub enum Call {
     LogRead(LogRead),
     #[serde(rename = "ui.command")]
     UiCommand(UiCommand),
+    #[serde(rename = "agent.list")]
+    AgentList(AgentList),
+    #[serde(rename = "session.agent")]
+    SessionAgent(SessionAgent),
+    #[serde(rename = "model.list")]
+    ModelList(ModelList),
+    #[serde(rename = "session.model")]
+    SessionModel(SessionModel),
 }
 
 impl Call {
@@ -242,6 +250,10 @@ impl Call {
             Call::PluginConfigSet(_) => PluginConfigSet::NAME,
             Call::LogRead(_) => LogRead::NAME,
             Call::UiCommand(_) => UiCommand::NAME,
+            Call::AgentList(_) => AgentList::NAME,
+            Call::SessionAgent(_) => SessionAgent::NAME,
+            Call::ModelList(_) => ModelList::NAME,
+            Call::SessionModel(_) => SessionModel::NAME,
         }
     }
 }
@@ -304,6 +316,9 @@ pub struct SessionCreate {
     /// Built-in plugins only (`pdh --safe`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub safe: bool,
+    /// An agent profile (agents/<name>.toml) to start with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -579,6 +594,51 @@ pub struct UiCommand {
     pub args: Value,
 }
 method!(UiCommand, UiCommand, "ui.command", Value);
+
+/// Agent profiles available (to a session's workspace, if given).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentList {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentInfo {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+method!(AgentList, AgentList, "agent.list", Vec<AgentInfo>);
+
+/// Switches a session's agent between turns (`/agent`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionAgent {
+    pub session_id: SessionRef,
+    pub name: String,
+}
+method!(SessionAgent, SessionAgent, "session.agent", Value);
+
+/// The session's models from the catalog (`/models`); `refresh` fetches
+/// live provider lists first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelList {
+    pub session_id: SessionRef,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh: bool,
+}
+method!(ModelList, ModelList, "model.list", Vec<Value>);
+
+/// Puts `provider[/model]` first for the rest of the session (`/model`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionModel {
+    pub session_id: SessionRef,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+method!(SessionModel, SessionModel, "session.model", Value);
 
 // ---- notifications -------------------------------------------------------
 

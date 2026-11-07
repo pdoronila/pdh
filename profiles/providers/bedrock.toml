@@ -1,0 +1,11 @@
+# Amazon Bedrock (Converse/ConverseStream, SigV4). Credentials: granted
+# AWS_* env values, else the AWS chain on the host (profile, SSO cache,
+# credential_process, IMDS) through credentials@1. Use a model id or an
+# inference profile available in your account and region.
+
+[[plugin]]
+slot = "bedrock"
+wasm = "../../plugins-dist/model-bedrock"
+as = "model-provider@1"
+env = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_REGION"]
+config = { model = "us.anthropic.claude-opus-5-5", region = "us-east-1", max_tokens = 32000, additional_fields = { thinking = { type = "adaptive" } } }

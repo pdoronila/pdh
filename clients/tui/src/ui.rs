@@ -630,7 +630,21 @@ fn status(f: &mut Frame, app: &App, area: Rect) {
         DIM,
     );
     let msg = Span::styled(format!(" {}", app.status), Style::new().fg(Color::Yellow));
-    f.render_widget(Paragraph::new(Line::from(vec![conn, msg, help])), area);
+    let mut spans = vec![conn];
+    if let Some(cur) = app.current.as_deref() {
+        let agent = app.agent.get(cur).map(String::as_str).unwrap_or("default");
+        let model = app
+            .model
+            .get(cur)
+            .map_or(String::new(), |m| format!(" · {m}"));
+        spans.push(Span::styled(
+            format!(" {agent}{model} "),
+            Style::new().fg(Color::Cyan),
+        ));
+    }
+    spans.push(msg);
+    spans.push(help);
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {

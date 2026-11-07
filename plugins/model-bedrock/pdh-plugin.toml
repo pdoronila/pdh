@@ -1,0 +1,19 @@
+[plugin]
+id = "pdh.model.bedrock"
+version = "0.1.0"
+kind = "wasm"
+artifact = "model_bedrock.wasm"
+world = "model-plugin"
+
+[services]
+provide = ["model@1"]
+# Temporary AWS credentials from the host's credential chain (profile, SSO,
+# credential_process, IMDS) when no AWS_* env values are granted.
+optional = ["credentials@1"]
+
+[capabilities]
+net = ["*.amazonaws.com:443", "localhost:*", "127.0.0.1:*"]
+env = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_REGION", "AWS_DEFAULT_REGION"]
+
+[config]
+schema = "config.schema.json"

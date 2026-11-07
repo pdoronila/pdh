@@ -1,0 +1,11 @@
+# Anthropic Messages API with a Console API key, as a provider behind the
+# router (`anthropic/<model>` in an agent's model list).
+#   pdh auth add anthropic
+#   pdh run --profile coding --patch profiles/providers/anthropic.toml ...
+
+[[plugin]]
+slot = "anthropic"
+wasm = "../../plugins-dist/model-anthropic"
+as = "model-provider@1"
+env = ["ANTHROPIC_API_KEY"]
+config = { model = "claude-opus-5-5", auth = "api_key", max_tokens = 64000 }

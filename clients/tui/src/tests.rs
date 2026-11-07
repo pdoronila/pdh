@@ -317,3 +317,28 @@ fn subagent_sessions_nest_under_their_parent() {
     assert_eq!(crate::app::depth(&nested, &nested[3]), 2);
     assert_eq!(crate::app::depth(&nested, &nested[0]), 0);
 }
+
+#[test]
+fn slash_commands_parse() {
+    use crate::app::{Slash, parse_slash};
+    assert_eq!(
+        parse_slash("/agent planner"),
+        Some(Slash::Agent("planner".into()))
+    );
+    assert_eq!(parse_slash("/agent"), Some(Slash::Agents));
+    assert_eq!(parse_slash(" /agents "), Some(Slash::Agents));
+    assert_eq!(parse_slash("/models"), Some(Slash::Models));
+    assert_eq!(
+        parse_slash("/model openrouter/deepseek/deepseek-v4-flash"),
+        Some(Slash::Model(
+            "openrouter".into(),
+            Some("deepseek/deepseek-v4-flash".into())
+        ))
+    );
+    assert_eq!(
+        parse_slash("/model bedrock"),
+        Some(Slash::Model("bedrock".into(), None))
+    );
+    assert_eq!(parse_slash("/unknown thing"), None);
+    assert_eq!(parse_slash("fix the /agent bug"), None);
+}

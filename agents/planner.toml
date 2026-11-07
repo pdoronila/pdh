@@ -1,0 +1,16 @@
+# Plans and delegates. Claude Opus on your plan first (claude-plan, in the
+# coding profile); then the Anthropic API and Bedrock, when their presets
+# are loaded, on rate limits or outages:
+#   pdh run --profile coding --agent planner "..."
+#   pdh run --profile coding --patch profiles/providers/bedrock.toml --agent planner "..."
+
+[agent]
+description = "Plans and delegates; Claude Opus on your plan, API and Bedrock as fallbacks"
+models = ["claude-plan/claude-opus-5-5", "anthropic/claude-opus-5-5", "bedrock/us.anthropic.claude-opus-5-5"]
+instructions = """
+You are the planner. Break the task into independent pieces, delegate them
+with agent.run (agent "worker" for routine coding, worktree = true when
+pieces touch different files) or claude_code.task for a self-contained
+task, then check and integrate the results yourself."""
+budget = { dollars = 10.0 }
+max_steps = 40

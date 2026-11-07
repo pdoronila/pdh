@@ -7,7 +7,7 @@ Rust agent harness. Tiny kernel; everything else is a hot-reloadable plugin.
 Read docs/design.md before changing architecture. Decisions live in docs/adr/.
 
 ## Current phase
-Phase 8: coding parity
+Phase 9: providers and agents
 
 ## Rules
 - The kernel (crates/pdh-kernel) knows nothing about models, tools, sessions or UI.
@@ -36,8 +36,11 @@ Phase 8: coding parity
 - profile `creator`: Creator mode (plugin_scaffold/build/trial/promote; promotes always need a human)
 - pdh run --profile mock --workspace fixtures/sample-repo --yes "Fix the failing test"   # agent without an API key (via the daemon; --in-process for no daemon)
 - pdh log tree|stats|search|export last ; pdh replay last --swap model=<profile.toml>
-- profile `coding`: edit/search/cargo/git tools, web.search+fetch, agent.run subagents (worktrees), compaction
+- profile `coding`: Claude on your plan by default (claude-plan via `claude -p`; Command Code fallback), edit/search/cargo/git tools, web.search+fetch, agent.run subagents (worktrees), compaction
 - pdh run --profile coding --patch profiles/patches/rust-hooks.toml ...   # cargo check fed back after Rust edits (also mcp-github.toml)
+- pdh auth add <provider> ; pdh auth list   # keys in the OS keychain (profiles name env vars; never put keys in files)
+- pdh models [--refresh]                    # the model catalog (context, tools, prices) for a profile's providers
+- pdh run --profile coding --agent planner ...   # router + providers + agents (agents/*.toml); TUI /agent, /model
 ```
 
 ## Phase prompts

@@ -100,11 +100,28 @@ impl Plugin {
         let params = &message["params"];
         match message["method"].as_str() {
             Some("initialize") => {
-                *self.config.lock().await = params["config"].clone();
+                let mut config = params["config"].clone();
+                // The profile slot, when this is one provider of several.
+                if let (Some(label), Some(obj)) = (params["label"].as_str(), config.as_object_mut())
+                {
+                    obj.insert("__label".into(), label.into());
+                }
+                *self.config.lock().await = config;
                 Ok(json!({}))
             }
             Some("service.call") => match (params["service"].as_str(), params["method"].as_str()) {
-                (Some("model@1"), Some("complete")) => self.complete(&params["args"]).await,
+                (Some("model@1" | "model-provider@1"), Some("complete")) => {
+                    self.complete(&params["args"]).await
+                }
+                (Some("model@1" | "model-provider@1"), Some("info")) => {
+                    let config = self.config.lock().await;
+                    Ok(json!({
+                        "provider": config["__label"].as_str().unwrap_or("claude-plan"),
+                        "plugin": "pdh.model.claude-sdk",
+                        "model": config["model"],
+                        "kind": "process",
+                    }))
+                }
                 (service, method) => Err(anyhow!("unknown service method {service:?}.{method:?}")),
             },
             other => Err(anyhow!("unknown method {other:?}")),
@@ -112,14 +129,22 @@ impl Plugin {
     }
 
     async fn complete(&self, args: &Value) -> Result<Value> {
-        let model = self.config.lock().await["model"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        // The model the router chose, else the configured one.
+        let model = match args["model"].as_str().filter(|m| !m.is_empty()) {
+            Some(m) => m.to_owned(),
+            None => self.config.lock().await["model"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        };
         let mut logged = args.clone();
         if let Some(obj) = logged.as_object_mut() {
             obj.insert("model".into(), model.clone().into());
-            obj.insert("provider".into(), "anthropic".into());
+            let provider = self.config.lock().await["__label"]
+                .as_str()
+                .unwrap_or("anthropic")
+                .to_owned();
+            obj.insert("provider".into(), provider.into());
         }
         self.host.emit("model.request", logged);
         let started = std::time::Instant::now();
@@ -140,11 +165,15 @@ impl Plugin {
             .map(|t| t["name"].to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let config = self.config.lock().await.clone();
+        let mut config = self.config.lock().await.clone();
+        if !model.is_empty() {
+            config["model"] = Value::String(model.clone());
+        }
 
         let mut slot = self.session.lock().await;
         let reuse = slot.as_ref().is_some_and(|s| {
             s.system == system
+                && s.model == model
                 && s.tools_key == tools_key
                 && history.len() >= s.seen.len()
                 && history
@@ -205,7 +234,8 @@ impl Plugin {
         };
         self.host.emit(
             "model.response",
-            json!({ "usage": reply.usage, "latency_ms": started.elapsed().as_millis() as u64, "stop": stop, "model": model, "provider": "anthropic" }),
+            json!({ "usage": reply.usage, "latency_ms": started.elapsed().as_millis() as u64, "stop": stop, "model": model,
+                    "provider": self.config.lock().await["__label"].as_str().unwrap_or("anthropic") }),
         );
         Ok(
             json!({ "text": reply.text, "thinking": reply.thinking, "tool_calls": reply.tool_calls, "usage": reply.usage, "stop": stop }),
@@ -316,6 +346,8 @@ struct Session {
     calls: mpsc::UnboundedReceiver<McpCall>,
     _workdir: TempDir,
     system: String,
+    /// `--model` the process runs; a different one starts a new process.
+    model: String,
     tools_key: String,
     seen: Vec<Value>,
     proposed: Vec<Proposed>,
@@ -411,6 +443,7 @@ impl Session {
             calls,
             _workdir: TempDir(workdir),
             system: system.to_owned(),
+            model: config["model"].as_str().unwrap_or_default().to_owned(),
             tools_key: tools
                 .iter()
                 .map(|t| t["name"].to_string())

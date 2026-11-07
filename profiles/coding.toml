@@ -1,21 +1,43 @@
 # The coding agent (Phase 8): precise edits, ripgrep search, structured cargo
 # diagnostics, git, web search and fetch, subagents in worktrees, and context
-# compaction. Model: Command Code (set COMMAND_CODE_API_KEY); swap the model
-# slot for any other provider.
+# compaction. Model: Claude Opus on your plan's limits, through your logged-in
+# `claude` CLI (claude-plan; needs `claude` on PATH), with Command Code
+# (COMMAND_CODE_API_KEY) as the fallback. Add other providers with
+# profiles/providers/*.toml.
 #
 #   pdh tui      then Ctrl-N, profile: coding
 #   pdh run --profile coding --workspace <repo> "Fix the failing test"
 #
-# Optional keys (from your shell or Keychain, never this file):
+# Keys come from `pdh auth add <provider>` (the OS keychain) or your shell,
+# never this file. Optional ones:
 #   TAVILY_API_KEY / EXA_API_KEY        web.search (Tavily first, then Exa)
 #   JINA_API_KEY / FIRECRAWL_API_KEY    web.fetch fallbacks for hard pages
 # Patches: profiles/patches/rust-hooks.toml (cargo check after Rust edits),
 #          profiles/patches/mcp-github.toml (GitHub tools over MCP),
 #          profiles/patches/sandbox-apple.toml (commands in a container).
 
+# The router picks a provider per request from `models` (provider slot /
+# model id), falls back on rate limits and outages, prices calls from the
+# model catalog and enforces budgets. Agents (agents/*.toml, /agent) set
+# the list; /model overrides it. Add providers with profiles/providers/*.toml.
 [[plugin]]
 slot = "model"
+native = "router"
+config = { models = ["claude-plan/claude-opus-5-5", "commandcode/deepseek/deepseek-v4-flash"], agent = "default" }
+
+# Claude on your plan's limits: each turn goes through the official `claude -p`
+# (logged in with your plan); Claude only proposes tool calls and PDH's loop,
+# policy and log run them. Not billed per token (the catalog prices it $0).
+[[plugin]]
+slot = "claude-plan"
+process = "../plugins-dist/model-claude-sdk"
+as = "model-provider@1"
+config = { model = "claude-opus-5-5" }
+
+[[plugin]]
+slot = "commandcode"
 wasm = "../plugins-dist/model-openai-compat"
+as = "model-provider@1"
 env = ["COMMAND_CODE_API_KEY"]
 config = { base_url = "https://api.commandcode.ai/provider/v1", model = "deepseek/deepseek-v4-flash", api_key_env = "COMMAND_CODE_API_KEY" }
 
@@ -91,8 +113,9 @@ native = "subagent"
 [[plugin]]
 slot = "compactor"
 native = "compactor-summarize"
-# Swap to "compactor-truncate" to drop old turns without a model call.
-config = { context_window = 128000, threshold = 0.75, keep_turns = 2 }
+# Swap to "compactor-truncate" to drop old turns without a model call. The
+# context window comes from the model catalog (set context_window to force one).
+config = { threshold = 0.75, keep_turns = 2 }
 
 [[plugin]]
 slot = "loop"

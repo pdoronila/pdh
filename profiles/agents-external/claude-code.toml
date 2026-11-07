@@ -1,0 +1,12 @@
+# Claude Code as a subagent tool: `claude_code.task {prompt}` hands a whole
+# task to your logged-in `claude` (headless, stream-json), on your Claude
+# plan's limits. Its tool calls appear under the call in PDH's log; its cost
+# goes to the cost panel. It runs under its own permissions:
+# permission_mode / allowed_tools below. PDH's policy decides whether the
+# tool may run at all.
+# To speak ACP instead (an ACP adapter for Claude Code), set acp_command.
+
+[[plugin]]
+slot = "claude-code"
+process = "../../plugins-dist/agent-cli"
+config = { agents = [{ name = "claude_code", kind = "claude", permission_mode = "acceptEdits" }] }

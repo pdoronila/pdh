@@ -1,0 +1,9 @@
+# Codex as a subagent tool: `codex.task {prompt}` runs `codex exec --json`
+# in the workspace (sandbox workspace-write), with its commands and file
+# changes mapped into PDH's log. To use ACP instead, install the adapter and
+# set acp_command = ["npx", "@agentclientprotocol/codex-acp"].
+
+[[plugin]]
+slot = "codex"
+process = "../../plugins-dist/agent-cli"
+config = { agents = [{ name = "codex", kind = "codex", sandbox = "workspace-write" }] }

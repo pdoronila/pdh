@@ -12,6 +12,7 @@ bytes.workspace = true
 hex.workspace = true
 http.workspace = true
 http-body.workspace = true
+futures-util.workspace = true
 http-body-util.workspace = true
 jsonschema.workspace = true
 notify.workspace = true

@@ -28,12 +28,18 @@ impl Guest for Base {
     fn sections(_context: String) -> String {
         let config: Value = serde_json::from_str(&host::config()).unwrap_or_default();
         let text = |key: &str, default: &str| config[key].as_str().unwrap_or(default).to_owned();
-        json!([
+        let mut sections = json!([
             { "id": "persona", "order": 100, "priority": 100, "optional": false, "text": text("persona", PERSONA) },
             { "id": "tool-guidance", "order": 200, "priority": 90, "optional": false, "text": text("tool_guidance", TOOL_GUIDANCE) },
             { "id": "untrusted-content", "order": 210, "priority": 95, "optional": false, "text": text("untrusted", UNTRUSTED) },
-        ])
-        .to_string()
+        ]);
+        // The active agent's instructions (agents/*.toml `instructions`).
+        if let (Some(extra), Some(list)) =
+            (config["instructions"].as_str(), sections.as_array_mut())
+        {
+            list.push(json!({ "id": "agent-instructions", "order": 150, "priority": 98, "optional": false, "text": extra }));
+        }
+        sections.to_string()
     }
 }
 

@@ -17,12 +17,14 @@ use tokio::io::AsyncBufReadExt;
 const USAGE: &str = "usage:
   pdh [--safe] <command>    (--safe: built-in plugins only)
   pdh daemon [stop|status]
-  pdh run --profile <name|path> [--workspace <dir>] [--patch <file>]... [--resume <id>] [--yes] \"prompt\"
+  pdh run --profile <name|path> [--agent <name>] [--workspace <dir>] [--patch <file>]... [--resume <id>] [--yes] \"prompt\"
   pdh run --in-process [--session <dir> | --resume <dir>] ...   (no daemon)
   pdh tui
   pdh log tail|tree|list|search|stats|verify|export [<session>|last] ...   (pdh log help)
   pdh replay <session> [--profile <p>] [--swap <slot>=<profile.toml>]... [--live-tools --workspace <dir>] [--yes]
-  pdh verify <session.jsonl>";
+  pdh verify <session.jsonl>
+  pdh auth add|remove|test <provider|ENV_NAME> ; pdh auth list   (secrets in the OS keychain)
+  pdh models [--refresh] [--provider <slot>] [--profile <p>] [--patch <file>]...   (the model catalog)";
 
 const LOG_USAGE: &str = "usage (<session> is a session dir, an id under $PDH_HOME/sessions, or `last`):
   pdh log tail   [<session>] [-f]
@@ -39,6 +41,7 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_env("PDH_LOG"))
         .with_writer(std::io::stderr)
         .init();
+    pdh_daemon::init_tls();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // `pdh --safe <command>`: built-in plugins only, for this command and
     // anything it starts (a daemon, the TUI).
@@ -51,6 +54,8 @@ async fn main() -> Result<()> {
         Some("daemon") => daemon(&args[1..]).await,
         Some("tui") => tui(&args[1..]),
         Some("log") => log(&args[1..]).await,
+        Some("auth") => auth(&args[1..]).await,
+        Some("models") => models(&args[1..]).await,
         Some("replay") => replay(&args[1..]).await,
         Some("verify") => {
             let path = args.get(1).context(USAGE)?;
@@ -74,6 +79,7 @@ struct RunArgs {
     yes: bool,
     in_process: bool,
     patches: Vec<PathBuf>,
+    agent: Option<String>,
     prompt: String,
 }
 
@@ -86,6 +92,7 @@ fn run_args(args: &[String]) -> Result<RunArgs> {
         yes: false,
         in_process: false,
         patches: Vec::new(),
+        agent: None,
         prompt: String::new(),
     };
     let mut prompt = None;
@@ -102,6 +109,7 @@ fn run_args(args: &[String]) -> Result<RunArgs> {
             }
             "--resume" => out.resume = Some(value()?.clone()),
             "--yes" => out.yes = true,
+            "--agent" => out.agent = Some(value()?.clone()),
             "--in-process" => out.in_process = true,
             "--patch" => out.patches.push(std::path::absolute(value()?)?),
             flag if flag.starts_with("--") => bail!("unknown flag {flag}\n{USAGE}"),
@@ -143,26 +151,47 @@ async fn run_in_process(args: RunArgs) -> Result<()> {
         .with_context(|| format!("creating {}", session_dir.display()))?;
     // The composed profile (built-in, profile, $PDH_HOME patch, --patch)
     // is what the session runs from and watches.
-    let composed = profile::compose_with(&profile, &home, &args.patches, profile::safe_mode())?;
+    let mut composed = profile::compose_with(&profile, &home, &args.patches, profile::safe_mode())?;
+    std::fs::write(
+        session_dir.join("profile.base.toml"),
+        toml::to_string(&composed.profile)?,
+    )?;
+    if let Some(name) = &args.agent {
+        let agent = pdh_daemon::agent::load(&pdh_daemon::agent::locate(
+            name,
+            &home,
+            Some(&args.workspace),
+        )?)?;
+        pdh_daemon::agent::apply(&mut composed.profile, &agent)?;
+    }
     let effective = session_dir.join("profile.toml");
     std::fs::write(&effective, toml::to_string(&composed.profile)?)?;
-    let session = Session::start(SessionOptions {
-        profile: effective,
-        workspace: args.workspace,
-        log_path: session_dir.join("session.jsonl"),
-        resume,
-        approvals: if args.yes {
-            Approvals::Always(true)
-        } else {
-            Approvals::Stdin
+    let granted = pdh_client::granted_env(&effective);
+    let session = Session::start_with(
+        SessionOptions {
+            profile: effective,
+            workspace: args.workspace,
+            log_path: session_dir.join("session.jsonl"),
+            resume,
+            approvals: if args.yes {
+                Approvals::Always(true)
+            } else {
+                Approvals::Stdin
+            },
+            transcript: Some(Box::new(std::io::stdout())),
+            redaction_key: None,
+            replay: None,
+            session_id: None,
+            // This process is the client: its env wins over the keychain,
+            // as it does for `pdh run` through the daemon.
+            env: granted,
+            layers: Some(composed.layers_json()),
         },
-        transcript: Some(Box::new(std::io::stdout())),
-        redaction_key: None,
-        replay: None,
-        session_id: None,
-        env: Default::default(),
-        layers: Some(composed.layers_json()),
-    })
+        pdh_daemon::Links {
+            credentials: keychain(&home),
+            ..Default::default()
+        },
+    )
     .await?;
     let outcome = session.run_turn(&args.prompt).await;
     session.shutdown().await?;
@@ -187,10 +216,15 @@ async fn run_client(args: RunArgs) -> Result<()> {
         }
         None => None,
     };
-    let env = profile
+    // Names granted by the profile or any --patch (provider presets grant
+    // their key env there).
+    let mut env = profile
         .as_deref()
         .map(pdh_client::granted_env)
         .unwrap_or_default();
+    for patch in &args.patches {
+        env.extend(pdh_client::granted_env(patch));
+    }
     let session_id = match &args.resume {
         Some(arg) => {
             // An id, or a session dir named by its id.
@@ -208,6 +242,7 @@ async fn run_client(args: RunArgs) -> Result<()> {
                     title: None,
                     patches: args.patches.clone(),
                     safe: profile::safe_mode(),
+                    agent: args.agent.clone(),
                 })
                 .await?;
             created.session_id
@@ -348,6 +383,7 @@ async fn daemon(args: &[String]) -> Result<()> {
             token: new_token()?,
             redaction_key: None,
             safe: profile::safe_mode(),
+            credentials: keychain(&home),
         },
         socket: None,
         websocket: true,
@@ -588,5 +624,223 @@ async fn replay(args: &[String]) -> Result<()> {
     })
     .await?;
     print!("{}", report.diff);
+    Ok(())
+}
+
+/// The OS keychain for granted secrets, or `None` (with a warning) if it is
+/// unavailable.
+fn keychain(home: &std::path::Path) -> Option<pdh_credentials::Credentials> {
+    match pdh_credentials::Credentials::keychain(home) {
+        Ok(c) => Some(c),
+        Err(error) => {
+            tracing::warn!(%error, "no keychain; secrets come from the environment only");
+            None
+        }
+    }
+}
+
+/// `pdh auth`: secrets in the OS keychain, named by the env var profiles
+/// grant. Values are read from a hidden prompt (or stdin when piped), never
+/// from arguments, and never printed.
+async fn auth(args: &[String]) -> Result<()> {
+    let home = pdh_home();
+    let creds = pdh_credentials::Credentials::keychain(&home)?;
+    match (args.first().map(String::as_str), args.get(1)) {
+        (Some("add"), Some(what)) => {
+            let name = pdh_credentials::env_name(what)?;
+            if let Some(p) = pdh_credentials::preset(what) {
+                eprintln!("{}: {} ({})", p.provider, p.env, p.help);
+            }
+            let value = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                rpassword::prompt_password(format!("{name}: "))?
+            } else {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                line
+            };
+            creds.set(&name, &value)?;
+            println!("stored {name} in the keychain");
+        }
+        (Some("remove"), Some(what)) => {
+            let name = pdh_credentials::env_name(what)?;
+            let had = creds.delete(&name)?;
+            println!(
+                "{}",
+                if had {
+                    format!("removed {name}")
+                } else {
+                    format!("{name} was not stored")
+                }
+            );
+        }
+        (Some("test"), Some(what)) => {
+            let name = pdh_credentials::env_name(what)?;
+            let from = if creds.get(&name)?.is_some() {
+                "keychain"
+            } else if std::env::var(&name).is_ok() {
+                "environment"
+            } else {
+                bail!("{name} is not set (pdh auth add {what})")
+            };
+            println!("{name}: set ({from})");
+        }
+        (Some("list"), _) => {
+            println!("{:<18} {:<30} stored", "provider", "env");
+            let names = creds.names();
+            for p in pdh_credentials::PRESETS {
+                println!(
+                    "{:<18} {:<30} {}",
+                    p.provider,
+                    p.env,
+                    if names.contains(p.env) { "yes" } else { "-" }
+                );
+            }
+            for n in names
+                .iter()
+                .filter(|n| !pdh_credentials::PRESETS.iter().any(|p| p.env == n.as_str()))
+            {
+                println!("{:<18} {:<30} yes", "-", n);
+            }
+        }
+        _ => bail!("{USAGE}"),
+    }
+    Ok(())
+}
+
+/// `pdh models`: the catalog (shipped prices + cached live lists) for the
+/// providers in a profile; `--refresh` fetches their live model lists.
+async fn models(args: &[String]) -> Result<()> {
+    let mut refresh = false;
+    let mut only: Option<String> = None;
+    let mut profile_name = "coding".to_owned();
+    let mut patches = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--refresh" => refresh = true,
+            "--provider" => only = it.next().cloned(),
+            "--profile" => profile_name = it.next().context("--profile needs a value")?.clone(),
+            "--patch" => patches.push(PathBuf::from(it.next().context("--patch needs a value")?)),
+            other => bail!("unknown argument {other:?}\n{USAGE}"),
+        }
+    }
+    let home = pdh_home();
+    let path = profile::locate(&profile_name, &home)?;
+    let composed = profile::compose_with(&path, &home, &patches, false)?;
+    // Providers as the catalog sees them, from their profile entries.
+    let infos: Vec<serde_json::Value> = composed
+        .profile
+        .plugins
+        .iter()
+        .filter(|e| e.provide_as.as_deref() == Some("model-provider@1"))
+        .map(|e| {
+            let source = e.wasm.as_ref().or(e.process.as_ref()).map(|p| p.display().to_string()).unwrap_or_default();
+            let c = &e.config;
+            let key = c["api_key_env"].as_str().map(str::to_owned).or_else(|| {
+                source.contains("anthropic").then(|| if c["auth"] == "oauth" { "CLAUDE_CODE_OAUTH_TOKEN" } else { "ANTHROPIC_API_KEY" }.to_owned())
+            });
+            serde_json::json!({ "provider": e.slot, "plugin": source, "base_url": c["base_url"], "models_url": c["models_url"],
+                                "api_key_env": key, "auth": c["auth"], "model": c["model"] })
+        })
+        .collect();
+    let cache = home.join("catalog.json");
+    if refresh {
+        let creds = keychain(&home);
+        let client = reqwest::Client::new();
+        let mut fetched = Vec::new();
+        for info in &infos {
+            let name = info["provider"].as_str().unwrap_or_default();
+            if only.as_deref().is_some_and(|o| o != name) {
+                continue;
+            }
+            if info["plugin"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("bedrock")
+            {
+                eprintln!(
+                    "{name}: skipped (Bedrock model lists need SigV4; priced from the shipped catalog)"
+                );
+                continue;
+            }
+            let key = info["api_key_env"].as_str().and_then(|k| {
+                creds
+                    .as_ref()
+                    .and_then(|c| c.get(k).ok().flatten())
+                    .or_else(|| std::env::var(k).ok())
+            });
+            match pdh_daemon::catalog::fetch(&client, info, key).await {
+                Ok(models) => {
+                    eprintln!("{name}: {} models", models.len());
+                    fetched.extend(models);
+                }
+                Err(e) => eprintln!("{name}: {e}"),
+            }
+        }
+        let refreshed: std::collections::BTreeSet<String> =
+            fetched.iter().map(|m| m.provider.clone()).collect();
+        let mut all: Vec<_> = pdh_daemon::catalog::read_cache(&cache)
+            .into_iter()
+            .filter(|m| !refreshed.contains(&m.provider))
+            .collect();
+        all.extend(fetched);
+        pdh_daemon::catalog::write_cache(&cache, &all);
+    }
+    let mut catalog = pdh_daemon::catalog::Catalog::shipped();
+    for m in pdh_daemon::catalog::read_cache(&cache) {
+        catalog.insert(m);
+    }
+    let providers: Vec<String> = infos
+        .iter()
+        .filter_map(|i| i["provider"].as_str().map(str::to_owned))
+        .collect();
+    println!(
+        "{:<14} {:<44} {:>9} {:>5} {:>5} {:>9} {:>9}  source",
+        "provider", "model", "context", "tools", "think", "in $/M", "out $/M"
+    );
+    let fmt = |v: Option<f64>| v.map_or("-".to_owned(), |x| format!("{x:.2}"));
+    let flag = |v: Option<bool>| match v {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "-",
+    };
+    for p in providers
+        .iter()
+        .filter(|p| only.as_deref().is_none_or(|o| o == p.as_str()))
+    {
+        let mut list = catalog.list(Some(p));
+        // A provider without live entries: show its configured model, priced
+        // across providers when the catalog knows it.
+        if list.is_empty() {
+            let model = infos
+                .iter()
+                .find(|i| i["provider"] == p.as_str())
+                .and_then(|i| i["model"].as_str())
+                .unwrap_or_default();
+            list = vec![
+                catalog
+                    .get(p, model)
+                    .unwrap_or_else(|| pdh_daemon::catalog::Model {
+                        provider: p.clone(),
+                        model: model.to_owned(),
+                        source: "not in the catalog (pdh models --refresh)".into(),
+                        ..Default::default()
+                    }),
+            ];
+        }
+        for m in list {
+            println!(
+                "{:<14} {:<44} {:>9} {:>5} {:>5} {:>9} {:>9}  {}",
+                m.provider,
+                m.model,
+                m.context_window.map_or("-".into(), |c| c.to_string()),
+                flag(m.tools),
+                flag(m.thinking),
+                fmt(m.input),
+                fmt(m.output),
+                m.source
+            );
+        }
+    }
     Ok(())
 }

@@ -8,6 +8,10 @@
 //! config `summary` (or a default) tagged with the step count, and the
 //! count is added back after compactions, so a script runs past them.
 //!
+//! A response `{"error": "HTTP 429 from …"}` fails the call (router tests).
+//! A failed call adds no assistant message, so the same step is asked again
+//! (of the next provider, which has its own script).
+//!
 //! Fixture: `{"responses": [{"text": "...", "thinking": "...",
 //! "tool_calls": [{"name": "fs.read", "input": {...}, "call_id": "..."}]}]}`.
 
@@ -128,6 +132,10 @@ impl Guest for Mock {
                 .ok_or_else(|| format!("fixture has no response #{step}"))?;
             (step, response)
         };
+        // A scripted failure, as a provider would report it.
+        if let Some(error) = response["error"].as_str() {
+            return Err(error.to_owned());
+        }
         let input_chars: usize = req
             .messages
             .iter()

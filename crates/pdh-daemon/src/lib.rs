@@ -5,6 +5,9 @@
 //! docs/adr/0005-daemon-protocol.md); `pdh run --in-process` still drives a
 //! [`Session`] directly.
 
+pub mod agent;
+pub mod catalog;
+pub mod credentials;
 pub mod export;
 pub mod logcli;
 pub mod printer;
@@ -18,6 +21,14 @@ pub mod subagent;
 use std::path::PathBuf;
 
 pub use session::{Approvals, Links, Session, SessionOptions};
+
+/// Picks rustls's process-wide crypto provider. Both `ring` (wasmtime's
+/// HTTP client) and `aws-lc-rs` (reqwest, aws-config) are compiled in, and
+/// with two candidates rustls panics on the first TLS handshake instead of
+/// choosing. Idempotent; sessions call it on start.
+pub fn init_tls() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -49,4 +60,15 @@ pub fn pdh_home() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pdh")))
         .unwrap_or_else(|| PathBuf::from(".pdh"))
+}
+
+#[cfg(test)]
+mod tls_tests {
+    #[test]
+    fn a_tls_client_config_builds_with_both_backends_compiled_in() {
+        super::init_tls();
+        super::init_tls();
+        // Panics without a process default when ring and aws-lc-rs are both enabled.
+        let _ = rustls::ClientConfig::builder();
+    }
 }

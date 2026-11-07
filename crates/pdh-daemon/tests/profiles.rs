@@ -39,7 +39,16 @@ fn built_in_slots_come_first_and_the_profile_overrides_them() {
     let slots: Vec<&str> = c.profile.plugins.iter().map(|e| e.slot.as_str()).collect();
     assert_eq!(
         slots,
-        ["registry", "session", "exec", "prompt", "model", "shell"]
+        [
+            "registry",
+            "session",
+            "exec",
+            "prompt",
+            "credentials",
+            "catalog",
+            "model",
+            "shell"
+        ]
     );
     assert_eq!(
         c.profile.entry("exec").unwrap().native.as_deref(),

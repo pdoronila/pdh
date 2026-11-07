@@ -1,0 +1,17 @@
+# OpenRouter (OpenAI-compatible), with its attribution headers and live
+# model list (`pdh models --refresh` reads context, prices, tool support).
+# Models are `openrouter/<vendor>/<model>`, e.g. openrouter/deepseek/deepseek-v4-flash.
+#   pdh auth add openrouter
+
+[[plugin]]
+slot = "openrouter"
+wasm = "../../plugins-dist/model-openai-compat"
+as = "model-provider@1"
+env = ["OPENROUTER_API_KEY"]
+
+[plugin.config]
+base_url = "https://openrouter.ai/api/v1"
+models_url = "https://openrouter.ai/api/v1/models"
+model = "deepseek/deepseek-v4-flash"
+api_key_env = "OPENROUTER_API_KEY"
+headers = { "HTTP-Referer" = "https://github.com/pdh", "X-Title" = "PDH" }

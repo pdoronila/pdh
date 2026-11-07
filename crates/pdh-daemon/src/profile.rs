@@ -63,6 +63,11 @@ pub struct Entry {
     /// Env var names to pass to the plugin (must fit its manifest's ceiling).
     #[serde(default)]
     pub env: Vec<String>,
+    /// Provide this service instead of what the manifest says (e.g. a model
+    /// plugin as one of several `model-provider@1`s behind the router). The
+    /// slot name labels the provider.
+    #[serde(default, rename = "as", skip_serializing_if = "Option::is_none")]
+    pub provide_as: Option<String>,
 }
 
 fn empty_object() -> Value {
@@ -178,6 +183,14 @@ native = "host-exec"
 [[plugin]]
 slot = "prompt"
 native = "prompt-assembler"
+
+[[plugin]]
+slot = "credentials"
+native = "credentials"
+
+[[plugin]]
+slot = "catalog"
+native = "catalog"
 "#;
 
 /// One patch entry: like [`Entry`] but every field optional, plus `remove`.
@@ -195,6 +208,8 @@ pub struct PatchEntry {
     pub config: Option<Value>,
     #[serde(default)]
     pub env: Option<Vec<String>>,
+    #[serde(default, rename = "as")]
+    pub provide_as: Option<String>,
     /// Drop this slot.
     #[serde(default)]
     pub remove: bool,
@@ -336,6 +351,7 @@ impl Patch {
                     native: e.native,
                     config: Some(e.config),
                     env: Some(e.env),
+                    provide_as: e.provide_as,
                     remove: false,
                 })
                 .collect(),
@@ -373,6 +389,9 @@ fn apply(out: &mut Profile, patch: Patch) {
                 if let Some(env) = p.env {
                     existing.env = env;
                 }
+                if p.provide_as.is_some() {
+                    existing.provide_as = p.provide_as;
+                }
             }
             None => out.plugins.push(Entry {
                 slot: p.slot,
@@ -381,6 +400,7 @@ fn apply(out: &mut Profile, patch: Patch) {
                 native: p.native,
                 config: p.config.unwrap_or_else(empty_object),
                 env: p.env.unwrap_or_default(),
+                provide_as: p.provide_as,
             }),
         }
     }

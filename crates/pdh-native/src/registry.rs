@@ -16,6 +16,8 @@ use crate::svc;
 pub struct ToolRegistry {
     manifest: Manifest,
     replay: Option<Recording>,
+    /// The active agent's tool allowlist (globs); empty or `*` = every tool.
+    tools: Vec<String>,
 }
 
 /// Recorded calls, each with whether replay has used it yet.
@@ -39,7 +41,21 @@ impl ToolRegistry {
                 .optionally(svc("tool@1"))
                 .optionally(svc("hook@1")),
             replay: None,
+            tools: Vec::new(),
         }
+    }
+
+    /// Config `tools = ["fs.*", "agent.run"]`: only these tools are offered
+    /// and dispatched (an agent's allowlist).
+    pub fn with_config(mut self, config: &Value) -> Self {
+        self.tools = config["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str().map(str::to_owned))
+            .filter(|t| t != "*")
+            .collect();
+        self
     }
 
     /// Replay mode: `dispatch` answers from `recorded` instead of running
@@ -124,6 +140,7 @@ impl Plugin for ToolRegistry {
             ctx: ctx.clone(),
             pending,
             replay: self.replay.clone(),
+            tools: self.tools.clone(),
         });
         ctx.provide(svc("tool-registry@1"), service)?;
         Ok(())
@@ -134,6 +151,7 @@ struct Registry {
     ctx: Context,
     pending: Pending,
     replay: Option<Recording>,
+    tools: Vec<String>,
 }
 
 impl ServiceObj for Registry {
@@ -148,6 +166,7 @@ impl ServiceObj for Registry {
                     self.specs().await?.into_iter().map(|(_, s)| s).collect(),
                 )),
                 "dispatch" => self.dispatch(args).await,
+                "ask" => self.ask(args).await,
                 other => Err(ServiceError::UnknownMethod(other.to_owned())),
             }
         })
@@ -194,8 +213,52 @@ fn kernel_err(e: pdh_kernel::KernelError) -> ServiceError {
 }
 
 impl Registry {
-    /// Every provider's specs, tagged with the provider's index.
+    /// `ask {call_id, name, input, reason, cause}` → `{approved}`: a human
+    /// decision for something PDH didn't dispatch itself (an external
+    /// agent's permission request), through the same approval round-trip
+    /// and events as a tool call (`external: true` on the request).
+    async fn ask(&self, args: Value) -> Result<Value, ServiceError> {
+        let call_id = args["call_id"]
+            .as_str()
+            .ok_or_else(|| ServiceError::Failed("ask needs a `call_id`".into()))?
+            .to_owned();
+        let (tx, rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(call_id.clone(), tx);
+        let request = json!({
+            "call_id": call_id, "name": args["name"], "input": args["input"],
+            "reason": args["reason"], "external": true,
+        });
+        self.emit(
+            "tool.call.approval.requested",
+            request,
+            args["cause"].as_u64(),
+        )?;
+        let cancel = self.ctx.cancel_token();
+        let answer = tokio::select! {
+            () = cancel.cancelled() => None,
+            answer = rx => answer.ok(),
+        };
+        Ok(json!({ "approved": answer.is_some_and(|(approved, _)| approved) }))
+    }
+
+    fn allowed(&self, name: &str) -> bool {
+        self.tools.is_empty() || self.tools.iter().any(|g| crate::hooks::glob(g, name))
+    }
+
+    /// The specs the active agent may use.
     async fn specs(&self) -> Result<Vec<(usize, Value)>, ServiceError> {
+        let all = self.all_specs().await?;
+        Ok(all
+            .into_iter()
+            .filter(|(_, s)| self.allowed(s["name"].as_str().unwrap_or_default()))
+            .collect())
+    }
+
+    /// Every provider's specs, tagged with the provider's index.
+    async fn all_specs(&self) -> Result<Vec<(usize, Value)>, ServiceError> {
         let providers = self.ctx.inject_all(&svc("tool@1")).map_err(kernel_err)?;
         let mut out = Vec::new();
         for (i, provider) in providers.iter().enumerate() {
@@ -306,11 +369,12 @@ impl Registry {
             .find(|(_, s)| s["name"] == name.as_str())
             .map(|(i, s)| (*i, s["requires_approval"] == true, s["untrusted"] == true))
         else {
-            return finish(
-                "error",
-                json!({ "message": format!("unknown tool {name}") }),
-                requested,
-            );
+            let message = if self.allowed(&name) {
+                format!("unknown tool {name}")
+            } else {
+                format!("{name} is not available to this agent")
+            };
+            return finish("error", json!({ "message": message }), requested);
         };
 
         let Some(policy) = self.ctx.inject(&svc("policy@1")).ok().flatten() else {

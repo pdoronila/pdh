@@ -1,0 +1,11 @@
+# Claude on your plan's limits: each turn goes through the official
+# `claude -p` (logged in with your plan); Claude only proposes tool calls and
+# PDH's loop, policy and log run them. Needs `claude` on PATH.
+# The coding profile already includes this slot (it's the default model
+# there); use this patch to add it to other profiles.
+
+[[plugin]]
+slot = "claude-plan"
+process = "../../plugins-dist/model-claude-sdk"
+as = "model-provider@1"
+config = { model = "claude-opus-5-5" }

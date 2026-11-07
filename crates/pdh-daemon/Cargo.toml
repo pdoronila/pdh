@@ -19,6 +19,10 @@ getrandom.workspace = true
 notify.workspace = true
 pdh-client.workspace = true
 pdh-creator.workspace = true
+pdh-credentials.workspace = true
+rpassword = "7"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 pdh-index.workspace = true
 pdh-kernel.workspace = true
 pdh-log.workspace = true
@@ -42,6 +46,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 pdh-client.workspace = true
+reqwest = { version = "0.13", default-features = false }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "macros", "rt-multi-thread"] }
 

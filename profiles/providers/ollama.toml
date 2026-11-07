@@ -1,0 +1,7 @@
+# A local Ollama server (OpenAI-compatible endpoint; no key; free).
+
+[[plugin]]
+slot = "ollama"
+wasm = "../../plugins-dist/model-openai-compat"
+as = "model-provider@1"
+config = { base_url = "http://localhost:11434/v1", model = "qwen3-coder" }

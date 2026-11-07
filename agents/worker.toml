@@ -1,0 +1,10 @@
+# Does routine coding work: Claude Sonnet on your plan (claude-plan, in the
+# coding profile), then OpenRouter when profiles/providers/openrouter.toml is
+# loaded. Used by the planner's agent.run tasks.
+
+[agent]
+description = "Routine coding on Claude Sonnet (plan), OpenRouter as fallback"
+models = ["claude-plan/claude-sonnet-5-5", "openrouter/deepseek/deepseek-v4-flash"]
+tools = ["fs.*", "edit.*", "search.*", "cargo.*", "git.status", "git.diff", "git.commit", "shell.exec"]
+budget = { dollars = 1.0 }
+max_steps = 30

@@ -46,6 +46,11 @@ pub struct LoadOptions {
     /// process environment. The daemon fills this from the client that
     /// created the session.
     pub env_values: std::collections::BTreeMap<String, String>,
+    /// Provide this service instead of the manifest's (one model plugin of
+    /// several behind the router: `model-provider@1`).
+    pub provide_as: Option<pdh_kernel::ServiceName>,
+    /// The profile slot: names the provider in `model.*` events and `info`.
+    pub label: Option<String>,
 }
 
 impl From<Value> for LoadOptions {
@@ -193,7 +198,18 @@ impl WasmHost {
         Ok(LoadedPlugin {
             host: self.clone(),
             dir: dir.to_owned(),
-            manifest: file.kernel_manifest(hash),
+            manifest: {
+                let mut m = file.kernel_manifest(hash);
+                if let Some(name) = &options.provide_as {
+                    m.provide = vec![name.clone()];
+                }
+                // The same plugin can fill several slots (two providers):
+                // the slot keeps their ids apart.
+                if let Some(label) = &options.label {
+                    m.id = pdh_kernel::PluginId::new(format!("{}/{label}", m.id.as_str()));
+                }
+                m
+            },
             file,
             pre,
             config: options.config.to_string(),

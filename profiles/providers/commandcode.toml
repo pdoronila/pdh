@@ -1,0 +1,10 @@
+# Command Code's Provider API (OpenAI-compatible; needs a plan with API
+# access). Model ids: GET https://api.commandcode.ai/provider/v1/models
+#   pdh auth add commandcode
+
+[[plugin]]
+slot = "commandcode"
+wasm = "../../plugins-dist/model-openai-compat"
+as = "model-provider@1"
+env = ["COMMAND_CODE_API_KEY"]
+config = { base_url = "https://api.commandcode.ai/provider/v1", model = "deepseek/deepseek-v4-flash", api_key_env = "COMMAND_CODE_API_KEY" }

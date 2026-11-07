@@ -1,14 +1,16 @@
 # model-anthropic
 
 `model@1` provider for the Anthropic Messages API, with streaming text,
-thinking and tool use.
+thinking and tool use. Behind the router, use the presets in
+`profiles/providers/` (`anthropic.toml`, `anthropic-oauth.toml`), which add
+it as a `model-provider@1`; store the key with `pdh auth add anthropic`.
 
 ```toml
 [[plugin]]
 slot = "model"
 wasm = "../plugins-dist/model-anthropic"
 env = ["ANTHROPIC_API_KEY"]
-config = { model = "claude-sonnet-4-5", auth = "api_key" }
+config = { model = "claude-opus-5-5", auth = "api_key" }
 ```
 
 ## Auth modes
@@ -23,8 +25,10 @@ config = { model = "claude-sonnet-4-5", auth = "api_key" }
 harnesses such as PDH are billed per token from **Extra Usage**, not from
 your plan's limits. To use plan limits, use
 [model-claude-sdk](../../proc-plugins/model-claude-sdk/README.md), which
-goes through the official `claude -p` CLI. Check Anthropic's current terms
-before relying on either path.
+goes through the official `claude -p` CLI (preset
+`profiles/providers/claude-plan.toml`), or hand whole tasks to the Claude
+Code external agent (`profiles/agents-external/claude-code.toml`). Check
+Anthropic's current terms before relying on any of these paths.
 
 The variable must be listed in the profile entry's `env`. The manifest only
 allows `ANTHROPIC_*` and `CLAUDE_CODE_OAUTH_TOKEN`, and the plugin can only

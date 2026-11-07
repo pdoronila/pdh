@@ -64,6 +64,9 @@ pub struct SessionOptions {
 pub struct Links {
     pub parent: Option<Value>,
     pub children: Option<Arc<dyn crate::subagent::Children>>,
+    /// The keychain: granted env names not set by the client are looked up
+    /// here before the process env. `None` (tests, `Session::start`) skips it.
+    pub credentials: Option<pdh_credentials::Credentials>,
 }
 
 /// A running agent session: a kernel with the profile's plugins mounted, a
@@ -101,6 +104,7 @@ struct Inner {
     approvals: Approvals,
     /// Where subagents run (in-process when not set).
     children: Option<Arc<dyn crate::subagent::Children>>,
+    credentials: Option<pdh_credentials::Credentials>,
 }
 
 fn hex_encode(bytes: [u8; 32]) -> String {
@@ -179,6 +183,7 @@ impl Session {
 
     /// [`Session::start`] with links to a parent session and children.
     pub async fn start_with(options: SessionOptions, links: Links) -> Result<Self, DaemonError> {
+        crate::init_tls();
         let profile = Profile::read(&options.profile)?;
         let redactor = Arc::new(redactor(&profile, options.redaction_key)?);
         let session_key = options
@@ -253,6 +258,7 @@ impl Session {
             me: std::sync::OnceLock::new(),
             approvals: options.approvals,
             children: links.children,
+            credentials: links.credentials,
         });
         let _ = inner.me.set(Arc::downgrade(&inner));
 
@@ -284,6 +290,7 @@ impl Session {
                 "slots": started,
                 "layers": options.layers,
                 "parent": links.parent,
+                "agent": crate::agent::active(&profile),
             }),
         )?;
         kernel.mount(driver(Arc::clone(&inner.driver))).await?;
@@ -402,6 +409,10 @@ impl Session {
     }
 
     /// The profile file this session runs from (and watches).
+    pub fn workspace(&self) -> Option<&Path> {
+        Some(self.inner.native.workspace.as_path())
+    }
+
     pub fn profile_path(&self) -> &Path {
         &self.inner.profile_path
     }
@@ -421,6 +432,58 @@ impl Session {
     /// Removes a slot from the profile file and unmounts its plugin.
     pub async fn remove_slot(&self, slot: &str) -> Result<(), DaemonError> {
         self.inner.remove_slot(slot).await
+    }
+
+    /// Switches to `agent` between turns: the agent layer is applied to the
+    /// session's base profile (`profile.base.toml` next to the effective
+    /// one, saved on the first switch), the effective profile rewritten and
+    /// changed slots reloaded. Logs `agent.switched {from, to}`.
+    pub async fn switch_agent(&self, agent: &crate::agent::Agent) -> Result<Value, DaemonError> {
+        let path = self.inner.profile_path.clone();
+        let base = path.with_file_name("profile.base.toml");
+        if !base.exists() {
+            std::fs::copy(&path, &base)
+                .map_err(|e| DaemonError::Profile(format!("saving the base profile: {e}")))?;
+        }
+        let from = crate::agent::active(&Profile::read(&path)?);
+        let mut profile = Profile::read(&base)?;
+        crate::agent::apply(&mut profile, agent)?;
+        let text = toml::to_string(&profile).map_err(|e| DaemonError::Profile(e.to_string()))?;
+        std::fs::write(&path, text)
+            .map_err(|e| DaemonError::Profile(format!("writing {}: {e}", path.display())))?;
+        self.reload_profile().await?;
+        let payload = json!({ "from": from, "to": agent.name, "models": agent.models });
+        self.inner.kernel.emit("agent.switched", payload.clone())?;
+        Ok(payload)
+    }
+
+    /// Puts `provider/model` first for the rest of the session (`/model`);
+    /// the router reads it from the `model.selected` event.
+    pub fn select_model(&self, provider: &str, model: Option<&str>) -> Result<u64, DaemonError> {
+        Ok(self.inner.kernel.emit(
+            "model.selected",
+            json!({ "provider": provider, "model": model }),
+        )?)
+    }
+
+    /// Calls a service the session provides (the catalog, the router).
+    pub async fn call_service(
+        &self,
+        service: &str,
+        method: &str,
+        args: Value,
+    ) -> Result<Value, DaemonError> {
+        let ctx = self
+            .inner
+            .driver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(DaemonError::NotReady("driver not mounted".into()))?;
+        let target = ctx
+            .inject(&svc(service))?
+            .ok_or_else(|| DaemonError::NotReady(format!("no {service} provider")))?;
+        Ok(target.call(method, args).await?)
     }
 
     /// Re-reads the profile and swaps changed slots in place. Also runs
@@ -476,11 +539,31 @@ impl Inner {
         }))
     }
 
+    /// A granted env name's value: the client's env, then the keychain,
+    /// then this process's env.
     fn env_value(&self, name: &str) -> Option<String> {
         self.env
             .get(name)
             .cloned()
+            .or_else(|| {
+                let c = self.credentials.as_ref()?;
+                match c.get(name) {
+                    Ok(v) => v,
+                    Err(error) => {
+                        tracing::warn!(%name, %error, "keychain lookup failed");
+                        None
+                    }
+                }
+            })
             .or_else(|| std::env::var(name).ok())
+    }
+
+    /// Values for an entry's granted names (WASM plugins read these).
+    fn granted(&self, names: &[String]) -> BTreeMap<String, String> {
+        names
+            .iter()
+            .filter_map(|n| self.env_value(n).map(|v| (n.clone(), v)))
+            .collect()
     }
 
     fn base(&self) -> &Path {
@@ -512,7 +595,16 @@ impl Inner {
                 let options = LoadOptions {
                     config: entry.config.clone(),
                     env: entry.env.clone(),
-                    env_values: self.env.clone(),
+                    env_values: self.granted(&entry.env),
+                    provide_as: entry
+                        .provide_as
+                        .as_deref()
+                        .map(pdh_kernel::ServiceName::new)
+                        .transpose()
+                        .map_err(|e| {
+                            DaemonError::Profile(format!("slot {}: as: {e}", entry.slot))
+                        })?,
+                    label: entry.provide_as.as_ref().map(|_| entry.slot.clone()),
                     history: Some(self.history()),
                 };
                 let loaded = tokio::task::spawn_blocking(move || host.load(&dir, options))
@@ -522,7 +614,9 @@ impl Inner {
             }
             Source::Native(name) if name == "tool-registry" && self.replay.is_some() => {
                 let recorded = self.replay.clone().unwrap_or_default();
-                Ok(Arc::new(pdh_native::ToolRegistry::replaying(recorded)))
+                Ok(Arc::new(
+                    pdh_native::ToolRegistry::replaying(recorded).with_config(&entry.config),
+                ))
             }
             Source::Native(name) if name.starts_with("sandbox-") && name != "sandbox-exec" => {
                 let sandboxes = self.sandboxes.clone().ok_or_else(|| {
@@ -551,6 +645,30 @@ impl Inner {
                     target,
                 )))
             }
+            Source::Native(name) if name == "catalog" => {
+                let me = self.me.get().cloned();
+                let keys: crate::catalog::KeyLookup = Arc::new(move |name: &str| {
+                    me.as_ref()
+                        .and_then(std::sync::Weak::upgrade)
+                        .and_then(|inner| inner.env_value(name))
+                });
+                let home = entry.config["home"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(crate::pdh_home);
+                Ok(Arc::new(crate::catalog::CatalogPlugin::new(
+                    home,
+                    keys,
+                    entry.config.clone(),
+                )))
+            }
+            Source::Native(name) if name == "credentials" => {
+                Ok(Arc::new(crate::credentials::CredentialsPlugin::new(
+                    self.credentials.clone(),
+                    Arc::clone(&self.redactor),
+                    entry.config.clone(),
+                )))
+            }
             Source::Native(name) if name == "subagent" => {
                 let home = entry.config["home"]
                     .as_str()
@@ -568,6 +686,7 @@ impl Inner {
                         approvals: self.approvals,
                         children,
                         home,
+                        credentials: self.credentials.clone(),
                     },
                 )))
             }
@@ -577,11 +696,7 @@ impl Inner {
             Source::Native(name) => pdh_native::by_name(&name, &self.native, &entry.config)
                 .ok_or_else(|| DaemonError::Profile(format!("unknown native plugin {name:?}"))),
             Source::Process(dir) => {
-                let granted = entry
-                    .env
-                    .iter()
-                    .filter_map(|name| self.env_value(name).map(|v| (name.clone(), v)))
-                    .collect();
+                let granted = self.granted(&entry.env);
                 crate::process::load(
                     &dir,
                     entry,
@@ -730,7 +845,9 @@ fn driver(slot: Arc<Mutex<Option<Context>>>) -> Arc<dyn Plugin> {
     }
     let manifest = Manifest::new("pdh.driver", env!("CARGO_PKG_VERSION"))
         .requires(svc("agent-loop@1"))
-        .optionally(svc("ui@1"));
+        .optionally(svc("ui@1"))
+        .optionally(svc("model-catalog@1"))
+        .optionally(svc("model@1"));
     Arc::new(Driver(manifest, slot))
 }
 

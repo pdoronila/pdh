@@ -1,5 +1,7 @@
 # A Claude Code subagent as a tool (`claude.task`), asked before each use.
+# Now served by agent-cli (its tool calls show up under the call in the log);
+# see profiles/agents-external/ for claude_code.task and codex.task.
 [[plugin]]
 slot = "subagent"
-process = "../../plugins-dist/subagent-claude"
-config = { permission_mode = "acceptEdits", max_turns = 20 }
+process = "../../plugins-dist/agent-cli"
+config = { agents = [{ name = "claude", kind = "claude", permission_mode = "acceptEdits" }] }

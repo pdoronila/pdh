@@ -2,7 +2,7 @@
 //! the daemon); daemon events update [`Transcript`]s. No I/O here, so the
 //! whole thing is testable without a terminal.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -116,7 +116,50 @@ pub enum Action {
         args: serde_json::Value,
     },
     PasteImage,
+    /// `/agents`, or `/agent` without a name.
+    ListAgents(String),
+    /// `/agent <name>`.
+    SwitchAgent {
+        session: String,
+        name: String,
+    },
+    /// `/models`, or `/model` without a model.
+    ListModels(String),
+    /// `/model <provider>[/<model>]`.
+    SelectModel {
+        session: String,
+        provider: String,
+        model: Option<String>,
+    },
     Quit,
+}
+
+/// A composer slash command.
+#[derive(Debug, PartialEq)]
+pub enum Slash {
+    Agents,
+    Agent(String),
+    Models,
+    Model(String, Option<String>),
+}
+
+/// `/agent planner`, `/model openrouter/deepseek/deepseek-v4-flash`, ...;
+/// `None` for ordinary text (including unknown `/words`).
+pub fn parse_slash(text: &str) -> Option<Slash> {
+    let text = text.trim();
+    let (cmd, arg) = text
+        .split_once(char::is_whitespace)
+        .map_or((text, ""), |(c, a)| (c, a.trim()));
+    match (cmd, arg) {
+        ("/agents", _) | ("/agent", "") => Some(Slash::Agents),
+        ("/agent", name) => Some(Slash::Agent(name.to_owned())),
+        ("/models", _) | ("/model", "") => Some(Slash::Models),
+        ("/model", spec) => Some(match spec.split_once('/') {
+            Some((p, m)) => Slash::Model(p.to_owned(), Some(m.to_owned())),
+            None => Slash::Model(spec.to_owned(), None),
+        }),
+        _ => None,
+    }
 }
 
 /// Selectable rows of a transcript: a turn header or a tool call.
@@ -152,6 +195,9 @@ pub struct App {
     /// Approvals the user put off with Esc (shown again on next request).
     pub deferred: BTreeSet<String>,
     pub status: String,
+    /// The current session's agent and last routed model (status bar).
+    pub agent: BTreeMap<String, String>,
+    pub model: BTreeMap<String, String>,
     pub connected: bool,
     pub focused: bool,
     pub defaults: (String, String),
@@ -181,6 +227,8 @@ impl App {
             session_sel: 0,
             deferred: BTreeSet::new(),
             status: String::new(),
+            agent: BTreeMap::new(),
+            model: BTreeMap::new(),
             connected: false,
             focused: true,
             defaults: (profile.to_owned(), workspace.to_owned()),
@@ -202,6 +250,30 @@ impl App {
         log.push_back(event.clone());
         if log.len() > LOG_CAP {
             log.pop_front();
+        }
+        match event.topic.as_str() {
+            "agent.switched" => {
+                if let Some(a) = event.payload["to"].as_str() {
+                    self.agent.insert(session.to_owned(), a.to_owned());
+                }
+            }
+            "session.started" => {
+                if let Some(a) = event.payload["agent"].as_str() {
+                    self.agent.insert(session.to_owned(), a.to_owned());
+                }
+            }
+            "model.routed" => {
+                let p = &event.payload;
+                self.model.insert(
+                    session.to_owned(),
+                    format!(
+                        "{}/{}",
+                        p["provider"].as_str().unwrap_or("?"),
+                        p["model"].as_str().unwrap_or("?")
+                    ),
+                );
+            }
+            _ => {}
         }
         let watching = self.focused && self.current.as_deref() == Some(session);
         let title = self.title_of(session);
@@ -414,6 +486,19 @@ impl App {
                     self.open_new_session();
                     return Vec::new();
                 };
+                if let Some(slash) = parse_slash(self.composer.text()) {
+                    self.composer.take();
+                    return vec![match slash {
+                        Slash::Agents => Action::ListAgents(session),
+                        Slash::Agent(name) => Action::SwitchAgent { session, name },
+                        Slash::Models => Action::ListModels(session),
+                        Slash::Model(provider, model) => Action::SelectModel {
+                            session,
+                            provider,
+                            model,
+                        },
+                    }];
+                }
                 if self.transcript().is_some_and(Transcript::running) {
                     self.status = "a turn is running (Ctrl-C cancels it)".into();
                     return Vec::new();

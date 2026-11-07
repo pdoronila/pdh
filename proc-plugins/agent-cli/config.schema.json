@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "agents": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z0-9_]+$", "description": "Tool prefix: <name>.task" },
+          "kind": { "enum": ["claude", "codex", "acp"] },
+          "command": { "type": "array", "items": { "type": "string" }, "description": "The CLI (default claude / codex); for kind = acp, the ACP agent command" },
+          "acp_command": { "type": "array", "items": { "type": "string" }, "description": "Talk ACP to this command instead of the headless CLI" },
+          "description": { "type": "string" },
+          "model": { "type": "string" },
+          "permission_mode": { "type": "string", "description": "claude --permission-mode (default acceptEdits)" },
+          "allowed_tools": { "type": "array", "items": { "type": "string" }, "description": "claude --allowedTools" },
+          "sandbox": { "type": "string", "description": "codex --sandbox (default workspace-write)" },
+          "timeout_s": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["name", "kind"]
+      }
+    }
+  }
+}

@@ -1,0 +1,7 @@
+# A local LM Studio server (OpenAI-compatible; no key; free).
+
+[[plugin]]
+slot = "lmstudio"
+wasm = "../../plugins-dist/model-openai-compat"
+as = "model-provider@1"
+config = { base_url = "http://localhost:1234/v1", model = "local-model" }

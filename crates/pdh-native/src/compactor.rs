@@ -32,7 +32,9 @@ pub enum Strategy {
 #[derive(Clone, Debug)]
 struct Settings {
     threshold: f64,
-    context_window: u64,
+    /// From config; else the catalog's window for the model last used;
+    /// else 128,000.
+    context_window: Option<u64>,
     keep_turns: usize,
     keep_messages: usize,
 }
@@ -53,7 +55,8 @@ impl Compactor {
             env!("CARGO_PKG_VERSION"),
         )
         .provides(svc("compactor@1"))
-        .requires(svc("session-store@1"));
+        .requires(svc("session-store@1"))
+        .optionally(svc("model-catalog@1"));
         if strategy == Strategy::Summarize {
             manifest = manifest.requires(svc("model@1"));
         }
@@ -65,10 +68,7 @@ impl Compactor {
                     .as_f64()
                     .unwrap_or(0.75)
                     .clamp(0.05, 1.0),
-                context_window: config["context_window"]
-                    .as_u64()
-                    .unwrap_or(128_000)
-                    .max(256),
+                context_window: config["context_window"].as_u64().map(|w| w.max(256)),
                 keep_turns: config["keep_turns"].as_u64().unwrap_or(2).max(1) as usize,
                 keep_messages: config["keep_messages"].as_u64().unwrap_or(6).max(1) as usize,
             },
@@ -87,13 +87,25 @@ impl Plugin for Compactor {
             strategy: self.strategy,
             settings: self.settings.clone(),
             last_input: Arc::default(),
+            last_model: Arc::default(),
         });
         let last = Arc::clone(&service.last_input);
+        let model = Arc::clone(&service.last_model);
         ctx.on("model.response", move |event| {
             let last = Arc::clone(&last);
+            let model = Arc::clone(&model);
             async move {
                 if let Some(n) = event.payload["usage"]["input_tokens"].as_u64() {
                     last.store(n, Ordering::SeqCst);
+                }
+                if let (Some(p), Some(m)) = (
+                    event.payload["provider"].as_str(),
+                    event.payload["model"].as_str(),
+                ) {
+                    *model
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some((p.to_owned(), m.to_owned()));
                 }
             }
         })?;
@@ -108,6 +120,8 @@ struct Service {
     settings: Settings,
     /// Input tokens of the last model response (0 after a compaction).
     last_input: Arc<AtomicU64>,
+    /// (provider, model) of the last response, for the catalog's window.
+    last_model: Arc<std::sync::Mutex<Option<(String, String)>>>,
 }
 
 /// chars/4 over the messages' JSON.
@@ -202,6 +216,20 @@ decisions made, files read or changed and what changed, commands run and their o
 errors still open, and what remains to do. Be concrete and brief; no preamble.";
 
 impl Service {
+    async fn catalog_window(&self) -> Option<u64> {
+        let (provider, model) = self
+            .last_model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        let catalog = self.ctx.inject(&svc("model-catalog@1")).ok().flatten()?;
+        let m = catalog
+            .call("get", json!({ "provider": provider, "model": model }))
+            .await
+            .ok()?;
+        m["context_window"].as_u64()
+    }
+
     async fn maybe_compact(&self, force: bool) -> Result<Value, ServiceError> {
         let store = self
             .ctx
@@ -217,7 +245,11 @@ impl Service {
             .filter_map(Value::as_u64)
             .collect();
         let tokens = estimate(&messages).max(self.last_input.load(Ordering::SeqCst));
-        let limit = (self.settings.threshold * self.settings.context_window as f64) as u64;
+        let window = match self.settings.context_window {
+            Some(w) => w,
+            None => self.catalog_window().await.unwrap_or(128_000),
+        };
+        let limit = (self.settings.threshold * window as f64) as u64;
         if !force && tokens <= limit {
             return Ok(json!({ "compacted": false, "tokens": tokens, "limit": limit }));
         }

@@ -32,6 +32,14 @@ pub(crate) async fn load(
     let plugin = pdh_proc_host::load(dir, entry.config.clone())
         .map_err(|e| DaemonError::Process(e.to_string()))?
         .with_env(granted);
+    let plugin = match &entry.provide_as {
+        Some(name) => plugin.with_provide_as(
+            pdh_kernel::ServiceName::new(name)
+                .map_err(|e| DaemonError::Profile(format!("slot {}: as: {e}", entry.slot)))?,
+            &entry.slot,
+        ),
+        None => plugin,
+    };
     let spec = plugin.sandbox().clone();
     let sandbox = match (spec.mode, sandboxes) {
         (SandboxMode::Host, _) | (SandboxMode::Preferred, None) => None,

@@ -36,6 +36,64 @@ fn binaries() -> (PathBuf, PathBuf) {
     )
 }
 
+/// The plugin's directory under `dir`, pointing at the built binary.
+fn plugin_dir(dir: &std::path::Path, plugin_bin: &std::path::Path) -> PathBuf {
+    let plugin_dir = dir.join("model-claude-sdk");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let src = repo_root().join("proc-plugins/model-claude-sdk");
+    let manifest = std::fs::read_to_string(src.join("pdh-plugin.toml"))
+        .unwrap()
+        .replace(
+            r#"command = ["model-claude-sdk"]"#,
+            &format!("command = [{:?}]", plugin_bin.display().to_string()),
+        );
+    std::fs::write(plugin_dir.join("pdh-plugin.toml"), manifest).unwrap();
+    std::fs::copy(
+        src.join("config.schema.json"),
+        plugin_dir.join("config.schema.json"),
+    )
+    .unwrap();
+    plugin_dir
+}
+
+/// Behind the router (as claude-plan is in the coding profile), the model
+/// the router picks is the one `claude` runs, not the configured default.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_sdk_runs_the_routed_model() {
+    let (plugin_bin, fake) = binaries();
+    let dir = TempDir::new().unwrap();
+    let plugin_dir = plugin_dir(dir.path(), &plugin_bin);
+    let slots = format!(
+        "[[plugin]]\nslot = \"model\"\nnative = \"router\"\nconfig = {{ models = [\"claude-plan/claude-sonnet-5-5\"] }}\n\n[[plugin]]\nslot = \"claude-plan\"\nprocess = \"{}\"\nas = \"model-provider@1\"\nconfig = {{ claude_bin = \"{}\", model = \"claude-opus-5-5\" }}",
+        plugin_dir.display(),
+        fake.display()
+    );
+    let profile = profile_with_model(dir.path(), "profile.toml", &slots);
+    let ws = workspace("sample-repo");
+    let log = dir.path().join("session.jsonl");
+    let session = Session::start(SessionOptions {
+        profile,
+        workspace: ws.path().to_owned(),
+        log_path: log.clone(),
+        resume: false,
+        approvals: Approvals::Always(true),
+        transcript: None,
+        redaction_key: Some([1; 32]),
+        replay: None,
+        session_id: None,
+        env: Default::default(),
+        layers: None,
+    })
+    .await
+    .unwrap();
+    session.run_turn("What does calc.sh define?").await.unwrap();
+    session.shutdown().await.unwrap();
+    let events = events(&log);
+    let request = events.iter().find(|e| e.topic == "model.request").unwrap();
+    assert_eq!(request.payload["model"], "claude-sonnet-5-5");
+    assert_eq!(request.payload["provider"], "claude-plan");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_sdk_only_proposes_and_pdh_executes() {
     let (plugin_bin, fake) = binaries();

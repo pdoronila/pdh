@@ -21,6 +21,7 @@ mod exec;
 pub mod hooks;
 pub mod prompt;
 mod registry;
+pub mod router;
 mod session;
 pub mod skills;
 
@@ -47,7 +48,7 @@ pub fn by_name(
     config: &serde_json::Value,
 ) -> Option<Arc<dyn Plugin>> {
     Some(match name {
-        "tool-registry" => Arc::new(ToolRegistry::new()),
+        "tool-registry" => Arc::new(ToolRegistry::new().with_config(config)),
         "session-store" => Arc::new(SessionStore::new(
             deps.kernel.clone(),
             deps.log_path.clone(),
@@ -58,6 +59,11 @@ pub fn by_name(
         }
         "skills" => Arc::new(skills::Skills::new(config)),
         "hooks" => Arc::new(hooks::Hooks::new(config)),
+        "router" => Arc::new(router::Router::new(
+            deps.kernel.clone(),
+            deps.log_path.clone(),
+            config,
+        )),
         "compactor-summarize" => Arc::new(compactor::Compactor::new(
             compactor::Strategy::Summarize,
             config,
@@ -77,6 +83,7 @@ pub fn collections() -> Vec<ServiceName> {
         svc("ui@1"),
         svc("prompt-section@1"),
         svc("skill@1"),
+        svc("model-provider@1"),
     ]
 }
 

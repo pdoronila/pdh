@@ -26,6 +26,9 @@ impl ServiceObj for Service<ModelPlugin> {
 
 impl Service<ModelPlugin> {
     async fn dispatch(&self, method: &str, args: Value) -> Result<Value, ServiceError> {
+        if method == "info" {
+            return Ok(self.info());
+        }
         if method != "complete" {
             return Err(ServiceError::UnknownMethod(method.to_owned()));
         }
@@ -187,6 +190,28 @@ impl Batch {
 impl Service<ModelPlugin> {
     /// The model (request, else the plugin's config) and provider name for
     /// the log and telemetry.
+    /// What the router and the catalog need to know about this provider.
+    fn info(&self) -> Value {
+        let config: Value = serde_json::from_str(&self.loaded.config).unwrap_or_default();
+        let (model, provider) = self.identity(&json!({}));
+        json!({
+            "provider": provider,
+            "plugin": self.loaded.manifest.id.as_str(),
+            "model": model,
+            "base_url": config["base_url"],
+            "models_url": config["models_url"],
+            "api_key_env": config["api_key_env"].as_str().map(str::to_owned).or_else(|| {
+                let id = self.loaded.manifest.id.as_str();
+                id.contains("anthropic").then(|| {
+                    if config["auth"] == "oauth" { "CLAUDE_CODE_OAUTH_TOKEN" } else { "ANTHROPIC_API_KEY" }.to_owned()
+                })
+            }),
+            "auth": config["auth"],
+            "region": config["region"],
+            "kind": "wasm",
+        })
+    }
+
     fn identity(&self, args: &Value) -> (String, String) {
         let config: Value = serde_json::from_str(&self.loaded.config).unwrap_or_default();
         let model = args["model"]
@@ -195,6 +220,9 @@ impl Service<ModelPlugin> {
             .or(config["model"].as_str())
             .unwrap_or_default()
             .to_owned();
+        if let Some(label) = &self.loaded.options.label {
+            return (model, label.clone());
+        }
         let id = self.loaded.manifest.id.as_str();
         let provider = if id.contains("anthropic") {
             "anthropic"

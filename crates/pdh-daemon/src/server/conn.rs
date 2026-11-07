@@ -6,6 +6,7 @@
 //! `approval.respond`.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -237,6 +238,74 @@ impl Connection {
                 )
             }
             Call::LogRead(req) => to_value(self.log_read(req).await?),
+            Call::AgentList(req) => {
+                let workspace = match &req.session_id {
+                    Some(id) => s.running(id).await?.session.workspace().map(Path::to_owned),
+                    None => None,
+                };
+                let agents = crate::agent::list(&s.config.home, workspace.as_deref());
+                to_value(
+                    agents
+                        .into_iter()
+                        .map(|a| proto::AgentInfo {
+                            name: a.name,
+                            description: a.description,
+                            models: a.models,
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }
+            Call::SessionAgent(req) => {
+                let running = s.running(&req.session_id).await?;
+                running
+                    .switch_agent(&s.config.home, &req.name)
+                    .await
+                    .map_err(failed)?
+            }
+            Call::ModelList(req) => {
+                let running = s.running(&req.session_id).await?;
+                if req.refresh {
+                    running
+                        .session
+                        .call_service("model-catalog@1", "refresh", Value::Null)
+                        .await
+                        .map_err(failed)?;
+                }
+                // The session's providers, and the catalog's entries for them.
+                let providers = running
+                    .session
+                    .call_service("model@1", "providers", Value::Null)
+                    .await
+                    .unwrap_or(Value::Null);
+                let mut out = Vec::new();
+                for p in providers["providers"].as_array().into_iter().flatten() {
+                    let name = p["provider"].as_str().unwrap_or_default();
+                    let list = running
+                        .session
+                        .call_service(
+                            "model-catalog@1",
+                            "list",
+                            serde_json::json!({ "provider": name }),
+                        )
+                        .await
+                        .unwrap_or(Value::Null);
+                    let entries = list.as_array().cloned().unwrap_or_default();
+                    if entries.is_empty() {
+                        out.push(serde_json::json!({ "provider": name, "model": p["model"], "source": "configured" }));
+                    } else {
+                        out.extend(entries);
+                    }
+                }
+                to_value(out)
+            }
+            Call::SessionModel(req) => {
+                let running = s.running(&req.session_id).await?;
+                let seq = running
+                    .session
+                    .select_model(&req.provider, req.model.as_deref())
+                    .map_err(failed)?;
+                serde_json::json!({ "seq": seq })
+            }
             Call::UiCommand(req) => {
                 let running = s.running(&req.session_id).await?;
                 running

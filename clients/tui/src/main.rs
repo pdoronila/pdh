@@ -267,6 +267,93 @@ async fn perform(
                 spawn_plugins(client, id, tx);
             }
         }
+        Action::ListAgents(session) => {
+            tokio::spawn(async move {
+                let r = client
+                    .call(proto::AgentList {
+                        session_id: Some(session),
+                    })
+                    .await;
+                let _ = tx.send(Outcome::Status(match r {
+                    Ok(list) if list.is_empty() => "no agents (add agents/<name>.toml)".into(),
+                    Ok(list) => format!(
+                        "agents: {} — /agent <name>",
+                        list.iter()
+                            .map(|a| a.name.clone())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    Err(e) => format!("agent.list failed: {e}"),
+                }));
+            });
+        }
+        Action::SwitchAgent { session, name } => {
+            tokio::spawn(async move {
+                let r = client
+                    .call(proto::SessionAgent {
+                        session_id: session,
+                        name: name.clone(),
+                    })
+                    .await;
+                let _ = tx.send(Outcome::Status(match r {
+                    Ok(_) => format!("agent: {name}"),
+                    Err(e) => format!("/agent {name}: {e}"),
+                }));
+            });
+        }
+        Action::ListModels(session) => {
+            tokio::spawn(async move {
+                let r = client
+                    .call(proto::ModelList {
+                        session_id: session,
+                        refresh: false,
+                    })
+                    .await;
+                let _ = tx.send(Outcome::Status(match r {
+                    Ok(list) => {
+                        let names: Vec<String> = list
+                            .iter()
+                            .take(12)
+                            .map(|m| {
+                                format!(
+                                    "{}/{}",
+                                    m["provider"].as_str().unwrap_or("?"),
+                                    m["model"].as_str().unwrap_or("?")
+                                )
+                            })
+                            .collect();
+                        format!(
+                            "models ({}): {} — /model <provider>/<model>",
+                            list.len(),
+                            names.join(", ")
+                        )
+                    }
+                    Err(e) => format!("model.list failed: {e}"),
+                }));
+            });
+        }
+        Action::SelectModel {
+            session,
+            provider,
+            model,
+        } => {
+            tokio::spawn(async move {
+                let r = client
+                    .call(proto::SessionModel {
+                        session_id: session,
+                        provider: provider.clone(),
+                        model: model.clone(),
+                    })
+                    .await;
+                let _ = tx.send(Outcome::Status(match r {
+                    Ok(_) => format!(
+                        "model: {provider}{}",
+                        model.map(|m| format!("/{m}")).unwrap_or_default()
+                    ),
+                    Err(e) => format!("/model: {e}"),
+                }));
+            });
+        }
         Action::Submit {
             session,
             text,
@@ -332,6 +419,7 @@ async fn perform(
                         title: None,
                         patches: Vec::new(),
                         safe: std::env::var("PDH_SAFE").is_ok_and(|v| v == "1"),
+                        agent: None,
                     })
                     .await;
                 let _ = tx.send(match r {

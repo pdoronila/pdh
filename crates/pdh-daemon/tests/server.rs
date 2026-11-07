@@ -36,6 +36,7 @@ impl Harness {
                 token: TOKEN.into(),
                 redaction_key: Some([7; 32]),
                 safe: false,
+                credentials: None,
             },
             socket: Some(socket.clone()),
             websocket: true,
@@ -64,6 +65,7 @@ impl Harness {
                 title: None,
                 patches: Vec::new(),
                 safe: false,
+                agent: None,
             })
             .await
             .unwrap()
@@ -632,6 +634,7 @@ async fn images_go_to_the_blob_store_and_the_model() {
             title: None,
             patches: Vec::new(),
             safe: false,
+            agent: None,
         })
         .await
         .unwrap()
@@ -729,6 +732,7 @@ async fn subagent_sessions_are_listed_under_their_parent() {
             title: None,
             patches: Vec::new(),
             safe: false,
+            agent: None,
         })
         .await
         .unwrap()

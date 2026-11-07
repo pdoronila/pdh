@@ -2,12 +2,35 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
-    "base_url": { "type": "string", "description": "e.g. https://api.deepseek.com or https://openrouter.ai/api/v1" },
-    "model": { "type": "string" },
-    "api_key_env": { "type": "string", "description": "Env var holding the key; grant it in the profile's env list" },
-    "headers": { "type": "object", "additionalProperties": { "type": "string" } },
-    "params": { "type": "object", "description": "Merged into every request body (temperature, max_tokens, ...)" }
+    "base_url": {
+      "type": "string",
+      "description": "e.g. https://api.deepseek.com or https://openrouter.ai/api/v1"
+    },
+    "model": {
+      "type": "string"
+    },
+    "api_key_env": {
+      "type": "string",
+      "description": "Env var holding the key; grant it in the profile entry's env (or `pdh auth add`). Omit for local servers."
+    },
+    "headers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "params": {
+      "type": "object",
+      "description": "Merged into every request body (temperature, max_tokens, ...)"
+    },
+    "models_url": {
+      "type": "string",
+      "description": "Model list for the catalog (default <base_url>/models)"
+    }
   },
-  "required": ["base_url", "model"],
+  "required": [
+    "base_url",
+    "model"
+  ],
   "additionalProperties": false
 }

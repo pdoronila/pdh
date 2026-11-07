@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "model": { "type": "string", "description": "Bedrock model id or inference profile (e.g. us.anthropic.claude-…)" },
+    "region": { "type": "string", "description": "AWS region (default: AWS_REGION, the profile's region, or us-east-1)" },
+    "profile": { "type": "string", "description": "AWS profile for the host credential chain" },
+    "endpoint": { "type": "string", "description": "Override the bedrock-runtime endpoint (tests, VPC endpoints)" },
+    "max_tokens": { "type": "integer", "minimum": 1 },
+    "additional_fields": { "type": "object", "description": "additionalModelRequestFields, e.g. { thinking = { type = \"adaptive\" } }" },
+    "models_url": { "type": "string" }
+  },
+  "required": ["model"]
+}

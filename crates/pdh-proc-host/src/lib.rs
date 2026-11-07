@@ -165,6 +165,7 @@ pub fn load(dir: &Path, config: Value) -> Result<ProcPlugin, ProcError> {
         restart: RestartPolicy::default(),
         workspace: None,
         env: Default::default(),
+        label: None,
     })
 }
 
@@ -245,6 +246,7 @@ pub struct ProcPlugin {
     restart: RestartPolicy,
     workspace: Option<PathBuf>,
     env: std::collections::BTreeMap<String, String>,
+    label: Option<String>,
 }
 
 impl ProcPlugin {
@@ -252,6 +254,17 @@ impl ProcPlugin {
     /// Env values to set in the plugin's process (granted by the profile).
     pub fn with_env(mut self, env: std::collections::BTreeMap<String, String>) -> Self {
         self.env = env;
+        self
+    }
+
+    /// Provide `name` instead of the manifest's services (a model plugin as
+    /// one `model-provider@1` of several), labelled with the profile slot
+    /// (sent in `initialize` as `label`).
+    pub fn with_provide_as(mut self, name: ServiceName, label: &str) -> Self {
+        self.manifest.provide = vec![name];
+        self.manifest.id =
+            pdh_kernel::PluginId::new(format!("{}/{label}", self.manifest.id.as_str()));
+        self.label = Some(label.to_owned());
         self
     }
 
@@ -318,7 +331,8 @@ impl Plugin for ProcPlugin {
     fn apply(&self, ctx: &Context) -> Result<(), BoxError> {
         // The first spawn happens here so a plugin that cannot start at all
         // fails its mount, as before.
-        let init = json!({ "config": self.config, "workspace": self.workspace });
+        let init =
+            json!({ "config": self.config, "workspace": self.workspace, "label": self.label });
         let factory = self.command_factory();
         let first = start(ctx, factory(), &init, &self.manifest.id)?;
         let (link_tx, link_rx) = watch::channel(Link::Up(Arc::clone(&first.conn)));

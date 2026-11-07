@@ -2,7 +2,7 @@
 //! concurrently, each optionally in a fresh git worktree.
 //!
 //! ```text
-//! agent.run {tasks: [{task, profile?, worktree?, max_steps?, max_tokens?}]}
+//! agent.run {tasks: [{task, agent?, profile?, worktree?, max_steps?, max_tokens?}]}
 //! ```
 //!
 //! - **Each child** is a real session (its own log under `sessions/<id>`)
@@ -43,6 +43,7 @@ pub struct ChildSpec {
     pub parent: Value,
     pub env: BTreeMap<String, String>,
     pub approvals: Approvals,
+    pub credentials: Option<pdh_credentials::Credentials>,
 }
 
 /// A started child session.
@@ -110,6 +111,7 @@ impl Children for LocalChildren {
                     children: Some(Arc::new(LocalChildren {
                         home: self.home.clone(),
                     })),
+                    credentials: spec.credentials,
                 },
             )
             .await?;
@@ -140,6 +142,7 @@ pub struct ParentInfo {
     pub approvals: Approvals,
     pub children: Arc<dyn Children>,
     pub home: PathBuf,
+    pub credentials: Option<pdh_credentials::Credentials>,
 }
 
 pub struct Subagent {
@@ -209,6 +212,8 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 struct Task {
     task: String,
     profile: Option<String>,
+    /// An agent profile (agents/<name>.toml) applied to the child's profile.
+    agent: Option<String>,
     worktree: bool,
     max_steps: Option<u64>,
     max_tokens: Option<u64>,
@@ -244,6 +249,12 @@ impl Service {
         profile
             .plugins
             .retain(|e| e.native.as_deref() != Some("subagent"));
+        if let Some(name) = &t.agent {
+            let path = crate::agent::locate(name, &self.parent.home, Some(&self.parent.workspace))
+                .map_err(|e| e.to_string())?;
+            let agent = crate::agent::load(&path).map_err(|e| e.to_string())?;
+            crate::agent::apply(&mut profile, &agent).map_err(|e| e.to_string())?;
+        }
         if let (Some(n), Some(entry)) = (
             t.max_steps,
             profile.plugins.iter_mut().find(|e| e.slot == "loop"),
@@ -302,6 +313,7 @@ impl Service {
             parent: json!({ "session": self.parent.session_id, "call_id": call_id }),
             env: self.parent.env.clone(),
             approvals: self.parent.approvals,
+            credentials: self.parent.credentials.clone(),
         };
         let child = match self.parent.children.start(spec).await {
             Ok(c) => c,
@@ -325,6 +337,24 @@ impl Service {
 
         let session = child.session.session();
         let (status, text, tokens) = run_with_budget(session, &t.task, t.max_tokens).await;
+        // The child's priced spend and agent, from its log.
+        let _ = session.kernel().flush_log();
+        let (mut dollars, mut agent) = (None::<f64>, t.agent.clone());
+        if let Ok(reader) = pdh_log::Reader::open(&child.log) {
+            for e in reader.filter_map(Result::ok) {
+                match e.topic.as_str() {
+                    "model.cost" | "subagent.finished" => {
+                        if let Some(d) = e.payload["dollars"].as_f64() {
+                            dollars = Some(dollars.unwrap_or(0.0) + d);
+                        }
+                    }
+                    "session.started" if agent.is_none() => {
+                        agent = e.payload["agent"].as_str().map(str::to_owned)
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         // Commit what the child changed on its branch.
         let (mut commit, mut files) = (None, Vec::new());
@@ -373,12 +403,13 @@ impl Service {
         emit(
             "subagent.finished",
             json!({ "child": child.id, "call_id": call_id, "status": status, "summary": summary,
-                    "branch": branch, "commit": commit, "files": files, "tokens": tokens }),
+                    "branch": branch, "commit": commit, "files": files, "tokens": tokens,
+                    "agent": agent, "dollars": dollars }),
         );
         let id = child.id.clone();
         self.parent.children.finish(child).await;
         json!({ "task": t.task, "status": status, "summary": summary, "child_session": id,
-                "workspace": workspace, "branch": branch, "commit": commit, "files": files, "tokens": tokens })
+                "agent": agent, "workspace": workspace, "branch": branch, "commit": commit, "files": files, "tokens": tokens, "dollars": dollars })
     }
 }
 
@@ -449,7 +480,8 @@ impl ServiceObj for Service {
                     "input_schema": { "type": "object", "properties": { "tasks": { "type": "array", "items": {
                         "type": "object", "properties": {
                             "task": { "type": "string", "description": "complete instructions; the subagent sees nothing else" },
-                            "profile": { "type": "string", "description": "agent profile file; default this session's" },
+                            "agent": { "type": "string", "description": "agent profile name (agents/<name>.toml): its models, tools, prompt and budget" },
+                            "profile": { "type": "string", "description": "a whole profile file instead; default this session's" },
                             "worktree": { "type": "boolean", "description": "work in a fresh git worktree and branch" },
                             "max_steps": { "type": "integer" },
                             "max_tokens": { "type": "integer" } },
@@ -469,6 +501,7 @@ impl ServiceObj for Service {
                                     .filter(|s| !s.trim().is_empty())?
                                     .to_owned(),
                                 profile: t["profile"].as_str().map(str::to_owned),
+                                agent: t["agent"].as_str().map(str::to_owned),
                                 worktree: t["worktree"] == true,
                                 max_steps: t["max_steps"].as_u64(),
                                 max_tokens: t["max_tokens"].as_u64(),

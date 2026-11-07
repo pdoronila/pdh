@@ -3,10 +3,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use futures_util::FutureExt;
 use pdh_kernel::Event;
 use pdh_log::{BlobStore, EventDraft, JsonlSink, SessionId};
 use pdh_protocol as proto;
@@ -28,6 +30,9 @@ pub struct DaemonConfig {
     pub redaction_key: Option<[u8; 32]>,
     /// Every session built-in plugins only (`pdh --safe daemon`).
     pub safe: bool,
+    /// Where granted secrets are looked up after the client's env (the
+    /// keychain); `None` skips it.
+    pub credentials: Option<pdh_credentials::Credentials>,
 }
 
 /// A session loaded in the daemon.
@@ -104,12 +109,15 @@ impl Running {
         }
         let running = Arc::clone(self);
         *slot = Some(tokio::spawn(async move {
-            if let Err(error) = running.session.run_turn_input(input).await {
-                let _ = running.session.kernel().emit(
-                    "session.turn.failed",
-                    json!({ "turn": turn, "error": error.to_string() }),
-                );
-            }
+            // A panic anywhere in the turn still ends it with
+            // `session.turn.failed`, so clients don't wait forever.
+            let Some(error) = turn_error(running.session.run_turn_input(input)).await else {
+                return;
+            };
+            let _ = running.session.kernel().emit(
+                "session.turn.failed",
+                json!({ "turn": turn, "error": error }),
+            );
         }));
         Ok(turn)
     }
@@ -134,6 +142,18 @@ impl Running {
             json!({ "turn": self.turns.load(Ordering::SeqCst) }),
         )?;
         Ok(true)
+    }
+
+    /// Switches the agent between turns.
+    pub async fn switch_agent(&self, home: &Path, name: &str) -> Result<Value, DaemonError> {
+        if self.turn_running() {
+            return Err(DaemonError::NotReady(
+                "a turn is running; switch agents between turns".into(),
+            ));
+        }
+        let path = crate::agent::locate(name, home, self.session.workspace())?;
+        let agent = crate::agent::load(&path)?;
+        self.session.switch_agent(&agent).await
     }
 
     pub async fn close(&self) -> Result<(), DaemonError> {
@@ -194,6 +214,7 @@ impl Running {
                     .as_ref()
                     .map(|c| c.config.clone())
                     .unwrap_or_else(|| json!({})),
+                provide_as: current.as_ref().and_then(|c| c.provide_as.clone()),
                 env: current.map(|c| c.env).unwrap_or_default(),
             },
             (None, Some(current)) => current,
@@ -312,8 +333,17 @@ impl Sessions {
         std::fs::create_dir_all(&dir)
             .map_err(|e| DaemonError::Profile(format!("{}: {e}", dir.display())))?;
         let safe = req.safe || self.config.safe;
-        let composed =
+        let mut composed =
             crate::profile::compose_with(&req.profile, &self.config.home, &req.patches, safe)?;
+        // The pre-agent profile, for later `/agent` switches.
+        let base =
+            toml::to_string(&composed.profile).map_err(|e| DaemonError::Profile(e.to_string()))?;
+        std::fs::write(dir.join("profile.base.toml"), base)
+            .map_err(|e| DaemonError::Profile(format!("writing the base profile: {e}")))?;
+        if let Some(name) = &req.agent {
+            let path = crate::agent::locate(name, &self.config.home, Some(&req.workspace))?;
+            crate::agent::apply(&mut composed.profile, &crate::agent::load(&path)?)?;
+        }
         write_profile(&dir, &composed.profile)?;
         if let Some(title) = &req.title {
             let _ = std::fs::write(dir.join("title"), title);
@@ -409,6 +439,7 @@ impl Sessions {
             crate::session::Links {
                 parent,
                 children: Some(children),
+                credentials: self.config.credentials.clone(),
             },
         )
         .await?;
@@ -847,5 +878,53 @@ impl crate::subagent::Children for DaemonChildren {
                 tracing::warn!(child = %child.id, %error, "closing a child session");
             }
         })
+    }
+}
+
+/// Runs a turn; its error, or the message of a panic inside it.
+async fn turn_error<T, E: std::fmt::Display>(
+    turn: impl Future<Output = Result<T, E>>,
+) -> Option<String> {
+    match AssertUnwindSafe(turn).catch_unwind().await {
+        Ok(Ok(_)) => None,
+        Ok(Err(error)) => Some(error.to_string()),
+        Err(panic) => {
+            let msg = panic_message(panic.as_ref());
+            tracing::error!(%msg, "turn panicked");
+            Some(format!("internal error (panic): {msg}"))
+        }
+    }
+}
+
+/// The text of a panic payload (`&str` or `String`), if it has one.
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_owned())
+        .trim()
+        .to_owned()
+}
+
+#[cfg(test)]
+mod panic_tests {
+    #[tokio::test]
+    async fn a_panicking_turn_reports_an_error() {
+        let ok = super::turn_error(async { Ok::<_, String>(()) }).await;
+        assert_eq!(ok, None);
+        let err = super::turn_error(async { Err::<(), _>("boom".to_owned()) }).await;
+        assert_eq!(err.as_deref(), Some("boom"));
+        let panicked = super::turn_error(async {
+            if true {
+                panic!("no crypto provider");
+            }
+            Ok::<(), String>(())
+        })
+        .await;
+        assert_eq!(
+            panicked.as_deref(),
+            Some("internal error (panic): no crypto provider")
+        );
     }
 }

@@ -1,4 +1,7 @@
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+
+use futures_util::FutureExt;
 
 use pdh_kernel::{Context, ServiceName};
 use pdh_wit::{host, types};
@@ -83,14 +86,49 @@ impl WasiHttpHooks for HttpGate {
             return Box::new(async { Err(HttpError::HttpRequestDenied) });
         }
         Box::new(async move {
-            let (response, io) = wasmtime_wasi_http::default_send_request(request, options).await?;
+            // A panic in the HTTP stack (e.g. TLS setup) becomes an error the
+            // guest sees, instead of unwinding through the plugin's call.
+            let (response, io) = unpanic(
+                "HTTP client",
+                wasmtime_wasi_http::default_send_request(request, options),
+            )
+            .await?;
             let response = response.map(http_body_util_boxed);
+            let io = unpanic("HTTP connection", io);
             Ok((
                 response,
                 Box::new(io) as Box<dyn Future<Output = Result<(), HttpError>> + Send>,
             ))
         })
     }
+}
+
+/// `fut`, with a panic inside it turned into an `internal-error`.
+async fn unpanic<T>(
+    what: &'static str,
+    fut: impl Future<Output = Result<T, HttpError>>,
+) -> Result<T, HttpError> {
+    AssertUnwindSafe(fut)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|panic| {
+            let msg = panic_message(panic.as_ref());
+            tracing::error!(%msg, "{what} panicked");
+            Err(HttpError::InternalError(Some(format!(
+                "{what} panicked: {msg}"
+            ))))
+        })
+}
+
+/// The text of a panic payload (`&str` or `String`), if it has one.
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_owned())
+        .trim()
+        .to_owned()
 }
 
 fn http_body_util_boxed<B>(body: B) -> WasiBody
@@ -165,5 +203,29 @@ impl host::HostWithStore<HostState> for HasSelf<HostState> {
             .await
             .map_err(|e| e.to_string())?;
         Ok(out.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panicking_http_stack_becomes_an_internal_error() {
+        let ok = unpanic("HTTP client", async { Ok::<_, HttpError>(7) }).await;
+        assert!(matches!(ok, Ok(7)));
+        let panicked = unpanic("HTTP client", async {
+            if true {
+                panic!("no process-level CryptoProvider");
+            }
+            Ok::<u8, HttpError>(0)
+        })
+        .await;
+        match panicked {
+            Err(HttpError::InternalError(Some(msg))) => {
+                assert_eq!(msg, "HTTP client panicked: no process-level CryptoProvider");
+            }
+            other => panic!("expected internal-error, got {other:?}"),
+        }
     }
 }

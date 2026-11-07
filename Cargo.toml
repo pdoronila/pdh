@@ -49,6 +49,7 @@ wat = "1"
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
 
 pdh-creator = { path = "crates/pdh-creator" }
+pdh-credentials = { path = "crates/pdh-credentials" }
 pdh-client = { path = "crates/pdh-client" }
 pdh-index = { path = "crates/pdh-index" }
 pdh-kernel = { path = "crates/pdh-kernel" }

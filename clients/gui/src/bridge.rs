@@ -203,6 +203,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                     title: None,
                     patches: Vec::new(),
                     safe: false,
+                    agent: None,
                 })
                 .await
             {

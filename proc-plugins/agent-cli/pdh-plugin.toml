@@ -1,0 +1,16 @@
+# Whole agent CLIs as subagent tools (claude_code.task, codex.task, ...).
+# Their own tool calls show up as PDH tool-call events under the parent call.
+[plugin]
+id = "pdh.agent-cli"
+version = "0.1.0"
+kind = "process"
+command = ["agent-cli"]
+
+[services]
+provide = ["tool@1"]
+# ACP permission requests go to a human through the registry; Codex token
+# usage is priced from the catalog.
+optional = ["tool-registry@1", "model-catalog@1"]
+
+[config]
+schema = "config.schema.json"

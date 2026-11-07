@@ -654,7 +654,12 @@ async fn the_coding_profile_boots_with_every_tool() {
     let model_start = text.find("[[plugin]]\nslot = \"model\"").unwrap();
     let model_end = model_start + text[model_start..].find("\n\n").unwrap();
     let mock = "[[plugin]]\nslot = \"model\"\nwasm = \"../plugins-dist/model-mock\"\nconfig = { fixture = \".pdh/hello.json\" }";
-    let text = format!("{}{mock}{}", &text[..model_start], &text[model_end..])
+    let text = format!("{}{mock}{}", &text[..model_start], &text[model_end..]);
+    // The claude-plan provider is a process plugin this test's dist lacks;
+    // the router it served is replaced by the mock above.
+    let plan_start = text.find("[[plugin]]\nslot = \"claude-plan\"").unwrap();
+    let plan_end = plan_start + text[plan_start..].find("\n\n").unwrap();
+    let text = format!("{}{}", &text[..plan_start], &text[plan_end..])
         .replace("../plugins-dist", &dist().display().to_string())
         .replace(
             "\"../skills\"",
