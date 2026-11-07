@@ -159,6 +159,16 @@ impl Connection {
             Call::Initialize(_) => {
                 return Err(RpcError::new(code::INVALID_REQUEST, "already initialized"));
             }
+            Call::DaemonInfo(_) => to_value(s.info().await),
+            Call::DaemonUpgrade(req) => to_value(s.upgrade(req).await.map_err(failed)?),
+            Call::SessionCreate(_) | Call::SessionFork(_) | Call::TurnSubmit(_)
+                if s.upgrading() =>
+            {
+                return Err(RpcError::new(
+                    code::BUSY,
+                    "the daemon is upgrading; retry in a moment",
+                ));
+            }
             Call::SessionCreate(req) => to_value(s.create(req).await.map_err(failed)?),
             Call::SessionList(_) => to_value(s.list().await),
             Call::SessionAttach(_) => {
@@ -364,6 +374,12 @@ impl Connection {
         self: &Arc<Self>,
         req: proto::SessionAttach,
     ) -> Result<(proto::Attached, tokio::sync::oneshot::Sender<()>), RpcError> {
+        if self.sessions.upgrading() {
+            return Err(RpcError::new(
+                code::BUSY,
+                "the daemon is upgrading; retry in a moment",
+            ));
+        }
         let (running, resumed) = self
             .sessions
             .resume(&req.session_id, req.env)

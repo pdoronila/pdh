@@ -1,0 +1,50 @@
+{
+  "mode": "mock",
+  "repeat": 1,
+  "tasks": {
+    "bugfix-calc": {
+      "kind": "bugfix",
+      "pass": true,
+      "turns": 1,
+      "steps": 4,
+      "tokens": 1444,
+      "millis": 0
+    },
+    "feature-calc": {
+      "kind": "feature",
+      "pass": true,
+      "turns": 1,
+      "steps": 4,
+      "tokens": 1418,
+      "millis": 0
+    },
+    "refactor-calc": {
+      "kind": "refactor",
+      "pass": true,
+      "turns": 1,
+      "steps": 4,
+      "tokens": 1587,
+      "millis": 0
+    }
+  },
+  "golden": {
+    "bugfix-calc": {
+      "identical": true,
+      "diverged": 0,
+      "steps": 4,
+      "tokens": 1444
+    },
+    "feature-calc": {
+      "identical": true,
+      "diverged": 0,
+      "steps": 4,
+      "tokens": 1418
+    },
+    "refactor-calc": {
+      "identical": true,
+      "diverged": 0,
+      "steps": 4,
+      "tokens": 1587
+    }
+  }
+}

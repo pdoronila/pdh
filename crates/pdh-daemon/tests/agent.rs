@@ -183,3 +183,80 @@ fn pdh_run_starts_a_daemon_and_runs_as_a_client() {
     assert!(!info.socket.exists(), "daemon stopped");
     pdh_log::verify(&log).unwrap();
 }
+
+/// `pdh run` (a daemon client) also answers approvals asked by the subagent
+/// sessions its turn starts (`agent.run`); otherwise the parent's turn waits
+/// forever on a question nobody sees.
+#[test]
+fn pdh_run_answers_subagent_approvals() {
+    use std::io::Write as _;
+    let ws = workspace("sample-repo");
+    let home = TempDir::new().unwrap();
+    let base = std::fs::read_to_string(mock_profile(home.path())).unwrap();
+    let with = |fixture: &str, extra: &str| {
+        base.replace(".pdh/mock-fix.json", fixture).replace(
+            "[{ tool = \"fs.*\", action = \"allow\" }",
+            "[{ tool = \"fs.*\", action = \"allow\" }, { tool = \"agent.*\", action = \"allow\" }",
+        ) + extra
+    };
+    let pdh_dir = ws.path().join(".pdh");
+    std::fs::write(
+        pdh_dir.join("parent.toml"),
+        with(
+            ".pdh/parent.json",
+            "\n[[plugin]]\nslot = \"subagent\"\nnative = \"subagent\"\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(pdh_dir.join("child.toml"), with(".pdh/child.json", "")).unwrap();
+    let parent = json!({ "responses": [
+        { "tool_calls": [{ "name": "agent.run", "input": { "tasks": [
+            { "task": "Make sub.txt", "profile": ".pdh/child.toml" }
+        ] } }] },
+        { "text": "parent done" }
+    ] });
+    let child = json!({ "responses": [
+        { "tool_calls": [{ "name": "shell.exec", "input": { "cmd": "echo hi > sub.txt" } }] },
+        { "text": "child done" }
+    ] });
+    std::fs::write(pdh_dir.join("parent.json"), parent.to_string()).unwrap();
+    std::fs::write(pdh_dir.join("child.json"), child.to_string()).unwrap();
+
+    let pdh = env!("CARGO_BIN_EXE_pdh");
+    let mut run = Command::new(pdh)
+        .env("PDH_HOME", home.path())
+        .args(["run", "--profile"])
+        .arg(pdh_dir.join("parent.toml"))
+        .arg("--workspace")
+        .arg(ws.path())
+        .arg("Delegate it")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    run.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let out = run.wait_with_output().unwrap();
+    let _ = Command::new(pdh)
+        .env("PDH_HOME", home.path())
+        .args(["daemon", "stop"])
+        .output();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(
+        stderr.contains("[sub ") && stderr.contains("approve shell.exec"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("↳ [sub ") && stdout.contains("shell.exec"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("parent done"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("sub.txt"))
+            .unwrap()
+            .trim(),
+        "hi"
+    );
+}

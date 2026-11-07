@@ -7,6 +7,7 @@
 
 mod conn;
 pub(crate) mod sessions;
+pub mod upgrade;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -86,6 +87,7 @@ impl Daemon {
 
         let sessions = Sessions::shared(options.config.clone());
         let stop = CancellationToken::new();
+        sessions.upgrade.set_stop(stop.clone());
         let mut tasks = vec![tokio::spawn(accept_unix(
             listener,
             Arc::clone(&sessions),
@@ -135,16 +137,24 @@ impl Daemon {
     }
 
     /// Stops accepting, closes every connection and session, removes the
-    /// runtime files.
+    /// runtime files — unless a successor has taken them over (an upgrade:
+    /// `daemon.json` names another pid).
     pub async fn shutdown(self) {
         self.stop.cancel();
         for task in &self.tasks {
             task.abort();
         }
         self.sessions.close_all().await;
-        let _ = std::fs::remove_file(&self.socket);
-        if let Some(info) = &self.info_path {
-            let _ = std::fs::remove_file(info);
+        let ours = match &self.info_path {
+            Some(info) => read_runtime_info(&self.sessions.config.home)
+                .map_or(!info.exists(), |i| i.pid == std::process::id()),
+            None => true,
+        };
+        if ours {
+            let _ = std::fs::remove_file(&self.socket);
+            if let Some(info) = &self.info_path {
+                let _ = std::fs::remove_file(info);
+            }
         }
     }
 }

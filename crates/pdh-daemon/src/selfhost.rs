@@ -1,0 +1,626 @@
+//! `pdh.selfhost` (Phase 10): the tools a self-improvement agent uses to
+//! change PDH safely. Work happens in a git worktree (from `agent.run
+//! {worktree: true}`); then:
+//!
+//! - `self.check {worktree}`: the test commands, in the worktree;
+//! - `self.eval {worktree}`: build the worktree's HEAD, run the candidate's
+//!   `eval run --json` against the *trusted* suite, gate it (ADR 0012); a
+//!   pass is recorded for that commit and binary hash, in memory;
+//! - `self.merge {worktree}` (guarded): fast-forward the repo's current
+//!   branch to that commit; needs a pass for it;
+//! - `self.upgrade {worktree}` (guarded): hand the daemon over to that
+//!   build when this turn ends (ADR 0013); needs a pass for it.
+//!
+//! ```toml
+//! [[plugin]]
+//! slot = "selfhost"
+//! native = "selfhost"
+//! config = { repo = "..", evals = "../evals",
+//!            build = [["cargo", "build", "-q", "-p", "pdh-daemon", "--bin", "pdh"]],
+//!            test = [["cargo", "nextest", "run", "--workspace"]],
+//!            target_dir = "../target/selfhost", binary = "debug/pdh" }
+//! ```
+//!
+//! Every tool refuses unless the session runs a self-improvement agent (the
+//! router's `self_improvement`, which brings hard per-task and per-day
+//! budgets).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use pdh_kernel::{
+    BoxError, BoxFuture, Context, Manifest, Plugin, ServiceError, ServiceName, ServiceObj,
+};
+use pdh_protocol as proto;
+use serde_json::{Value, json};
+
+/// Where the daemon takes an upgrade request (none in-process).
+pub trait Upgrader: Send + Sync {
+    fn schedule(&self, req: proto::DaemonUpgrade) -> Result<(), String>;
+}
+
+fn svc(name: &str) -> ServiceName {
+    ServiceName::new(name).unwrap_or_else(|e| unreachable!("{e}"))
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub repo: PathBuf,
+    pub evals: PathBuf,
+    pub build: Vec<Vec<String>>,
+    pub test: Vec<Vec<String>>,
+    pub target_dir: PathBuf,
+    /// The built `pdh`, relative to `target_dir`.
+    pub binary: PathBuf,
+    /// The plugins the candidate is evaluated with (default the repo's).
+    pub dist: PathBuf,
+    /// Evaluate with the plugins the build put in the worktree instead
+    /// (relative to it, e.g. `plugins-dist` when `build` runs `just plugins`).
+    pub candidate_dist: Option<PathBuf>,
+    /// `$PDH_HOME`: builds are kept in `<home>/builds/<commit>/`.
+    pub home: PathBuf,
+    pub require_self_improvement: bool,
+    pub build_timeout: Duration,
+    pub test_timeout: Duration,
+}
+
+impl Config {
+    pub fn from_json(config: &Value, home: PathBuf) -> Self {
+        let path = |k: &str, default: &str| {
+            PathBuf::from(config[k].as_str().unwrap_or(default).to_owned())
+        };
+        let commands = |k: &str, default: Vec<Vec<&str>>| -> Vec<Vec<String>> {
+            match config[k].as_array() {
+                Some(list) => list
+                    .iter()
+                    .map(|c| {
+                        c.as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|s| s.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .filter(|c: &Vec<String>| !c.is_empty())
+                    .collect(),
+                None => default
+                    .into_iter()
+                    .map(|c| c.into_iter().map(str::to_owned).collect())
+                    .collect(),
+            }
+        };
+        let repo = path("repo", ".");
+        Self {
+            evals: config["evals"]
+                .as_str()
+                .map_or_else(|| repo.join("evals"), PathBuf::from),
+            target_dir: config["target_dir"]
+                .as_str()
+                .map_or_else(|| repo.join("target/selfhost"), PathBuf::from),
+            dist: config["dist"]
+                .as_str()
+                .map_or_else(|| repo.join("plugins-dist"), PathBuf::from),
+            build: commands(
+                "build",
+                vec![vec![
+                    "cargo",
+                    "build",
+                    "-q",
+                    "-p",
+                    "pdh-daemon",
+                    "--bin",
+                    "pdh",
+                ]],
+            ),
+            test: commands("test", vec![vec!["cargo", "nextest", "run", "--workspace"]]),
+            binary: path("binary", "debug/pdh"),
+            candidate_dist: config["candidate_dist"].as_str().map(PathBuf::from),
+            repo,
+            home,
+            require_self_improvement: config["require_self_improvement"].as_bool().unwrap_or(true),
+            build_timeout: Duration::from_secs(config["build_timeout_s"].as_u64().unwrap_or(1800)),
+            test_timeout: Duration::from_secs(config["test_timeout_s"].as_u64().unwrap_or(3600)),
+        }
+    }
+}
+
+/// A gate pass, by commit.
+#[derive(Debug, Clone)]
+pub struct Pass {
+    pub binary: PathBuf,
+    pub binary_hash: String,
+    /// What `daemon.upgrade` checks (`passed`, `binary_hash`, …).
+    pub gate: Value,
+}
+
+pub struct SelfHost {
+    manifest: Manifest,
+    config: Config,
+    /// The session's effective profile (to check for a self-improvement agent).
+    profile: PathBuf,
+    upgrader: Option<Arc<dyn Upgrader>>,
+}
+
+impl SelfHost {
+    pub fn new(config: Config, profile: PathBuf, upgrader: Option<Arc<dyn Upgrader>>) -> Self {
+        Self {
+            manifest: Manifest::new("pdh.selfhost", env!("CARGO_PKG_VERSION"))
+                .provides(svc("tool@1")),
+            config,
+            profile,
+            upgrader,
+        }
+    }
+}
+
+impl Plugin for SelfHost {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    fn apply(&self, ctx: &Context) -> Result<(), BoxError> {
+        let latest = Arc::new(Mutex::new(None::<PathBuf>));
+        // The most recent agent.run worktree: the default `worktree`.
+        let l = Arc::clone(&latest);
+        ctx.on("subagent.started", move |e| {
+            let l = Arc::clone(&l);
+            async move {
+                if !e.payload["branch"].is_null()
+                    && let Some(ws) = e.payload["workspace"].as_str()
+                {
+                    *l.lock().unwrap_or_else(PoisonError::into_inner) = Some(PathBuf::from(ws));
+                }
+            }
+        })?;
+        ctx.provide(
+            svc("tool@1"),
+            Arc::new(Service {
+                ctx: ctx.clone(),
+                config: self.config.clone(),
+                profile: self.profile.clone(),
+                upgrader: self.upgrader.clone(),
+                passes: Mutex::new(BTreeMap::new()),
+                latest,
+            }),
+        )?;
+        Ok(())
+    }
+}
+
+struct Service {
+    ctx: Context,
+    config: Config,
+    profile: PathBuf,
+    upgrader: Option<Arc<dyn Upgrader>>,
+    passes: Mutex<BTreeMap<String, Pass>>,
+    /// This session's most recent agent.run worktree.
+    latest: Arc<Mutex<Option<PathBuf>>>,
+}
+
+/// A tool failure the model sees (not a service error).
+struct Refusal(String);
+
+type Outcome = Result<Value, Refusal>;
+
+fn refuse(msg: impl Into<String>) -> Refusal {
+    Refusal(msg.into())
+}
+
+/// The last `max` characters of `text`.
+fn tail(text: &str, max: usize) -> String {
+    let n = text.chars().count();
+    if n <= max {
+        return text.to_owned();
+    }
+    let skip = n - max;
+    format!("…{}", text.chars().skip(skip).collect::<String>())
+}
+
+struct Ran {
+    ok: bool,
+    output: String,
+}
+
+/// Runs `command` in `dir` with a timeout, capturing combined output.
+async fn run(command: &[String], dir: &Path, env: &[(&str, &Path)], timeout: Duration) -> Ran {
+    let Some((program, args)) = command.split_first() else {
+        return Ran {
+            ok: false,
+            output: "empty command".into(),
+        };
+    };
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(out)) => Ran {
+            ok: out.status.success(),
+            output: format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        },
+        Ok(Err(e)) => Ran {
+            ok: false,
+            output: format!("{program}: {e}"),
+        },
+        Err(_) => Ran {
+            ok: false,
+            output: format!(
+                "{} timed out after {}s",
+                command.join(" "),
+                timeout.as_secs()
+            ),
+        },
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String, Refusal> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|e| refuse(format!("git: {e}")))?;
+    if !out.status.success() {
+        return Err(refuse(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+impl Service {
+    fn emit(&self, topic: &str, payload: Value, cause: Option<u64>) {
+        let _ = match cause {
+            Some(c) => self.ctx.emit_caused(topic, payload, c),
+            None => self.ctx.emit(topic, payload),
+        };
+    }
+
+    fn check_agent(&self) -> Result<(), Refusal> {
+        if !self.config.require_self_improvement {
+            return Ok(());
+        }
+        let on = crate::profile::Profile::read(&self.profile)
+            .ok()
+            .and_then(|p| {
+                p.entry("model")
+                    .map(|e| e.config["self_improvement"] == true)
+            })
+            .unwrap_or(false);
+        if on {
+            Ok(())
+        } else {
+            Err(refuse(
+                "self.* tools need a self-improvement agent (hard per-task and per-day budgets): switch with /agent selfhost",
+            ))
+        }
+    }
+
+    /// A worktree of the configured repo, with a clean tree; its HEAD.
+    fn worktree(&self, input: &Value) -> Result<(PathBuf, String), Refusal> {
+        let wt = match input["worktree"].as_str() {
+            Some(w) => PathBuf::from(w),
+            None => self
+                .latest
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+                .ok_or_else(|| {
+                    refuse("needs `worktree` (the path agent.run returned); no agent.run worktree in this session yet")
+                })?,
+        };
+        worktree_head(&self.config.repo, &wt).map_err(refuse)
+    }
+
+    async fn check(&self, input: &Value) -> Outcome {
+        self.check_agent()?;
+        let (wt, commit) = self.worktree(input)?;
+        let (passed, results) = run_tests(&self.config, &wt).await;
+        Ok(json!({ "passed": passed, "commit": commit, "results": results }))
+    }
+
+    async fn eval(&self, input: &Value, cause: Option<u64>) -> Outcome {
+        self.check_agent()?;
+        let (wt, commit) = self.worktree(input)?;
+        let judged = judge(&self.config, &wt, &commit).await.map_err(refuse)?;
+        if let Some(g) = &judged.gate {
+            let short = &commit[..commit.len().min(12)];
+            self.emit(
+                "eval.gate",
+                json!({ "subject": format!("branch:{short}"), "passed": g.passed, "regressions": g.regressions,
+                        "warnings": g.warnings, "pass_rate": g.pass_rate, "commit": commit, "binary_hash": judged.binary_hash }),
+                cause,
+            );
+        }
+        if let Some(pass) = judged.pass {
+            self.passes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(commit, pass);
+        }
+        Ok(judged.output)
+    }
+
+    /// The recorded pass for the worktree's HEAD, still matching its binary.
+    fn pass_for(
+        &self,
+        input: &Value,
+        action: &str,
+        cause: Option<u64>,
+    ) -> Result<(PathBuf, String, Pass), Refusal> {
+        let (wt, commit) = self.worktree(input)?;
+        let pass = self
+            .passes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&commit)
+            .cloned();
+        let Some(pass) = pass else {
+            self.emit(
+                "selfhost.refused",
+                json!({ "action": action, "commit": commit, "reason": "no passing eval gate for this commit" }),
+                cause,
+            );
+            return Err(refuse(format!(
+                "{action} needs a passing self.eval for commit {commit} in this session"
+            )));
+        };
+        if crate::eval::file_hash(&pass.binary).as_deref() != Some(pass.binary_hash.as_str()) {
+            return Err(refuse(
+                "the evaluated build changed on disk; run self.eval again",
+            ));
+        }
+        Ok((wt, commit, pass))
+    }
+
+    fn merge(&self, input: &Value, cause: Option<u64>) -> Outcome {
+        self.check_agent()?;
+        let (_, commit, _) = self.pass_for(input, "self.merge", cause)?;
+        let repo = &self.config.repo;
+        if !git(repo, &["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
+            return Err(refuse("the main checkout has uncommitted changes"));
+        }
+        let into = git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+        git(repo, &["merge", "--ff-only", "-q", &commit])?;
+        self.emit(
+            "selfhost.merged",
+            json!({ "commit": commit, "into": into }),
+            cause,
+        );
+        Ok(json!({ "merged": commit, "into": into }))
+    }
+
+    fn upgrade(&self, input: &Value, cause: Option<u64>) -> Outcome {
+        self.check_agent()?;
+        let (_, commit, pass) = self.pass_for(input, "self.upgrade", cause)?;
+        let upgrader = self.upgrader.as_ref().ok_or_else(|| {
+            refuse("self.upgrade needs the daemon (this session runs in-process)")
+        })?;
+        upgrader
+            .schedule(proto::DaemonUpgrade {
+                binary: pass.binary.clone(),
+                gate: pass.gate.clone(),
+                commit: Some(commit.clone()),
+            })
+            .map_err(refuse)?;
+        self.emit(
+            "selfhost.upgrade.scheduled",
+            json!({ "commit": commit, "binary": pass.binary, "binary_hash": pass.binary_hash }),
+            cause,
+        );
+        Ok(
+            json!({ "scheduled": true, "commit": commit, "binary": pass.binary,
+                   "note": "the daemon hands over to this build when the turn ends; this session resumes there with its history" }),
+        )
+    }
+}
+
+/// `wt` must be a worktree of `repo` (not the main checkout) with a clean
+/// tree; returns its top directory and HEAD commit.
+pub fn worktree_head(repo: &Path, wt: &Path) -> Result<(PathBuf, String), String> {
+    let git = |dir: &Path, args: &[&str]| git(dir, args).map_err(|Refusal(m)| m);
+    let top = PathBuf::from(git(wt, &["rev-parse", "--show-toplevel"])?);
+    let common = PathBuf::from(git(
+        wt,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?);
+    let repo_common = PathBuf::from(git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?);
+    if common.canonicalize().ok() != repo_common.canonicalize().ok() {
+        return Err(format!(
+            "{} is not a worktree of {}",
+            wt.display(),
+            repo.display()
+        ));
+    }
+    if top.canonicalize().ok() == repo.canonicalize().ok() {
+        return Err(String::from(
+            "work in a worktree (agent.run with worktree=true), not the main checkout",
+        ));
+    }
+    if !git(&top, &["status", "--porcelain"])?.is_empty() {
+        return Err(String::from(
+            "the worktree has uncommitted changes; commit them first",
+        ));
+    }
+    let commit = git(&top, &["rev-parse", "HEAD"])?;
+    Ok((top, commit))
+}
+
+/// The outcome of building and gating one commit.
+pub struct Judged {
+    /// What the tool (or `pdh upgrade`) reports.
+    pub output: Value,
+    /// Set when the build was evaluated (even if blocked).
+    pub gate: Option<crate::eval::GateReport>,
+    pub binary_hash: Option<String>,
+    /// Set when the gate passed.
+    pub pass: Option<Pass>,
+}
+
+/// Builds `wt` (at `commit`), keeps the binary under `<home>/builds/`,
+/// runs that build's `eval run --json` against the configured (trusted)
+/// suite and gates it against the suite's baseline and thresholds.
+pub async fn judge(config: &Config, wt: &Path, commit: &str) -> Result<Judged, String> {
+    let short = &commit[..commit.len().min(12)];
+    let failed = |output: Value| Judged {
+        output,
+        gate: None,
+        binary_hash: None,
+        pass: None,
+    };
+    for command in &config.build {
+        let r = run(
+            command,
+            wt,
+            &[("CARGO_TARGET_DIR", &config.target_dir)],
+            config.build_timeout,
+        )
+        .await;
+        if !r.ok {
+            return Ok(failed(
+                json!({ "passed": false, "commit": commit, "stage": "build", "command": command.join(" "), "output": tail(&r.output, 4000) }),
+            ));
+        }
+    }
+    let built = config.target_dir.join(&config.binary);
+    // Keep this build: later builds must not change what was judged.
+    let keep = config.home.join("builds").join(short).join("pdh");
+    if let Some(dir) = keep.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::copy(&built, &keep).map_err(|e| format!("{}: {e}", built.display()))?;
+    let hash = crate::eval::file_hash(&keep).ok_or("cannot hash the build")?;
+    let out_file = keep.with_file_name("eval.json");
+    let _ = std::fs::remove_file(&out_file);
+    let r = run(
+        &[
+            keep.display().to_string(),
+            "eval".into(),
+            "run".into(),
+            "--suite".into(),
+            config.evals.display().to_string(),
+            "--dist".into(),
+            config
+                .candidate_dist
+                .as_ref()
+                .map_or_else(|| config.dist.clone(), |d| wt.join(d))
+                .display()
+                .to_string(),
+            "--json".into(),
+            "--no-gate".into(),
+            "--out".into(),
+            out_file.display().to_string(),
+        ],
+        &config.repo,
+        &[],
+        config.build_timeout,
+    )
+    .await;
+    let report = match (r.ok, crate::eval::Report::read(&out_file)) {
+        (true, Ok(report)) => report,
+        (_, report) => {
+            return Ok(failed(
+                json!({ "passed": false, "commit": commit, "stage": "eval",
+                "error": report.err().map(|e| e.to_string()), "output": tail(&r.output, 4000) }),
+            ));
+        }
+    };
+    if report.binary_hash.as_deref() != Some(hash.as_str()) {
+        return Err("the eval report is not from the build being judged".into());
+    }
+    // Trusted thresholds and baseline: the configured suite, never the worktree's.
+    let gate_config = crate::eval::GateConfig::read(&config.evals.join("gate.toml"))
+        .map_err(|e| e.to_string())?;
+    let baseline = crate::eval::Report::read(&config.evals.join("baseline.json"))
+        .map_err(|e| e.to_string())?;
+    let g = crate::eval::gate(&report, &baseline, gate_config.for_mode(&report.mode));
+    let mut gate_json = serde_json::to_value(&g).map_err(|e| e.to_string())?;
+    gate_json["binary_hash"] = json!(hash);
+    gate_json["commit"] = json!(commit);
+    let output = json!({ "passed": g.passed, "commit": commit, "binary": keep, "summary": g.summary(),
+                         "scores": report.table(Some(&baseline)) });
+    let pass = g.passed.then(|| Pass {
+        binary: keep.clone(),
+        binary_hash: hash.clone(),
+        gate: gate_json,
+    });
+    Ok(Judged {
+        output,
+        gate: Some(g),
+        binary_hash: Some(hash),
+        pass,
+    })
+}
+
+/// Runs the configured test commands in `wt`; stops at the first failure.
+pub async fn run_tests(config: &Config, wt: &Path) -> (bool, Vec<Value>) {
+    let mut outputs = Vec::new();
+    for command in &config.test {
+        let r = run(
+            command,
+            wt,
+            &[("CARGO_TARGET_DIR", &config.target_dir)],
+            config.test_timeout,
+        )
+        .await;
+        outputs.push(json!({ "command": command.join(" "), "passed": r.ok, "output": tail(&r.output, 4000) }));
+        if !r.ok {
+            return (false, outputs);
+        }
+    }
+    (true, outputs)
+}
+
+fn specs() -> Value {
+    let wt = json!({ "type": "object", "properties": { "worktree": { "type": "string", "description": "the worktree path agent.run returned (workspace); default: this session's most recent agent.run worktree" } } });
+    json!([
+        { "name": "self.check", "description": "Run PDH's tests in a worktree (its HEAD, committed). Returns pass/fail and the end of each command's output.", "input_schema": wt },
+        { "name": "self.eval", "description": "Build the worktree's HEAD and run the eval suite with that build against the trusted baseline (the eval gate). A pass is required before self.merge or self.upgrade.", "input_schema": wt },
+        { "name": "self.merge", "description": "Fast-forward the main checkout's branch to the worktree's HEAD. Needs a passing self.eval for that commit; a human must approve.", "input_schema": wt, "requires_approval": true },
+        { "name": "self.upgrade", "description": "Hand the running daemon over to the worktree's evaluated build when this turn ends; every session, this one included, resumes there with its history. Needs a passing self.eval; a human must approve.", "input_schema": wt, "requires_approval": true },
+    ])
+}
+
+impl ServiceObj for Service {
+    fn call<'a>(
+        &'a self,
+        method: &'a str,
+        args: Value,
+    ) -> BoxFuture<'a, Result<Value, ServiceError>> {
+        Box::pin(async move {
+            match method {
+                "specs" => Ok(specs()),
+                "invoke" => {
+                    let input = &args["input"];
+                    let cause = args["cause"].as_u64();
+                    let outcome = match args["name"].as_str().unwrap_or_default() {
+                        "self.check" => self.check(input).await,
+                        "self.eval" => self.eval(input, cause).await,
+                        "self.merge" => self.merge(input, cause),
+                        "self.upgrade" => self.upgrade(input, cause),
+                        other => Err(refuse(format!("unknown tool {other}"))),
+                    };
+                    Ok(json!({ "result": match outcome {
+                        Ok(output) => json!({ "status": "ok", "output": output }),
+                        Err(Refusal(message)) => json!({ "status": "error", "message": message }),
+                    } }))
+                }
+                other => Err(ServiceError::UnknownMethod(other.to_owned())),
+            }
+        })
+    }
+}

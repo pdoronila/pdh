@@ -1,0 +1,41 @@
+---
+name: pdh-self-hosting
+description: How to change PDH itself safely — work in a worktree, test with self.check, prove it with the eval gate (self.eval), get a human's approval, then merge (self.merge) or hot-swap the running daemon (self.upgrade) without losing sessions. Load before editing PDH's own source.
+---
+
+# Changing PDH from inside PDH
+
+You are running inside the program you are about to change. Every change goes through the same loop. Don't skip a step, and never work around a refusal. If something refuses, read why and fix the cause.
+
+## Before you start
+
+- You need a self-improvement agent (`/agent selfhost`). The `self.*` tools refuse otherwise. That agent has hard limits per task and per day; if you hit `budget exceeded`, stop and report what's done and what's left.
+- Read `CLAUDE.md` and `docs/design.md` (Kernel section) for kernel work. The kernel (`crates/pdh-kernel`) has a 5,000-line budget, excluding tests; new kernel features need an ADR in `docs/adr/`. Scope disposal and remount ordering need proptests.
+
+## The loop
+
+1. **Branch in a worktree.** Delegate the implementation with `agent.run` and `worktree: true`. Give the subagent complete instructions: what to change, which files, which tests to add, and that it must commit. It works on its own branch (`pdh/sub-…`) and returns `workspace`, the worktree path. Never edit the main checkout directly.
+2. **Test:** `self.check {worktree}`. It runs the workspace tests there (`cargo nextest run --workspace` by default). If it fails, send the subagent back with the failing output (another `agent.run` on the same branch, or fix it yourself in the worktree), commit, and check again. The worktree must be clean (committed); the tools judge commits, not loose files.
+3. **Gate:** `self.eval {worktree}`. This builds the worktree's HEAD, runs that build's eval suite (tasks on fixture repos plus golden recorded sessions) against the trusted baseline in the main checkout's `evals/`, and applies the thresholds in `evals/gate.toml` (ADR 0012).
+   - `passed: false` lists regressions. "now fails" means a task the old build finished now doesn't. "steps" or "tokens" means the agent got slower or more expensive. "golden diverged" means PDH now asks for different tools. Fix the cause in the worktree and run `self.eval` again.
+   - Never edit `evals/`, `evals/baseline.json` or `evals/gate.toml` in the change being judged; the gate reads them from the main checkout anyway. If a change is meant to alter behaviour, say so to the human: re-recording the baseline is a separate, reviewed commit.
+4. **Ask for approval** with a short summary: what changed (diff stat, files), `self.check` results, the gate summary and score table, risks. Then call one of:
+   - `self.merge {worktree}`: fast-forwards the main checkout's branch to the evaluated commit;
+   - `self.upgrade {worktree}`: hands the running daemon over to the evaluated build when your turn ends.
+
+   Both are guarded: a human must approve them, and they refuse without a passing `self.eval` for that exact commit (and an unchanged build).
+5. **After an upgrade:** your turn ends, the daemon waits until every session is idle, then the new daemon takes over the socket and resumes every session from its log, yours included, with full history (ADR 0013). In your next turn, confirm with `pdh daemon info` (via shell, if you have it) or by the `daemon.handoff.finished` event: `upgraded_from` is the old pid, and `binary_hash` is the build you evaluated.
+
+## When things go wrong
+
+| You see | Meaning | Do |
+| --- | --- | --- |
+| `self.* tools need a self-improvement agent` | wrong agent | `/agent selfhost`, or ask the human |
+| `the worktree has uncommitted changes` | loose edits | commit in the worktree |
+| `not a worktree of …` / `work in a worktree` | wrong path | use the `workspace` from `agent.run` |
+| `self.eval` stage `build` failed | it doesn't compile | fix and commit |
+| gate `passed: false` | it makes PDH worse | fix the regression; don't touch `evals/` |
+| `needs a passing self.eval for commit …` | new commit since the eval, or no eval | run `self.eval` again |
+| `daemon.upgrade.failed` in the log | the new daemon didn't come up | the old daemon kept running with every session; read the reason (`$PDH_HOME/daemon.log`), fix, re-eval |
+| `budget exceeded (day …)` / `(session …)` | hard limit | stop and report; a human decides |
+| approval denied | the human said no | stop; ask what they want instead |

@@ -46,6 +46,7 @@ fn built_in_slots_come_first_and_the_profile_overrides_them() {
             "prompt",
             "credentials",
             "catalog",
+            "budgets",
             "model",
             "shell"
         ]

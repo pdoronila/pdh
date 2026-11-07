@@ -131,6 +131,9 @@ struct Rig {
     dir: TempDir,
     home: PathBuf,
     log: PathBuf,
+    /// Gate promotes on the eval suite (the tests about the gate; the
+    /// others skip it, as a profile without `evals` does).
+    evals: bool,
 }
 
 impl Rig {
@@ -140,7 +143,13 @@ impl Rig {
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let log = dir.path().join("session.jsonl");
-        Self { ws, dir, home, log }
+        Self {
+            ws,
+            dir,
+            home,
+            log,
+            evals: false,
+        }
     }
 
     /// The mock profile + skills + creator, the scripted `responses`, and
@@ -173,9 +182,14 @@ config = {{ dirs = ["{skills}"] }}
 [[plugin]]
 slot = "creator"
 native = "creator"
-config = {{ home = "{home}", target_dir = "{target}" }}
+config = {{ home = "{home}", target_dir = "{target}"{evals} }}
 "#,
                 skills = repo_root().join("skills").display(),
+                evals = if self.evals {
+                    format!(", evals = \"{}\"", repo_root().join("evals").display())
+                } else {
+                    String::new()
+                },
                 home = self.home.display(),
                 target = target_dir().display(),
             ),
@@ -235,7 +249,8 @@ fn call(name: &str, input: Value) -> Value {
 /// Acceptance: "Add a tool that counts TODO comments in the workspace".
 #[tokio::test(flavor = "multi_thread")]
 async fn creator_builds_trials_promotes_and_uses_a_todo_tool() {
-    let rig = Rig::new();
+    let mut rig = Rig::new();
+    rig.evals = true;
     std::fs::write(rig.ws.path().join("notes.sh"), "# TODO: one\n# TODO: two\n").unwrap();
     let profile = rig.profile(
         json!([
@@ -314,10 +329,13 @@ async fn creator_builds_trials_promotes_and_uses_a_todo_tool() {
         "{}",
         used.payload
     );
-    // The order of the chain.
+    // The order of the chain, with the eval gate before the promote.
     let seq = |t: &str| events.iter().find(|e| e.topic == t).unwrap().seq;
+    let gate = events.iter().find(|e| e.topic == "eval.gate").unwrap();
+    assert_eq!(gate.payload["passed"], true, "{}", gate.payload);
     assert!(seq("creator.built") < seq("creator.trial"));
-    assert!(seq("creator.trial") < seq("creator.promoted"));
+    assert!(seq("creator.trial") < seq("eval.gate"));
+    assert!(seq("eval.gate") < seq("creator.promoted"));
     assert!(seq("creator.promoted") < used.seq);
     // The authoring skill was loaded into context.
     assert!(
@@ -325,6 +343,68 @@ async fn creator_builds_trials_promotes_and_uses_a_todo_tool() {
             .iter()
             .any(|e| e.topic == "context.injected" && e.payload["name"] == "pdh-plugin-authoring")
     );
+}
+
+/// Phase 10: a promote that would make PDH worse (the TODO tool put in the
+/// `fs` slot, so the file tools vanish) is blocked by the eval gate, and
+/// the live session's `fs` slot is untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_eval_gate_blocks_a_promote_that_breaks_the_suite() {
+    let mut rig = Rig::new();
+    rig.evals = true;
+    let profile = rig.profile(
+        json!([
+            call("plugin_scaffold", json!({ "name": "todo-count", "world": "tool-plugin" })),
+            call("plugin_build", json!({ "name": "todo-count", "files": { "pdh-plugin.toml": TODO_MANIFEST, "src/lib.rs": TODO_LIB } })),
+            call("plugin_trial", json!({ "build_id": "todo-count", "tests": [{ "tool": "todo.count", "input": {}, "expect_contains": "todos" }] })),
+            call("plugin_promote", json!({ "build_id": "todo-count", "slot": "fs" })),
+            { "text": "The gate blocked it." }
+        ]),
+        "",
+    );
+    let session = rig.start(&profile, Approvals::External).await;
+    let human = approver(&session, true);
+    session
+        .run_turn("Replace the file tools with a TODO counter")
+        .await
+        .unwrap();
+    human.abort();
+    session.close().await.unwrap();
+    let events = events_hydrated(&rig.log);
+    let gate = events
+        .iter()
+        .find(|e| e.topic == "eval.gate")
+        .expect("eval.gate");
+    assert_eq!(gate.payload["passed"], false, "{}", gate.payload);
+    assert!(
+        gate.payload["regressions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["rule"] == "now fails"),
+        "{}",
+        gate.payload
+    );
+    let promote = finished(&events, "plugin_promote")[0];
+    assert_eq!(promote.payload["status"], "error", "{}", promote.payload);
+    assert!(
+        promote
+            .payload
+            .to_string()
+            .contains("blocked by the eval gate"),
+        "{}",
+        promote.payload
+    );
+    assert!(!events.iter().any(|e| e.topic == "creator.promoted"));
+    // Nothing was installed and the fs slot still holds tool-fs.
+    assert!(
+        !rig.home
+            .join("plugins/todo-count")
+            .read_dir()
+            .is_ok_and(|mut d| d.next().is_some())
+    );
+    let profile_now = std::fs::read_to_string(&profile).unwrap();
+    assert!(profile_now.contains("tool-fs"));
 }
 
 /// Acceptance: a plugin that panics is caught in trial and never reaches

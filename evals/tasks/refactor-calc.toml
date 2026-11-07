@@ -1,0 +1,7 @@
+# A refactor: extract the duplicated arithmetic into arith(), behaviour unchanged.
+[task]
+fixture = "evals/fixtures/calc-refactor"
+prompt = "Refactor calc.sh: extract the duplicated arithmetic into an arith() helper. Keep test.sh passing."
+check = ["sh", "test.sh"]
+kind = "refactor"
+mock = "refactor-calc.mock.json"

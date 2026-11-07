@@ -228,6 +228,10 @@ pub enum Call {
     ModelList(ModelList),
     #[serde(rename = "session.model")]
     SessionModel(SessionModel),
+    #[serde(rename = "daemon.info")]
+    DaemonInfo(DaemonInfo),
+    #[serde(rename = "daemon.upgrade")]
+    DaemonUpgrade(DaemonUpgrade),
 }
 
 impl Call {
@@ -254,6 +258,8 @@ impl Call {
             Call::SessionAgent(_) => SessionAgent::NAME,
             Call::ModelList(_) => ModelList::NAME,
             Call::SessionModel(_) => SessionModel::NAME,
+            Call::DaemonInfo(_) => DaemonInfo::NAME,
+            Call::DaemonUpgrade(_) => DaemonUpgrade::NAME,
         }
     }
 }
@@ -397,6 +403,9 @@ pub struct PendingApproval {
     pub seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Needs a human: automatic approval (`--yes`) must not answer it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guarded: bool,
 }
 method!(SessionAttach, SessionAttach, "session.attach", Attached);
 
@@ -639,6 +648,53 @@ pub struct SessionModel {
     pub model: Option<String>,
 }
 method!(SessionModel, SessionModel, "session.model", Value);
+
+/// Which daemon build is serving (Phase 10: confirm an upgrade landed).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DaemonInfo {}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub pid: u32,
+    pub version: String,
+    pub protocol: u32,
+    /// blake3 of the daemon's executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<PathBuf>,
+    /// RFC 3339.
+    pub started: String,
+    /// The daemon this one took over from, if it was started by an upgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgraded_from: Option<Value>,
+    #[serde(default)]
+    pub upgrading: bool,
+    /// Sessions loaded now.
+    pub sessions: usize,
+}
+method!(DaemonInfo, DaemonInfo, "daemon.info", DaemonStatus);
+
+/// Hands the daemon over to `binary` (ADR 0013). `gate` must be a passing
+/// eval gate for exactly that binary (`passed: true`, `binary_hash`).
+/// Waits for running turns to finish; live sessions resume in the new
+/// daemon, which takes over the socket; this daemon then exits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonUpgrade {
+    pub binary: PathBuf,
+    pub gate: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Upgraded {
+    /// The new daemon's pid.
+    pub pid: u32,
+    /// The sessions it resumed.
+    pub sessions: Vec<SessionRef>,
+}
+method!(DaemonUpgrade, DaemonUpgrade, "daemon.upgrade", Upgraded);
 
 // ---- notifications -------------------------------------------------------
 

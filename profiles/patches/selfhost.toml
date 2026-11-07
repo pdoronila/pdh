@@ -1,0 +1,15 @@
+# Self-hosting (Phase 10): the self.* tools for improving PDH itself.
+#   pdh run --profile coding --patch profiles/patches/selfhost.toml --agent selfhost "..."
+#   (TUI: new session, profile coding, this patch, then /agent selfhost)
+#
+# self.check runs the tests in a worktree, self.eval builds it and gates it
+# on the trusted eval suite (this checkout's evals/), self.merge and
+# self.upgrade always need a human. The tools refuse unless the agent is a
+# self-improvement agent (hard per-task and per-day budgets).
+# Worktree builds use their own target dir (target/selfhost): the first one
+# is a full build. Kept builds go to $PDH_HOME/builds/<commit>/.
+
+[[plugin]]
+slot = "selfhost"
+native = "selfhost"
+config = { repo = "../..", evals = "../../evals", dist = "../../plugins-dist", target_dir = "../../target/selfhost" }

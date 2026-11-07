@@ -77,6 +77,7 @@ impl Running {
                 input: e.payload["input"].clone(),
                 seq: e.seq,
                 reason: e.payload["reason"].as_str().map(str::to_owned),
+                guarded: e.payload["guarded"] == true,
             })
             .collect()
     }
@@ -287,10 +288,29 @@ fn source_of(entry: &Entry) -> Option<proto::PluginSource> {
     }
 }
 
+/// `self.upgrade` → the daemon's handoff, once the requesting turn ends.
+struct DaemonUpgrader(std::sync::Weak<Sessions>);
+
+impl crate::selfhost::Upgrader for DaemonUpgrader {
+    fn schedule(&self, req: proto::DaemonUpgrade) -> Result<(), String> {
+        let sessions = self
+            .0
+            .upgrade()
+            .ok_or_else(|| "the daemon is shutting down".to_owned())?;
+        if sessions.upgrading() {
+            return Err("an upgrade is already in progress".into());
+        }
+        sessions.schedule_upgrade(req);
+        Ok(())
+    }
+}
+
 /// All sessions the daemon has loaded.
 pub struct Sessions {
     pub config: DaemonConfig,
-    running: AsyncMutex<HashMap<String, Arc<Running>>>,
+    pub(super) running: AsyncMutex<HashMap<String, Arc<Running>>>,
+    /// Self-upgrade state (ADR 0013).
+    pub upgrade: super::upgrade::UpgradeCtl,
     /// A handle to itself: sessions start their subagents here.
     me: std::sync::Weak<Sessions>,
 }
@@ -300,6 +320,7 @@ impl Sessions {
         Arc::new_cyclic(|me| Self {
             config,
             running: AsyncMutex::new(HashMap::new()),
+            upgrade: Default::default(),
             me: me.clone(),
         })
     }
@@ -439,6 +460,7 @@ impl Sessions {
             crate::session::Links {
                 parent,
                 children: Some(children),
+                upgrader: Some(Arc::new(DaemonUpgrader(self.me.clone()))),
                 credentials: self.config.credentials.clone(),
             },
         )

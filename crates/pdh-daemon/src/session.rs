@@ -64,6 +64,8 @@ pub struct SessionOptions {
 pub struct Links {
     pub parent: Option<Value>,
     pub children: Option<Arc<dyn crate::subagent::Children>>,
+    /// The daemon, for `self.upgrade` (none in-process).
+    pub upgrader: Option<Arc<dyn crate::selfhost::Upgrader>>,
     /// The keychain: granted env names not set by the client are looked up
     /// here before the process env. `None` (tests, `Session::start`) skips it.
     pub credentials: Option<pdh_credentials::Credentials>,
@@ -104,6 +106,7 @@ struct Inner {
     approvals: Approvals,
     /// Where subagents run (in-process when not set).
     children: Option<Arc<dyn crate::subagent::Children>>,
+    upgrader: Option<Arc<dyn crate::selfhost::Upgrader>>,
     credentials: Option<pdh_credentials::Credentials>,
 }
 
@@ -258,6 +261,7 @@ impl Session {
             me: std::sync::OnceLock::new(),
             approvals: options.approvals,
             children: links.children,
+            upgrader: links.upgrader,
             credentials: links.credentials,
         });
         let _ = inner.me.set(Arc::downgrade(&inner));
@@ -415,6 +419,12 @@ impl Session {
 
     pub fn profile_path(&self) -> &Path {
         &self.inner.profile_path
+    }
+
+    /// The env the client gave this session (kept only in memory; handed to
+    /// a successor daemon over a pipe on upgrade).
+    pub fn client_env(&self) -> BTreeMap<String, String> {
+        self.inner.env.clone()
     }
 
     /// Each slot's profile entry and the id of the plugin filling it.
@@ -640,8 +650,19 @@ impl Inner {
                     .map(PathBuf::from)
                     .unwrap_or_else(crate::pdh_home);
                 let target = entry.config["target_dir"].as_str().map(PathBuf::from);
+                let evals = entry.config["evals"].as_str().map(PathBuf::from);
+                let evals_required = entry.config["evals_required"]
+                    .as_bool()
+                    .unwrap_or(evals.is_some());
+                let evals_dist = entry.config["evals_dist"].as_str().map(PathBuf::from);
                 Ok(Arc::new(pdh_creator::Creator::new(
-                    Arc::new(CreatorBridge { inner: me, home }),
+                    Arc::new(CreatorBridge {
+                        inner: me,
+                        home,
+                        evals,
+                        evals_required,
+                        evals_dist,
+                    }),
                     target,
                 )))
             }
@@ -661,6 +682,36 @@ impl Inner {
                     keys,
                     entry.config.clone(),
                 )))
+            }
+            Source::Native(name) if name == "selfhost" => {
+                let home = entry.config["home"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(crate::pdh_home);
+                let profile = self
+                    .me
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .map(|i| i.profile_path.clone())
+                    .unwrap_or_default();
+                Ok(Arc::new(crate::selfhost::SelfHost::new(
+                    crate::selfhost::Config::from_json(&entry.config, home),
+                    profile,
+                    self.upgrader.clone(),
+                )))
+            }
+            Source::Native(name) if name == "budget-ledger" => {
+                let home = entry.config["home"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(crate::pdh_home);
+                let session = self
+                    .me
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .map(|i| i.session_id.clone())
+                    .unwrap_or_default();
+                Ok(Arc::new(crate::budget::LedgerPlugin::new(home, session)))
             }
             Source::Native(name) if name == "credentials" => {
                 Ok(Arc::new(crate::credentials::CredentialsPlugin::new(
@@ -971,6 +1022,12 @@ async fn reload_on_change(inner: Arc<Inner>, mut changes: mpsc::UnboundedReceive
 struct CreatorBridge {
     inner: std::sync::Weak<Inner>,
     home: PathBuf,
+    /// The trusted eval suite promotes are gated on (Phase 10).
+    evals: Option<PathBuf>,
+    evals_required: bool,
+    /// The plugins the suite runs with; default: the session's own
+    /// (the directory its `loop` plugin lives in).
+    evals_dist: Option<PathBuf>,
 }
 
 impl CreatorBridge {
@@ -1078,5 +1135,45 @@ impl pdh_creator::CreatorHost for CreatorBridge {
     fn profile_toml(&self) -> Result<String, String> {
         let inner = self.inner()?;
         std::fs::read_to_string(&inner.profile_path).map_err(|e| e.to_string())
+    }
+
+    fn eval_gate(&self, entry: Value) -> pdh_kernel::BoxFuture<'_, Result<Option<Value>, String>> {
+        Box::pin(async move {
+            let Some(evals) = self.evals.clone() else {
+                return if self.evals_required {
+                    Err("evals_required is set but no eval suite is configured (creator slot `evals`)".into())
+                } else {
+                    Ok(None)
+                };
+            };
+            let inner = self.inner()?;
+            let dist = match &self.evals_dist {
+                Some(d) => Some(d.clone()),
+                None => Profile::read(&inner.profile_path)
+                    .ok()
+                    .and_then(|p| p.entry("loop").and_then(|e| e.wasm.clone()))
+                    .and_then(|w| w.parent().map(Path::to_owned)),
+            };
+            let work = self
+                .home
+                .join("evals/work")
+                .join(pdh_log::SessionId::new().to_string());
+            std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+            let patch = work.with_extension("candidate.toml");
+            let mut slot = entry.clone();
+            if let Some(obj) = slot.as_object_mut() {
+                obj.retain(|_, v| !v.is_null());
+            }
+            let text = toml::to_string(&json!({ "plugin": [slot] })).map_err(|e| e.to_string())?;
+            std::fs::write(&patch, text).map_err(|e| e.to_string())?;
+            let outcome =
+                crate::eval::gate_candidate(&evals, vec![patch.clone()], dist, &work, "creator")
+                    .await;
+            let _ = std::fs::remove_file(&patch);
+            let (_, gate) = outcome.map_err(|e| e.to_string())?;
+            let mut v = serde_json::to_value(&gate).map_err(|e| e.to_string())?;
+            v["summary"] = json!(gate.summary());
+            Ok(Some(v))
+        })
     }
 }

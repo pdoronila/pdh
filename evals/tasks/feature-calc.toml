@@ -1,0 +1,7 @@
+# A small feature: add sub() so the new test passes.
+[task]
+fixture = "evals/fixtures/calc-feature"
+prompt = "Add a sub() function to calc.sh so test.sh passes"
+check = ["sh", "test.sh"]
+kind = "feature"
+mock = "feature-calc.mock.json"

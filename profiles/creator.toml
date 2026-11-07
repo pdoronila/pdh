@@ -66,3 +66,5 @@ config = { dirs = ["../skills"] }
 [[plugin]]
 slot = "creator"
 native = "creator"
+# Every promote runs the eval suite first (ADR 0012); a regression blocks it.
+config = { evals = "../evals", evals_required = true }

@@ -53,6 +53,13 @@ pub trait CreatorHost: Send + Sync {
     fn remove_slot(&self, slot: &str) -> BoxFuture<'_, Result<(), String>>;
     /// The session's effective profile as TOML.
     fn profile_toml(&self) -> Result<String, String>;
+    /// Runs the eval gate (Phase 10, ADR 0012) with `entry` (the candidate
+    /// slot, as for `put_slot`) layered over the suite's profile. `None`
+    /// when no suite is configured; otherwise the gate report as JSON
+    /// (`passed`, `regressions`, `summary`).
+    fn eval_gate(&self, _entry: Value) -> BoxFuture<'_, Result<Option<Value>, String>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Slots whose replacement is always guarded (policy, the prompt, Creator).
@@ -397,9 +404,40 @@ impl Service {
         )
         .map_err(|e| CreatorError::Io(e.to_string()))?;
 
+        let entry = json!({ "slot": slot, "wasm": dir, "config": input.get("config").cloned().unwrap_or(json!({})), "env": [] });
+        // The eval gate, before the live kernel is touched.
+        let subject = format!("creator:{}@{}", build.name, &build.artifact_hash[..12]);
+        match self.host.eval_gate(entry.clone()).await {
+            Ok(None) => {}
+            Ok(Some(gate)) => {
+                let passed = gate["passed"].as_bool().unwrap_or(false);
+                self.emit(
+                    "eval.gate",
+                    json!({ "subject": subject, "passed": passed, "regressions": gate["regressions"], "warnings": gate["warnings"], "pass_rate": gate["pass_rate"], "slot": slot, "artifact_hash": build.artifact_hash }),
+                    cause,
+                );
+                if !passed {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(CreatorError::Invalid(format!(
+                        "blocked by the eval gate; nothing was promoted.\n{}",
+                        gate["summary"].as_str().unwrap_or_default()
+                    )));
+                }
+            }
+            Err(reason) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                self.emit(
+                    "eval.gate",
+                    json!({ "subject": subject, "passed": false, "error": reason, "slot": slot, "artifact_hash": build.artifact_hash }),
+                    cause,
+                );
+                return Err(CreatorError::Invalid(format!(
+                    "the eval gate could not run, so nothing was promoted: {reason}"
+                )));
+            }
+        }
         let previous = self.host.slot(slot).await;
         self.push_history(slot, previous.clone())?;
-        let entry = json!({ "slot": slot, "wasm": dir, "config": input.get("config").cloned().unwrap_or(json!({})), "env": [] });
         let mounted = self.host.put_slot(entry).await;
         let health = match &mounted {
             Ok(id) => self.health(id, &passed).await,

@@ -7,7 +7,7 @@ Rust agent harness. Tiny kernel; everything else is a hot-reloadable plugin.
 Read docs/design.md before changing architecture. Decisions live in docs/adr/.
 
 ## Current phase
-Phase 9: providers and agents
+Phase 10: self-hosting
 
 ## Rules
 - The kernel (crates/pdh-kernel) knows nothing about models, tools, sessions or UI.
@@ -41,6 +41,9 @@ Phase 9: providers and agents
 - pdh auth add <provider> ; pdh auth list   # keys in the OS keychain (profiles name env vars; never put keys in files)
 - pdh models [--refresh]                    # the model catalog (context, tools, prices) for a profile's providers
 - pdh run --profile coding --agent planner ...   # router + providers + agents (agents/*.toml); TUI /agent, /model
+- pdh eval run [--agent <name>] [--dist <plugins-dist>] [--task <glob>]   # eval suite (evals/), gated on evals/baseline.json; --record-golden then --update-baseline after an intended change (own commit)
+- pdh run --profile coding --patch profiles/patches/selfhost.toml --agent selfhost ...   # self-hosting: agent.run worktree → self.check → self.eval → self.merge/self.upgrade (human approves); skill pdh-self-hosting
+- pdh upgrade --from <worktree> ; pdh daemon info   # build, test, gate, hand the daemon over (sessions resume; ADR 0013)
 ```
 
 ## Phase prompts

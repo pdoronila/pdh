@@ -6,14 +6,17 @@
 //! [`Session`] directly.
 
 pub mod agent;
+pub mod budget;
 pub mod catalog;
 pub mod credentials;
+pub mod eval;
 pub mod export;
 pub mod logcli;
 pub mod printer;
 mod process;
 pub mod profile;
 pub mod replay;
+pub mod selfhost;
 pub mod server;
 mod session;
 pub mod subagent;

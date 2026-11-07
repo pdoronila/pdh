@@ -1,0 +1,41 @@
+{
+  "responses": [
+    {
+      "text": "Reading calc.sh.",
+      "tool_calls": [
+        {
+          "name": "fs.read",
+          "input": {
+            "path": "calc.sh"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Extracting arith().",
+      "tool_calls": [
+        {
+          "name": "fs.write",
+          "input": {
+            "path": "calc.sh",
+            "content": "#!/bin/sh\n# Tiny calculator library (eval fixture: duplicated arithmetic to refactor).\n\narith() {\n  echo $(( $1 ))\n}\n\nadd() {\n  arith \"$1 + $2\"\n}\n\nmul() {\n  arith \"$1 * $2\"\n}\n"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Running the tests.",
+      "tool_calls": [
+        {
+          "name": "shell.exec",
+          "input": {
+            "cmd": "sh test.sh"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Extracted arith() and routed add() and mul() through it; sh test.sh passes."
+    }
+  ]
+}

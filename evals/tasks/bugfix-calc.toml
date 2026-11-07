@@ -1,0 +1,7 @@
+# A one-file bug fix: add() subtracts.
+[task]
+fixture = "fixtures/sample-repo"
+prompt = "Fix the failing test"
+check = ["sh", "test.sh"]
+kind = "bugfix"
+mock = "bugfix-calc.mock.json"

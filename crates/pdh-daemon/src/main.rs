@@ -16,7 +16,8 @@ use tokio::io::AsyncBufReadExt;
 
 const USAGE: &str = "usage:
   pdh [--safe] <command>    (--safe: built-in plugins only)
-  pdh daemon [stop|status]
+  pdh daemon [stop|status|info]
+  pdh version [--json]
   pdh run --profile <name|path> [--agent <name>] [--workspace <dir>] [--patch <file>]... [--resume <id>] [--yes] \"prompt\"
   pdh run --in-process [--session <dir> | --resume <dir>] ...   (no daemon)
   pdh tui
@@ -24,7 +25,11 @@ const USAGE: &str = "usage:
   pdh replay <session> [--profile <p>] [--swap <slot>=<profile.toml>]... [--live-tools --workspace <dir>] [--yes]
   pdh verify <session.jsonl>
   pdh auth add|remove|test <provider|ENV_NAME> ; pdh auth list   (secrets in the OS keychain)
-  pdh models [--refresh] [--provider <slot>] [--profile <p>] [--patch <file>]...   (the model catalog)";
+  pdh models [--refresh] [--provider <slot>] [--profile <p>] [--patch <file>]...   (the model catalog)
+  pdh eval run [--suite <evals dir>] [--agent <name> [--repeat <n>]] [--dist <plugins-dist>] [--patch <file>]...
+               [--task <glob>] [--json] [--out <file>] [--update-baseline] [--record-golden] [--no-gate]
+  pdh eval gate --report <report.json> [--suite <evals dir>] [--baseline <file>] [--json]
+  pdh upgrade --from <worktree> [--repo <dir>] [--skip-tests] [--yes]   (build, test, gate, hand the daemon over)";
 
 const LOG_USAGE: &str = "usage (<session> is a session dir, an id under $PDH_HOME/sessions, or `last`):
   pdh log tail   [<session>] [-f]
@@ -56,6 +61,25 @@ async fn main() -> Result<()> {
         Some("log") => log(&args[1..]).await,
         Some("auth") => auth(&args[1..]).await,
         Some("models") => models(&args[1..]).await,
+        Some("eval") => eval(&args[1..]).await,
+        Some("upgrade") => upgrade(&args[1..]).await,
+        Some("version") => {
+            let v = serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocol": pdh_client::pdh_protocol::PROTOCOL_VERSION,
+                "binary_hash": pdh_daemon::eval::current_binary_hash(),
+            });
+            if args.get(1).is_some_and(|a| a == "--json") {
+                println!("{v}");
+            } else {
+                println!(
+                    "pdh {} (protocol {})",
+                    v["version"].as_str().unwrap_or_default(),
+                    v["protocol"]
+                );
+            }
+            Ok(())
+        }
         Some("replay") => replay(&args[1..]).await,
         Some("verify") => {
             let path = args.get(1).context(USAGE)?;
@@ -253,7 +277,7 @@ async fn run_client(args: RunArgs) -> Result<()> {
             session_id: session_id.clone(),
             topics: Vec::new(),
             from_seq: None,
-            env,
+            env: env.clone(),
         })
         .await?;
     let submitted = client
@@ -267,6 +291,16 @@ async fn run_client(args: RunArgs) -> Result<()> {
 
     let mut printer = pdh_daemon::printer::Printer::new(Box::new(std::io::stdout()));
     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut client = client;
+    let mut last_seq = attached.head;
+    // Approvals already waiting (a resumed session).
+    for p in attached.pending_approvals {
+        let approved = ask_approval(&mut printer, &mut stdin, args.yes, None, &p).await;
+        respond(&client, &session_id, p.call_id, approved).await;
+    }
+    // Subagent sessions (`agent.run`) this run has attached to: their
+    // approvals are asked here too, or the parent's turn would wait forever.
+    let mut children: std::collections::BTreeMap<String, Option<u64>> = Default::default();
     let outcome: Result<()> = loop {
         let notice = tokio::select! {
             notice = notices.recv() => notice,
@@ -278,46 +312,124 @@ async fn run_client(args: RunArgs) -> Result<()> {
             }
         };
         let Some(notice) = notice else {
-            break Err(anyhow::anyhow!("the daemon closed the connection"));
+            // The daemon went away (an upgrade hands over to a new one, or
+            // it restarted): reconnect and pick up after the last event.
+            printer.finish();
+            eprintln!("reconnecting to the daemon…");
+            match reattach(&endpoint, &session_id, &env, last_seq).await {
+                Ok((c, n)) => {
+                    client = c;
+                    notices = n;
+                    let mut kept = std::collections::BTreeMap::new();
+                    for (child, last) in std::mem::take(&mut children) {
+                        let attach = proto::SessionAttach {
+                            session_id: child.clone(),
+                            topics: Vec::new(),
+                            from_seq: last.map(|s| s + 1),
+                            env: env.clone(),
+                        };
+                        if client.call(attach).await.is_ok() {
+                            kept.insert(child, last);
+                        }
+                    }
+                    children = kept;
+                    continue;
+                }
+                Err(error) => break Err(error.context("the daemon closed the connection")),
+            }
         };
-        let proto::Notice::Event { event, .. } = notice else {
+        let proto::Notice::Event {
+            session_id: from,
+            event,
+        } = notice
+        else {
             continue;
         };
+        if from != session_id {
+            // A subagent's event: show its tool calls, ask its approvals.
+            let Some(last) = children.get_mut(&from) else {
+                continue;
+            };
+            if last.is_some_and(|s| event.seq <= s) {
+                continue;
+            }
+            *last = Some(event.seq);
+            let tag = short_id(&from);
+            let p = &event.payload;
+            match event.topic.as_str() {
+                "tool.call.started" => {
+                    printer.finish();
+                    println!(
+                        "  ↳ [sub {tag}] {} {}",
+                        p["name"].as_str().unwrap_or("?"),
+                        clip(&p["input"].to_string(), 100)
+                    );
+                }
+                "tool.call.approval.requested" => {
+                    let request = pending_from(p, event.seq);
+                    let approved =
+                        ask_approval(&mut printer, &mut stdin, args.yes, Some(tag), &request).await;
+                    respond(&client, &from, request.call_id, approved).await;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if last_seq.is_some_and(|s| event.seq <= s) {
+            continue;
+        }
+        last_seq = Some(event.seq);
         printer.event(&event);
         let p = &event.payload;
         match event.topic.as_str() {
             "tool.call.approval.requested" => {
-                // `--yes` never answers guarded requests: they need a person.
-                let guarded = p["guarded"] == true;
-                if guarded && args.yes {
-                    printer.finish();
-                    eprintln!(
-                        "guarded request (needs a human): answer below; --yes does not apply"
-                    );
-                }
-                let approved = if args.yes && !guarded {
-                    true
-                } else {
-                    printer.finish();
-                    eprint!(
-                        "approve {} {}? [y/N] ",
-                        p["name"].as_str().unwrap_or("?"),
-                        p["input"]
-                    );
-                    use std::io::Write as _;
-                    let _ = std::io::stderr().flush();
-                    matches!(stdin.next_line().await, Ok(Some(line)) if line.trim().eq_ignore_ascii_case("y"))
+                let request = pending_from(p, event.seq);
+                let approved =
+                    ask_approval(&mut printer, &mut stdin, args.yes, None, &request).await;
+                respond(&client, &session_id, request.call_id, approved).await;
+            }
+            "subagent.started" => {
+                let Some(child) = p["child"].as_str().map(str::to_owned) else {
+                    continue;
                 };
-                let call_id = p["call_id"].as_str().unwrap_or_default().to_owned();
-                if let Err(error) = client
-                    .call(proto::ApprovalRespond {
-                        session_id: session_id.clone(),
-                        call_id,
-                        approved,
-                    })
-                    .await
+                let attach = proto::SessionAttach {
+                    session_id: child.clone(),
+                    topics: Vec::new(),
+                    from_seq: None,
+                    env: env.clone(),
+                };
+                match client.call(attach).await {
+                    Ok(attached) => {
+                        children.insert(child.clone(), attached.head);
+                        for request in attached.pending_approvals {
+                            let approved = ask_approval(
+                                &mut printer,
+                                &mut stdin,
+                                args.yes,
+                                Some(short_id(&child)),
+                                &request,
+                            )
+                            .await;
+                            respond(&client, &child, request.call_id, approved).await;
+                        }
+                    }
+                    Err(error) => {
+                        printer.finish();
+                        eprintln!(
+                            "could not attach to subagent {child} ({error}); answer its approvals in `pdh tui`"
+                        );
+                    }
+                }
+            }
+            "subagent.finished" => {
+                if let Some(child) = p["child"].as_str()
+                    && children.remove(child).is_some()
                 {
-                    tracing::warn!(%error, "answering an approval");
+                    let _ = client
+                        .call(proto::SessionDetach {
+                            session_id: child.to_owned(),
+                        })
+                        .await;
                 }
             }
             "session.turn.finished" => match p["error"].as_str() {
@@ -344,13 +456,126 @@ async fn run_client(args: RunArgs) -> Result<()> {
     outcome
 }
 
+fn pending_from(p: &serde_json::Value, seq: u64) -> pdh_client::pdh_protocol::PendingApproval {
+    pdh_client::pdh_protocol::PendingApproval {
+        call_id: p["call_id"].as_str().unwrap_or_default().to_owned(),
+        name: p["name"].as_str().unwrap_or_default().to_owned(),
+        input: p["input"].clone(),
+        seq,
+        reason: p["reason"].as_str().map(str::to_owned),
+        guarded: p["guarded"] == true,
+    }
+}
+
+/// The tail of a session id (ids are time-ordered, so the head repeats).
+fn short_id(id: &str) -> &str {
+    &id[id.len().saturating_sub(8)..]
+}
+
+fn clip(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_owned(),
+    }
+}
+
+/// Asks on stdin (`--yes` answers unguarded requests; guarded ones always
+/// need a person). `sub` names the subagent session asking, if any.
+async fn ask_approval(
+    printer: &mut pdh_daemon::printer::Printer,
+    stdin: &mut tokio::io::Lines<tokio::io::BufReader<tokio::io::Stdin>>,
+    yes: bool,
+    sub: Option<&str>,
+    request: &pdh_client::pdh_protocol::PendingApproval,
+) -> bool {
+    use std::io::Write as _;
+    if yes && !request.guarded {
+        return true;
+    }
+    printer.finish();
+    if request.guarded && yes {
+        eprintln!("guarded request (needs a human): answer below; --yes does not apply");
+    }
+    let who = sub.map(|s| format!("[sub {s}] ")).unwrap_or_default();
+    eprint!(
+        "{who}approve {} {}? [y/N] ",
+        if request.name.is_empty() {
+            "?"
+        } else {
+            &request.name
+        },
+        request.input
+    );
+    let _ = std::io::stderr().flush();
+    matches!(stdin.next_line().await, Ok(Some(line)) if line.trim().eq_ignore_ascii_case("y"))
+}
+
+async fn respond(client: &pdh_client::Client, session_id: &str, call_id: String, approved: bool) {
+    let answer = pdh_client::pdh_protocol::ApprovalRespond {
+        session_id: session_id.to_owned(),
+        call_id,
+        approved,
+    };
+    if let Err(error) = client.call(answer).await {
+        tracing::warn!(%error, "answering an approval");
+    }
+}
+
+/// Connects again (starting a daemon if none answers) and attaches to
+/// `session_id` from just after `last_seq`; retries for up to a minute.
+async fn reattach(
+    endpoint: &pdh_client::Endpoint,
+    session_id: &str,
+    env: &std::collections::BTreeMap<String, String>,
+    last_seq: Option<u64>,
+) -> Result<(pdh_client::Client, pdh_client::Notices)> {
+    use pdh_client::pdh_protocol as proto;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let attempt = async {
+            let (client, notices) = pdh_client::connect_or_start(endpoint).await?;
+            client
+                .call(proto::SessionAttach {
+                    session_id: session_id.to_owned(),
+                    topics: Vec::new(),
+                    from_seq: last_seq.map(|s| s + 1),
+                    env: env.clone(),
+                })
+                .await?;
+            anyhow::Ok((client, notices))
+        };
+        match attempt.await {
+            Ok(connected) => return Ok(connected),
+            Err(error) if tokio::time::Instant::now() >= deadline => return Err(error),
+            Err(error) => {
+                tracing::debug!(%error, "reattaching");
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+    }
+}
+
 /// `pdh daemon` runs it in the foreground until Ctrl-C or SIGTERM;
 /// `pdh daemon stop` stops the running one; `pdh daemon status` reports it.
 async fn daemon(args: &[String]) -> Result<()> {
     use pdh_daemon::server::{Daemon, DaemonConfig, ServeOptions, new_token};
     let home = pdh_home();
+    let mut takeover = false;
     match args.first().map(String::as_str) {
         None => {}
+        // Started by an upgrade: the handoff arrives on stdin (ADR 0013).
+        Some("--takeover") => takeover = true,
+        Some("info") => {
+            let info =
+                pdh_client::pdh_protocol::runtime::read(&home).context("no daemon is running")?;
+            let (client, _notices) =
+                pdh_client::Client::connect(&info.socket, &info.token, "pdh-daemon-info").await?;
+            let info = client
+                .call(pdh_client::pdh_protocol::DaemonInfo::default())
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&info)?);
+            return Ok(());
+        }
         Some("status") => {
             match pdh_client::pdh_protocol::runtime::read(&home) {
                 Some(info) => println!(
@@ -377,7 +602,19 @@ async fn daemon(args: &[String]) -> Result<()> {
         }
         Some(other) => bail!("unknown daemon command {other:?}\n{USAGE}"),
     }
-    let daemon = Daemon::serve(ServeOptions {
+    let handoff: Option<pdh_daemon::server::upgrade::Handoff> = if takeover {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+        Some(serde_json::from_str(&text).context("reading the handoff")?)
+    } else {
+        None
+    };
+    let socket = handoff.as_ref().map(|_| {
+        pdh_daemon::server::upgrade::next_socket(&pdh_client::pdh_protocol::runtime::socket_path(
+            &home,
+        ))
+    });
+    let served = Daemon::serve(ServeOptions {
         config: DaemonConfig {
             home: home.clone(),
             token: new_token()?,
@@ -385,11 +622,37 @@ async fn daemon(args: &[String]) -> Result<()> {
             safe: profile::safe_mode(),
             credentials: keychain(&home),
         },
-        socket: None,
+        socket,
         websocket: true,
-        write_runtime_info: true,
+        write_runtime_info: handoff.is_none(),
     })
-    .await?;
+    .await;
+    let mut daemon = match served {
+        Ok(d) => d,
+        Err(e) => {
+            if handoff.is_some() {
+                println!("failed: {e}");
+            }
+            return Err(e.into());
+        }
+    };
+    if let Some(handoff) = handoff {
+        match daemon.take_over(handoff).await {
+            Ok(resumed) => {
+                eprintln!(
+                    "pdh daemon {} took over ({} sessions resumed)",
+                    std::process::id(),
+                    resumed.len()
+                );
+                println!("ready {}", std::process::id());
+            }
+            Err(e) => {
+                println!("failed: {e}");
+                let _ = std::fs::remove_file(&daemon.socket);
+                return Err(e.into());
+            }
+        }
+    }
     eprintln!(
         "pdh daemon {} listening on {}{}",
         std::process::id(),
@@ -400,9 +663,12 @@ async fn daemon(args: &[String]) -> Result<()> {
             .unwrap_or_default()
     );
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let stop = daemon.stop_token();
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
+        // Handed over to a new daemon.
+        () = stop.cancelled() => {}
     }
     eprintln!("pdh daemon stopping");
     daemon.shutdown().await;
@@ -624,6 +890,230 @@ async fn replay(args: &[String]) -> Result<()> {
     })
     .await?;
     print!("{}", report.diff);
+    Ok(())
+}
+
+/// The suite dir: `--suite`, else `$PDH_EVALS`, else `./evals`.
+fn suite_dir(arg: Option<String>) -> PathBuf {
+    arg.or_else(|| std::env::var("PDH_EVALS").ok())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("evals"))
+}
+
+/// `pdh eval run|gate`. A blocked gate exits non-zero.
+async fn eval(args: &[String]) -> Result<()> {
+    use pdh_daemon::eval;
+    let home = pdh_home();
+    let (cmd, rest) = args.split_first().context(USAGE)?;
+    let mut suite_arg = None;
+    let mut agent = None;
+    let mut dist = None;
+    let mut patches = Vec::new();
+    let mut filter = None;
+    let mut json_out = false;
+    let mut out = None;
+    let mut update_baseline = false;
+    let mut record_golden = false;
+    let mut no_gate = false;
+    let mut repeat = None;
+    let mut report_arg = None;
+    let mut baseline_arg = None;
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        let mut value = || it.next().with_context(|| format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--suite" => suite_arg = Some(value()?.clone()),
+            "--agent" => agent = Some(value()?.clone()),
+            "--dist" => dist = Some(std::path::absolute(value()?)?),
+            "--patch" => patches.push(std::path::absolute(value()?)?),
+            "--task" => filter = Some(value()?.clone()),
+            "--json" => json_out = true,
+            "--out" => out = Some(PathBuf::from(value()?)),
+            "--update-baseline" => update_baseline = true,
+            "--record-golden" => record_golden = true,
+            "--no-gate" => no_gate = true,
+            "--repeat" => {
+                repeat = Some(value()?.parse::<u32>().context("--repeat takes a number")?)
+            }
+            "--report" => report_arg = Some(PathBuf::from(value()?)),
+            "--baseline" => baseline_arg = Some(PathBuf::from(value()?)),
+            other => bail!("unexpected argument {other:?}\n{USAGE}"),
+        }
+    }
+    let suite = eval::Suite::load(&suite_dir(suite_arg))?;
+    let config = eval::GateConfig::read(&suite.dir.join("gate.toml"))?;
+    match cmd.as_str() {
+        "run" => {
+            let thresholds = config.for_mode(if agent.is_some() { "live" } else { "mock" });
+            let baseline_file = baseline_arg
+                .clone()
+                .unwrap_or_else(|| eval::baseline_path(&suite, &home, agent.as_deref()));
+            let work_dir = home
+                .join("evals/work")
+                .join(pdh_log::SessionId::new().to_string());
+            let credentials = agent.as_ref().and_then(|_| keychain(&home));
+            let report = eval::run(eval::EvalOptions {
+                suite: suite.clone(),
+                agent: agent.clone(),
+                dist,
+                patches,
+                filter: filter.clone(),
+                work_dir: work_dir.clone(),
+                home: Some(home.clone()),
+                credentials,
+                repeat: repeat.unwrap_or(thresholds.repeat),
+                record_golden,
+            })
+            .await;
+            let _ = std::fs::remove_dir_all(&work_dir);
+            let report = report?;
+            let saved = out.unwrap_or_else(|| {
+                home.join("evals/runs").join(format!(
+                    "{}.json",
+                    chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
+                ))
+            });
+            report.write(&saved)?;
+            if json_out {
+                println!("{}", serde_json::to_string(&report)?);
+                return Ok(());
+            }
+            let baseline = eval::Report::read(&baseline_file).ok();
+            print!("{}", report.table(baseline.as_ref()));
+            eprintln!("report: {}", saved.display());
+            if update_baseline {
+                if filter.is_some() {
+                    bail!("--update-baseline needs the whole suite (drop --task)");
+                }
+                report.baseline().write(&baseline_file)?;
+                println!("baseline updated: {}", baseline_file.display());
+                return Ok(());
+            }
+            match (&baseline, no_gate) {
+                (Some(b), false) => {
+                    let g = eval::gate(&report, b, thresholds);
+                    print!("{}", g.summary());
+                    if !g.passed {
+                        std::process::exit(1);
+                    }
+                }
+                (None, false) => println!(
+                    "no baseline at {} (create one with --update-baseline)",
+                    baseline_file.display()
+                ),
+                _ => {}
+            }
+            Ok(())
+        }
+        "gate" => {
+            let report = eval::Report::read(&report_arg.context("eval gate needs --report")?)?;
+            let baseline_file = baseline_arg
+                .unwrap_or_else(|| eval::baseline_path(&suite, &home, report.agent.as_deref()));
+            let baseline = eval::Report::read(&baseline_file)?;
+            let g = eval::gate(&report, &baseline, config.for_mode(&report.mode));
+            if json_out {
+                println!("{}", serde_json::to_string(&g)?);
+            } else {
+                print!("{}", g.summary());
+            }
+            if !g.passed {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        other => bail!("unknown eval command {other:?}\n{USAGE}"),
+    }
+}
+
+/// `pdh upgrade --from <worktree>`: build the worktree's HEAD, run the tests
+/// and the eval gate (trusted suite: the repo's `evals/`), then hand the
+/// running daemon over to the new build (ADR 0013).
+async fn upgrade(args: &[String]) -> Result<()> {
+    use pdh_daemon::selfhost;
+    let home = pdh_home();
+    let mut from = None;
+    let mut repo = None;
+    let mut skip_tests = false;
+    let mut yes = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = || it.next().with_context(|| format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--from" => from = Some(std::path::absolute(value()?)?),
+            "--repo" => repo = Some(std::path::absolute(value()?)?),
+            "--skip-tests" => skip_tests = true,
+            "--yes" => yes = true,
+            other => bail!("unexpected argument {other:?}\n{USAGE}"),
+        }
+    }
+    let from = from.context("pdh upgrade needs --from <worktree>")?;
+    let repo = match repo {
+        Some(r) => r,
+        None => {
+            let out = std::process::Command::new("git")
+                .args(["rev-parse", "--show-toplevel"])
+                .output()?;
+            PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
+        }
+    };
+    let config = selfhost::Config::from_json(&serde_json::json!({ "repo": repo }), home.clone());
+    let (wt, commit) = selfhost::worktree_head(&repo, &from).map_err(anyhow::Error::msg)?;
+    if !skip_tests {
+        eprintln!("testing {commit} in {}…", wt.display());
+        let (passed, results) = selfhost::run_tests(&config, &wt).await;
+        if !passed {
+            for r in results {
+                eprintln!("{}", r["output"].as_str().unwrap_or_default());
+            }
+            bail!("tests failed; the daemon was not touched");
+        }
+    }
+    eprintln!("building and evaluating {commit}…");
+    let judged = selfhost::judge(&config, &wt, &commit)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    if let Some(scores) = judged.output["scores"].as_str() {
+        print!("{scores}");
+    }
+    if let Some(summary) = judged.output["summary"].as_str() {
+        print!("{summary}");
+    }
+    let Some(pass) = judged.pass else {
+        if judged.gate.is_none() {
+            eprintln!("{}", serde_json::to_string_pretty(&judged.output)?);
+        }
+        bail!("the eval gate did not pass; the daemon was not touched");
+    };
+    if !yes {
+        eprint!(
+            "hand the daemon over to {} ({commit})? [y/N] ",
+            pass.binary.display()
+        );
+        use std::io::Write as _;
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if !line.trim().eq_ignore_ascii_case("y") {
+            bail!("not upgraded");
+        }
+    }
+    let info = pdh_client::pdh_protocol::runtime::read(&home).context("no daemon is running")?;
+    let (client, _notices) =
+        pdh_client::Client::connect(&info.socket, &info.token, "pdh-upgrade").await?;
+    eprintln!("waiting for running turns, then handing over…");
+    let upgraded = client
+        .call(pdh_client::pdh_protocol::DaemonUpgrade {
+            binary: pass.binary,
+            gate: pass.gate,
+            commit: Some(commit),
+        })
+        .await?;
+    println!(
+        "upgraded: pid {} → {}; {} session(s) resumed",
+        info.pid,
+        upgraded.pid,
+        upgraded.sessions.len()
+    );
     Ok(())
 }
 

@@ -28,6 +28,12 @@
 //!   including what subagents report in `subagent.finished`). Over budget,
 //!   the request is refused and `budget.exceeded` logged. Spend is folded
 //!   from the log at mount, so it survives remounts and resumes.
+//! - **Per-day budgets** (`daily_budget`) count every session's spend in a
+//!   `budget-ledger@1` ledger (`ledger`, default `self-improvement`).
+//! - **Self-improvement runs** (`self_improvement = true`, set by an agent
+//!   with `kind = "self-improvement"`) are hard-limited: without both a
+//!   `session_budget` (the task) and a `daily_budget`, or without the
+//!   ledger, every request is refused.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -48,6 +54,10 @@ struct Budget {
 }
 
 impl Budget {
+    fn is_set(&self) -> bool {
+        self.tokens.is_some() || self.dollars.is_some()
+    }
+
     fn from(v: &Value) -> Self {
         Self {
             tokens: v["tokens"].as_u64(),
@@ -62,6 +72,9 @@ struct Settings {
     agent: String,
     budget: Budget,
     session_budget: Budget,
+    daily_budget: Budget,
+    ledger: String,
+    self_improvement: bool,
     cooldown: Duration,
     fallback_on: Vec<String>,
 }
@@ -90,12 +103,19 @@ impl Router {
             manifest: Manifest::new("pdh.router", env!("CARGO_PKG_VERSION"))
                 .provides(svc("model@1"))
                 .optionally(svc("model-provider@1"))
-                .optionally(svc("model-catalog@1")),
+                .optionally(svc("model-catalog@1"))
+                .optionally(svc("budget-ledger@1")),
             settings: Settings {
                 models: strings(&config["models"]),
                 agent: config["agent"].as_str().unwrap_or("default").to_owned(),
                 budget: Budget::from(&config["budget"]),
                 session_budget: Budget::from(&config["session_budget"]),
+                daily_budget: Budget::from(&config["daily_budget"]),
+                ledger: config["ledger"]
+                    .as_str()
+                    .unwrap_or("self-improvement")
+                    .to_owned(),
+                self_improvement: config["self_improvement"].as_bool().unwrap_or(false),
                 cooldown: Duration::from_secs(config["cooldown_s"].as_u64().unwrap_or(60)),
                 fallback_on,
             },
@@ -287,7 +307,52 @@ impl Service {
         .map_err(|e| self.err(e.to_string()))
     }
 
-    fn check_budgets(&self, cause: Option<u64>) -> Result<(), ServiceError> {
+    /// The ledger, when per-day accounting is on.
+    fn ledger(&self) -> Option<pdh_kernel::Service> {
+        (self.settings.daily_budget.is_set() || self.settings.self_improvement)
+            .then(|| self.ctx.inject(&svc("budget-ledger@1")).ok().flatten())
+            .flatten()
+    }
+
+    /// Today's `(tokens, dollars)` in the ledger.
+    async fn today(&self, ledger: &pdh_kernel::Service) -> Result<(u64, f64), ServiceError> {
+        let v = ledger
+            .call("today", json!({ "ledger": self.settings.ledger }))
+            .await?;
+        Ok((
+            v["tokens"].as_u64().unwrap_or(0),
+            v["dollars"].as_f64().unwrap_or(0.0),
+        ))
+    }
+
+    async fn check_budgets(&self, cause: Option<u64>) -> Result<(), ServiceError> {
+        let mut day = (0u64, 0.0f64);
+        if self.settings.self_improvement {
+            let mut missing = Vec::new();
+            if !self.settings.session_budget.is_set() {
+                missing.push("a task budget (session_budget)");
+            }
+            if !self.settings.daily_budget.is_set() {
+                missing.push("a daily_budget");
+            }
+            if self.ledger().is_none() {
+                missing.push("the budget-ledger@1 service");
+            }
+            if !missing.is_empty() {
+                self.emit(
+                    "budget.exceeded",
+                    json!({ "scope": "missing", "agent": self.settings.agent, "missing": missing }),
+                    cause,
+                )?;
+                return Err(self.err(format!(
+                    "budget missing: self-improvement runs need hard limits; missing {}",
+                    missing.join(", ")
+                )));
+            }
+        }
+        if let Some(ledger) = self.ledger() {
+            day = self.today(&ledger).await?;
+        }
         let (spend, agent_spend) = {
             let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let a = s
@@ -306,6 +371,7 @@ impl Service {
                 spend.tokens,
                 spend.dollars,
             ),
+            ("day", &self.settings.daily_budget, day.0, day.1),
         ];
         for (scope, b, tokens, dollars) in checks {
             let over = match (b.tokens, b.dollars) {
@@ -332,7 +398,7 @@ impl Service {
 
     /// `budget.status {agent, scope, limit, spent}` for each configured
     /// budget (the cost panel shows them).
-    fn budget_status(&self, cause: u64) -> Result<(), ServiceError> {
+    fn budget_status(&self, cause: u64, day: Option<(u64, f64)>) -> Result<(), ServiceError> {
         let (spend, agent) = {
             let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             (
@@ -351,6 +417,12 @@ impl Service {
                 &self.settings.session_budget,
                 spend.tokens,
                 spend.dollars,
+            ),
+            (
+                "day",
+                &self.settings.daily_budget,
+                day.map_or(0, |d| d.0),
+                day.map_or(0.0, |d| d.1),
             ),
         ] {
             if b.tokens.is_none() && b.dollars.is_none() {
@@ -398,7 +470,7 @@ impl Service {
 
     async fn complete(&self, args: Value) -> Result<Value, ServiceError> {
         let cause = args["cause"].as_u64();
-        self.check_budgets(cause)?;
+        self.check_budgets(cause).await?;
         let providers = self.providers().await?;
         if providers.is_empty() {
             return Err(
@@ -495,7 +567,23 @@ impl Service {
                                 "usage": usage, "dollars": dollars }),
                         Some(routed),
                     )?;
-                    self.budget_status(cost)?;
+                    let day = match self.ledger() {
+                        Some(ledger) => {
+                            let v = ledger
+                                .call(
+                                    "add",
+                                    json!({ "ledger": self.settings.ledger, "tokens": tokens_of(&usage),
+                                            "dollars": dollars.unwrap_or(0.0), "agent": self.settings.agent }),
+                                )
+                                .await?;
+                            Some((
+                                v["tokens"].as_u64().unwrap_or(0),
+                                v["dollars"].as_f64().unwrap_or(0.0),
+                            ))
+                        }
+                        None => None,
+                    };
+                    self.budget_status(cost, day)?;
                     return Ok(response);
                 }
                 Err(e) => {

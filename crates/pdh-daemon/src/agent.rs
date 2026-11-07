@@ -15,6 +15,14 @@
 //! max_steps = 40
 //! ```
 //!
+//! A self-improvement agent (Phase 10) adds hard limits the router enforces:
+//!
+//! ```toml
+//! kind = "self-improvement"
+//! task_budget = { tokens = 3_000_000 }     # per task (the session, with its subagents)
+//! daily_budget = { tokens = 20_000_000 }   # across sessions, per day
+//! ```
+//!
 //! Applying an agent sets the router's `models`, `agent` and budgets, the
 //! registry's tool allowlist, prompt-base's persona and instructions, the
 //! policy rules and the loop's `max_steps`. Agents are found by name under
@@ -40,6 +48,16 @@ pub struct Agent {
     pub budget: Value,
     pub session_budget: Value,
     pub max_steps: Option<u64>,
+    /// `self-improvement` turns on the router's hard limits.
+    pub kind: Option<String>,
+    pub task_budget: Value,
+    pub daily_budget: Value,
+}
+
+impl Agent {
+    pub fn self_improvement(&self) -> bool {
+        self.kind.as_deref() == Some("self-improvement")
+    }
 }
 
 fn err(msg: String) -> DaemonError {
@@ -106,6 +124,9 @@ pub fn load(path: &Path) -> Result<Agent, DaemonError> {
         budget: a["budget"].clone(),
         session_budget: a["session_budget"].clone(),
         max_steps: a["max_steps"].as_u64(),
+        kind: a["kind"].as_str().map(str::to_owned),
+        task_budget: a["task_budget"].clone(),
+        daily_budget: a["daily_budget"].clone(),
     })
 }
 
@@ -159,6 +180,20 @@ pub fn apply(profile: &mut Profile, agent: &Agent) -> Result<(), DaemonError> {
                 };
                 if !agent.session_budget.is_null() {
                     obj.insert("session_budget".into(), agent.session_budget.clone());
+                }
+                // Self-improvement: the task budget is the session budget,
+                // plus a per-day ledger; the router refuses without them.
+                obj.remove("self_improvement");
+                obj.remove("daily_budget");
+                if agent.self_improvement() {
+                    obj.insert("self_improvement".into(), json!(true));
+                    obj.insert("ledger".into(), json!("self-improvement"));
+                    if !agent.task_budget.is_null() {
+                        obj.insert("session_budget".into(), agent.task_budget.clone());
+                    }
+                }
+                if !agent.daily_budget.is_null() {
+                    obj.insert("daily_budget".into(), agent.daily_budget.clone());
                 }
             }
         }

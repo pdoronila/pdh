@@ -191,6 +191,10 @@ native = "credentials"
 [[plugin]]
 slot = "catalog"
 native = "catalog"
+
+[[plugin]]
+slot = "budgets"
+native = "budget-ledger"
 "#;
 
 /// One patch entry: like [`Entry`] but every field optional, plus `remove`.

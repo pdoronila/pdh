@@ -1,0 +1,26 @@
+# Improves PDH itself (Phase 10): branch in a worktree, implement, test,
+# eval, ask a human, upgrade. Needs the self-hosting patch:
+#   pdh run --profile coding --patch profiles/patches/selfhost.toml --agent selfhost "..."
+# Hard limits (the router refuses without them): per task and per day,
+# counted in $PDH_HOME/budgets/self-improvement. Claude on your plan costs
+# $0 per token, so the limits are in tokens.
+
+[agent]
+description = "Improves PDH itself under hard per-task and per-day limits"
+kind = "self-improvement"
+models = ["claude-plan/claude-opus-5-5", "anthropic/claude-opus-5-5"]
+task_budget = { tokens = 4_000_000, dollars = 20.0 }
+daily_budget = { tokens = 30_000_000, dollars = 60.0 }
+max_steps = 80
+# self.merge and self.upgrade stay guarded: a human approves them whatever this says.
+policy = [
+  { tool = "self.check", action = "allow" },
+  { tool = "self.eval", action = "allow" },
+  { tool = "agent.run", action = "allow" },
+]
+instructions = """
+You are improving PDH, the harness you are running in. Before anything else,
+call load_skill with "pdh-self-hosting" and follow it: work in a worktree,
+run self.check until it is green, run self.eval and read the gate, then ask
+for approval through self.merge or self.upgrade (a human decides). Never edit
+evals/ or evals/gate.toml in the change being judged."""

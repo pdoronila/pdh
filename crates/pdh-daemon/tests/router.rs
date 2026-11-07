@@ -461,3 +461,80 @@ async fn agents_switch_models_tools_and_prompt_between_turns() {
         (Some("b"), Some("worker"))
     );
 }
+
+/// Phase 10: a self-improvement run without hard limits is refused, and the
+/// per-day ledger counts spend across sessions until the day's budget stops
+/// the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn self_improvement_needs_hard_limits_and_a_daily_ledger() {
+    let ws = workspace("sample-repo");
+    script(ws.path(), "a.json", json!([{ "text": "unused" }]));
+    script(ws.path(), "b.json", json!([{ "text": "done" }]));
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let ledger = format!(
+        "\n[[plugin]]\nslot = \"budgets\"\nnative = \"budget-ledger\"\nconfig = {{ home = \"{}\" }}\n",
+        home.display()
+    );
+    let with = |name: &str, router: &str| {
+        let sub = dir.path().join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        let path = profile(&sub, router);
+        let text = std::fs::read_to_string(&path).unwrap() + &ledger;
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+
+    // No daily budget: refused before any provider is called.
+    let log = dir.path().join("missing.jsonl");
+    let path = with(
+        "missing",
+        r#"{ models = ["b"], agent = "selfhost", self_improvement = true, session_budget = { tokens = 1000000 } }"#,
+    );
+    let session = Session::start(options(path, ws.path(), &log, false))
+        .await
+        .unwrap();
+    let refused = session.run_turn("go").await;
+    session.shutdown().await.unwrap();
+    assert!(
+        refused.is_err_and(|e| e.to_string().contains("budget missing")),
+        "self-improvement without a daily budget must be refused"
+    );
+    let missing = events(&log);
+    assert_eq!(topic(&missing, "budget.exceeded")[0]["scope"], "missing");
+    assert!(topic(&missing, "model.request").is_empty());
+
+    // With limits: the first session spends, the ledger records it…
+    let router = r#"{ models = ["b"], agent = "selfhost", self_improvement = true, session_budget = { tokens = 1000000 }, daily_budget = { tokens = 1 } }"#;
+    let log1 = dir.path().join("one.jsonl");
+    let session = Session::start(options(with("one", router), ws.path(), &log1, false))
+        .await
+        .unwrap();
+    session.run_turn("go").await.unwrap();
+    session.shutdown().await.unwrap();
+    let events1 = events(&log1);
+    let day = topic(&events1, "budget.status")
+        .into_iter()
+        .find(|s| s["scope"] == "day")
+        .cloned()
+        .expect("a day budget.status");
+    assert!(day["spent"]["tokens"].as_u64().unwrap() >= 1, "{day}");
+    assert_eq!(
+        topic(&events1, "budget.ledger")[0]["ledger"],
+        "self-improvement"
+    );
+    let files: Vec<_> = std::fs::read_dir(home.join("budgets/self-improvement"))
+        .unwrap()
+        .collect();
+    assert_eq!(files.len(), 1);
+
+    // …and a second session the same day is stopped by the daily budget.
+    let log2 = dir.path().join("two.jsonl");
+    let session = Session::start(options(with("two", router), ws.path(), &log2, false))
+        .await
+        .unwrap();
+    let stopped = session.run_turn("go").await;
+    session.shutdown().await.unwrap();
+    assert!(stopped.is_err_and(|e| e.to_string().contains("budget exceeded (day")));
+    assert_eq!(topic(&events(&log2), "budget.exceeded")[0]["scope"], "day");
+}

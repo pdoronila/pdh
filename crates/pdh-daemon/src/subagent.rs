@@ -111,6 +111,7 @@ impl Children for LocalChildren {
                     children: Some(Arc::new(LocalChildren {
                         home: self.home.clone(),
                     })),
+                    upgrader: None,
                     credentials: spec.credentials,
                 },
             )

@@ -1,0 +1,25 @@
+# Eval gate thresholds (docs/adr/0012-eval-gate.md). The gate always reads
+# this file from the trusted checkout, never from the candidate, so a change
+# cannot relax its own gate. Shares are fractions: 0.25 = +25%.
+
+# The deterministic suite (model-mock scripts): any change in behaviour is
+# a real change in PDH, so there is no noise to allow for.
+[mock]
+block_new_failures = true
+block_pass_rate_drop = true
+block_golden_divergence = true
+max_steps_increase = 0.0
+max_tokens_increase = 0.10
+max_tokens_increase_abs = 0
+
+# Real models (`pdh eval run --agent <name>`): medians of `repeat` runs,
+# with headroom for sampling noise.
+[live]
+block_new_failures = true
+block_pass_rate_drop = true
+block_golden_divergence = false
+max_steps_increase = 0.25
+max_tokens_increase = 0.25
+max_tokens_increase_abs = 2000
+max_cost_increase = 0.15
+repeat = 3

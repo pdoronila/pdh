@@ -1,3 +1,13 @@
 [profile.default]
 # Fail hung tests instead of waiting forever (some tests drive child processes).
 slow-timeout = { period = "60s", terminate-after = 3 }
+
+# Tests that run the whole eval suite (several agent sessions each) take a
+# lot of CPU; at most two at a time keeps them clear of the timeout.
+[test-groups]
+eval-suite = { max-threads = 2 }
+
+[[profile.default.overrides]]
+filter = 'binary(eval) | binary(self_hosting) | test(the_eval_gate_blocks_a_promote) | test(creator_builds_trials_promotes)'
+test-group = 'eval-suite'
+slow-timeout = { period = "60s", terminate-after = 6 }
