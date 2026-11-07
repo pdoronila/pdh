@@ -63,6 +63,14 @@ pdh-proc-host = { path = "crates/pdh-proc-host" }
 pdh-wasm-host = { path = "crates/pdh-wasm-host" }
 pdh-wit = { path = "crates/pdh-wit" }
 
+# Line tables keep file:line in panics and backtraces; full debug info for
+# every dependency made target/ tens of gigabytes.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

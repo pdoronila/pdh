@@ -13,7 +13,10 @@
 //! - **With `worktree: true`**, the child works in
 //!   `$PDH_HOME/worktrees/<id>` on a new branch `pdh/sub-<id8>` from the
 //!   parent workspace's HEAD; whatever it changed is committed there, so the
-//!   branch carries its work.
+//!   branch carries its work. In a Rust workspace, worktrees share the
+//!   parent checkout's `target/` through `$PDH_HOME/worktrees/.cargo/config.toml`
+//!   (Cargo reads config from parent directories), so a child's `cargo`
+//!   builds incrementally instead of filling a fresh `target/` per worktree.
 //! - **The parent logs** `subagent.started {child, call_id, task, workspace,
 //!   branch}` and `subagent.finished {child, status, summary, branch, commit,
 //!   files}`, caused by the tool call.
@@ -204,6 +207,30 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Points Cargo builds under `root` (the worktrees directory) at the parent
+/// checkout's target dir, if the parent is a Cargo workspace.
+fn share_target_dir(workspace: &Path, root: &Path, target: Option<String>) -> Result<(), String> {
+    let top = PathBuf::from(git(workspace, &["rev-parse", "--show-toplevel"])?);
+    if !top.join("Cargo.toml").is_file() {
+        return Ok(());
+    }
+    let target = target.map_or_else(|| top.join("target"), |t| top.join(t));
+    let mut build = toml::Table::new();
+    build.insert(
+        "target-dir".into(),
+        toml::Value::String(target.to_string_lossy().into_owned()),
+    );
+    let mut config = toml::Table::new();
+    config.insert("build".into(), toml::Value::Table(build));
+    let text = format!(
+        "# Written by PDH: subagent worktrees share the parent checkout's build cache.\n{}",
+        toml::to_string(&config).map_err(|e| e.to_string())?
+    );
+    let dir = root.join(".cargo");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("config.toml"), text).map_err(|e| e.to_string())
+}
+
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
     tokio::task::spawn_blocking(f)
         .await
@@ -278,9 +305,18 @@ impl Service {
             let dir = self.parent.home.join("worktrees").join(&short);
             let name = format!("pdh/sub-{short}");
             let (ws, d, n) = (self.parent.workspace.clone(), dir.clone(), name.clone());
+            let target = self
+                .parent
+                .env
+                .get("CARGO_TARGET_DIR")
+                .cloned()
+                .or_else(|| std::env::var("CARGO_TARGET_DIR").ok());
             let made = blocking(move || {
-                std::fs::create_dir_all(d.parent().unwrap_or(Path::new(".")))
-                    .map_err(|e| e.to_string())?;
+                let root = d.parent().unwrap_or(Path::new("."));
+                std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+                if let Err(error) = share_target_dir(&ws, root, target) {
+                    tracing::warn!(%error, "subagent: sharing the cargo target dir");
+                }
                 git(
                     &ws,
                     &[
