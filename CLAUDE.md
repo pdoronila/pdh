@@ -28,7 +28,7 @@ Phase 10: self-hosting
 - just dev       # run daemon with the dev profile
 - pdh daemon [stop|status]   # clients start it on demand; state in $PDH_HOME/run
 - pdh tui                    # the TUI (cargo build -p pdh-tui first)
-- target/debug/pdh-gui       # native client (macOS; cargo build -p pdh-gui)
+- pdh gui                    # native client (macOS; cargo build -p pdh-gui first)
 - pdh run --patch profiles/patches/sandbox-apple.toml ...   # layered profile patches (also $PDH_HOME/profile.patch.toml)
 - cargo pdh new-plugin <name> --world <tool|model|policy|loop|ui|prompt>-plugin   # templates in crates/pdh-templates
 - cargo pdh gen-skill [--check]   # regenerate skills/pdh-plugin-authoring/SKILL.md (CI fails on drift)

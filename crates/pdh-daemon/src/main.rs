@@ -3,7 +3,7 @@
 //! ```text
 //! pdh daemon [stop|status]
 //! pdh run --profile <name|path> [--workspace <dir>] [--resume <id>] [--yes] "prompt"
-//! pdh tui
+//! pdh tui | pdh gui
 //! pdh log ... ; pdh replay ... ; pdh verify <session.jsonl>
 //! ```
 
@@ -20,7 +20,7 @@ const USAGE: &str = "usage:
   pdh version [--json]
   pdh run --profile <name|path> [--agent <name>] [--workspace <dir>] [--patch <file>]... [--resume <id>] [--yes] \"prompt\"
   pdh run --in-process [--session <dir> | --resume <dir>] ...   (no daemon)
-  pdh tui
+  pdh tui | pdh gui           (clients; cargo build -p pdh-tui / -p pdh-gui first)
   pdh log tail|tree|list|search|stats|verify|export [<session>|last] ...   (pdh log help)
   pdh replay <session> [--profile <p>] [--swap <slot>=<profile.toml>]... [--live-tools --workspace <dir>] [--yes]
   pdh verify <session.jsonl>
@@ -57,7 +57,8 @@ async fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("run") => run(&args[1..]).await,
         Some("daemon") => daemon(&args[1..]).await,
-        Some("tui") => tui(&args[1..]),
+        Some("tui") => client("pdh-tui", &args[1..]),
+        Some("gui") => client("pdh-gui", &args[1..]),
         Some("log") => log(&args[1..]).await,
         Some("auth") => auth(&args[1..]).await,
         Some("models") => models(&args[1..]).await,
@@ -676,14 +677,16 @@ async fn daemon(args: &[String]) -> Result<()> {
 }
 
 /// Runs the TUI (`pdh-tui`, next to this binary or on PATH).
-fn tui(args: &[String]) -> Result<()> {
+/// Runs a client binary (`pdh-tui`, `pdh-gui`) next to this one, else from
+/// `PATH`.
+fn client(name: &str, args: &[String]) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe()?;
-    let sibling = exe.with_file_name("pdh-tui");
+    let sibling = exe.with_file_name(name);
     let bin = if sibling.is_file() {
         sibling
     } else {
-        PathBuf::from("pdh-tui")
+        PathBuf::from(name)
     };
     let mut command = std::process::Command::new(&bin);
     command.args(args).env("PDH_BIN", &exe);
@@ -691,7 +694,10 @@ fn tui(args: &[String]) -> Result<()> {
         command.env("PDH_SAFE", "1");
     }
     let error = command.exec();
-    bail!("running {}: {error}", bin.display())
+    bail!(
+        "running {}: {error} (build it: cargo build -p {name})",
+        bin.display()
+    )
 }
 
 /// Splits `pdh log <cmd> [<session>] rest...` where the session is optional
