@@ -16,6 +16,7 @@
 //! Speaks the PDH process-plugin protocol (JSON-RPC 2.0 lines) on stdio.
 
 mod mcp;
+mod pairing;
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -25,9 +26,10 @@ use anyhow::{Context as _, Result, anyhow};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc};
 
 use crate::mcp::McpCall;
+use crate::pairing::Pairing;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -330,15 +332,6 @@ struct Reply {
     usage: Value,
 }
 
-/// A tool call Claude proposed and PDH has been handed.
-struct Proposed {
-    call_id: String,
-    name: String,
-    input: Value,
-    mcp: Option<oneshot::Sender<(String, bool)>>,
-    result: Option<(String, bool)>,
-}
-
 struct Session {
     child: Child,
     stdin: ChildStdin,
@@ -350,8 +343,7 @@ struct Session {
     model: String,
     tools_key: String,
     seen: Vec<Value>,
-    proposed: Vec<Proposed>,
-    unmatched: Vec<McpCall>,
+    pairing: Pairing,
 }
 
 /// An empty working directory for `claude`, so no project settings,
@@ -450,8 +442,7 @@ impl Session {
                 .collect::<Vec<_>>()
                 .join(","),
             seen: Vec::new(),
-            proposed: Vec::new(),
-            unmatched: Vec::new(),
+            pairing: Pairing::default(),
         })
     }
 
@@ -477,38 +468,13 @@ impl Session {
             other => other.to_string(),
         };
         let is_error = part["is_error"].as_bool().unwrap_or(false);
-        if let Some(p) = self.proposed.iter_mut().find(|p| p.call_id == call_id) {
-            match p.mcp.take() {
-                Some(reply) => {
-                    let _ = reply.send((output, is_error));
-                }
-                None => p.result = Some((output, is_error)),
-            }
-        }
-        self.proposed
-            .retain(|p| p.mcp.is_some() || p.result.is_some());
+        self.pairing.deliver(call_id, (output, is_error));
     }
 
     /// Pairs an MCP request with the proposed call it belongs to.
     fn attach(&mut self, call: McpCall) {
-        let name = decode_name(&call.name);
-        match self.proposed.iter_mut().find(|p| {
-            p.mcp.is_none() && p.result.is_none() && p.name == name && p.input == call.arguments
-        }) {
-            Some(p) => p.mcp = Some(call.reply),
-            None => match self
-                .proposed
-                .iter_mut()
-                .find(|p| p.mcp.is_none() && p.name == name && p.input == call.arguments)
-            {
-                Some(p) => {
-                    if let Some(result) = p.result.take() {
-                        let _ = call.reply.send(result);
-                    }
-                }
-                None => self.unmatched.push(call),
-            },
-        }
+        self.pairing
+            .attach(decode_name(&call.name), call.arguments, call.reply);
     }
 
     /// Reads Claude's output until it either proposes tool calls (it starts
@@ -553,10 +519,6 @@ impl Session {
                         }
                     }
                     self.attach(call);
-                    let unmatched = std::mem::take(&mut self.unmatched);
-                    for call in unmatched {
-                        self.attach(call);
-                    }
                     if !fresh.is_empty() {
                         reply.tool_calls = fresh;
                         return Ok(reply);
@@ -586,13 +548,11 @@ impl Session {
                         "input": block["input"],
                     });
                     host.emit("model.chunk", json!({ "tool_call": call }));
-                    self.proposed.push(Proposed {
-                        call_id: block["id"].as_str().unwrap_or_default().to_owned(),
-                        name: call["name"].as_str().unwrap_or_default().to_owned(),
-                        input: block["input"].clone(),
-                        mcp: None,
-                        result: None,
-                    });
+                    self.pairing.propose(
+                        block["id"].as_str().unwrap_or_default(),
+                        call["name"].as_str().unwrap_or_default(),
+                        block["input"].clone(),
+                    );
                     fresh.push(call);
                 }
                 _ => {}
