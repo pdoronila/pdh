@@ -366,6 +366,77 @@ fn decode_name(name: &str) -> String {
         .replace("__", ".")
 }
 
+/// Tool calls can take as long as PDH lets them: a full test suite, or a
+/// human answering an approval prompt. PDH's own per-tool timeouts and policy
+/// decide that, so `claude` must not give up on a held MCP request first; when
+/// it does, Claude moves on while PDH is still running the call, and the two
+/// fall out of step. One day, in milliseconds.
+const TOOL_TIMEOUT_MS: u64 = 86_400_000;
+
+/// Inherited variables that would bill an API key or send traffic elsewhere
+/// instead of the signed-in plan.
+const STRIPPED_ENV: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+];
+
+/// The `claude -p` invocation: stream-json both ways, built-in tools off,
+/// PDH's MCP server (on `port`) as the only tool source, no tool-call timeouts,
+/// and the environment cleaned so the plan login is what gets used.
+fn claude_command(config: &Value, system: &str, port: u16, workdir: &std::path::Path) -> Command {
+    let timeout = config["tool_timeout_ms"]
+        .as_u64()
+        .unwrap_or(TOOL_TIMEOUT_MS);
+    let mcp_config = json!({ "mcpServers": { "pdh": {
+        "type": "http",
+        "url": format!("http://127.0.0.1:{port}/mcp"),
+        "timeout": timeout,
+    } } });
+    let bin = config["claude_bin"].as_str().unwrap_or("claude");
+    let mut command = Command::new(bin);
+    command
+        .current_dir(workdir)
+        .args([
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+        ])
+        .args(["--tools", ""])
+        .args(["--strict-mcp-config", "--mcp-config"])
+        .arg(mcp_config.to_string())
+        .args(["--allowedTools", "mcp__pdh"])
+        .args(["--setting-sources", "project"])
+        .arg("--no-session-persistence")
+        .arg("--system-prompt")
+        .arg(system)
+        .env("MCP_TOOL_TIMEOUT", timeout.to_string())
+        // 0 disables the idle timeout that fails a silent tool call.
+        .env("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0")
+        .env("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "0");
+    let keep: Vec<&str> = config["keep_env"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    for name in STRIPPED_ENV {
+        if !keep.contains(name) {
+            command.env_remove(name);
+        }
+    }
+    if let Some(model) = config["model"].as_str() {
+        command.args(["--model", model]);
+    }
+    for arg in config["extra_args"].as_array().into_iter().flatten() {
+        command.arg(arg.as_str().unwrap_or_default());
+    }
+    command
+}
+
 impl Session {
     async fn start(config: &Value, system: &str, tools: &[Value]) -> Result<Self> {
         let mcp_tools: Vec<Value> = tools
@@ -379,37 +450,12 @@ impl Session {
             })
             .collect();
         let (port, calls) = mcp::serve(mcp_tools).await?;
-        let mcp_config = json!({ "mcpServers": { "pdh": { "type": "http", "url": format!("http://127.0.0.1:{port}/mcp") } } });
 
         let workdir =
             std::env::temp_dir().join(format!("pdh-claude-{}-{port}", std::process::id()));
         std::fs::create_dir_all(&workdir).context("creating claude workdir")?;
         let bin = config["claude_bin"].as_str().unwrap_or("claude");
-        let mut command = Command::new(bin);
-        command
-            .current_dir(&workdir)
-            .args([
-                "-p",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-            ])
-            .args(["--tools", ""])
-            .args(["--strict-mcp-config", "--mcp-config"])
-            .arg(mcp_config.to_string())
-            .args(["--allowedTools", "mcp__pdh"])
-            .args(["--setting-sources", "project"])
-            .arg("--no-session-persistence")
-            .arg("--system-prompt")
-            .arg(system);
-        if let Some(model) = config["model"].as_str() {
-            command.args(["--model", model]);
-        }
-        for arg in config["extra_args"].as_array().into_iter().flatten() {
-            command.arg(arg.as_str().unwrap_or_default());
-        }
+        let mut command = claude_command(config, system, port, &workdir);
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -558,5 +604,77 @@ impl Session {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use std::ffi::OsStr;
+
+    fn env_of(command: &Command) -> Vec<(String, Option<String>)> {
+        command
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    fn mcp_config(command: &Command) -> Value {
+        let args: Vec<&OsStr> = command.as_std().get_args().collect();
+        let at = args.iter().position(|a| *a == "--mcp-config").unwrap();
+        serde_json::from_str(args[at + 1].to_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn tool_calls_never_time_out_inside_claude() {
+        let command = claude_command(&json!({}), "PDH", 4000, std::path::Path::new("."));
+        let server = &mcp_config(&command)["mcpServers"]["pdh"];
+        assert_eq!(server["timeout"], TOOL_TIMEOUT_MS);
+        assert_eq!(server["url"], "http://127.0.0.1:4000/mcp");
+        let env = env_of(&command);
+        let set = |k: &str| {
+            env.iter()
+                .find(|(n, _)| n == k)
+                .and_then(|(_, v)| v.clone())
+        };
+        assert_eq!(set("MCP_TOOL_TIMEOUT"), Some(TOOL_TIMEOUT_MS.to_string()));
+        assert_eq!(
+            set("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT").as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            set("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS").as_deref(),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn api_keys_and_base_urls_are_not_inherited() {
+        let command = claude_command(&json!({}), "PDH", 1, std::path::Path::new("."));
+        let env = env_of(&command);
+        for name in STRIPPED_ENV {
+            assert!(
+                env.contains(&((*name).to_owned(), None)),
+                "{name} is not removed"
+            );
+        }
+    }
+
+    #[test]
+    fn keep_env_and_tool_timeout_are_configurable() {
+        let config = json!({ "keep_env": ["ANTHROPIC_BASE_URL"], "tool_timeout_ms": 5000 });
+        let command = claude_command(&config, "PDH", 1, std::path::Path::new("."));
+        let env = env_of(&command);
+        assert!(!env.iter().any(|(n, _)| n == "ANTHROPIC_BASE_URL"));
+        assert!(env.contains(&("ANTHROPIC_API_KEY".to_owned(), None)));
+        assert_eq!(mcp_config(&command)["mcpServers"]["pdh"]["timeout"], 5000);
     }
 }

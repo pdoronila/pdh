@@ -4,7 +4,9 @@
   "properties": {
     "claude_bin": { "type": "string", "description": "Path to the claude CLI (default: claude on PATH)" },
     "model": { "type": "string", "description": "Passed as --model" },
-    "extra_args": { "type": "array", "items": { "type": "string" } }
+    "extra_args": { "type": "array", "items": { "type": "string" } },
+    "tool_timeout_ms": { "type": "integer", "minimum": 1000, "description": "How long claude waits on one PDH tool call (default: one day; PDH's own tool timeouts and approvals decide)" },
+    "keep_env": { "type": "array", "items": { "type": "string" }, "description": "ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN or ANTHROPIC_BASE_URL to pass through to claude (stripped by default so the plan login is used)" }
   },
   "additionalProperties": false
 }

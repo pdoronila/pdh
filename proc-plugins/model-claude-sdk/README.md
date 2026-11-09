@@ -28,6 +28,15 @@ config = { model = "sonnet" }     # also: claude_bin, extra_args
   fresh process starts, seeded with the transcript.
 - The system prompt comes from PDH and identifies the agent as PDH. The
   plugin doesn't present itself as Claude Code.
+- `claude` never times out a held tool call: the MCP server's `timeout`,
+  `MCP_TOOL_TIMEOUT` and `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT=0` are set
+  (`tool_timeout_ms`, default one day). PDH's own tool timeouts and approval
+  prompts decide how long a call may take. Otherwise a long test run, or an
+  approval left waiting, makes Claude give up and move on while PDH is
+  still running the call.
+- `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL` are
+  removed from `claude`'s environment, so the plan login is used. List any
+  you want to keep in `keep_env`.
 
 ## Terms and billing
 
