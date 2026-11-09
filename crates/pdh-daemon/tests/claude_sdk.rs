@@ -173,3 +173,79 @@ async fn claude_sdk_only_proposes_and_pdh_executes() {
     let request = events.iter().find(|e| e.topic == "model.request").unwrap();
     assert_eq!(request.source.id, "pdh.model.claude-sdk");
 }
+
+/// When the plan's limit refuses a turn, the router treats it as a rate
+/// limit: it falls back to the next provider and keeps claude-plan cooling
+/// until the reset time Claude reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_rate_limit_falls_back_to_the_next_provider() {
+    let (plugin_bin, fake) = binaries();
+    let dir = TempDir::new().unwrap();
+    let plugin_dir = plugin_dir(dir.path(), &plugin_bin);
+    let ws = workspace("sample-repo");
+    std::fs::write(
+        ws.path().join(".pdh/fallback.json"),
+        r#"{ "responses": [{ "text": "answered by the fallback" }, { "text": "still the fallback" }] }"#,
+    )
+    .unwrap();
+    let slots = format!(
+        "[[plugin]]\nslot = \"model\"\nnative = \"router\"\nconfig = {{ models = [\"claude-plan/claude-opus-5-5\", \"fallback\"], cooldown_s = 1 }}\n\n[[plugin]]\nslot = \"claude-plan\"\nprocess = \"{}\"\nas = \"model-provider@1\"\nconfig = {{ claude_bin = \"{}\", extra_args = [\"--fake-rate-limit\"] }}\n\n[[plugin]]\nslot = \"fallback\"\nwasm = \"{{dist}}/model-mock\"\nas = \"model-provider@1\"\nconfig = {{ fixture = \".pdh/fallback.json\", model = \"mock-fallback\" }}",
+        plugin_dir.display(),
+        fake.display()
+    );
+    let profile = profile_with_model(dir.path(), "profile.toml", &slots);
+    let log = dir.path().join("session.jsonl");
+    let session = Session::start(SessionOptions {
+        profile,
+        workspace: ws.path().to_owned(),
+        log_path: log.clone(),
+        resume: false,
+        approvals: Approvals::Always(true),
+        transcript: None,
+        redaction_key: Some([1; 32]),
+        replay: None,
+        session_id: None,
+        env: Default::default(),
+        layers: None,
+    })
+    .await
+    .unwrap();
+    let first = session.run_turn("hello").await.unwrap();
+    assert_eq!(first["text"], "answered by the fallback");
+    // cooldown_s is 1, but Claude said the limit resets in an hour, so the
+    // next turn goes straight to the fallback.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let second = session.run_turn("again").await.unwrap();
+    assert_eq!(second["text"], "still the fallback");
+    session.shutdown().await.unwrap();
+
+    let events = events(&log);
+    let routed: Vec<(String, String)> = events
+        .iter()
+        .filter(|e| e.topic == "model.routed")
+        .map(|e| {
+            (
+                e.payload["provider"].as_str().unwrap().to_owned(),
+                e.payload["reason"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        routed,
+        [
+            ("claude-plan".into(), "preferred".into()),
+            ("fallback".into(), "fallback:rate_limit".into()),
+            ("fallback".into(), "preferred".into()),
+        ]
+    );
+    let failed = &events
+        .iter()
+        .find(|e| e.topic == "model.routed" && e.payload["reason"] == "fallback:rate_limit")
+        .unwrap()
+        .payload["failed"][0];
+    assert_eq!(failed["class"], "rate_limit");
+    assert!(
+        failed["error"].as_str().unwrap().contains("retry-after:"),
+        "{failed}"
+    );
+}

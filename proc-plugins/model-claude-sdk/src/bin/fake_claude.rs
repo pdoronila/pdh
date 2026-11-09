@@ -4,6 +4,10 @@
 //!
 //! Turn 1: proposes `fs.read {path: "calc.sh"}` over MCP, then answers with
 //! what the file defines. Turn 2 (same process): answers "Still here.".
+//!
+//! With `--fake-rate-limit`, every turn is refused the way a plan limit
+//! refuses it: a `rate_limit_event` with status `rejected`, then an error
+//! result.
 
 use std::io::{BufRead, Read, Write};
 use std::net::TcpStream;
@@ -64,6 +68,21 @@ fn main() -> Result<()> {
             continue;
         }
         turn += 1;
+        if args.iter().any(|a| a == "--fake-rate-limit") {
+            let resets = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs()
+                + 3600;
+            print(json!({ "type": "rate_limit_event", "rate_limit_info": {
+                "status": "rejected", "resetsAt": resets, "rateLimitType": "five_hour"
+            } }));
+            print(
+                json!({ "type": "result", "subtype": "success", "is_error": true,
+                "result": "You've hit your limit · resets 3pm",
+                "usage": { "input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0 } }),
+            );
+            continue;
+        }
         if turn == 1 {
             post(
                 &url,

@@ -37,6 +37,12 @@ config = { model = "sonnet" }     # also: claude_bin, extra_args
 - `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL` are
   removed from `claude`'s environment, so the plan login is used. List any
   you want to keep in `keep_env`.
+- When your plan's limit refuses a turn (`claude` reports a
+  `rate_limit_event` with status `rejected`), the error reads
+  `HTTP 429; retry-after: <seconds until the reset>`. Behind the router, that
+  falls back to the next model in the list and keeps `claude-plan` cooling
+  until the limit resets. Other API errors keep their status (`HTTP 529`
+  is overloaded, 5xx an outage).
 
 ## Terms and billing
 

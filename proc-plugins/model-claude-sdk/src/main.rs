@@ -371,6 +371,39 @@ fn decode_name(name: &str) -> String {
 /// decide that, so `claude` must not give up on a held MCP request first; when
 /// it does, Claude moves on while PDH is still running the call, and the two
 /// fall out of step. One day, in milliseconds.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The error for a turn `claude` ended with `is_error`, worded so the router
+/// can tell a rate limit (or an outage) from a real failure and fall back:
+/// `HTTP <status>` plus `retry-after: <seconds>` when Claude reported when
+/// the plan limit resets. `refused` is a `rate_limit_event` with status
+/// `rejected` seen during the turn.
+fn turn_error(result: &Value, refused: Option<&Value>, now: u64) -> String {
+    let text = result["result"].as_str().unwrap_or("error");
+    let lower = text.to_ascii_lowercase();
+    let plan_limit =
+        refused.is_some() || lower.contains("hit your limit") || lower.contains("usage limit");
+    if plan_limit {
+        let kind = refused
+            .and_then(|r| r["rateLimitType"].as_str())
+            .map(|k| format!(" ({k})"))
+            .unwrap_or_default();
+        let retry = refused
+            .and_then(|r| r["resetsAt"].as_u64())
+            .map(|at| format!("; retry-after: {}", at.saturating_sub(now).max(1)))
+            .unwrap_or_default();
+        return format!("claude: plan rate limit reached{kind}, HTTP 429{retry}: {text}");
+    }
+    match result["api_error_status"].as_u64() {
+        Some(status) => format!("claude: HTTP {status}: {text}"),
+        None => format!("claude: {text}"),
+    }
+}
+
 const TOOL_TIMEOUT_MS: u64 = 86_400_000;
 
 /// Inherited variables that would bill an API key or send traffic elsewhere
@@ -533,12 +566,20 @@ impl Session {
             usage: json!({}),
         };
         let mut fresh: Vec<Value> = Vec::new();
+        // The last plan rate-limit report that refused this turn, if any.
+        let mut refused: Option<Value> = None;
         loop {
             tokio::select! {
                 event = self.events.recv() => {
                     let event = event.ok_or_else(|| anyhow!("claude exited"))?;
                     match event["type"].as_str() {
                         Some("assistant") => self.absorb(&event, host, &mut reply, &mut fresh),
+                        Some("rate_limit_event") => {
+                            let info = &event["rate_limit_info"];
+                            if info["status"] == "rejected" {
+                                refused = Some(info.clone());
+                            }
+                        }
                         Some("result") => {
                             let u = &event["usage"];
                             reply.usage = json!({
@@ -547,7 +588,7 @@ impl Session {
                                 "cached_tokens": u["cache_read_input_tokens"],
                             });
                             if event["is_error"].as_bool().unwrap_or(false) {
-                                return Err(anyhow!("claude: {}", event["result"].as_str().unwrap_or("error")));
+                                return Err(anyhow!(turn_error(&event, refused.as_ref(), unix_now())));
                             }
                             reply.tool_calls = fresh;
                             return Ok(reply);
@@ -613,6 +654,40 @@ mod tests {
 
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn plan_rate_limits_read_as_429_with_the_reset_time() {
+        let result = json!({ "type": "result", "is_error": true, "result": "You've hit your limit · resets 3pm" });
+        let refused =
+            json!({ "status": "rejected", "resetsAt": 1_000_600, "rateLimitType": "five_hour" });
+        assert_eq!(
+            turn_error(&result, Some(&refused), 1_000_000),
+            "claude: plan rate limit reached (five_hour), HTTP 429; retry-after: 600: You've hit your limit · resets 3pm"
+        );
+        // The message alone is enough; without a reset time the router's
+        // own cooldown applies.
+        assert_eq!(
+            turn_error(&result, None, 0),
+            "claude: plan rate limit reached, HTTP 429: You've hit your limit · resets 3pm"
+        );
+    }
+
+    #[test]
+    fn api_errors_keep_their_status_and_others_stay_plain() {
+        let overloaded =
+            json!({ "is_error": true, "api_error_status": 529, "result": "API Error: Overloaded" });
+        assert_eq!(
+            turn_error(&overloaded, None, 0),
+            "claude: HTTP 529: API Error: Overloaded"
+        );
+        let bad = json!({ "is_error": true, "api_error_status": 400, "result": "API Error: prompt is too long" });
+        assert_eq!(
+            turn_error(&bad, None, 0),
+            "claude: HTTP 400: API Error: prompt is too long"
+        );
+        let other = json!({ "is_error": true, "result": "something broke" });
+        assert_eq!(turn_error(&other, None, 0), "claude: something broke");
+    }
 
     fn env_of(command: &Command) -> Vec<(String, Option<String>)> {
         command
