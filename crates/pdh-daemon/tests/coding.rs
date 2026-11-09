@@ -550,10 +550,17 @@ async fn subagents_work_in_parallel_worktrees() {
         assert_eq!(shown.trim(), mine);
     }
     assert_ne!(results[0]["branch"], results[1]["branch"]);
-    // Worktree builds share the parent checkout's target dir.
+    // Worktree builds share the parent checkout's intermediate artifacts, not
+    // its final ones.
     let config = std::fs::read_to_string(home.path().join("worktrees/.cargo/config.toml")).unwrap();
     let config: toml::Table = toml::from_str(&config).unwrap();
-    let target = Path::new(config["build"]["target-dir"].as_str().unwrap());
+    assert!(
+        !config["build"]
+            .as_table()
+            .unwrap()
+            .contains_key("target-dir")
+    );
+    let target = Path::new(config["build"]["build-dir"].as_str().unwrap());
     if std::env::var_os("CARGO_TARGET_DIR").is_none() {
         assert_eq!(target, ws.path().canonicalize().unwrap().join("target"));
     }

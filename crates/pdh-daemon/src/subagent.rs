@@ -13,10 +13,12 @@
 //! - **With `worktree: true`**, the child works in
 //!   `$PDH_HOME/worktrees/<id>` on a new branch `pdh/sub-<id8>` from the
 //!   parent workspace's HEAD; whatever it changed is committed there, so the
-//!   branch carries its work. In a Rust workspace, worktrees share the
-//!   parent checkout's `target/` through `$PDH_HOME/worktrees/.cargo/config.toml`
-//!   (Cargo reads config from parent directories), so a child's `cargo`
-//!   builds incrementally instead of filling a fresh `target/` per worktree.
+//!   branch carries its work. In a Rust workspace, worktrees use the parent
+//!   checkout's `target/` as their Cargo `build-dir`, through
+//!   `$PDH_HOME/worktrees/.cargo/config.toml` (Cargo reads config from parent
+//!   directories). Compiled dependencies are shared instead of rebuilt per
+//!   worktree, while final binaries stay in the worktree's own `target/`, so
+//!   a child's `cargo build` never replaces the parent's `target/debug/pdh`.
 //! - **The parent logs** `subagent.started {child, call_id, task, workspace,
 //!   branch}` and `subagent.finished {child, status, summary, branch, commit,
 //!   files}`, caused by the tool call.
@@ -216,14 +218,16 @@ fn share_target_dir(workspace: &Path, root: &Path, target: Option<String>) -> Re
     }
     let target = target.map_or_else(|| top.join("target"), |t| top.join(t));
     let mut build = toml::Table::new();
+    // `build-dir`, not `target-dir`: intermediate artifacts are shared, final
+    // artifacts (binaries) are not.
     build.insert(
-        "target-dir".into(),
+        "build-dir".into(),
         toml::Value::String(target.to_string_lossy().into_owned()),
     );
     let mut config = toml::Table::new();
     config.insert("build".into(), toml::Value::Table(build));
     let text = format!(
-        "# Written by PDH: subagent worktrees share the parent checkout's build cache.\n{}",
+        "# Written by PDH: subagent worktrees share the parent checkout's compiled\n# dependencies (build-dir); their binaries stay in their own target/.\n{}",
         toml::to_string(&config).map_err(|e| e.to_string())?
     );
     let dir = root.join(".cargo");

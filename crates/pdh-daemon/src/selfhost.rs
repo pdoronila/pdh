@@ -18,8 +18,14 @@
 //! config = { repo = "..", evals = "../evals",
 //!            build = [["cargo", "build", "-q", "-p", "pdh-daemon", "--bin", "pdh"]],
 //!            test = [["cargo", "nextest", "run", "--workspace"]],
-//!            target_dir = "../target/selfhost", binary = "debug/pdh" }
+//!            target_dir = "../target/selfhost", build_dir = "../target",
+//!            binary = "debug/pdh" }
 //! ```
+//!
+//! Builds and tests run with `CARGO_TARGET_DIR = target_dir` and
+//! `CARGO_BUILD_BUILD_DIR = build_dir`: intermediate artifacts (compiled
+//! dependencies) are shared with the repo's own builds, while the worktree's
+//! binaries land in `target_dir`, never over the repo's `target/debug/pdh`.
 //!
 //! Every tool refuses unless the session runs a self-improvement agent (the
 //! router's `self_improvement`, which brings hard per-task and per-day
@@ -52,6 +58,9 @@ pub struct Config {
     pub build: Vec<Vec<String>>,
     pub test: Vec<Vec<String>>,
     pub target_dir: PathBuf,
+    /// Cargo's `build-dir` for worktree builds: shared intermediate artifacts
+    /// (default the repo's `target/`).
+    pub build_dir: PathBuf,
     /// The built `pdh`, relative to `target_dir`.
     pub binary: PathBuf,
     /// The plugins the candidate is evaluated with (default the repo's).
@@ -67,6 +76,14 @@ pub struct Config {
 }
 
 impl Config {
+    /// Where worktree builds and tests put their artifacts.
+    fn cargo_env(&self) -> [(&'static str, &Path); 2] {
+        [
+            ("CARGO_TARGET_DIR", &self.target_dir),
+            ("CARGO_BUILD_BUILD_DIR", &self.build_dir),
+        ]
+    }
+
     pub fn from_json(config: &Value, home: PathBuf) -> Self {
         let path = |k: &str, default: &str| {
             PathBuf::from(config[k].as_str().unwrap_or(default).to_owned())
@@ -98,6 +115,9 @@ impl Config {
             target_dir: config["target_dir"]
                 .as_str()
                 .map_or_else(|| repo.join("target/selfhost"), PathBuf::from),
+            build_dir: config["build_dir"]
+                .as_str()
+                .map_or_else(|| repo.join("target"), PathBuf::from),
             dist: config["dist"]
                 .as_str()
                 .map_or_else(|| repo.join("plugins-dist"), PathBuf::from),
@@ -483,13 +503,7 @@ pub async fn judge(config: &Config, wt: &Path, commit: &str) -> Result<Judged, S
         pass: None,
     };
     for command in &config.build {
-        let r = run(
-            command,
-            wt,
-            &[("CARGO_TARGET_DIR", &config.target_dir)],
-            config.build_timeout,
-        )
-        .await;
+        let r = run(command, wt, &config.cargo_env(), config.build_timeout).await;
         if !r.ok {
             return Ok(failed(
                 json!({ "passed": false, "commit": commit, "stage": "build", "command": command.join(" "), "output": tail(&r.output, 4000) }),
@@ -570,13 +584,7 @@ pub async fn judge(config: &Config, wt: &Path, commit: &str) -> Result<Judged, S
 pub async fn run_tests(config: &Config, wt: &Path) -> (bool, Vec<Value>) {
     let mut outputs = Vec::new();
     for command in &config.test {
-        let r = run(
-            command,
-            wt,
-            &[("CARGO_TARGET_DIR", &config.target_dir)],
-            config.test_timeout,
-        )
-        .await;
+        let r = run(command, wt, &config.cargo_env(), config.test_timeout).await;
         outputs.push(json!({ "command": command.join(" "), "passed": r.ok, "output": tail(&r.output, 4000) }));
         if !r.ok {
             return (false, outputs);
