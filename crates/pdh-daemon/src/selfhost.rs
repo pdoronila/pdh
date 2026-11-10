@@ -25,10 +25,16 @@
 //! Command output (build, eval and test commands, each after a `$ <command>`
 //! header) streams live as `tool.call.output` events for the call.
 //!
-//! Builds and tests run with `CARGO_TARGET_DIR = target_dir` and
+//! Builds run with `CARGO_TARGET_DIR = target_dir` and
 //! `CARGO_BUILD_BUILD_DIR = build_dir`: intermediate artifacts (compiled
 //! dependencies) are shared with the repo's own builds, while the worktree's
 //! binaries land in `target_dir`, never over the repo's `target/debug/pdh`.
+//!
+//! Test commands run with both variables *removed*: tests spawn nested
+//! `cargo` on fixture crates, which would inherit them and reuse stale
+//! fixture builds from a shared target dir. Worktree tests build into the
+//! worktree's own `target/` (sharing intermediates through the `build-dir`
+//! that `agent.run` writes to `$PDH_HOME/worktrees/.cargo/config.toml`).
 //!
 //! Every tool refuses unless the session runs a self-improvement agent (the
 //! router's `self_improvement`, which brings hard per-task and per-day
@@ -80,12 +86,18 @@ pub struct Config {
 }
 
 impl Config {
-    /// Where worktree builds and tests put their artifacts.
-    fn cargo_env(&self) -> [(&'static str, &Path); 2] {
+    /// Where worktree builds put their artifacts.
+    fn cargo_env(&self) -> [(&'static str, Option<&Path>); 2] {
         [
-            ("CARGO_TARGET_DIR", &self.target_dir),
-            ("CARGO_BUILD_BUILD_DIR", &self.build_dir),
+            ("CARGO_TARGET_DIR", Some(&self.target_dir)),
+            ("CARGO_BUILD_BUILD_DIR", Some(&self.build_dir)),
         ]
+    }
+
+    /// Test commands: the same variables removed, so nested `cargo` runs on
+    /// fixture crates get their own target dirs (see the module docs).
+    fn test_env(&self) -> [(&'static str, Option<&Path>); 2] {
+        [("CARGO_TARGET_DIR", None), ("CARGO_BUILD_BUILD_DIR", None)]
     }
 
     pub fn from_json(config: &Value, home: PathBuf) -> Self {
@@ -258,7 +270,7 @@ pub fn quiet(_stream: &'static str, _line: &str) {}
 async fn run(
     command: &[String],
     dir: &Path,
-    env: &[(&str, &Path)],
+    env: &[(&str, Option<&Path>)],
     timeout: Duration,
     sink: Sink<'_>,
 ) -> Ran {
@@ -277,7 +289,10 @@ async fn run(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     for (k, v) in env {
-        cmd.env(k, v);
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
     }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -694,7 +709,7 @@ pub async fn judge(
 pub async fn run_tests(config: &Config, wt: &Path, sink: Sink<'_>) -> (bool, Vec<Value>) {
     let mut outputs = Vec::new();
     for command in &config.test {
-        let r = run(command, wt, &config.cargo_env(), config.test_timeout, sink).await;
+        let r = run(command, wt, &config.test_env(), config.test_timeout, sink).await;
         outputs.push(json!({ "command": command.join(" "), "passed": r.ok, "output": tail(&r.output, 4000) }));
         if !r.ok {
             return (false, outputs);
@@ -750,6 +765,34 @@ mod tests {
 
     fn cmd(script: &str) -> Vec<String> {
         vec!["sh".into(), "-c".into(), script.into()]
+    }
+
+    #[tokio::test]
+    async fn tests_run_without_the_build_target_dirs() {
+        let config = Config::from_json(
+            &json!({ "target_dir": "/tmp/pdh-t", "build_dir": "/tmp/pdh-b" }),
+            std::env::temp_dir(),
+        );
+        let print = cmd(r#"echo "t=${CARGO_TARGET_DIR-unset} b=${CARGO_BUILD_BUILD_DIR-unset}""#);
+        let dir = std::env::temp_dir();
+        let secs = Duration::from_secs(10);
+        let build = run(&print, &dir, &config.cargo_env(), secs, &quiet).await;
+        assert!(
+            build.output.contains("t=/tmp/pdh-t b=/tmp/pdh-b"),
+            "{}",
+            build.output
+        );
+        // Removed even when the daemon itself inherited them.
+        let inherited = Some(Path::new("/tmp/inherited"));
+        let env: Vec<_> = [
+            ("CARGO_TARGET_DIR", inherited),
+            ("CARGO_BUILD_BUILD_DIR", inherited),
+        ]
+        .into_iter()
+        .chain(config.test_env())
+        .collect();
+        let test = run(&print, &dir, &env, secs, &quiet).await;
+        assert!(test.output.contains("t=unset b=unset"), "{}", test.output);
     }
 
     #[tokio::test]
