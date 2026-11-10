@@ -11,14 +11,19 @@
 //!   slot (no recursion). `max_steps` overrides the loop's; `max_tokens`
 //!   cancels the child's turn once its model calls pass it.
 //! - **With `worktree: true`**, the child works in
-//!   `$PDH_HOME/worktrees/<id>` on a new branch `pdh/sub-<id8>` from the
-//!   parent workspace's HEAD; whatever it changed is committed there, so the
-//!   branch carries its work. In a Rust workspace, worktrees use the parent
-//!   checkout's `target/` as their Cargo `build-dir`, through
-//!   `$PDH_HOME/worktrees/.cargo/config.toml` (Cargo reads config from parent
-//!   directories). Compiled dependencies are shared instead of rebuilt per
-//!   worktree, while final binaries stay in the worktree's own `target/`, so
-//!   a child's `cargo build` never replaces the parent's `target/debug/pdh`.
+//!   `$PDH_HOME/worktrees/<id>/<repo>` on a new branch `pdh/sub-<id8>` from
+//!   the parent workspace's HEAD; whatever it changed is committed there, so
+//!   the branch carries its work.
+//! - **In a Rust workspace**, `$PDH_HOME/worktrees/<id>/.cargo/config.toml`
+//!   (Cargo reads config from parent directories) makes the parent
+//!   checkout's `target/` the worktree's `build-dir`, so compiled crates.io
+//!   dependencies are shared rather than rebuilt per worktree. Cargo gives a
+//!   workspace crate the same artifact hash in every checkout, so the file
+//!   also sets a codegen-units value unique to the worktree
+//!   ([`codegen_units_for`]). The workspace pins dependencies to rustc's
+//!   default, so only workspace crates change hash, and two checkouts never
+//!   overwrite each other's crates or test binaries. Final binaries stay in
+//!   the worktree's own `target/`.
 //! - **The parent logs** `subagent.started {child, call_id, task, workspace,
 //!   branch}` and `subagent.finished {child, status, summary, branch, commit,
 //!   files}`, caused by the tool call.
@@ -209,30 +214,58 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Points Cargo builds under `root` (the worktrees directory) at the parent
-/// checkout's target dir, if the parent is a Cargo workspace.
-fn share_target_dir(workspace: &Path, root: &Path, target: Option<String>) -> Result<(), String> {
+/// A Cargo `codegen-units` value for the workspace crates of the checkout at
+/// `checkout`, the same for the same path and (almost always) different for
+/// different ones. It only changes artifact hashes: rustc's default is 256,
+/// and this is 257 to 1280. The main checkout leaves it unset.
+pub fn codegen_units_for(checkout: &Path) -> u32 {
+    let path = checkout
+        .canonicalize()
+        .unwrap_or_else(|_| checkout.to_owned());
+    let hash = blake3::hash(path.to_string_lossy().as_bytes());
+    let [a, b, c, d, ..] = *hash.as_bytes();
+    257 + u32::from_le_bytes([a, b, c, d]) % 1024
+}
+
+const WRITTEN_BY_PDH: &str = "# Written by PDH";
+
+/// The Cargo config for the worktree at `checkout` (written to
+/// `<checkout>/../.cargo/config.toml`), if the parent is a Cargo workspace:
+/// the parent's target dir as `build-dir`, and the worktree's own
+/// codegen-units (see the module docs).
+fn worktree_cargo_config(
+    workspace: &Path,
+    checkout: &Path,
+    target: Option<String>,
+) -> Result<(), String> {
     let top = PathBuf::from(git(workspace, &["rev-parse", "--show-toplevel"])?);
     if !top.join("Cargo.toml").is_file() {
         return Ok(());
     }
     let target = target.map_or_else(|| top.join("target"), |t| top.join(t));
-    let mut build = toml::Table::new();
-    // `build-dir`, not `target-dir`: intermediate artifacts are shared, final
-    // artifacts (binaries) are not.
-    build.insert(
-        "build-dir".into(),
-        toml::Value::String(target.to_string_lossy().into_owned()),
-    );
-    let mut config = toml::Table::new();
-    config.insert("build".into(), toml::Value::Table(build));
     let text = format!(
-        "# Written by PDH: subagent worktrees share the parent checkout's compiled\n# dependencies (build-dir); their binaries stay in their own target/.\n{}",
-        toml::to_string(&config).map_err(|e| e.to_string())?
+        "{WRITTEN_BY_PDH}: this worktree shares the parent checkout's compiled\n\
+         # dependencies (build-dir); its codegen-units keeps its own crates apart.\n\
+         [build]\nbuild-dir = {}\n\n[profile.dev]\ncodegen-units = {}\n",
+        toml::Value::String(target.to_string_lossy().into_owned()),
+        codegen_units_for(checkout),
     );
-    let dir = root.join(".cargo");
+    let dir = checkout
+        .parent()
+        .ok_or("a worktree checkout has a parent directory")?
+        .join(".cargo");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("config.toml"), text).map_err(|e| e.to_string())
+}
+
+/// Removes the `$PDH_HOME/worktrees/.cargo/config.toml` older PDH builds
+/// wrote for every worktree at once; it made all of them share one set of
+/// workspace-crate artifacts.
+fn remove_shared_cargo_config(worktrees: &Path) {
+    let path = worktrees.join(".cargo/config.toml");
+    if std::fs::read_to_string(&path).is_ok_and(|t| t.starts_with(WRITTEN_BY_PDH)) {
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 /// Held while a subagent worktree is created (see `run_one`).
@@ -309,7 +342,17 @@ impl Service {
         let mut branch = None;
         let mut workspace = self.parent.workspace.clone();
         if t.worktree {
-            let dir = self.parent.home.join("worktrees").join(&short);
+            let repo_name = self
+                .parent
+                .workspace
+                .file_name()
+                .map_or_else(|| "checkout".into(), |n| n.to_string_lossy().into_owned());
+            let dir = self
+                .parent
+                .home
+                .join("worktrees")
+                .join(&short)
+                .join(repo_name);
             let name = format!("pdh/sub-{short}");
             let (ws, d, n) = (self.parent.workspace.clone(), dir.clone(), name.clone());
             let target = self
@@ -320,15 +363,15 @@ impl Service {
                 .or_else(|| std::env::var("CARGO_TARGET_DIR").ok());
             let made = blocking(move || {
                 // Concurrent `git worktree add`s on one repository race on
-                // `.git/worktrees/` ("failed to read .../commondir"), and
-                // share_target_dir rewrites one shared file: one at a time.
+                // `.git/worktrees/` ("failed to read .../commondir"): one at
+                // a time.
                 let _one_at_a_time = WORKTREE_ADD
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let root = d.parent().unwrap_or(Path::new("."));
                 std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
-                if let Err(error) = share_target_dir(&ws, root, target) {
-                    tracing::warn!(%error, "subagent: sharing the cargo target dir");
+                if let Some(worktrees) = root.parent() {
+                    remove_shared_cargo_config(worktrees);
                 }
                 git(
                     &ws,
@@ -341,7 +384,11 @@ impl Service {
                         &d.to_string_lossy(),
                         "HEAD",
                     ],
-                )
+                )?;
+                if let Err(error) = worktree_cargo_config(&ws, &d, target) {
+                    tracing::warn!(%error, "subagent: sharing the cargo build dir");
+                }
+                Ok::<_, String>(())
             })
             .await
             .and_then(|r| r);

@@ -550,20 +550,39 @@ async fn subagents_work_in_parallel_worktrees() {
         assert_eq!(shown.trim(), mine);
     }
     assert_ne!(results[0]["branch"], results[1]["branch"]);
-    // Worktree builds share the parent checkout's intermediate artifacts, not
-    // its final ones.
-    let config = std::fs::read_to_string(home.path().join("worktrees/.cargo/config.toml")).unwrap();
-    let config: toml::Table = toml::from_str(&config).unwrap();
-    assert!(
-        !config["build"]
-            .as_table()
-            .unwrap()
-            .contains_key("target-dir")
-    );
-    let target = Path::new(config["build"]["build-dir"].as_str().unwrap());
-    if std::env::var_os("CARGO_TARGET_DIR").is_none() {
-        assert_eq!(target, ws.path().canonicalize().unwrap().join("target"));
+    // Each worktree's Cargo config shares the parent checkout's intermediate
+    // artifacts (not its final ones) and keeps the worktree's own crates
+    // apart with a codegen-units of its own.
+    let mut units = Vec::new();
+    for r in results {
+        let wt = Path::new(r["workspace"].as_str().unwrap());
+        let path = wt.parent().unwrap().join(".cargo/config.toml");
+        let config: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            !config["build"]
+                .as_table()
+                .unwrap()
+                .contains_key("target-dir")
+        );
+        let target = Path::new(config["build"]["build-dir"].as_str().unwrap());
+        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+            assert_eq!(target, ws.path().canonicalize().unwrap().join("target"));
+        }
+        let cgu = config["profile"]["dev"]["codegen-units"]
+            .as_integer()
+            .unwrap();
+        assert_eq!(cgu, i64::from(pdh_daemon::subagent::codegen_units_for(wt)));
+        assert!(
+            cgu > 256,
+            "never rustc's default, which the main checkout uses"
+        );
+        units.push(cgu);
     }
+    assert_ne!(units[0], units[1], "parallel worktrees never share crates");
+    assert!(
+        !home.path().join("worktrees/.cargo/config.toml").exists(),
+        "no config shared by every worktree"
+    );
     assert!(
         !ws.path().join("a.txt").exists() && !ws.path().join("b.txt").exists(),
         "the parent workspace is untouched"

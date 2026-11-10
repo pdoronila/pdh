@@ -41,6 +41,7 @@
 //! budgets).
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -85,19 +86,34 @@ pub struct Config {
     pub test_timeout: Duration,
 }
 
+fn codegen_units(wt: &Path) -> (&'static str, Option<OsString>) {
+    (
+        "CARGO_PROFILE_DEV_CODEGEN_UNITS",
+        Some(crate::subagent::codegen_units_for(wt).to_string().into()),
+    )
+}
+
 impl Config {
-    /// Where worktree builds put their artifacts.
-    fn cargo_env(&self) -> [(&'static str, Option<&Path>); 2] {
-        [
-            ("CARGO_TARGET_DIR", Some(&self.target_dir)),
-            ("CARGO_BUILD_BUILD_DIR", Some(&self.build_dir)),
+    /// Where builds of the worktree `wt` put their artifacts. Its workspace
+    /// crates get their own codegen-units, so they never share artifacts
+    /// with another checkout's in the shared build dir (subagent.rs).
+    fn cargo_env(&self, wt: &Path) -> Vec<(&'static str, Option<OsString>)> {
+        vec![
+            ("CARGO_TARGET_DIR", Some(self.target_dir.clone().into())),
+            ("CARGO_BUILD_BUILD_DIR", Some(self.build_dir.clone().into())),
+            codegen_units(wt),
         ]
     }
 
-    /// Test commands: the same variables removed, so nested `cargo` runs on
-    /// fixture crates get their own target dirs (see the module docs).
-    fn test_env(&self) -> [(&'static str, Option<&Path>); 2] {
-        [("CARGO_TARGET_DIR", None), ("CARGO_BUILD_BUILD_DIR", None)]
+    /// Test commands: the target and build dirs removed, so nested `cargo`
+    /// runs on fixture crates get their own target dirs (see the module
+    /// docs); the worktree's codegen-units kept.
+    fn test_env(&self, wt: &Path) -> Vec<(&'static str, Option<OsString>)> {
+        vec![
+            ("CARGO_TARGET_DIR", None),
+            ("CARGO_BUILD_BUILD_DIR", None),
+            codegen_units(wt),
+        ]
     }
 
     pub fn from_json(config: &Value, home: PathBuf) -> Self {
@@ -270,7 +286,7 @@ pub fn quiet(_stream: &'static str, _line: &str) {}
 async fn run(
     command: &[String],
     dir: &Path,
-    env: &[(&str, Option<&Path>)],
+    env: &[(&str, Option<OsString>)],
     timeout: Duration,
     sink: Sink<'_>,
 ) -> Ran {
@@ -627,7 +643,14 @@ pub async fn judge(
         pass: None,
     };
     for command in &config.build {
-        let r = run(command, wt, &config.cargo_env(), config.build_timeout, sink).await;
+        let r = run(
+            command,
+            wt,
+            &config.cargo_env(wt),
+            config.build_timeout,
+            sink,
+        )
+        .await;
         if !r.ok {
             return Ok(failed(
                 json!({ "passed": false, "commit": commit, "stage": "build", "command": command.join(" "), "output": tail(&r.output, 4000) }),
@@ -709,7 +732,7 @@ pub async fn judge(
 pub async fn run_tests(config: &Config, wt: &Path, sink: Sink<'_>) -> (bool, Vec<Value>) {
     let mut outputs = Vec::new();
     for command in &config.test {
-        let r = run(command, wt, &config.test_env(), config.test_timeout, sink).await;
+        let r = run(command, wt, &config.test_env(wt), config.test_timeout, sink).await;
         outputs.push(json!({ "command": command.join(" "), "passed": r.ok, "output": tail(&r.output, 4000) }));
         if !r.ok {
             return (false, outputs);
@@ -773,26 +796,36 @@ mod tests {
             &json!({ "target_dir": "/tmp/pdh-t", "build_dir": "/tmp/pdh-b" }),
             std::env::temp_dir(),
         );
-        let print = cmd(r#"echo "t=${CARGO_TARGET_DIR-unset} b=${CARGO_BUILD_BUILD_DIR-unset}""#);
+        let print = cmd(
+            r#"echo "t=${CARGO_TARGET_DIR-unset} b=${CARGO_BUILD_BUILD_DIR-unset} cgu=${CARGO_PROFILE_DEV_CODEGEN_UNITS-unset}""#,
+        );
         let dir = std::env::temp_dir();
+        let cgu = crate::subagent::codegen_units_for(&dir);
         let secs = Duration::from_secs(10);
-        let build = run(&print, &dir, &config.cargo_env(), secs, &quiet).await;
+        let build = run(&print, &dir, &config.cargo_env(&dir), secs, &quiet).await;
         assert!(
-            build.output.contains("t=/tmp/pdh-t b=/tmp/pdh-b"),
+            build
+                .output
+                .contains(&format!("t=/tmp/pdh-t b=/tmp/pdh-b cgu={cgu}")),
             "{}",
             build.output
         );
-        // Removed even when the daemon itself inherited them.
-        let inherited = Some(Path::new("/tmp/inherited"));
+        // Removed even when the daemon itself inherited them; the worktree's
+        // codegen-units stays, so tests never reuse another checkout's crates.
+        let inherited = Some(OsString::from("/tmp/inherited"));
         let env: Vec<_> = [
-            ("CARGO_TARGET_DIR", inherited),
+            ("CARGO_TARGET_DIR", inherited.clone()),
             ("CARGO_BUILD_BUILD_DIR", inherited),
         ]
         .into_iter()
-        .chain(config.test_env())
+        .chain(config.test_env(&dir))
         .collect();
         let test = run(&print, &dir, &env, secs, &quiet).await;
-        assert!(test.output.contains("t=unset b=unset"), "{}", test.output);
+        assert!(
+            test.output.contains(&format!("t=unset b=unset cgu={cgu}")),
+            "{}",
+            test.output
+        );
     }
 
     #[tokio::test]
