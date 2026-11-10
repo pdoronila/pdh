@@ -1064,9 +1064,11 @@ async fn upgrade(args: &[String]) -> Result<()> {
     };
     let config = selfhost::Config::from_json(&serde_json::json!({ "repo": repo }), home.clone());
     let (wt, commit) = selfhost::worktree_head(&repo, &from).map_err(anyhow::Error::msg)?;
+    // Command output as it arrives, on stderr (stdout keeps the final report).
+    let progress = |_stream: &'static str, line: &str| eprint!("{line}");
     if !skip_tests {
         eprintln!("testing {commit} in {}…", wt.display());
-        let (passed, results) = selfhost::run_tests(&config, &wt).await;
+        let (passed, results) = selfhost::run_tests(&config, &wt, &progress).await;
         if !passed {
             for r in results {
                 eprintln!("{}", r["output"].as_str().unwrap_or_default());
@@ -1075,7 +1077,7 @@ async fn upgrade(args: &[String]) -> Result<()> {
         }
     }
     eprintln!("building and evaluating {commit}…");
-    let judged = selfhost::judge(&config, &wt, &commit)
+    let judged = selfhost::judge(&config, &wt, &commit, &progress)
         .await
         .map_err(anyhow::Error::msg)?;
     if let Some(scores) = judged.output["scores"].as_str() {

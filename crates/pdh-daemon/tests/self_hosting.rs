@@ -125,7 +125,7 @@ impl Rig {
         std::fs::write(r.join("build.sh"), GOOD_BUILD).unwrap();
         std::fs::write(
             r.join("test.sh"),
-            "#!/bin/sh\ngrep -q 'fn head_seq' kernel.txt\n",
+            "#!/bin/sh\necho checking kernel.txt\ngrep -q 'fn head_seq' kernel.txt\n",
         )
         .unwrap();
         std::fs::write(r.join("kernel.txt"), KERNEL).unwrap();
@@ -466,6 +466,38 @@ async fn pdh_blocks_a_worse_change_then_ships_a_kernel_feature_and_survives_its_
     // 2. The feature: tests green, gate passed, upgrade scheduled.
     let check = finished(&events, "self.check");
     assert_eq!(check[0]["output"]["passed"], true, "{}", check[0]);
+    // Its output streamed live, caused by its tool.call.started.
+    let outputs = |call_id: &Value| -> Vec<&Event> {
+        events
+            .iter()
+            .filter(|e| e.topic == "tool.call.output" && &e.payload["call_id"] == call_id)
+            .collect()
+    };
+    let started = |call_id: &Value| -> u64 {
+        events
+            .iter()
+            .find(|e| e.topic == "tool.call.started" && &e.payload["call_id"] == call_id)
+            .unwrap()
+            .seq
+    };
+    let check_id = &check[0]["call_id"];
+    assert!(check_id.is_string(), "{}", check[0]);
+    let streamed = outputs(check_id);
+    assert!(
+        streamed.iter().any(|e| e.payload["text"]
+            .as_str()
+            .unwrap()
+            .contains("checking kernel.txt")),
+        "{streamed:?}"
+    );
+    let check_started = started(check_id);
+    for e in &streamed {
+        assert_eq!(e.cause, Some(check_started), "{e:?}");
+    }
+    let evals = finished(&events, "self.eval");
+    let eval_id = &evals[1]["call_id"];
+    assert!(eval_id.is_string(), "{}", evals[1]);
+    assert!(!outputs(eval_id).is_empty(), "self.eval streamed nothing");
     assert_eq!(gates[1]["passed"], true, "{}", gates[1]);
     assert_eq!(upgrades[1]["status"], "ok", "{}", upgrades[1]);
     assert_eq!(upgrades[1]["output"]["scheduled"], true);

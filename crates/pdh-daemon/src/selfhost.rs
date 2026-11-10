@@ -22,6 +22,9 @@
 //!            binary = "debug/pdh" }
 //! ```
 //!
+//! Command output (build, eval and test commands, each after a `$ <command>`
+//! header) streams live as `tool.call.output` events for the call.
+//!
 //! Builds and tests run with `CARGO_TARGET_DIR = target_dir` and
 //! `CARGO_BUILD_BUILD_DIR = build_dir`: intermediate artifacts (compiled
 //! dependencies) are shared with the repo's own builds, while the worktree's
@@ -33,6 +36,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -242,43 +246,122 @@ struct Ran {
     output: String,
 }
 
-/// Runs `command` in `dir` with a timeout, capturing combined output.
-async fn run(command: &[String], dir: &Path, env: &[(&str, &Path)], timeout: Duration) -> Ran {
+/// Where command output goes as it arrives: `(stream, line)`, where `stream`
+/// is `"stdout"` or `"stderr"` and `line` keeps its trailing newline.
+pub type Sink<'a> = &'a (dyn Fn(&'static str, &str) + Send + Sync);
+
+/// A [`Sink`] that drops everything.
+pub fn quiet(_stream: &'static str, _line: &str) {}
+
+/// Runs `command` in `dir` with a timeout, capturing combined output and
+/// passing each line to `sink` as it arrives (after a `$ <command>` header).
+async fn run(
+    command: &[String],
+    dir: &Path,
+    env: &[(&str, &Path)],
+    timeout: Duration,
+    sink: Sink<'_>,
+) -> Ran {
     let Some((program, args)) = command.split_first() else {
         return Ran {
             ok: false,
             output: "empty command".into(),
         };
     };
+    sink("stdout", &format!("$ {}\n", command.join(" ")));
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args)
         .current_dir(dir)
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     for (k, v) in env {
         cmd.env(k, v);
     }
-    match tokio::time::timeout(timeout, cmd.output()).await {
-        Ok(Ok(out)) => Ran {
-            ok: out.status.success(),
-            output: format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            ),
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return Ran {
+                ok: false,
+                output: format!("{program}: {e}"),
+            };
+        }
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    if let Some(out) = child.stdout.take() {
+        tokio::spawn(forward_lines(out, "stdout", tx.clone()));
+    }
+    if let Some(err) = child.stderr.take() {
+        tokio::spawn(forward_lines(err, "stderr", tx.clone()));
+    }
+    drop(tx);
+    let mut output = String::new();
+    let collect = async {
+        while let Some((stream, line)) = rx.recv().await {
+            sink(stream, &line);
+            output.push_str(&line);
+        }
+        child.wait().await
+    };
+    let outcome = tokio::time::timeout(timeout, collect).await;
+    match outcome {
+        Ok(Ok(status)) => Ran {
+            ok: status.success(),
+            output,
         },
         Ok(Err(e)) => Ran {
             ok: false,
             output: format!("{program}: {e}"),
         },
-        Err(_) => Ran {
-            ok: false,
-            output: format!(
-                "{} timed out after {}s",
-                command.join(" "),
-                timeout.as_secs()
-            ),
-        },
+        Err(_) => {
+            // The child is killed when dropped (`kill_on_drop`); be explicit.
+            if let Err(error) = child.start_kill() {
+                tracing::warn!(%error, "killing a timed-out command");
+            }
+            Ran {
+                ok: false,
+                output: format!(
+                    "{} timed out after {}s",
+                    command.join(" "),
+                    timeout.as_secs()
+                ),
+            }
+        }
+    }
+}
+
+async fn forward_lines(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    stream: &'static str,
+    tx: tokio::sync::mpsc::UnboundedSender<(&'static str, String)>,
+) {
+    use tokio::io::AsyncBufReadExt;
+    // Bytes, not `lines()`: invalid UTF-8 must not stop the reader (and
+    // close the pipe under the child).
+    let mut reader = tokio::io::BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) => break,
+            Ok(_) => {
+                if buf.last() == Some(&b'\n') {
+                    buf.pop();
+                    if buf.last() == Some(&b'\r') {
+                        buf.pop();
+                    }
+                }
+                let line = format!("{}\n", String::from_utf8_lossy(&buf));
+                if tx.send((stream, line)).is_err() {
+                    break;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, stream, "reading command output");
+                break;
+            }
+        }
     }
 }
 
@@ -305,6 +388,19 @@ impl Service {
             Some(c) => self.ctx.emit_caused(topic, payload, c),
             None => self.ctx.emit(topic, payload),
         };
+    }
+
+    /// A [`Sink`] body: emits a line as `tool.call.output` for `call_id`.
+    fn output(&self, call_id: &str, cause: Option<u64>, seq: &AtomicU64, stream: &str, text: &str) {
+        let payload = json!({ "call_id": call_id, "seq": seq.fetch_add(1, Ordering::Relaxed),
+                              "stream": stream, "text": text });
+        let emitted = match cause {
+            Some(c) => self.ctx.emit_caused("tool.call.output", payload, c),
+            None => self.ctx.emit("tool.call.output", payload),
+        };
+        if let Err(error) = emitted {
+            tracing::warn!(%error, "dropping self.* output");
+        }
     }
 
     fn check_agent(&self) -> Result<(), Refusal> {
@@ -343,17 +439,25 @@ impl Service {
         worktree_head(&self.config.repo, &wt).map_err(refuse)
     }
 
-    async fn check(&self, input: &Value) -> Outcome {
+    async fn check(&self, input: &Value, call_id: &str, cause: Option<u64>) -> Outcome {
         self.check_agent()?;
         let (wt, commit) = self.worktree(input)?;
-        let (passed, results) = run_tests(&self.config, &wt).await;
+        let seq = AtomicU64::new(0);
+        let sink =
+            |stream: &'static str, text: &str| self.output(call_id, cause, &seq, stream, text);
+        let (passed, results) = run_tests(&self.config, &wt, &sink).await;
         Ok(json!({ "passed": passed, "commit": commit, "results": results }))
     }
 
-    async fn eval(&self, input: &Value, cause: Option<u64>) -> Outcome {
+    async fn eval(&self, input: &Value, call_id: &str, cause: Option<u64>) -> Outcome {
         self.check_agent()?;
         let (wt, commit) = self.worktree(input)?;
-        let judged = judge(&self.config, &wt, &commit).await.map_err(refuse)?;
+        let seq = AtomicU64::new(0);
+        let sink =
+            |stream: &'static str, text: &str| self.output(call_id, cause, &seq, stream, text);
+        let judged = judge(&self.config, &wt, &commit, &sink)
+            .await
+            .map_err(refuse)?;
         if let Some(g) = &judged.gate {
             let short = &commit[..commit.len().min(12)];
             self.emit(
@@ -494,7 +598,12 @@ pub struct Judged {
 /// Builds `wt` (at `commit`), keeps the binary under `<home>/builds/`,
 /// runs that build's `eval run --json` against the configured (trusted)
 /// suite and gates it against the suite's baseline and thresholds.
-pub async fn judge(config: &Config, wt: &Path, commit: &str) -> Result<Judged, String> {
+pub async fn judge(
+    config: &Config,
+    wt: &Path,
+    commit: &str,
+    sink: Sink<'_>,
+) -> Result<Judged, String> {
     let short = &commit[..commit.len().min(12)];
     let failed = |output: Value| Judged {
         output,
@@ -503,7 +612,7 @@ pub async fn judge(config: &Config, wt: &Path, commit: &str) -> Result<Judged, S
         pass: None,
     };
     for command in &config.build {
-        let r = run(command, wt, &config.cargo_env(), config.build_timeout).await;
+        let r = run(command, wt, &config.cargo_env(), config.build_timeout, sink).await;
         if !r.ok {
             return Ok(failed(
                 json!({ "passed": false, "commit": commit, "stage": "build", "command": command.join(" "), "output": tail(&r.output, 4000) }),
@@ -542,6 +651,7 @@ pub async fn judge(config: &Config, wt: &Path, commit: &str) -> Result<Judged, S
         &config.repo,
         &[],
         config.build_timeout,
+        sink,
     )
     .await;
     let report = match (r.ok, crate::eval::Report::read(&out_file)) {
@@ -581,10 +691,10 @@ pub async fn judge(config: &Config, wt: &Path, commit: &str) -> Result<Judged, S
 }
 
 /// Runs the configured test commands in `wt`; stops at the first failure.
-pub async fn run_tests(config: &Config, wt: &Path) -> (bool, Vec<Value>) {
+pub async fn run_tests(config: &Config, wt: &Path, sink: Sink<'_>) -> (bool, Vec<Value>) {
     let mut outputs = Vec::new();
     for command in &config.test {
-        let r = run(command, wt, &config.cargo_env(), config.test_timeout).await;
+        let r = run(command, wt, &config.cargo_env(), config.test_timeout, sink).await;
         outputs.push(json!({ "command": command.join(" "), "passed": r.ok, "output": tail(&r.output, 4000) }));
         if !r.ok {
             return (false, outputs);
@@ -615,9 +725,10 @@ impl ServiceObj for Service {
                 "invoke" => {
                     let input = &args["input"];
                     let cause = args["cause"].as_u64();
+                    let call_id = args["call_id"].as_str().unwrap_or_default();
                     let outcome = match args["name"].as_str().unwrap_or_default() {
-                        "self.check" => self.check(input).await,
-                        "self.eval" => self.eval(input, cause).await,
+                        "self.check" => self.check(input, call_id, cause).await,
+                        "self.eval" => self.eval(input, call_id, cause).await,
                         "self.merge" => self.merge(input, cause),
                         "self.upgrade" => self.upgrade(input, cause),
                         other => Err(refuse(format!("unknown tool {other}"))),
@@ -630,5 +741,93 @@ impl ServiceObj for Service {
                 other => Err(ServiceError::UnknownMethod(other.to_owned())),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd(script: &str) -> Vec<String> {
+        vec!["sh".into(), "-c".into(), script.into()]
+    }
+
+    #[tokio::test]
+    async fn run_streams_both_streams_and_keeps_the_output() {
+        let seen = Mutex::new(Vec::<(&'static str, String)>::new());
+        let sink = |stream: &'static str, text: &str| {
+            seen.lock().unwrap().push((stream, text.to_owned()));
+        };
+        let dir = std::env::temp_dir();
+        let r = run(
+            &cmd("echo one; echo two >&2; echo three"),
+            &dir,
+            &[],
+            Duration::from_secs(10),
+            &sink,
+        )
+        .await;
+        assert!(r.ok);
+        for line in ["one\n", "two\n", "three\n"] {
+            assert!(r.output.contains(line), "{:?}", r.output);
+        }
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(
+            seen[0],
+            (
+                "stdout",
+                "$ sh -c echo one; echo two >&2; echo three\n".to_owned()
+            )
+        );
+        let of = |s: &str| -> Vec<String> {
+            seen[1..]
+                .iter()
+                .filter(|(st, _)| *st == s)
+                .map(|(_, t)| t.clone())
+                .collect()
+        };
+        assert_eq!(of("stdout"), ["one\n", "three\n"]);
+        assert_eq!(of("stderr"), ["two\n"]);
+        assert_eq!(seen.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn run_times_out_and_keeps_what_was_streamed() {
+        let seen = Mutex::new(Vec::<(&'static str, String)>::new());
+        let sink = |stream: &'static str, text: &str| {
+            seen.lock().unwrap().push((stream, text.to_owned()));
+        };
+        let command = cmd("echo started; sleep 5");
+        let started = std::time::Instant::now();
+        let r = run(
+            &command,
+            &std::env::temp_dir(),
+            &[],
+            Duration::from_millis(200),
+            &sink,
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(!r.ok);
+        assert_eq!(r.output, "sh -c echo started; sleep 5 timed out after 0s");
+        let seen = seen.into_inner().unwrap();
+        assert!(
+            seen.contains(&("stdout", "started\n".to_owned())),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn quiet_sink_and_spawn_errors() {
+        let r = run(
+            &["/nonexistent/pdh-selfhost-test".to_owned()],
+            &std::env::temp_dir(),
+            &[],
+            Duration::from_secs(5),
+            &quiet,
+        )
+        .await;
+        assert!(!r.ok);
+        assert!(r.output.starts_with("/nonexistent/pdh-selfhost-test: "));
     }
 }
