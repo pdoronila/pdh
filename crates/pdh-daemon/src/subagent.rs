@@ -235,6 +235,9 @@ fn share_target_dir(workspace: &Path, root: &Path, target: Option<String>) -> Re
     std::fs::write(dir.join("config.toml"), text).map_err(|e| e.to_string())
 }
 
+/// Held while a subagent worktree is created (see `run_one`).
+static WORKTREE_ADD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
     tokio::task::spawn_blocking(f)
         .await
@@ -316,6 +319,12 @@ impl Service {
                 .cloned()
                 .or_else(|| std::env::var("CARGO_TARGET_DIR").ok());
             let made = blocking(move || {
+                // Concurrent `git worktree add`s on one repository race on
+                // `.git/worktrees/` ("failed to read .../commondir"), and
+                // share_target_dir rewrites one shared file: one at a time.
+                let _one_at_a_time = WORKTREE_ADD
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let root = d.parent().unwrap_or(Path::new("."));
                 std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
                 if let Err(error) = share_target_dir(&ws, root, target) {
