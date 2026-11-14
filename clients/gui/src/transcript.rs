@@ -1,0 +1,347 @@
+//! The conversation: your messages, the model's answers as markdown,
+//! collapsible thinking and tool calls, and a footer per turn. Follows the
+//! newest output unless you scroll up ("Jump to latest" brings it back).
+
+use gpui::{AnyElement, ClipboardItem, Context, SharedString, div, prelude::*, px};
+use pdh_client::{Item, ToolCall, Turn, TurnStatus};
+
+use crate::markdown;
+use crate::theme;
+use crate::window::{Root, button};
+
+impl Root {
+    pub(crate) fn transcript_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut col = div()
+            .id("transcript")
+            .track_scroll(&self.scroll)
+            .size_full()
+            .overflow_y_scroll()
+            .px_6()
+            .py_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .on_scroll_wheel(cx.listener(|this, e: &gpui::ScrollWheelEvent, _, cx| {
+                // Scrolling up stops following; reaching the end resumes it.
+                if e.delta.pixel_delta(px(16.)).y > px(0.) {
+                    this.follow = false;
+                    cx.notify();
+                }
+            }));
+        match self.transcript() {
+            None => {
+                col = col.child(empty_state(self.current.is_some(), cx));
+            }
+            Some(t) => {
+                if let Some(from) = &t.forked_from {
+                    col = col.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::dim())
+                            .child(format!("Forked from {}", pdh_client::sessions::short(from))),
+                    );
+                }
+                let turns: Vec<&Turn> = t.turns.iter().filter(|t| t.number > 0).collect();
+                if turns.is_empty() {
+                    col = col.child(
+                        div()
+                            .text_color(theme::dim())
+                            .child("Send a message to start."),
+                    );
+                }
+                for turn in turns {
+                    col = col.child(self.turn_view(turn, cx));
+                }
+            }
+        }
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(col)
+            .when(!self.follow, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(12.))
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            button("jump", "↓ Jump to latest", theme::accent())
+                                .bg(theme::surface())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.follow = true;
+                                    this.scroll.scroll_to_bottom();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+    }
+
+    fn turn_view(&self, turn: &Turn, cx: &mut Context<Self>) -> AnyElement {
+        let key = format!("{}-{}", self.current.as_deref().unwrap_or(""), turn.number);
+        let user = turn.user.clone();
+        let mut col = div().flex().flex_col().gap_2().child(
+            div().flex().justify_end().child(
+                div()
+                    .id(SharedString::from(format!("user-{key}")))
+                    .max_w(px(720.))
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(theme::raised())
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(user.clone())
+                    .when(turn.images > 0, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::dim())
+                                .child(format!("🖼 {} image(s)", turn.images)),
+                        )
+                    })
+                    .child(copy_link(&format!("copy-user-{key}"), user)),
+            ),
+        );
+        for (i, item) in turn.items.iter().enumerate() {
+            let item_key = format!("{key}-{i}");
+            col = match item {
+                Item::Text {
+                    text,
+                    thinking,
+                    streaming,
+                    ..
+                } => {
+                    let mut el = div().flex().flex_col().gap_1();
+                    if !thinking.is_empty() {
+                        el = el.child(self.thinking_view(thinking, &item_key, cx));
+                    }
+                    if !text.is_empty() {
+                        el = el.child(markdown::render(text, &item_key));
+                    }
+                    if *streaming {
+                        el = el.child(div().text_color(theme::accent()).child("▍"));
+                    } else if !text.is_empty() {
+                        el = el.child(copy_link(&format!("copy-{item_key}"), text.clone()));
+                    }
+                    col.child(el)
+                }
+                Item::Tool(call) => col.child(self.tool_view(call, cx)),
+                Item::Note(n) => {
+                    col.child(div().text_xs().text_color(theme::dim()).child(n.clone()))
+                }
+            };
+        }
+        let took = turn
+            .finished
+            .map(|f| (f - turn.started).num_seconds())
+            .map(|s| {
+                if s >= 60 {
+                    format!(" · {}m {}s", s / 60, s % 60)
+                } else {
+                    format!(" · {s}s")
+                }
+            })
+            .unwrap_or_default();
+        let footer = match &turn.status {
+            TurnStatus::Running => None,
+            TurnStatus::Finished => Some((format!("turn {}{took}", turn.number), theme::dim())),
+            TurnStatus::Failed(e) => Some((
+                format!("turn {} failed{took}: {e}", turn.number),
+                theme::red(),
+            )),
+            TurnStatus::Cancelled => Some((
+                format!("turn {} stopped{took}", turn.number),
+                theme::yellow(),
+            )),
+        };
+        if let Some((text, color)) = footer {
+            col = col.child(div().text_xs().text_color(color).child(text));
+        }
+        col.into_any_element()
+    }
+
+    fn thinking_view(&self, thinking: &str, key: &str, cx: &mut Context<Self>) -> AnyElement {
+        let id = format!("thinking-{key}");
+        let open = self.expanded.contains(&id);
+        let toggle = id.clone();
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(SharedString::from(id))
+                    .text_xs()
+                    .text_color(theme::dim())
+                    .cursor_pointer()
+                    .child(if open { "▾ Thinking" } else { "▸ Thinking" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.expanded.remove(&toggle) {
+                            this.expanded.insert(toggle.clone());
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .pl_3()
+                        .border_l_2()
+                        .border_color(theme::border())
+                        .text_xs()
+                        .text_color(theme::dim())
+                        .italic()
+                        .child(thinking.to_owned()),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn tool_view(&self, call: &ToolCall, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.expanded.contains(&call.call_id);
+        let (mark, color) = match call.status.as_deref() {
+            None if call.approval.as_ref().is_some_and(|a| a.approved.is_none()) => {
+                ("?", theme::yellow())
+            }
+            None => ("…", theme::accent()),
+            Some("ok") => ("✓", theme::green()),
+            Some("cancelled") => ("⊘", theme::yellow()),
+            Some(_) => ("✗", theme::red()),
+        };
+        let took = call
+            .duration_ms()
+            .map(|ms| {
+                if ms >= 1000 {
+                    format!("{:.1}s", ms as f64 / 1000.)
+                } else {
+                    format!("{ms}ms")
+                }
+            })
+            .unwrap_or_default();
+        let id = call.call_id.clone();
+        let mut el = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .id(SharedString::from(format!("call-{id}")))
+                    .flex()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::surface()))
+                    .child(
+                        div()
+                            .text_color(theme::dim())
+                            .child(if open { "▾" } else { "▸" }),
+                    )
+                    .child(div().text_color(theme::purple()).child(call.name.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme::dim())
+                            .child(call.summary()),
+                    )
+                    .child(div().text_xs().text_color(theme::dim()).child(took))
+                    .child(div().text_color(color).child(mark))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.expanded.remove(&id) {
+                            this.expanded.insert(id.clone());
+                        }
+                        cx.notify();
+                    })),
+            );
+        if open {
+            let mut body = div().px_2().pb_2().flex().flex_col().gap_2();
+            if let Some((decision, reason)) = &call.policy {
+                body = body.child(div().text_xs().text_color(theme::dim()).child(format!(
+                    "policy: {decision}{}",
+                    reason.as_deref().map(|r| format!(" — {r}")).unwrap_or_default()
+                )));
+            }
+            let input = serde_json::to_string_pretty(&call.input).unwrap_or_default();
+            body = body.child(markdown::code_block(
+                "input",
+                &input,
+                &format!("in-{}", call.call_id),
+            ));
+            let output = if call.output.is_empty() {
+                match &call.result {
+                    serde_json::Value::Null => String::new(),
+                    serde_json::Value::String(s) => s.clone(),
+                    v => serde_json::to_string_pretty(v).unwrap_or_default(),
+                }
+            } else {
+                crate::panels::strip_ansi(&call.output)
+            };
+            if !output.is_empty() {
+                let shown = tail(&output, 20_000);
+                body = body.child(markdown::code_block(
+                    "output",
+                    &shown,
+                    &format!("out-{}", call.call_id),
+                ));
+            }
+            el = el.child(body);
+        }
+        el.into_any_element()
+    }
+}
+
+fn empty_state(has_session: bool, cx: &mut Context<Root>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_3()
+        .pt(px(120.))
+        .text_color(theme::dim())
+        .child(div().text_lg().child(if has_session {
+            "Loading the session…"
+        } else {
+            "Start a session"
+        }))
+        .when(!has_session, |d| {
+            d.child("Pick a workspace and a profile, then type your first message.")
+                .child(
+                    button("empty-new", "+ New session (Cmd-N)", theme::accent()).on_click(
+                        cx.listener(|this, _, window, cx| this.open_new_session(window, cx)),
+                    ),
+                )
+        })
+        .into_any_element()
+}
+
+fn copy_link(id: &str, text: String) -> impl IntoElement {
+    div()
+        .id(SharedString::from(id.to_owned()))
+        .text_xs()
+        .text_color(theme::dim())
+        .cursor_pointer()
+        .hover(|s| s.text_color(theme::fg()))
+        .child("Copy")
+        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
+}
+
+/// The last `max` bytes of `s` (on a char boundary), marked when cut.
+fn tail(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let mut start = s.len() - max;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("… ({} bytes above)\n{}", start, &s[start..])
+}

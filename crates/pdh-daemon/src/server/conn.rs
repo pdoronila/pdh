@@ -248,6 +248,19 @@ impl Connection {
                 )
             }
             Call::LogRead(req) => to_value(self.log_read(req).await?),
+            Call::ProfileList(req) => to_value(
+                crate::profile::list(&s.config.home, req.workspace.as_deref())
+                    .into_iter()
+                    .map(|p| proto::ProfileInfo {
+                        name: p.name,
+                        path: p.path,
+                        description: p.description,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            Call::SessionRename(req) => {
+                Value::Bool(s.rename(&req.session_id, &req.title).map_err(failed)?)
+            }
             Call::AgentList(req) => {
                 let workspace = match &req.session_id {
                     Some(id) => s.running(id).await?.session.workspace().map(Path::to_owned),

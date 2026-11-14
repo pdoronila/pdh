@@ -779,3 +779,65 @@ async fn subagent_sessions_are_listed_under_their_parent() {
     );
     h.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn profiles_are_listed_and_sessions_renamed() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    // A workspace profile, and one in $PDH_HOME that shadows it by name.
+    std::fs::create_dir_all(ws.path().join(".pdh/profiles")).unwrap();
+    std::fs::write(
+        ws.path().join(".pdh/profiles/review.toml"),
+        "# Reviews diffs.\n# Read-only tools.\n\n[[plugin]]\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(h.home.path().join("profiles")).unwrap();
+    std::fs::write(
+        h.home.path().join("profiles/minimal.toml"),
+        "# My own minimal.\n",
+    )
+    .unwrap();
+    let (client, _notices) = h.client().await;
+    let profiles = client
+        .call(proto::ProfileList {
+            workspace: Some(ws.path().to_owned()),
+        })
+        .await
+        .unwrap();
+    let review = profiles.iter().find(|p| p.name == "review").unwrap();
+    assert_eq!(review.description, "Reviews diffs. Read-only tools.");
+    assert!(review.path.is_absolute());
+    let minimal: Vec<_> = profiles.iter().filter(|p| p.name == "minimal").collect();
+    assert_eq!(minimal.len(), 1, "one entry per name: {profiles:?}");
+    assert_eq!(minimal[0].description, "My own minimal.");
+
+    let id = h.create(&client, ws.path()).await;
+    let rename = |title: &str| proto::SessionRename {
+        session_id: id.clone(),
+        title: title.into(),
+    };
+    assert!(client.call(rename("  Calc cleanup ")).await.unwrap());
+    let title = |list: Vec<proto::SessionInfo>| {
+        list.into_iter()
+            .find(|s| s.session_id == id)
+            .and_then(|s| s.title)
+    };
+    let list = client.call(proto::SessionList {}).await.unwrap();
+    assert_eq!(title(list).as_deref(), Some("Calc cleanup"));
+    // Clearing falls back to the first prompt (none yet).
+    assert!(client.call(rename("")).await.unwrap());
+    let list = client.call(proto::SessionList {}).await.unwrap();
+    assert_eq!(title(list), None);
+    // Unknown and path-like ids are refused, not written.
+    for bad in ["nope", "../../etc", ".."] {
+        let ok = client
+            .call(proto::SessionRename {
+                session_id: bad.into(),
+                title: "x".into(),
+            })
+            .await
+            .unwrap();
+        assert!(!ok, "{bad}");
+    }
+    h.stop().await;
+}

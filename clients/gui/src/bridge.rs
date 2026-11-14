@@ -1,8 +1,7 @@
 //! The daemon connection, on its own tokio runtime thread. The GPUI side
 //! sends [`Cmd`]s and receives [`Update`]s over tokio channels (which work
-//! from any executor).
+//! from any executor). The window decides what to attach; this only talks.
 
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,12 +10,19 @@ use pdh_client::pdh_protocol::{self as proto, Event, Notice};
 use pdh_client::{Client, Endpoint};
 use tokio::sync::mpsc;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
-    Attach(String),
+    /// Attach from `from_seq`; `profile` grants the env a stopped session
+    /// needs to resume.
+    Attach {
+        session: String,
+        profile: Option<PathBuf>,
+        from_seq: u64,
+    },
     Submit {
         session: String,
         text: String,
+        images: Vec<proto::Image>,
     },
     Approve {
         session: String,
@@ -33,6 +39,31 @@ pub enum Cmd {
     Create {
         profile: PathBuf,
         workspace: PathBuf,
+        agent: Option<String>,
+        title: Option<String>,
+    },
+    Close(String),
+    Rename {
+        session: String,
+        title: String,
+    },
+    ListProfiles {
+        workspace: Option<PathBuf>,
+    },
+    ListAgents {
+        session: Option<String>,
+    },
+    ListModels {
+        session: String,
+    },
+    SetAgent {
+        session: String,
+        name: String,
+    },
+    SetModel {
+        session: String,
+        provider: String,
+        model: Option<String>,
     },
 }
 
@@ -44,6 +75,10 @@ pub enum Update {
     Event(String, Box<Event>),
     Created(String),
     Status(String),
+    Profiles(Vec<proto::ProfileInfo>),
+    Agents(Vec<proto::AgentInfo>),
+    /// `provider/model` ids.
+    Models(Vec<String>),
 }
 
 pub fn start(endpoint: Endpoint) -> (mpsc::UnboundedSender<Cmd>, mpsc::UnboundedReceiver<Update>) {
@@ -81,23 +116,15 @@ async fn run(
         };
         let client = Arc::new(client);
         let _ = up.send(Update::Connected(client.info.daemon_version.clone()));
-        let mut attached: BTreeSet<String> = BTreeSet::new();
         let mut tick = tokio::time::interval(Duration::from_millis(1500));
         loop {
             tokio::select! {
-                _ = tick.tick() => {
-                    match client.call(proto::SessionList {}).await {
-                        Ok(list) => {
-                            for s in list.iter().filter(|s| s.state != proto::SessionState::Stopped) {
-                                if attached.insert(s.session_id.clone()) {
-                                    attach(&client, &s.session_id).await;
-                                }
-                            }
-                            let _ = up.send(Update::Sessions(list));
-                        }
-                        Err(_) => break,
+                _ = tick.tick() => match client.call(proto::SessionList {}).await {
+                    Ok(list) => {
+                        let _ = up.send(Update::Sessions(list));
                     }
-                }
+                    Err(_) => break,
+                },
                 notice = notices.recv() => match notice {
                     Some(Notice::Event { session_id, event }) => {
                         let _ = up.send(Update::Event(session_id, event));
@@ -107,11 +134,6 @@ async fn run(
                 },
                 cmd = cmds.recv() => {
                     let Some(cmd) = cmd else { return };
-                    if let Cmd::Attach(id) = &cmd
-                        && !attached.insert(id.clone())
-                    {
-                        continue;
-                    }
                     let client = Arc::clone(&client);
                     let up = up.clone();
                     tokio::spawn(async move { perform(&client, cmd, &up).await });
@@ -123,29 +145,42 @@ async fn run(
     }
 }
 
-async fn attach(client: &Client, id: &str) {
-    let _ = client
-        .call(proto::SessionAttach {
-            session_id: id.to_owned(),
-            topics: Vec::new(),
-            from_seq: Some(0),
-            env: Default::default(),
-        })
-        .await;
-}
-
 async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) {
     let status = |s: String| {
         let _ = up.send(Update::Status(s));
     };
     match cmd {
-        Cmd::Attach(id) => attach(client, &id).await,
-        Cmd::Submit { session, text } => {
+        Cmd::Attach {
+            session,
+            profile,
+            from_seq,
+        } => {
+            let env = profile
+                .as_deref()
+                .map(pdh_client::granted_env)
+                .unwrap_or_default();
+            if let Err(e) = client
+                .call(proto::SessionAttach {
+                    session_id: session,
+                    topics: Vec::new(),
+                    from_seq: Some(from_seq),
+                    env,
+                })
+                .await
+            {
+                status(format!("attach failed: {e}"));
+            }
+        }
+        Cmd::Submit {
+            session,
+            text,
+            images,
+        } => {
             if let Err(e) = client
                 .call(proto::TurnSubmit {
                     session_id: session,
                     text,
-                    images: Vec::new(),
+                    images,
                 })
                 .await
             {
@@ -169,11 +204,14 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
             }
         }
         Cmd::Cancel(session) => {
-            let _ = client
+            if let Err(e) = client
                 .call(proto::TurnCancel {
                     session_id: session,
                 })
-                .await;
+                .await
+            {
+                status(format!("stop failed: {e}"));
+            }
         }
         Cmd::UiCommand {
             session,
@@ -193,25 +231,128 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 status(format!("command failed: {e}"));
             }
         }
-        Cmd::Create { profile, workspace } => {
+        Cmd::Create {
+            profile,
+            workspace,
+            agent,
+            title,
+        } => {
             let env = pdh_client::granted_env(&profile);
             match client
                 .call(proto::SessionCreate {
                     profile,
                     workspace,
                     env,
-                    title: None,
+                    title,
                     patches: Vec::new(),
                     safe: false,
-                    agent: None,
+                    agent,
                 })
                 .await
             {
                 Ok(c) => {
-                    attach(client, &c.session_id).await;
                     let _ = up.send(Update::Created(c.session_id));
                 }
-                Err(e) => status(format!("could not start: {e}")),
+                Err(e) => status(format!("could not start the session: {e}")),
+            }
+        }
+        Cmd::Close(session) => {
+            if let Err(e) = client
+                .call(proto::SessionClose {
+                    session_id: session,
+                })
+                .await
+            {
+                status(format!("close failed: {e}"));
+            }
+        }
+        Cmd::Rename { session, title } => {
+            match client
+                .call(proto::SessionRename {
+                    session_id: session,
+                    title,
+                })
+                .await
+            {
+                Ok(true) => {
+                    if let Ok(list) = client.call(proto::SessionList {}).await {
+                        let _ = up.send(Update::Sessions(list));
+                    }
+                }
+                Ok(false) => status("rename failed: no such session".into()),
+                Err(e) => status(format!("rename failed: {e}")),
+            }
+        }
+        Cmd::ListProfiles { workspace } => {
+            match client.call(proto::ProfileList { workspace }).await {
+                Ok(list) => {
+                    let _ = up.send(Update::Profiles(list));
+                }
+                Err(e) => status(format!("listing profiles failed: {e}")),
+            }
+        }
+        Cmd::ListAgents { session } => {
+            match client
+                .call(proto::AgentList {
+                    session_id: session,
+                })
+                .await
+            {
+                Ok(list) => {
+                    let _ = up.send(Update::Agents(list));
+                }
+                Err(e) => status(format!("listing agents failed: {e}")),
+            }
+        }
+        Cmd::ListModels { session } => {
+            match client
+                .call(proto::ModelList {
+                    session_id: session,
+                    refresh: false,
+                })
+                .await
+            {
+                Ok(list) => {
+                    let ids = list
+                        .iter()
+                        .filter_map(|m| {
+                            Some(format!(
+                                "{}/{}",
+                                m["provider"].as_str()?,
+                                m["model"].as_str()?
+                            ))
+                        })
+                        .collect();
+                    let _ = up.send(Update::Models(ids));
+                }
+                Err(e) => status(format!("listing models failed: {e}")),
+            }
+        }
+        Cmd::SetAgent { session, name } => {
+            if let Err(e) = client
+                .call(proto::SessionAgent {
+                    session_id: session,
+                    name,
+                })
+                .await
+            {
+                status(format!("switching agent failed: {e}"));
+            }
+        }
+        Cmd::SetModel {
+            session,
+            provider,
+            model,
+        } => {
+            if let Err(e) = client
+                .call(proto::SessionModel {
+                    session_id: session,
+                    provider,
+                    model,
+                })
+                .await
+            {
+                status(format!("switching model failed: {e}"));
             }
         }
     }

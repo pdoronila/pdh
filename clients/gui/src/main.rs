@@ -7,6 +7,24 @@
 #[cfg(target_os = "macos")]
 mod bridge;
 #[cfg(target_os = "macos")]
+mod dialog;
+#[cfg(target_os = "macos")]
+mod edit;
+#[cfg(target_os = "macos")]
+mod input;
+#[cfg(target_os = "macos")]
+mod markdown;
+#[cfg(target_os = "macos")]
+mod panels;
+#[cfg(target_os = "macos")]
+mod persist;
+#[cfg(target_os = "macos")]
+mod sidebar;
+#[cfg(target_os = "macos")]
+mod theme;
+#[cfg(target_os = "macos")]
+mod transcript;
+#[cfg(target_os = "macos")]
 mod window;
 
 #[cfg(target_os = "macos")]

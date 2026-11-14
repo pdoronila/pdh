@@ -26,7 +26,7 @@ use crossterm::event::{
 use crossterm::execute;
 use futures_util::StreamExt;
 use pdh_client::pdh_protocol::{self as proto, Notice};
-use pdh_client::{Client, Endpoint, Notices};
+use pdh_client::{Client, Endpoint, Notices, attach};
 use ratatui::DefaultTerminal;
 
 use crate::app::{Action, App, Tab};
@@ -637,56 +637,27 @@ fn shellexpand(s: &str) -> String {
 fn paste_clipboard_image(app: &mut App) {
     let image = arboard::Clipboard::new().and_then(|mut c| c.get_image());
     match image {
-        Ok(img) => match encode_png(img.width as u32, img.height as u32, &img.bytes) {
-            Ok(png) => add_image(app, "image/png", &png),
-            Err(e) => app.status = format!("could not encode the image: {e}"),
+        Ok(img) => match attach::encode_png(img.width as u32, img.height as u32, &img.bytes)
+            .and_then(|png| attach::image("image/png", &png))
+        {
+            Ok(image) => add_image(app, image),
+            Err(e) => app.status = e.to_string(),
         },
         Err(_) => app.status = "no image on the clipboard".into(),
     }
 }
 
 fn attach_image_file(app: &mut App, path: &Path) -> Vec<Action> {
-    let media_type = match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_lowercase)
-        .as_deref()
-    {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        _ => "image/webp",
-    };
-    match std::fs::read(path) {
-        Ok(bytes) => add_image(app, media_type, &bytes),
-        Err(e) => app.status = format!("{}: {e}", path.display()),
+    match attach::image_file(path) {
+        Ok(image) => add_image(app, image),
+        Err(e) => app.status = e.to_string(),
     }
     Vec::new()
 }
 
-fn add_image(app: &mut App, media_type: &str, bytes: &[u8]) {
-    use base64::Engine as _;
-    if bytes.len() > 5 * 1024 * 1024 {
-        app.status = "image larger than 5 MB".into();
-        return;
-    }
-    app.images.push(proto::Image {
-        media_type: media_type.to_owned(),
-        data: base64::engine::general_purpose::STANDARD.encode(bytes),
-    });
-    app.status = format!("attached image ({} KB)", bytes.len() / 1024);
-}
-
-fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header()?;
-        writer.write_image_data(rgba)?;
-    }
-    Ok(out)
+fn add_image(app: &mut App, image: proto::Image) {
+    app.status = format!("attached image ({} KB)", image.data.len() * 3 / 4 / 1024);
+    app.images.push(image);
 }
 
 /// Opens the slot's config in `$EDITOR` as TOML, then sends it.

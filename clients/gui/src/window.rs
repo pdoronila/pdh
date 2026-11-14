@@ -1,52 +1,52 @@
-//! The window: sessions, transcript, approvals, composer, and UI plugin
-//! panels drawn from the same view trees as the TUI.
+//! The window: header (session, agent and model pickers), a collapsible
+//! sidebar of sessions, the transcript, approvals, the composer, and UI
+//! plugin panels drawn from the same view trees as the TUI.
+//!
+//! Drawing is split by area ([`crate::sidebar`], [`crate::transcript`],
+//! [`crate::panels`], [`crate::dialog`]); session logic comes from
+//! `pdh_client` so the TUI behaves the same.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, App, Application, Bounds, Context, FocusHandle, Hsla, KeyDownEvent, SharedString,
-    Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    AnyElement, App, Application, Bounds, Context, Entity, ExternalPaths, FocusHandle, Focusable,
+    Hsla, KeyBinding, KeyDownEvent, MouseButton, MouseMoveEvent, ScrollHandle, SharedString,
+    Subscription, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
 };
-use pdh_client::pdh_protocol::view::Node;
 use pdh_client::pdh_protocol::{self as proto};
-use pdh_client::view_model::{self, Action, Block};
-use pdh_client::{Endpoint, Item, ToolCall, Transcript, TurnStatus};
+use pdh_client::sessions::{self, Label};
+use pdh_client::view_model::Action;
+use pdh_client::{Endpoint, Transcript, attach};
 use tokio::sync::mpsc;
 
 use crate::bridge::{self, Cmd, Update};
+use crate::dialog::NewSession;
+use crate::input::{InputEvent, TextInput};
+use crate::persist::GuiState;
+use crate::theme;
 
-fn bg() -> Hsla {
-    rgb(0x1e1f22).into()
-}
-fn surface() -> Hsla {
-    rgb(0x2b2d31).into()
-}
-fn fg() -> Hsla {
-    rgb(0xdcdfe4).into()
-}
-fn dim() -> Hsla {
-    rgb(0x8a8f98).into()
-}
-fn accent() -> Hsla {
-    rgb(0x56b6c2).into()
-}
-fn green() -> Hsla {
-    rgb(0x98c379).into()
-}
-fn red() -> Hsla {
-    rgb(0xe06c75).into()
-}
-fn yellow() -> Hsla {
-    rgb(0xe5c07b).into()
-}
+actions!(
+    pdh_gui,
+    [
+        NewSessionAction,
+        ToggleSidebar,
+        TogglePanels,
+        Escape,
+        FocusComposer,
+        PrevSession,
+        NextSession,
+    ]
+);
+
+const ROOT: &str = "Root";
 
 pub fn run() {
     let home = std::env::var_os("PDH_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pdh")))
         .unwrap_or_else(|| PathBuf::from(".pdh"));
-    let mut endpoint = Endpoint::new(home, "pdh-gui");
+    let mut endpoint = Endpoint::new(home.clone(), "pdh-gui");
     endpoint.pdh_bin = std::env::var_os("PDH_BIN").map(PathBuf::from).or_else(|| {
         std::env::current_exe()
             .ok()
@@ -55,13 +55,14 @@ pub fn run() {
     });
     let (cmds, updates) = bridge::start(endpoint);
     Application::new().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        bind_keys(cx);
+        let bounds = Bounds::centered(None, size(px(1320.), px(860.)), cx);
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| Root::new(cmds, updates, window, cx)),
+            |window, cx| cx.new(|cx| Root::new(home, cmds, updates, true, window, cx)),
         );
         if let Err(e) = opened {
             eprintln!("could not open a window: {e}");
@@ -73,29 +74,95 @@ pub fn run() {
     });
 }
 
+pub fn bind_keys(cx: &mut App) {
+    crate::input::bind_keys(cx);
+    let c = Some(ROOT);
+    cx.bind_keys([
+        KeyBinding::new("cmd-n", NewSessionAction, c),
+        KeyBinding::new("cmd-b", ToggleSidebar, c),
+        KeyBinding::new("cmd-alt-b", TogglePanels, c),
+        KeyBinding::new("escape", Escape, c),
+        KeyBinding::new("cmd-l", FocusComposer, c),
+        KeyBinding::new("cmd-[", PrevSession, c),
+        KeyBinding::new("cmd-]", NextSession, c),
+    ]);
+}
+
+/// Which edge of a side panel is being dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Sidebar,
+    Panels,
+}
+
+/// The header dropdown that is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Picker {
+    Agent,
+    Model,
+}
+
 pub struct Root {
+    pub(crate) home: PathBuf,
     cmds: mpsc::UnboundedSender<Cmd>,
-    sessions: Vec<proto::SessionInfo>,
-    transcripts: HashMap<String, Transcript>,
-    current: Option<String>,
-    composer: String,
-    status: String,
-    connected: bool,
-    expanded: BTreeSet<String>,
+    /// Nested (subagents under parents), newest first otherwise.
+    pub(crate) sessions: Vec<proto::SessionInfo>,
+    pub(crate) transcripts: HashMap<String, Transcript>,
+    attached: HashSet<String>,
+    pub(crate) current: Option<String>,
+    pub(crate) status: String,
+    pub(crate) connected: bool,
+    /// Expanded tool calls and thinking rows.
+    pub(crate) expanded: BTreeSet<String>,
+    pub(crate) agent: HashMap<String, String>,
+    pub(crate) model: HashMap<String, String>,
+    /// Sessions with news since you last looked: true if a turn failed.
+    pub(crate) unread: HashMap<String, bool>,
+    pub(crate) ui: GuiState,
+    pub(crate) composer: Entity<TextInput>,
+    pub(crate) images: Vec<proto::Image>,
+    history: Vec<String>,
+    history_pos: Option<usize>,
+    draft: String,
+    /// Text and images typed before a session existed, sent once it does.
+    held: Option<(String, Vec<proto::Image>)>,
+    pub(crate) dialog: Option<NewSession>,
+    pub(crate) picker: Option<Picker>,
+    pub(crate) renaming: Option<(String, Entity<TextInput>, Subscription)>,
+    pub(crate) hovered_row: Option<String>,
+    pub(crate) scroll: ScrollHandle,
+    /// Keep the transcript scrolled to the newest output.
+    pub(crate) follow: bool,
+    pub(crate) drag: Option<Edge>,
+    pub(crate) profiles: Vec<proto::ProfileInfo>,
+    pub(crate) agents: Vec<proto::AgentInfo>,
+    pub(crate) models: Vec<String>,
+    focused: bool,
+    /// Desktop notifications (off in tests).
+    notify: bool,
     focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for Root {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
 }
 
 impl Root {
-    fn new(
+    pub(crate) fn new(
+        home: PathBuf,
         cmds: mpsc::UnboundedSender<Cmd>,
         mut updates: mpsc::UnboundedReceiver<Update>,
+        notify: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.spawn(async move |this, cx| {
             while let Some(update) = updates.recv().await {
                 let alive = this.update(cx, |this, cx| {
-                    this.apply(update);
+                    this.apply(update, cx);
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -104,30 +171,89 @@ impl Root {
             }
         })
         .detach();
+        let composer = cx.new(|cx| {
+            TextInput::new(
+                "Message PDH · Enter send · Shift-Enter newline · Up recalls · Cmd-N new session",
+                true,
+                cx,
+            )
+        });
+        let mut subscriptions = vec![cx.subscribe(&composer, |this, _, e: &InputEvent, cx| {
+            this.on_composer(e, cx);
+        })];
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            this.focused = window.is_window_active();
+            if this.focused
+                && let Some(c) = this.current.clone()
+            {
+                this.unread.remove(&c);
+            }
+            cx.notify();
+        }));
         let focus = cx.focus_handle();
-        focus.focus(window);
+        composer.read(cx).focus_handle(cx).focus(window);
+        let mut ui = GuiState::load(&home);
+        ui.clamp();
         Self {
+            home,
             cmds,
             sessions: Vec::new(),
             transcripts: HashMap::new(),
+            attached: HashSet::new(),
             current: None,
-            composer: String::new(),
             status: "connecting to the daemon…".into(),
             connected: false,
             expanded: BTreeSet::new(),
+            agent: HashMap::new(),
+            model: HashMap::new(),
+            unread: HashMap::new(),
+            ui,
+            composer,
+            images: Vec::new(),
+            history: Vec::new(),
+            history_pos: None,
+            draft: String::new(),
+            held: None,
+            dialog: None,
+            picker: None,
+            renaming: None,
+            hovered_row: None,
+            scroll: ScrollHandle::new(),
+            follow: true,
+            drag: None,
+            profiles: Vec::new(),
+            agents: Vec::new(),
+            models: Vec::new(),
+            focused: true,
+            notify,
             focus,
+            _subscriptions: subscriptions,
         }
     }
 
-    /// For tests: a window with no daemon.
-    #[cfg(test)]
-    pub fn detached(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (cmds, _rx) = mpsc::unbounded_channel();
-        let (_tx, updates) = mpsc::unbounded_channel();
-        Self::new(cmds, updates, window, cx)
+    pub(crate) fn send(&self, cmd: Cmd) {
+        let _ = self.cmds.send(cmd);
     }
 
-    pub fn apply(&mut self, update: Update) {
+    pub(crate) fn transcript(&self) -> Option<&Transcript> {
+        self.transcripts.get(self.current.as_deref()?)
+    }
+
+    pub(crate) fn running(&self) -> bool {
+        self.transcript().is_some_and(Transcript::running)
+    }
+
+    pub(crate) fn info(&self, id: &str) -> Option<&proto::SessionInfo> {
+        self.sessions.iter().find(|s| s.session_id == id)
+    }
+
+    fn save_ui(&self) {
+        self.ui.save(&self.home);
+    }
+
+    // ---- daemon updates --------------------------------------------------
+
+    pub fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
         match update {
             Update::Connected(version) => {
                 self.connected = true;
@@ -135,90 +261,305 @@ impl Root {
             }
             Update::Disconnected(why) => {
                 self.connected = false;
+                self.attached.clear();
                 self.status = why;
             }
             Update::Sessions(list) => {
+                self.sessions = sessions::nest(list);
                 if self.current.is_none() {
-                    self.current = list
-                        .iter()
-                        .find(|s| s.state != proto::SessionState::Stopped)
-                        .map(|s| s.session_id.clone());
+                    let last = self.ui.last_session.clone();
+                    self.current = last.filter(|l| self.info(l).is_some()).or_else(|| {
+                        self.sessions
+                            .iter()
+                            .find(|s| s.parent.is_none())
+                            .map(|s| s.session_id.clone())
+                    });
                 }
-                self.sessions = list;
+                self.attach_live();
             }
-            Update::Event(session, event) => {
-                self.transcripts.entry(session).or_default().apply(&event);
-            }
+            Update::Event(session, event) => self.on_event(session, &event, cx),
             Update::Created(id) => {
-                self.current = Some(id);
                 self.status = "session started".into();
+                self.switch_to(&id, cx);
+                if let Some((text, images)) = self.held.take() {
+                    self.submit_now(id, text, images, cx);
+                }
             }
             Update::Status(s) => self.status = s,
+            Update::Profiles(list) => {
+                if let Some(d) = self.dialog.as_mut() {
+                    d.profiles_loaded(&list, &self.ui);
+                }
+                self.profiles = list;
+            }
+            Update::Agents(list) => self.agents = list,
+            Update::Models(list) => self.models = list,
         }
     }
 
-    fn transcript(&self) -> Option<&Transcript> {
-        self.transcripts.get(self.current.as_deref()?)
+    /// Attaches the current session, its subagents, and every live session
+    /// (for notifications), each from where its transcript left off.
+    fn attach_live(&mut self) {
+        let wanted: Vec<(String, Option<PathBuf>)> = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.state != proto::SessionState::Stopped
+                    || self.current.as_deref() == Some(&s.session_id)
+            })
+            .map(|s| (s.session_id.clone(), s.profile.clone()))
+            .collect();
+        for (id, profile) in wanted {
+            self.attach(&id, profile);
+        }
     }
 
-    fn send(&self, cmd: Cmd) {
-        let _ = self.cmds.send(cmd);
-    }
-
-    fn on_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let k = &event.keystroke;
-        if k.modifiers.platform || k.modifiers.control {
-            if k.modifiers.control
-                && k.key == "c"
-                && let Some(id) = self.current.clone()
-            {
-                self.send(Cmd::Cancel(id));
-            }
+    fn attach(&mut self, id: &str, profile: Option<PathBuf>) {
+        if !self.attached.insert(id.to_owned()) {
             return;
         }
-        match k.key.as_str() {
-            "enter" if k.modifiers.shift => self.composer.push('\n'),
-            "enter" => self.submit(),
-            "backspace" => {
-                self.composer.pop();
+        let from_seq = self.transcripts.get(id).map_or(0, Transcript::next_seq);
+        self.send(Cmd::Attach {
+            session: id.to_owned(),
+            profile,
+            from_seq,
+        });
+    }
+
+    fn on_event(&mut self, session: String, event: &proto::Event, cx: &mut Context<Self>) {
+        let applied = self
+            .transcripts
+            .entry(session.clone())
+            .or_default()
+            .apply(event);
+        if !applied {
+            return;
+        }
+        match sessions::label(event) {
+            Some(Label::Agent(a)) => {
+                self.agent.insert(session.clone(), a);
             }
-            "escape" => self.composer.clear(),
-            _ => {
-                if let Some(ch) = &k.key_char {
-                    self.composer.push_str(ch);
-                }
+            Some(Label::Model(m)) => {
+                self.model.insert(session.clone(), m);
             }
+            None => {}
+        }
+        let current = self.current.as_deref() == Some(session.as_str());
+        if current && self.follow {
+            self.scroll.scroll_to_bottom();
+        }
+        let watching = self.focused && current;
+        if let Some(failed) = sessions::turn_ended(event)
+            && !watching
+        {
+            self.unread.insert(session.clone(), failed);
+        }
+        let title = sessions::title_of(&self.sessions, &session);
+        if self.notify
+            && let Some(text) = sessions::notification(event, &title, watching)
+        {
+            notify(text);
+        }
+        let _ = cx;
+    }
+
+    // ---- sessions ----------------------------------------------------------
+
+    pub(crate) fn switch_to(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.current = Some(id.to_owned());
+        self.unread.remove(id);
+        self.ui.last_session = Some(id.to_owned());
+        self.save_ui();
+        self.follow = true;
+        self.scroll.scroll_to_bottom();
+        self.picker = None;
+        let profile = self.info(id).and_then(|s| s.profile.clone());
+        self.attach(id, profile);
+        cx.notify();
+    }
+
+    fn step_session(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let roots: Vec<String> = self.sessions.iter().map(|s| s.session_id.clone()).collect();
+        if roots.is_empty() {
+            return;
+        }
+        let at = self
+            .current
+            .as_ref()
+            .and_then(|c| roots.iter().position(|r| r == c))
+            .unwrap_or(0) as isize;
+        let next = (at + delta).rem_euclid(roots.len() as isize) as usize;
+        let id = roots[next].clone();
+        self.switch_to(&id, cx);
+    }
+
+    pub(crate) fn open_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_none() {
+            let workspace = self
+                .ui
+                .recent_workspaces
+                .first()
+                .cloned()
+                .or_else(|| std::env::current_dir().ok());
+            let dialog =
+                NewSession::new(workspace.as_deref(), &self.ui, &self.profiles, window, cx);
+            self.send(Cmd::ListProfiles { workspace });
+            self.send(Cmd::ListAgents { session: None });
+            self.dialog = Some(dialog);
         }
         cx.notify();
     }
 
-    fn submit(&mut self) {
-        let text = self.composer.trim().to_owned();
-        if text.is_empty() {
+    /// Starts the session the dialog describes; the composer's text goes
+    /// once it is up.
+    pub(crate) fn start_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.dialog.as_ref() else {
             return;
+        };
+        let Some(create) = d.create(cx) else {
+            self.status = "pick a profile and an existing workspace folder".into();
+            cx.notify();
+            return;
+        };
+        if let Cmd::Create {
+            profile,
+            workspace,
+            agent,
+            ..
+        } = &create
+        {
+            self.ui.used_workspace(workspace);
+            self.ui.last_profile = Some(profile.clone());
+            self.ui.last_agent = agent.clone();
+            self.save_ui();
         }
-        match self.current.clone() {
-            Some(session) => {
-                self.send(Cmd::Submit { session, text });
-                self.composer.clear();
+        let text = self.composer.read(cx).text().trim().to_owned();
+        if !text.is_empty() || !self.images.is_empty() {
+            self.held = Some((text, std::mem::take(&mut self.images)));
+            self.composer.update(cx, |c, cx| c.set_text("", cx));
+        }
+        self.send(create);
+        self.dialog = None;
+        self.status = "starting the session…".into();
+        self.focus_composer(window, cx);
+    }
+
+    // ---- composer ----------------------------------------------------------
+
+    fn on_composer(&mut self, e: &InputEvent, cx: &mut Context<Self>) {
+        match e {
+            InputEvent::Submit => self.submit(cx),
+            InputEvent::Changed => {
+                // Editing a recalled prompt makes it a new draft.
+                let text = self.composer.read(cx).text();
+                if self
+                    .history_pos
+                    .is_some_and(|i| self.history.get(i).map(String::as_str) != Some(text))
+                {
+                    self.history_pos = None;
+                }
             }
-            None => {
-                // No session yet: start one with the mock profile in the cwd,
-                // a sensible default for trying the client.
-                let cwd = std::env::current_dir().unwrap_or_default();
-                let profile = std::env::var_os("PDH_PROFILE")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| cwd.join("profiles/minimal.toml"));
-                self.send(Cmd::Create {
-                    profile,
-                    workspace: cwd,
-                });
-                self.status = "starting a session; send again once it is up".into();
+            InputEvent::HistoryPrev => self.recall(true, cx),
+            InputEvent::HistoryNext => self.recall(false, cx),
+            InputEvent::PasteImage(image) => match media_type(image.format) {
+                Some(mt) => self.add_image(attach::image(mt, &image.bytes)),
+                None => self.status = "that image format can't be attached".into(),
+            },
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn add_image(&mut self, image: Result<proto::Image, attach::AttachError>) {
+        match image {
+            Ok(img) => {
+                self.status = format!("attached image ({} KB)", img.data.len() * 3 / 4 / 1024);
+                self.images.push(img);
             }
+            Err(e) => self.status = e.to_string(),
         }
     }
 
-    fn run_action(&mut self, action: &Action) {
+    fn recall(&mut self, older: bool, cx: &mut Context<Self>) {
+        if self.history.is_empty() {
+            return;
+        }
+        let composer_text = self.composer.read(cx).text().to_owned();
+        if self.history_pos.is_none() && !composer_text.is_empty() && older {
+            // Only recall from an empty composer or while already recalling.
+            return;
+        }
+        let next = match (self.history_pos, older) {
+            (None, true) => {
+                self.draft = composer_text;
+                Some(self.history.len() - 1)
+            }
+            (None, false) => return,
+            (Some(0), true) => Some(0),
+            (Some(i), true) => Some(i - 1),
+            (Some(i), false) if i + 1 < self.history.len() => Some(i + 1),
+            (Some(_), false) => None,
+        };
+        let text = match next {
+            Some(i) => self.history[i].clone(),
+            None => std::mem::take(&mut self.draft),
+        };
+        self.history_pos = next;
+        self.composer.update(cx, |c, cx| c.set_text(&text, cx));
+    }
+
+    pub(crate) fn submit(&mut self, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).text().trim().to_owned();
+        if text.is_empty() && self.images.is_empty() {
+            return;
+        }
+        let Some(session) = self.current.clone() else {
+            self.status = "no session yet: Cmd-N starts one (your message is kept)".into();
+            return;
+        };
+        if self.running() {
+            self.status = "a turn is running: Stop it first (Esc)".into();
+            return;
+        }
+        let images = std::mem::take(&mut self.images);
+        self.submit_now(session, text, images, cx);
+        self.composer.update(cx, |c, cx| c.set_text("", cx));
+        self.history_pos = None;
+    }
+
+    fn submit_now(
+        &mut self,
+        session: String,
+        text: String,
+        images: Vec<proto::Image>,
+        cx: &mut Context<Self>,
+    ) {
+        if !text.is_empty() && self.history.last() != Some(&text) {
+            self.history.push(text.clone());
+        }
+        self.follow = true;
+        self.scroll.scroll_to_bottom();
+        self.send(Cmd::Submit {
+            session,
+            text,
+            images,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if let Some(id) = self.current.clone()
+            && self.running()
+        {
+            self.send(Cmd::Cancel(id));
+            self.status = "stopping…".into();
+        }
+    }
+
+    pub(crate) fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.read(cx).focus_handle(cx).focus(window);
+    }
+
+    pub(crate) fn run_action(&mut self, action: &Action) {
         if let Some(session) = self.current.clone() {
             self.status = format!("{} → {}", action.label, action.command);
             self.send(Cmd::UiCommand {
@@ -229,472 +570,930 @@ impl Root {
             });
         }
     }
+
+    /// The approval to show: the current session's, then its subagents'.
+    pub(crate) fn approval(&self) -> Option<(String, pdh_client::Approval)> {
+        let current = self.current.as_deref()?;
+        sessions::approval_in(&self.sessions, &self.transcripts, current, &BTreeSet::new())
+            .map(|(s, a)| (s.to_owned(), a.clone()))
+    }
+
+    pub(crate) fn answer(&mut self, approved: bool) {
+        if let Some((session, a)) = self.approval() {
+            self.send(Cmd::Approve {
+                session,
+                call_id: a.call_id,
+                approved,
+            });
+        }
+    }
+
+    // ---- actions -------------------------------------------------------------
+
+    fn on_new_session(
+        &mut self,
+        _: &NewSessionAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_new_session(window, cx);
+    }
+
+    fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        self.ui.sidebar_open = !self.ui.sidebar_open;
+        self.save_ui();
+        cx.notify();
+    }
+
+    fn on_toggle_panels(&mut self, _: &TogglePanels, _: &mut Window, cx: &mut Context<Self>) {
+        self.ui.panels_open = !self.ui.panels_open;
+        self.save_ui();
+        cx.notify();
+    }
+
+    fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.take().is_some()
+            || self.picker.take().is_some()
+            || self.renaming.take().is_some()
+        {
+            self.focus_composer(window, cx);
+        } else if self.running() {
+            self.stop();
+        } else if !self.images.is_empty() {
+            self.images.clear();
+            self.status = "images removed".into();
+        }
+        cx.notify();
+    }
+
+    fn on_focus_composer(
+        &mut self,
+        _: &FocusComposer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_composer(window, cx);
+    }
+
+    fn on_prev(&mut self, _: &PrevSession, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_session(-1, cx);
+    }
+
+    fn on_next(&mut self, _: &NextSession, _: &mut Window, cx: &mut Context<Self>) {
+        self.step_session(1, cx);
+    }
+
+    /// Y / N answer the approval when the composer is empty.
+    fn on_key_capture(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        if self.dialog.is_some()
+            || self.renaming.is_some()
+            || k.modifiers.platform
+            || k.modifiers.control
+            || k.modifiers.alt
+            || !self.composer.read(cx).is_empty()
+            || self.approval().is_none()
+        {
+            return;
+        }
+        match k.key.as_str() {
+            "y" => self.answer(true),
+            "n" => self.answer(false),
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn on_drop(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        let mut mentioned = Vec::new();
+        for path in paths.paths() {
+            if attach::is_image_path(path) {
+                self.add_image(attach::image_file(path));
+            } else {
+                mentioned.push(path.display().to_string());
+            }
+        }
+        if !mentioned.is_empty() {
+            let text = format!("{} ", mentioned.join(" "));
+            self.composer.update(cx, |c, cx| c.insert(&text, cx));
+        }
+        cx.notify();
+    }
+
+    fn on_drag_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edge) = self.drag else {
+            return;
+        };
+        if !e.dragging() {
+            self.drag = None;
+            self.save_ui();
+            return;
+        }
+        let x: f32 = e.position.x.into();
+        match edge {
+            Edge::Sidebar => self.ui.sidebar_width = x,
+            Edge::Panels => {
+                let width: f32 = window.viewport_size().width.into();
+                self.ui.panels_width = width - x;
+            }
+        }
+        self.ui.clamp();
+        cx.notify();
+    }
 }
 
 impl Render for Root {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Back at the bottom after scrolling up: follow again.
+        if !self.follow && at_bottom(&self.scroll) {
+            self.follow = true;
+        }
+        let views = self
+            .transcript()
+            .map(|t| pdh_client::view_model::views(&t.views).len())
+            .unwrap_or(0);
+        let panels = self.ui.panels_open && views > 0;
         div()
+            .id("root")
+            .key_context(ROOT)
+            .track_focus(&self.focus)
+            .relative()
             .size_full()
             .flex()
-            .bg(bg())
-            .text_color(fg())
+            .flex_col()
+            .bg(theme::bg())
+            .text_color(theme::fg())
             .text_sm()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _w, cx| this.on_key(e, cx)))
-            .child(self.sidebar(cx))
+            .on_action(cx.listener(Self::on_new_session))
+            .on_action(cx.listener(Self::on_toggle_sidebar))
+            .on_action(cx.listener(Self::on_toggle_panels))
+            .on_action(cx.listener(Self::on_escape))
+            .on_action(cx.listener(Self::on_focus_composer))
+            .on_action(cx.listener(Self::on_prev))
+            .on_action(cx.listener(Self::on_next))
+            .capture_key_down(cx.listener(Self::on_key_capture))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.on_drop(paths, cx)))
+            .on_mouse_move(cx.listener(Self::on_drag_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    if this.drag.take().is_some() {
+                        this.save_ui();
+                    }
+                }),
+            )
+            .child(self.header(views, cx))
             .child(
                 div()
                     .flex_1()
+                    .min_h_0()
                     .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .px_3()
-                            .py_2()
-                            .text_color(if self.connected { dim() } else { red() })
-                            .child(self.status.clone()),
-                    )
+                    .when(self.ui.sidebar_open, |d| {
+                        d.child(self.sidebar(cx)).child(drag_handle(
+                            "drag-sidebar",
+                            Edge::Sidebar,
+                            cx,
+                        ))
+                    })
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
-                            .min_h_0()
+                            .flex_col()
                             .child(self.transcript_view(cx))
-                            .child(self.panels_view(cx)),
+                            .children(self.approval_bar(cx))
+                            .child(self.composer_view(cx)),
                     )
-                    .children(self.approval_bar(cx))
-                    .child(self.composer_view()),
+                    .when(panels, |d| {
+                        d.child(drag_handle("drag-panels", Edge::Panels, cx))
+                            .child(self.panels_view(cx))
+                    }),
             )
+            .children(self.picker_view(cx))
+            .children(self.dialog_view(window, cx))
     }
 }
 
 impl Root {
-    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = div()
-            .w(px(240.))
-            .h_full()
+    fn header(&self, views: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.current.clone();
+        let title = current
+            .as_deref()
+            .map(|c| sessions::title_of(&self.sessions, c))
+            .unwrap_or_else(|| "No session".into());
+        let workspace = current
+            .as_deref()
+            .and_then(|c| self.info(c))
+            .and_then(|s| s.workspace.as_ref())
+            .and_then(|w| w.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
+        let agent = current.as_deref().and_then(|c| self.agent.get(c)).cloned();
+        let model = current.as_deref().and_then(|c| self.model.get(c)).cloned();
+        div()
+            .h(px(40.))
+            .flex_none()
             .flex()
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .bg(surface())
-            .child(div().text_color(accent()).pb_2().child("Sessions"));
-        for s in &self.sessions {
-            let id = s.session_id.clone();
-            let (mark, color) = match s.state {
-                proto::SessionState::Running => ("●", green()),
-                proto::SessionState::Waiting => ("?", yellow()),
-                proto::SessionState::Idle => ("○", accent()),
-                proto::SessionState::Stopped => ("·", dim()),
-            };
-            let current = self.current.as_deref() == Some(id.as_str());
-            let title = s.title.clone().unwrap_or_else(|| "(new session)".into());
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("session-{id}")))
-                    .flex()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .when(current, |d| d.bg(bg()))
-                    .child(div().text_color(color).child(mark))
-                    .child(div().truncate().child(title))
-                    .on_click(cx.listener(move |this, _e, _w, cx| {
-                        this.current = Some(id.clone());
-                        this.send(Cmd::Attach(id.clone()));
+            .items_center()
+            .gap_2()
+            .px_3()
+            .border_b_1()
+            .border_color(theme::border())
+            .bg(theme::surface())
+            .child(
+                icon_button("toggle-sidebar", "☰", "Sidebar (Cmd-B)").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.ui.sidebar_open = !this.ui.sidebar_open;
+                        this.save_ui();
                         cx.notify();
-                    })),
-            );
-        }
-        list
-    }
-
-    fn transcript_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut col = div()
-            .id("transcript")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_2();
-        let Some(t) = self.transcript() else {
-            return col.child(div().text_color(dim()).child(
-                "No session. Start one with `pdh tui` or type a message to start one here.",
-            ));
-        };
-        for turn in t.turns.iter().filter(|t| t.number > 0) {
-            col = col.child(div().text_color(accent()).child(format!("› {}", turn.user)));
-            for item in &turn.items {
-                col = match item {
-                    Item::Text {
-                        text, streaming, ..
-                    } => col
-                        .child(div().child(format!("{text}{}", if *streaming { "▍" } else { "" }))),
-                    Item::Tool(call) => col.child(self.tool_view(call, cx)),
-                    Item::Note(n) => col.child(div().text_color(dim()).child(n.clone())),
-                };
-            }
-            let footer = match &turn.status {
-                TurnStatus::Running => None,
-                TurnStatus::Finished => Some((format!("── turn {} ──", turn.number), dim())),
-                TurnStatus::Failed(e) => {
-                    Some((format!("── turn {} failed: {e} ──", turn.number), red()))
-                }
-                TurnStatus::Cancelled => {
-                    Some((format!("── turn {} cancelled ──", turn.number), yellow()))
-                }
-            };
-            if let Some((text, color)) = footer {
-                col = col.child(div().text_color(color).child(text));
-            }
-        }
-        col
-    }
-
-    fn tool_view(&self, call: &ToolCall, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.expanded.contains(&call.call_id);
-        let (mark, color) = match call.status.as_deref() {
-            None if call.approval.as_ref().is_some_and(|a| a.approved.is_none()) => ("?", yellow()),
-            None => ("…", accent()),
-            Some("ok") => ("✓", green()),
-            Some("cancelled") => ("⊘", yellow()),
-            Some(_) => ("✗", red()),
-        };
-        let id = call.call_id.clone();
-        let mut el = div()
-            .flex()
-            .flex_col()
-            .pl_2()
-            .border_l_1()
-            .border_color(surface())
+                    },
+                )),
+            )
             .child(
                 div()
-                    .id(SharedString::from(format!("call-{id}")))
                     .flex()
-                    .gap_2()
-                    .child(div().text_color(dim()).child(if open { "▾" } else { "▸" }))
-                    .child(div().text_color(rgb(0xc678dd)).child(call.name.clone()))
-                    .child(div().truncate().child(call.summary()))
-                    .child(div().text_color(color).child(mark))
-                    .on_click(cx.listener(move |this, _e, _w, cx| {
-                        if !this.expanded.remove(&id) {
-                            this.expanded.insert(id.clone());
+                    .flex_col()
+                    .min_w_0()
+                    .child(div().truncate().child(title))
+                    .children(workspace.map(|w| div().text_xs().text_color(theme::dim()).child(w))),
+            )
+            .when(current.is_some(), |d| {
+                d.child(
+                    chip(
+                        "agent-chip",
+                        &format!("agent: {}", agent.as_deref().unwrap_or("default")),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.picker = (this.picker != Some(Picker::Agent)).then_some(Picker::Agent);
+                        this.send(Cmd::ListAgents {
+                            session: this.current.clone(),
+                        });
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    chip(
+                        "model-chip",
+                        &format!("model: {}", model.as_deref().unwrap_or("—")),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.picker = (this.picker != Some(Picker::Model)).then_some(Picker::Model);
+                        if let Some(session) = this.current.clone() {
+                            this.send(Cmd::ListModels { session });
                         }
                         cx.notify();
                     })),
-            );
-        if open {
-            if let Some((decision, reason)) = &call.policy {
-                el = el.child(div().text_color(dim()).child(format!(
-                    "policy: {decision}{}",
-                    reason.as_deref().map(|r| format!(" — {r}")).unwrap_or_default()
-                )));
-            }
-            let output = if call.output.is_empty() {
-                match &call.result {
-                    serde_json::Value::Null => String::new(),
-                    serde_json::Value::String(s) => s.clone(),
-                    v => serde_json::to_string_pretty(v).unwrap_or_default(),
-                }
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_xs()
+                    .truncate()
+                    .max_w(px(420.))
+                    .text_color(if self.connected {
+                        theme::dim()
+                    } else {
+                        theme::red()
+                    })
+                    .child(self.status.clone()),
+            )
+            .child(
+                button("new-session", "+ New", theme::accent())
+                    .on_click(cx.listener(|this, _, window, cx| this.open_new_session(window, cx))),
+            )
+            .when(views > 0, |d| {
+                d.child(
+                    icon_button("toggle-panels", "▤", "Panels (Cmd-Alt-B)").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.ui.panels_open = !this.ui.panels_open;
+                            this.save_ui();
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
+    }
+
+    fn picker_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let picker = self.picker?;
+        let session = self.current.clone()?;
+        let (title, items): (&str, Vec<(String, String)>) = match picker {
+            Picker::Agent => (
+                "Switch agent",
+                self.agents
+                    .iter()
+                    .map(|a| (a.name.clone(), a.description.clone()))
+                    .collect(),
+            ),
+            Picker::Model => (
+                "Switch model",
+                self.models
+                    .iter()
+                    .map(|m| (m.clone(), String::new()))
+                    .collect(),
+            ),
+        };
+        let mut list = div()
+            .id("picker")
+            .absolute()
+            .top(px(44.))
+            .left(px(if self.ui.sidebar_open {
+                self.ui.sidebar_width + 120.
             } else {
-                strip_ansi(&call.output)
-            };
-            if !output.is_empty() {
-                el = el.child(
-                    div()
-                        .p_2()
-                        .rounded_md()
-                        .bg(surface())
-                        .font_family("Menlo")
-                        .text_xs()
-                        .child(output),
-                );
-            }
+                160.
+            }))
+            .w(px(360.))
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .p_2()
+            .rounded_md()
+            .bg(theme::raised())
+            .border_1()
+            .border_color(theme::border())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(div().text_xs().text_color(theme::dim()).px_2().child(title));
+        if items.is_empty() {
+            list = list.child(div().px_2().text_color(theme::dim()).child("loading…"));
         }
-        el.into_any_element()
+        for (i, (name, description)) in items.into_iter().enumerate() {
+            let s = session.clone();
+            let n = name.clone();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("pick-{i}")))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|st| st.bg(theme::surface()))
+                    .child(name)
+                    .when(!description.is_empty(), |d| {
+                        d.child(div().text_xs().text_color(theme::dim()).child(description))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match picker {
+                            Picker::Agent => this.send(Cmd::SetAgent {
+                                session: s.clone(),
+                                name: n.clone(),
+                            }),
+                            Picker::Model => {
+                                let (provider, model) = match n.split_once('/') {
+                                    Some((p, m)) => (p.to_owned(), Some(m.to_owned())),
+                                    None => (n.clone(), None),
+                                };
+                                this.send(Cmd::SetModel {
+                                    session: s.clone(),
+                                    provider,
+                                    model,
+                                });
+                            }
+                        }
+                        this.status = format!("switching to {n}");
+                        this.picker = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        Some(list.into_any_element())
     }
 
     fn approval_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let session = self.current.clone()?;
-        let a = self.transcript()?.pending.values().next()?.clone();
-        let (yes, no) = (a.call_id.clone(), a.call_id.clone());
-        let (s1, s2) = (session.clone(), session);
+        let (session, a) = self.approval()?;
+        let from_subagent = self.current.as_deref() != Some(session.as_str());
+        let input = serde_json::to_string(&a.input).unwrap_or_default();
+        let input: String = input.chars().take(400).collect();
         Some(
             div()
                 .mx_3()
+                .mb_2()
                 .p_3()
                 .rounded_md()
                 .border_1()
-                .border_color(yellow())
+                .border_color(if a.guarded {
+                    theme::red()
+                } else {
+                    theme::yellow()
+                })
+                .bg(theme::surface())
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(format!("Approve {} {}?", a.name, a.input))
-                .children(
-                    a.reason
-                        .clone()
-                        .map(|r| div().text_color(dim()).child(format!("policy: {r}"))),
-                )
                 .child(
                     div()
                         .flex()
                         .gap_2()
-                        .child(button("approve", "Approve", green()).on_click(cx.listener(
-                            move |this, _e, _w, _cx| {
-                                this.send(Cmd::Approve {
-                                    session: s1.clone(),
-                                    call_id: yes.clone(),
-                                    approved: true,
-                                })
-                            },
-                        )))
-                        .child(button("deny", "Deny", red()).on_click(cx.listener(
-                            move |this, _e, _w, _cx| {
-                                this.send(Cmd::Approve {
-                                    session: s2.clone(),
-                                    call_id: no.clone(),
-                                    approved: false,
-                                })
-                            },
-                        ))),
+                        .child(div().text_color(theme::yellow()).child("Approve"))
+                        .child(div().text_color(theme::purple()).child(a.name.clone()))
+                        .when(from_subagent, |d| {
+                            d.child(div().text_color(theme::dim()).child(format!(
+                                "in subagent {}",
+                                sessions::title_of(&self.sessions, &session)
+                            )))
+                        })
+                        .when(a.guarded, |d| {
+                            d.child(
+                                div()
+                                    .text_color(theme::red())
+                                    .child("guarded: a human must decide"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_xs()
+                        .text_color(theme::dim())
+                        .child(input),
+                )
+                .children(a.reason.clone().map(|r| {
+                    div()
+                        .text_xs()
+                        .text_color(theme::dim())
+                        .child(format!("policy: {r}"))
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(button("approve", "Approve (Y)", theme::green()).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.answer(true);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            button("deny", "Deny (N)", theme::red()).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.answer(false);
+                                    cx.notify();
+                                },
+                            )),
+                        ),
                 )
                 .into_any_element(),
         )
     }
 
-    fn composer_view(&self) -> impl IntoElement {
-        let empty = self.composer.is_empty();
+    fn composer_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let running = self.running();
         div()
             .m_3()
+            .mt_1()
             .p_3()
-            .rounded_md()
-            .bg(surface())
-            .min_h(px(48.))
-            .text_color(if empty { dim() } else { fg() })
-            .child(if empty {
-                "Type a message · Enter send · Shift-Enter newline · Ctrl-C cancel".to_owned()
-            } else {
-                format!("{}▍", self.composer)
-            })
-    }
-
-    fn panels_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut col = div()
-            .id("panels")
-            .w(px(380.))
-            .h_full()
-            .overflow_y_scroll()
-            .p_3()
+            .rounded_lg()
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
             .flex()
             .flex_col()
-            .gap_3()
-            .border_l_1()
-            .border_color(surface());
-        let Some(t) = self.transcript() else {
-            return col;
-        };
-        let actions = view_model::actions(&t.views);
-        let mut index = 0usize;
-        for v in view_model::views(&t.views) {
-            col = col.child(
+            .gap_2()
+            .when(!self.images.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .children(self.images.iter().enumerate().map(|(i, img)| {
+                            div()
+                                .id(SharedString::from(format!("image-{i}")))
+                                .px_2()
+                                .rounded_md()
+                                .bg(theme::raised())
+                                .text_xs()
+                                .cursor_pointer()
+                                .child(format!(
+                                    "🖼 {} · {} KB  ✕",
+                                    img.media_type.trim_start_matches("image/"),
+                                    img.data.len() * 3 / 4 / 1024
+                                ))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if i < this.images.len() {
+                                        this.images.remove(i);
+                                    }
+                                    cx.notify();
+                                }))
+                        })),
+                )
+            })
+            .child(
                 div()
-                    .text_xs()
-                    .text_color(dim())
-                    .child(format!("{} · {}", v.plugin, v.view)),
-            );
-            col = col.child(render_node(v.tree, &actions, &mut index, cx));
-        }
-        col
+                    .flex()
+                    .items_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("composer-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .max_h(px(240.))
+                            .overflow_y_scroll()
+                            .child(self.composer.clone()),
+                    )
+                    .child(if running {
+                        button("stop", "■ Stop", theme::red()).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.stop();
+                                cx.notify();
+                            },
+                        ))
+                    } else {
+                        button("send", "Send ↵", theme::accent())
+                            .on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
+                    }),
+            )
     }
 }
 
-fn button(id: &str, label: &str, color: Hsla) -> gpui::Stateful<gpui::Div> {
+/// Whether the transcript is scrolled to (or within a few pixels of) the
+/// end.
+fn at_bottom(scroll: &ScrollHandle) -> bool {
+    let max: f32 = scroll.max_offset().height.into();
+    let y: f32 = scroll.offset().y.into();
+    -y >= max - 24.
+}
+
+fn drag_handle(id: &str, edge: Edge, cx: &mut Context<Root>) -> impl IntoElement {
     div()
         .id(SharedString::from(id.to_owned()))
+        .w(px(5.))
+        .h_full()
+        .flex_none()
+        .cursor_col_resize()
+        .hover(|s| s.bg(theme::border()))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                this.drag = Some(edge);
+                cx.stop_propagation();
+            }),
+        )
+}
+
+/// macOS notification, off the UI thread.
+fn notify(text: String) {
+    std::thread::spawn(move || {
+        let _ = notify_rust::Notification::new()
+            .summary("PDH")
+            .body(&text)
+            .show();
+    });
+}
+
+fn media_type(format: gpui::ImageFormat) -> Option<&'static str> {
+    match format {
+        gpui::ImageFormat::Png => Some("image/png"),
+        gpui::ImageFormat::Jpeg => Some("image/jpeg"),
+        gpui::ImageFormat::Webp => Some("image/webp"),
+        gpui::ImageFormat::Gif => Some("image/gif"),
+        _ => None,
+    }
+}
+
+pub fn button(id: &str, label: &str, color: Hsla) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(id.to_owned()))
+        .flex_none()
         .px_3()
         .py_1()
         .rounded_md()
         .border_1()
         .border_color(color)
         .text_color(color)
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::raised()))
         .child(label.to_owned())
 }
 
-/// A view tree as GPUI elements. `index` walks `actions` in the same order
-/// `view_model::actions` lists them, so each button runs its own command.
-pub fn render_node(
-    n: &Node,
-    actions: &[Action],
-    index: &mut usize,
-    cx: &mut Context<Root>,
-) -> AnyElement {
-    match n {
-        Node::Panel { title, children } => {
-            let mut el = div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .rounded_md()
-                .bg(surface());
-            if !title.is_empty() {
-                el = el.child(div().text_color(accent()).child(title.clone()));
-            }
-            for b in view_model::blocks(children) {
-                el = match b {
-                    Block::Stats(row) => el.child(div().flex().flex_wrap().gap_2().children(
-                        row.into_iter().map(|(label, value)| {
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(bg())
-                                .flex()
-                                .flex_col()
-                                .child(div().text_xs().text_color(dim()).child(label.to_owned()))
-                                .child(div().child(value.to_owned()))
-                        }),
-                    )),
-                    Block::Node(c) => el.child(render_node(c, actions, index, cx)),
-                };
-            }
-            el.into_any_element()
-        }
-        Node::Text { text } | Node::Markdown { text } => {
-            div().child(text.clone()).into_any_element()
-        }
-        Node::Stat { label, value } => div()
-            .flex()
-            .gap_2()
-            .child(div().text_color(dim()).child(label.clone()))
-            .child(value.clone())
-            .into_any_element(),
-        Node::List { items } => div()
-            .flex()
-            .flex_col()
-            .children(
-                items
-                    .iter()
-                    .map(|i| {
-                        div()
-                            .flex()
-                            .gap_1()
-                            .child("•")
-                            .child(render_node(i, actions, index, cx))
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .into_any_element(),
-        Node::Table { columns, rows } => {
-            let row = |cells: &[String], color: Hsla| {
-                div().flex().gap_2().text_color(color).children(
-                    cells
-                        .iter()
-                        .map(|c| div().w(px(72.)).truncate().child(c.clone())),
-                )
-            };
-            div()
-                .flex()
-                .flex_col()
-                .text_xs()
-                .child(row(columns, accent()))
-                .children(rows.iter().map(|r| row(r, fg())))
-                .into_any_element()
-        }
-        Node::Diff { text } => div()
-            .flex()
-            .flex_col()
-            .font_family("Menlo")
-            .text_xs()
-            .children(text.lines().map(|l| {
-                let color = if l.starts_with('+') {
-                    green()
-                } else if l.starts_with('-') {
-                    red()
-                } else {
-                    fg()
-                };
-                div().text_color(color).child(l.to_owned())
-            }))
-            .into_any_element(),
-        Node::Terminal { stream, text } => div()
-            .p_2()
-            .rounded_md()
-            .bg(bg())
-            .font_family("Menlo")
-            .text_xs()
-            .child(div().text_color(dim()).child(stream.clone()))
-            .child(strip_ansi(text))
-            .into_any_element(),
-        Node::Button { label, .. }
-        | Node::Form {
-            submit_label: label,
-            ..
-        } => {
-            let i = *index;
-            *index += 1;
-            let action = actions.get(i).cloned();
-            let mut el = button(&format!("action-{i}"), label, accent());
-            if let Some(action) = action {
-                el = el.on_click(cx.listener(move |this, _e, _w, cx| {
-                    this.run_action(&action);
-                    cx.notify();
-                }));
-            }
-            div().flex().child(el).into_any_element()
-        }
-        Node::Unsupported { kind } => div()
-            .text_color(dim())
-            .child(format!("[unsupported view node: {kind}]"))
-            .into_any_element(),
-    }
+pub fn icon_button(id: &str, label: &str, _hint: &str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(id.to_owned()))
+        .flex_none()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .text_color(theme::dim())
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::raised()).text_color(theme::fg()))
+        .child(label.to_owned())
 }
 
-/// Drops ANSI escape sequences (the GUI shows plain output).
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for c in chars.by_ref() {
-                    if c.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
+pub fn chip(id: &str, label: &str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(id.to_owned()))
+        .flex_none()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(theme::raised())
+        .text_xs()
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::border()))
+        .child(format!("{label} ▾"))
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, VisualTestContext};
+    use pdh_client::pdh_protocol::Event;
+    use serde_json::json;
 
     use super::*;
 
-    fn golden() -> pdh_client::pdh_protocol::Event {
-        let line = std::fs::read_to_string(
+    struct Harness {
+        root: Entity<Root>,
+        cmds: mpsc::UnboundedReceiver<Cmd>,
+        home: PathBuf,
+    }
+
+    impl Harness {
+        fn sent(&mut self) -> Vec<Cmd> {
+            let mut out = Vec::new();
+            while let Ok(c) = self.cmds.try_recv() {
+                out.push(c);
+            }
+            out
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    fn open(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext) {
+        cx.update(bind_keys);
+        let home = std::env::temp_dir().join(format!(
+            "pdh-gui-test-{}-{}",
+            std::process::id(),
+            pdh_client::pdh_protocol::SessionRef::from(format!(
+                "{:?}",
+                std::thread::current().id()
+            ))
+            .replace(['(', ')'], "")
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (_up_tx, up_rx) = mpsc::unbounded_channel();
+        let h = home.clone();
+        let (root, vcx) =
+            cx.add_window_view(move |window, cx| Root::new(h, cmd_tx, up_rx, false, window, cx));
+        (
+            Harness {
+                root,
+                cmds: cmd_rx,
+                home,
+            },
+            vcx,
+        )
+    }
+
+    fn fixture() -> Vec<Event> {
+        std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../fixtures/sessions/phase3-mock/session.jsonl"),
         )
-        .unwrap();
-        let mut e: pdh_client::pdh_protocol::Event =
-            serde_json::from_str(line.lines().next().unwrap()).unwrap();
-        e.seq = 1_000;
-        e.topic = "ui.view.updated".into();
-        e.payload = serde_json::from_str(
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+    }
+
+    fn event(seq: u64, topic: &str, payload: serde_json::Value) -> Box<Event> {
+        let mut e = fixture().remove(0);
+        e.seq = seq;
+        e.topic = topic.into();
+        e.payload = payload;
+        Box::new(e)
+    }
+
+    fn session(id: &str) -> proto::SessionInfo {
+        proto::SessionInfo {
+            session_id: id.into(),
+            title: Some("Fix the failing test".into()),
+            profile: None,
+            workspace: Some("/tmp/sample-repo".into()),
+            state: proto::SessionState::Idle,
+            head: None,
+            updated: None,
+            turns: 1,
+            forked_from: None,
+            parent: None,
+        }
+    }
+
+    /// A running turn in session `s`: `n` user message and nothing else.
+    fn running(root: &Entity<Root>, cx: &mut VisualTestContext) {
+        root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    event(1, "session.user", json!({ "text": "go" })),
+                ),
+                cx,
+            );
+        });
+    }
+
+    fn paint(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_sidebar_collapses_and_the_choice_is_saved(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        assert!(h.root.read_with(cx, |r, _| r.ui.sidebar_open));
+        cx.simulate_keystrokes("cmd-b");
+        assert!(!h.root.read_with(cx, |r, _| r.ui.sidebar_open));
+        assert!(!GuiState::load(&h.home).sidebar_open, "saved to gui.json");
+        paint(cx);
+        cx.simulate_keystrokes("cmd-b");
+        assert!(h.root.read_with(cx, |r, _| r.ui.sidebar_open));
+    }
+
+    #[gpui::test]
+    fn a_new_session_starts_and_then_gets_the_message_typed_before_it(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        cx.simulate_input("hello there");
+        cx.simulate_keystrokes("enter");
+        assert!(
+            !h.sent().iter().any(|c| matches!(c, Cmd::Submit { .. })),
+            "no session yet: nothing is sent"
+        );
+        cx.simulate_keystrokes("cmd-n");
+        assert!(h.root.read_with(cx, |r, _| r.dialog.is_some()));
+        let sent = h.sent();
+        assert!(
+            sent.iter().any(|c| matches!(c, Cmd::ListProfiles { .. })),
+            "{sent:?}"
+        );
+        let workspace = h.home.clone();
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Profiles(vec![
+                    proto::ProfileInfo {
+                        name: "minimal".into(),
+                        path: "/p/minimal.toml".into(),
+                        description: "The smallest agent.".into(),
+                    },
+                    proto::ProfileInfo {
+                        name: "coding".into(),
+                        path: "/p/coding.toml".into(),
+                        description: String::new(),
+                    },
+                ]),
+                cx,
+            );
+            let d = root.dialog.as_ref().unwrap();
+            assert_eq!(
+                d.profile.as_deref(),
+                Some(std::path::Path::new("/p/coding.toml"))
+            );
+            let text = workspace.display().to_string();
+            d.workspace.update(cx, |i, cx| i.set_text(&text, cx));
+        });
+        paint(cx);
+        // Enter in the workspace field starts it.
+        cx.simulate_keystrokes("enter");
+        let create = h
+            .sent()
+            .into_iter()
+            .find(|c| matches!(c, Cmd::Create { .. }))
+            .expect("session.create");
+        assert_eq!(
+            create,
+            Cmd::Create {
+                profile: "/p/coding.toml".into(),
+                workspace: std::path::absolute(&workspace).unwrap(),
+                agent: None,
+                title: None,
+            }
+        );
+        h.root.update(cx, |root, cx| {
+            assert!(root.dialog.is_none());
+            root.apply(Update::Created("new".into()), cx);
+        });
+        let sent = h.sent();
+        assert!(sent.contains(&Cmd::Attach {
+            session: "new".into(),
+            profile: None,
+            from_seq: 0
+        }));
+        assert!(
+            sent.contains(&Cmd::Submit {
+                session: "new".into(),
+                text: "hello there".into(),
+                images: Vec::new()
+            }),
+            "{sent:?}"
+        );
+        let state = GuiState::load(&h.home);
+        assert_eq!(state.last_session.as_deref(), Some("new"));
+        assert_eq!(
+            state.recent_workspaces[0],
+            std::path::absolute(&workspace).unwrap()
+        );
+    }
+
+    #[gpui::test]
+    fn escape_stops_a_running_turn_and_enter_waits_for_it(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        running(&h.root, cx);
+        assert!(h.root.read_with(cx, |r, _| r.running()));
+        h.sent();
+        cx.simulate_input("next");
+        cx.simulate_keystrokes("enter");
+        assert!(!h.sent().iter().any(|c| matches!(c, Cmd::Submit { .. })));
+        assert_eq!(
+            h.root
+                .read_with(cx, |r, cx| r.composer.read(cx).text().to_owned()),
+            "next",
+            "the text is kept"
+        );
+        cx.simulate_keystrokes("escape");
+        assert_eq!(h.sent(), [Cmd::Cancel("s".into())]);
+        paint(cx);
+    }
+
+    #[gpui::test]
+    fn y_answers_the_approval_when_the_composer_is_empty(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        running(&h.root, cx);
+        h.root.update(cx, |root, cx| {
+            for (seq, topic) in [(2, "tool.call.requested"), (3, "tool.call.approval.requested")] {
+                root.apply(
+                    Update::Event(
+                        "s".into(),
+                        event(seq, topic, json!({ "call_id": "c1", "name": "shell.exec", "input": { "cmd": "cargo test" } })),
+                    ),
+                    cx,
+                );
+            }
+        });
+        paint(cx);
+        h.sent();
+        cx.simulate_keystrokes("y");
+        assert_eq!(
+            h.sent(),
+            [Cmd::Approve {
+                session: "s".into(),
+                call_id: "c1".into(),
+                approved: true
+            }]
+        );
+        assert!(
+            h.root.read_with(cx, |r, cx| r.composer.read(cx).is_empty()),
+            "y was not typed"
+        );
+    }
+
+    #[gpui::test]
+    fn up_recalls_earlier_prompts(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+        });
+        for text in ["first", "second"] {
+            cx.simulate_input(text);
+            cx.simulate_keystrokes("enter");
+        }
+        assert_eq!(
+            h.sent()
+                .into_iter()
+                .filter(|c| matches!(c, Cmd::Submit { .. }))
+                .count(),
+            2
+        );
+        paint(cx);
+        cx.simulate_keystrokes("up");
+        let text = |cx: &mut VisualTestContext| {
+            h.root
+                .read_with(cx, |r, cx| r.composer.read(cx).text().to_owned())
+        };
+        assert_eq!(text(cx), "second");
+        cx.simulate_keystrokes("up");
+        assert_eq!(text(cx), "first");
+        cx.simulate_keystrokes("down");
+        assert_eq!(text(cx), "second");
+    }
+
+    /// The whole window paints a real session: markdown with a code block,
+    /// tool calls, and the cost-panel view the TUI test renders too.
+    #[gpui::test]
+    fn a_session_with_markdown_and_the_cost_panel_paints(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let mut view = fixture().remove(0);
+        view.seq = 1_000;
+        view.topic = "ui.view.updated".into();
+        view.payload = serde_json::from_str(
             &std::fs::read_to_string(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../fixtures/views/cost-panel.json"),
@@ -702,24 +1501,40 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        e
-    }
-
-    /// Acceptance (GPUI half): the cost-panel tree the TUI test renders is
-    /// laid out and painted by the native client without changes.
-    #[gpui::test]
-    fn the_cost_panel_view_renders_in_the_native_client(cx: &mut TestAppContext) {
-        let (root, cx) = cx.add_window_view(Root::detached);
-        root.update(cx, |root, cx| {
-            root.current = Some("s".into());
-            root.apply(Update::Event("s".into(), Box::new(golden())));
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            for e in fixture() {
+                root.apply(Update::Event("s".into(), Box::new(e)), cx);
+            }
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    event(
+                        999,
+                        "model.chunk",
+                        json!({ "text": "Done:\n\n```rust\nfn add() {}\n```\n- **one**\n- `two`" }),
+                    ),
+                ),
+                cx,
+            );
+            root.apply(Update::Event("s".into(), Box::new(view)), cx);
             let t = root.transcript().unwrap();
-            assert_eq!(view_model::actions(&t.views)[0].command, "reset");
-            cx.notify();
+            assert_eq!(
+                pdh_client::view_model::actions(&t.views)[0].command,
+                "reset"
+            );
+            // Expand every tool call so their bodies paint too.
+            let ids: Vec<String> = t
+                .turns
+                .iter()
+                .flat_map(|t| &t.items)
+                .filter_map(|i| match i {
+                    pdh_client::Item::Tool(c) => Some(c.call_id.clone()),
+                    _ => None,
+                })
+                .collect();
+            root.expanded.extend(ids);
         });
-        // Lays out and paints the whole window, panels included.
-        cx.run_until_parked();
-        cx.update(|window, _cx| window.refresh());
-        cx.run_until_parked();
+        paint(cx);
     }
 }

@@ -78,6 +78,18 @@ fn every_method_round_trips() {
             json!({"method":"session.close","params":{"session_id":"0190-abc"}}),
         ),
         (
+            SessionRename {
+                session_id: s(),
+                title: "Refactor calc".into(),
+            }
+            .into(),
+            json!({"method":"session.rename","params":{"session_id":"0190-abc","title":"Refactor calc"}}),
+        ),
+        (
+            ProfileList { workspace: None }.into(),
+            json!({"method":"profile.list","params":{}}),
+        ),
+        (
             SessionFork {
                 session_id: s(),
                 turn: 2,

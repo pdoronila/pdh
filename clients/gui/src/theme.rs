@@ -1,0 +1,46 @@
+//! Colors (a dark theme, matching the TUI's palette).
+
+use gpui::{Hsla, rgb, rgba};
+
+pub fn bg() -> Hsla {
+    rgb(0x1e1f22).into()
+}
+pub fn surface() -> Hsla {
+    rgb(0x2b2d31).into()
+}
+pub fn raised() -> Hsla {
+    rgb(0x35373c).into()
+}
+pub fn border() -> Hsla {
+    rgb(0x3c3f45).into()
+}
+pub fn fg() -> Hsla {
+    rgb(0xdcdfe4).into()
+}
+pub fn dim() -> Hsla {
+    rgb(0x8a8f98).into()
+}
+pub fn accent() -> Hsla {
+    rgb(0x56b6c2).into()
+}
+pub fn green() -> Hsla {
+    rgb(0x98c379).into()
+}
+pub fn red() -> Hsla {
+    rgb(0xe06c75).into()
+}
+pub fn yellow() -> Hsla {
+    rgb(0xe5c07b).into()
+}
+pub fn purple() -> Hsla {
+    rgb(0xc678dd).into()
+}
+pub fn code_bg() -> Hsla {
+    rgb(0x16171a).into()
+}
+pub fn selection() -> Hsla {
+    rgba(0x56b6c255).into()
+}
+pub fn scrim() -> Hsla {
+    rgba(0x0000_0099).into()
+}

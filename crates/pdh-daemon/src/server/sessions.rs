@@ -476,6 +476,31 @@ impl Sessions {
         Ok(r)
     }
 
+    /// Sets a session's title (`sessions/<id>/title`, which [`Self::list`]
+    /// reads); an empty title removes it. False if there is no such session.
+    pub fn rename(&self, id: &str, title: &str) -> Result<bool, DaemonError> {
+        // An id is one path segment: never let it walk out of the sessions dir.
+        if id.is_empty() || id.contains(['/', '\\']) || id.starts_with('.') {
+            return Ok(false);
+        }
+        let dir = self.sessions_dir().join(id);
+        if !dir.join("session.jsonl").is_file() {
+            return Ok(false);
+        }
+        let path = dir.join("title");
+        let title = title.trim();
+        let written = if title.is_empty() {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        } else {
+            std::fs::write(&path, title)
+        };
+        written.map_err(|e| DaemonError::Profile(format!("{}: {e}", path.display())))?;
+        Ok(true)
+    }
+
     pub async fn close(&self, id: &str) -> Result<bool, DaemonError> {
         let removed = self.running.lock().await.remove(id);
         match removed {

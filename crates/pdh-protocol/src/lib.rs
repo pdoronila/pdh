@@ -232,6 +232,10 @@ pub enum Call {
     DaemonInfo(DaemonInfo),
     #[serde(rename = "daemon.upgrade")]
     DaemonUpgrade(DaemonUpgrade),
+    #[serde(rename = "profile.list")]
+    ProfileList(ProfileList),
+    #[serde(rename = "session.rename")]
+    SessionRename(SessionRename),
 }
 
 impl Call {
@@ -260,6 +264,8 @@ impl Call {
             Call::SessionModel(_) => SessionModel::NAME,
             Call::DaemonInfo(_) => DaemonInfo::NAME,
             Call::DaemonUpgrade(_) => DaemonUpgrade::NAME,
+            Call::ProfileList(_) => ProfileList::NAME,
+            Call::SessionRename(_) => SessionRename::NAME,
         }
     }
 }
@@ -620,6 +626,33 @@ pub struct AgentInfo {
     pub models: Vec<String>,
 }
 method!(AgentList, AgentList, "agent.list", Vec<AgentInfo>);
+
+/// Profiles a session can start with (for a new-session picker):
+/// `$PDH_HOME/profiles`, then the workspace's, then the daemon's
+/// `./profiles`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileList {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileInfo {
+    pub name: String,
+    /// Absolute; what `session.create` takes as `profile`.
+    pub path: PathBuf,
+    #[serde(default)]
+    pub description: String,
+}
+method!(ProfileList, ProfileList, "profile.list", Vec<ProfileInfo>);
+
+/// Sets (or, when empty, clears) a session's title.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionRename {
+    pub session_id: SessionRef,
+    pub title: String,
+}
+method!(SessionRename, SessionRename, "session.rename", bool);
 
 /// Switches a session's agent between turns (`/agent`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

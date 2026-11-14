@@ -7,8 +7,10 @@ license.workspace = true
 description = "Client for the PDH daemon protocol, and the transcript fold UIs share"
 
 [dependencies]
+base64 = "0.23"
 chrono.workspace = true
 pdh-protocol.workspace = true
+png = "0.18"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

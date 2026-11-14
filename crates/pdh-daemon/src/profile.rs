@@ -164,6 +164,69 @@ pub fn locate(profile: &str, home: &Path) -> Result<PathBuf, DaemonError> {
     .ok_or_else(|| DaemonError::Profile(format!("no profile named {profile:?}")))
 }
 
+/// A profile a session can start with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub name: String,
+    pub path: PathBuf,
+    /// The file's leading comment, as one line.
+    pub description: String,
+}
+
+/// Where profiles are looked up, in order: `$PDH_HOME/profiles`, the
+/// workspace's `profiles/` and `.pdh/profiles/`, then `./profiles`.
+pub fn dirs(home: &Path, workspace: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = vec![home.join("profiles")];
+    if let Some(ws) = workspace {
+        out.push(ws.join("profiles"));
+        out.push(ws.join(".pdh/profiles"));
+    }
+    out.push(PathBuf::from("profiles"));
+    out
+}
+
+/// Every profile in [`dirs`], the first of each name winning, with
+/// absolute paths.
+pub fn list(home: &Path, workspace: Option<&Path>) -> Vec<Listed> {
+    let mut out: Vec<Listed> = Vec::new();
+    for dir in dirs(home, workspace) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            let Some(name) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if out.iter().any(|o| o.name == name) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            out.push(Listed {
+                name,
+                path: std::path::absolute(&path).unwrap_or(path),
+                description: leading_comment(&text),
+            });
+        }
+    }
+    out
+}
+
+/// The first comment paragraph of a TOML file, joined into one line.
+fn leading_comment(text: &str) -> String {
+    text.lines()
+        .map_while(|l| l.strip_prefix('#'))
+        .map(str::trim)
+        .take_while(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 // ---- layering ---------------------------------------------------------------
 
 /// The slots every session needs, under every profile.

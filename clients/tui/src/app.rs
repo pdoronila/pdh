@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use pdh_client::Transcript;
 use pdh_client::pdh_protocol::{self as proto, Event};
-use pdh_client::{Transcript, TurnStatus};
+use pdh_client::sessions::{self, Label};
 
 use crate::input::TextInput;
 
@@ -208,15 +209,7 @@ pub struct App {
 }
 
 /// What a session is doing right now, from its live transcript.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Activity {
-    Running,
-    /// A turn is waiting on an approval.
-    Waiting,
-    Idle,
-    Failed,
-    Stopped,
-}
+pub use pdh_client::sessions::Activity;
 
 impl App {
     pub fn new(profile: &str, workspace: &str) -> Self {
@@ -266,38 +259,19 @@ impl App {
         if log.len() > LOG_CAP {
             log.pop_front();
         }
-        match event.topic.as_str() {
-            "agent.switched" => {
-                if let Some(a) = event.payload["to"].as_str() {
-                    self.agent.insert(session.to_owned(), a.to_owned());
-                }
+        match sessions::label(event) {
+            Some(Label::Agent(a)) => {
+                self.agent.insert(session.to_owned(), a);
             }
-            "session.started" => {
-                if let Some(a) = event.payload["agent"].as_str() {
-                    self.agent.insert(session.to_owned(), a.to_owned());
-                }
+            Some(Label::Model(m)) => {
+                self.model.insert(session.to_owned(), m);
             }
-            "model.routed" => {
-                let p = &event.payload;
-                self.model.insert(
-                    session.to_owned(),
-                    format!(
-                        "{}/{}",
-                        p["provider"].as_str().unwrap_or("?"),
-                        p["model"].as_str().unwrap_or("?")
-                    ),
-                );
-            }
-            _ => {}
+            None => {}
         }
         let current = self.current.as_deref() == Some(session);
         let watching = self.focused && current;
         let title = self.title_of(session);
-        let ended = match event.topic.as_str() {
-            "session.turn.finished" => Some(false),
-            "session.turn.failed" => Some(true),
-            _ => None,
-        };
+        let ended = sessions::turn_ended(event);
         if let Some(failed) = ended
             && !current
         {
@@ -314,34 +288,13 @@ impl App {
             };
             self.status = format!("{mark} {who} {what}");
         }
-        match event.topic.as_str() {
-            "tool.call.approval.requested" if !watching => Some(format!(
-                "{title}: approve {}?",
-                event.payload["name"].as_str().unwrap_or("a tool")
-            )),
-            "session.turn.finished" if !watching => Some(format!("{title}: turn finished")),
-            "session.turn.failed" if !watching => Some(format!("{title}: turn failed")),
-            _ => None,
-        }
+        sessions::notification(event, &title, watching)
     }
 
     /// Whether `session` is an `agent.run` child (at any depth) of
     /// `ancestor`.
     pub fn descends_from(&self, session: &str, ancestor: &str) -> bool {
-        let mut id = session;
-        for _ in 0..8 {
-            match self
-                .sessions
-                .iter()
-                .find(|x| x.session_id == id)
-                .and_then(|x| x.parent.as_deref())
-            {
-                Some(p) if p == ancestor => return true,
-                Some(p) => id = p,
-                None => return false,
-            }
-        }
-        false
+        pdh_client::sessions::descends_from(&self.sessions, session, ancestor)
     }
 
     fn is_subagent_of_current(&self, session: &str) -> bool {
@@ -353,27 +306,7 @@ impl App {
     /// What `session` is doing: from its live transcript when attached,
     /// else from the daemon's session list.
     pub fn activity(&self, session: &str) -> Activity {
-        if let Some(t) = self.transcripts.get(session)
-            && let Some(turn) = t.turns.last()
-        {
-            return match turn.status {
-                TurnStatus::Running if !t.pending.is_empty() => Activity::Waiting,
-                TurnStatus::Running => Activity::Running,
-                TurnStatus::Failed(_) => Activity::Failed,
-                TurnStatus::Finished | TurnStatus::Cancelled => Activity::Idle,
-            };
-        }
-        match self
-            .sessions
-            .iter()
-            .find(|s| s.session_id == session)
-            .map(|s| s.state)
-        {
-            Some(proto::SessionState::Running) => Activity::Running,
-            Some(proto::SessionState::Waiting) => Activity::Waiting,
-            Some(proto::SessionState::Idle) => Activity::Idle,
-            _ => Activity::Stopped,
-        }
+        pdh_client::sessions::activity(&self.sessions, &self.transcripts, session)
     }
 
     /// The current session's subagents (any depth) that are still working.
@@ -381,25 +314,14 @@ impl App {
         let Some(cur) = self.current.as_deref() else {
             return Vec::new();
         };
-        self.sessions
-            .iter()
-            .filter(|s| self.descends_from(&s.session_id, cur))
-            .filter(|s| {
-                matches!(
-                    self.activity(&s.session_id),
-                    Activity::Running | Activity::Waiting
-                )
-            })
+        pdh_client::sessions::busy_subagents(&self.sessions, &self.transcripts, cur)
+            .into_iter()
             .map(|s| self.title_of(&s.session_id))
             .collect()
     }
 
     pub fn title_of(&self, session: &str) -> String {
-        self.sessions
-            .iter()
-            .find(|s| s.session_id == session)
-            .and_then(|s| s.title.clone())
-            .unwrap_or_else(|| short(session))
+        pdh_client::sessions::title_of(&self.sessions, session)
     }
 
     /// The approval to show: the oldest pending one in the current session
@@ -413,23 +335,12 @@ impl App {
     /// depth), whose turns the current one is waiting on.
     pub fn approval_in(&self) -> Option<(&str, &pdh_client::Approval)> {
         let current = self.current.as_deref()?;
-        let under = |s: &proto::SessionInfo| self.descends_from(&s.session_id, current);
-        std::iter::once(current)
-            .chain(
-                self.sessions
-                    .iter()
-                    .filter(|s| under(s))
-                    .map(|s| s.session_id.as_str()),
-            )
-            .find_map(|id| {
-                let a = self
-                    .transcripts
-                    .get(id)?
-                    .pending
-                    .values()
-                    .find(|a| !self.deferred.contains(&a.call_id))?;
-                Some((id, a))
-            })
+        pdh_client::sessions::approval_in(
+            &self.sessions,
+            &self.transcripts,
+            current,
+            &self.deferred,
+        )
     }
 
     pub fn picks(&self) -> Vec<Pick> {
@@ -970,12 +881,7 @@ impl App {
     pub fn on_paste(&mut self, text: &str) -> Option<std::path::PathBuf> {
         let trimmed = text.trim().trim_matches('\'').trim_matches('"');
         let path = std::path::PathBuf::from(trimmed.replace("\\ ", " "));
-        let is_image = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-            matches!(
-                e.to_lowercase().as_str(),
-                "png" | "jpg" | "jpeg" | "gif" | "webp"
-            )
-        });
+        let is_image = pdh_client::attach::is_image_path(&path);
         if self.focus == Focus::Composer && is_image && path.is_file() {
             return Some(path);
         }
@@ -1014,60 +920,6 @@ fn parse_load(text: &str) -> Option<(String, proto::PluginSource)> {
     Some((slot.to_owned(), source))
 }
 
-pub fn short(id: &str) -> String {
-    id.chars()
-        .rev()
-        .take(8)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect()
-}
+pub use pdh_client::sessions::short;
 
-/// Orders sessions so each subagent session follows its parent (and its
-/// siblings), keeping the given order otherwise.
-pub fn nest(list: Vec<proto::SessionInfo>) -> Vec<proto::SessionInfo> {
-    let ids: std::collections::HashSet<String> =
-        list.iter().map(|s| s.session_id.clone()).collect();
-    let is_root = |s: &proto::SessionInfo| s.parent.as_ref().is_none_or(|p| !ids.contains(p));
-    let mut out = Vec::with_capacity(list.len());
-    fn visit(
-        id: &str,
-        list: &[proto::SessionInfo],
-        out: &mut Vec<proto::SessionInfo>,
-        seen: &mut std::collections::HashSet<String>,
-    ) {
-        for child in list.iter().filter(|c| c.parent.as_deref() == Some(id)) {
-            if seen.insert(child.session_id.clone()) {
-                out.push(child.clone());
-                visit(&child.session_id, list, out, seen);
-            }
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    for root in list.iter().filter(|s| is_root(s)) {
-        if seen.insert(root.session_id.clone()) {
-            out.push(root.clone());
-            visit(&root.session_id, &list, &mut out, &mut seen);
-        }
-    }
-    // Anything left (a parent cycle) goes last rather than vanishing.
-    out.extend(list.into_iter().filter(|s| !seen.contains(&s.session_id)));
-    out
-}
-
-/// How deep a session is nested under parents present in `list`.
-pub fn depth(list: &[proto::SessionInfo], s: &proto::SessionInfo) -> usize {
-    let mut depth = 0;
-    let mut parent = s.parent.clone();
-    while let Some(p) = parent.filter(|_| depth < 8) {
-        match list.iter().find(|x| x.session_id == p) {
-            Some(x) => {
-                depth += 1;
-                parent = x.parent.clone();
-            }
-            None => break,
-        }
-    }
-    depth
-}
+pub use pdh_client::sessions::{depth, nest};
