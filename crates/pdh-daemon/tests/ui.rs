@@ -143,5 +143,30 @@ async fn cost_panel_counts_rebuilds_and_resets() {
             .await
             .is_err()
     );
+
+    // Each update carries the manifest's placement (docs/adr/0014).
+    let placed = |log: &Path| {
+        events_hydrated(log)
+            .into_iter()
+            .filter(|e| e.topic == "ui.view.updated")
+            .collect::<Vec<_>>()
+    };
+    let updates = placed(&log);
+    let last = updates.last().unwrap();
+    assert_eq!(last.payload["region"], "right");
+    assert_eq!(last.payload["title"], "Cost");
+    // View state from a client re-renders the view (stored per view).
+    session
+        .ui_state("pdh.ui.cost-panel", "cost", json!({ "expanded": true }))
+        .await
+        .unwrap();
+    session.kernel().flush_log().unwrap();
+    assert_eq!(placed(&log).len(), updates.len() + 1, "re-rendered once");
+    assert!(
+        session
+            .ui_state("pdh.ui.other", "cost", json!({}))
+            .await
+            .is_err()
+    );
     session.shutdown().await.unwrap();
 }

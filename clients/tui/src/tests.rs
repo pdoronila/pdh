@@ -411,3 +411,75 @@ fn a_finished_subagent_is_marked_done_in_the_parent() {
     app.switch_to(CHILD);
     assert!(app.unread.is_empty());
 }
+
+#[test]
+fn plugin_commands_run_and_their_results_become_actions() {
+    let mut app = app_with(&fixture());
+    for c in "/retry".chars() {
+        app.on_key(key(KeyCode::Char(c)));
+    }
+    let actions = app.on_key(key(KeyCode::Enter));
+    let [
+        Action::RunCommand {
+            session,
+            name,
+            args,
+            context,
+        },
+    ] = &actions[..]
+    else {
+        panic!("{actions:?}")
+    };
+    assert_eq!(
+        (session.as_str(), name.as_str(), args.as_str()),
+        (ID, "retry", "")
+    );
+    assert_eq!(context["turns"][0]["user"], "Fix the failing test");
+    assert!(
+        context["last_answer"]
+            .as_str()
+            .is_some_and(|a| !a.is_empty())
+    );
+    assert!(app.composer.is_empty());
+
+    // /retry's result: fork before the turn, then resend it in the fork.
+    let fork = serde_json::json!({ "action": { "kind": "fork", "turn": 0, "submit": "Fix the failing test" } });
+    assert_eq!(
+        app.command_result(&fork),
+        vec![Action::Fork {
+            session: ID.into(),
+            turn: 0
+        }]
+    );
+    assert_eq!(
+        app.forked("fork-id"),
+        vec![Action::Submit {
+            session: "fork-id".into(),
+            text: "Fix the failing test".into(),
+            images: vec![]
+        }]
+    );
+    // Insert fills the composer; a note shows in the status line.
+    assert!(
+        app.command_result(&serde_json::json!({ "insert": "Hello, there!" }))
+            .is_empty()
+    );
+    assert_eq!(app.composer.text(), "Hello, there!");
+    app.command_result(&serde_json::json!({ "note": "**Commands**\n\n- `/new`: start" }));
+    assert_eq!(app.status, "Commands · /new: start");
+    // `//` sends a literal slash; /agent keeps its built-in handling.
+    app.composer = crate::input::TextInput::new("//etc/hosts");
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        vec![Action::Submit {
+            session: ID.into(),
+            text: "/etc/hosts".into(),
+            images: vec![]
+        }]
+    );
+    assert_eq!(
+        crate::app::parse_command("/title  Calc fix "),
+        Some(("title".into(), "Calc fix".into()))
+    );
+    assert_eq!(crate::app::parse_command("//x"), None);
+}

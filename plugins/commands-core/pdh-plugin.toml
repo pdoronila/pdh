@@ -1,0 +1,20 @@
+[plugin]
+id = "pdh.command.core"
+version = "0.1.0"
+kind = "wasm"
+artifact = "commands_core.wasm"
+world = "command-plugin"
+
+[services]
+provide = ["command@1"]
+optional = ["skill@1"]
+
+# Reads the workspace to complete @file names; writes nothing.
+[capabilities]
+fs = ["workspace:ro"]
+
+[config]
+schema = "config.schema.json"
+
+[limits]
+fuel = 4000000000

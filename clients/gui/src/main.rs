@@ -7,6 +7,8 @@
 #[cfg(target_os = "macos")]
 mod bridge;
 #[cfg(target_os = "macos")]
+mod commands;
+#[cfg(target_os = "macos")]
 mod dialog;
 #[cfg(target_os = "macos")]
 mod edit;

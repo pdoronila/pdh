@@ -19,6 +19,7 @@ pub(crate) enum Pre {
     Loop(pdh_wit::agent_loop::LoopPluginPre<HostState>),
     Ui(pdh_wit::ui::UiPluginPre<HostState>),
     Prompt(pdh_wit::prompt::PromptPluginPre<HostState>),
+    Command(pdh_wit::command::CommandPluginPre<HostState>),
 }
 
 /// The session's events so far, for replaying into a UI plugin at mount.
@@ -183,6 +184,9 @@ impl WasmHost {
             }
             World::PromptPlugin => Pre::Prompt(
                 pdh_wit::prompt::PromptPluginPre::new(instance_pre).map_err(exports_err)?,
+            ),
+            World::CommandPlugin => Pre::Command(
+                pdh_wit::command::CommandPluginPre::new(instance_pre).map_err(exports_err)?,
             ),
         };
 

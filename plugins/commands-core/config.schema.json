@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "skip_dirs": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Directory names @file completion never enters (added to the defaults)."
+    },
+    "max_files": {
+      "type": "integer",
+      "minimum": 100,
+      "description": "Stop walking the workspace after this many entries (default 20000)."
+    }
+  },
+  "additionalProperties": false
+}

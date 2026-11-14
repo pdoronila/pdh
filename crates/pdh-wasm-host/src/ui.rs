@@ -5,9 +5,13 @@
 //! the plugin says its views changed, it re-renders them (debounced) and
 //! emits `ui.view.updated {plugin, view, tree}`; clients render the tree.
 //!
-//! `ui@1` methods: `views`, `render {view, state}`, and
-//! `command {plugin, name, args}` (ignored, returning null, when `plugin`
-//! names another UI plugin, so a client can call every provider).
+//! `ui@1` methods: `views`, `render {view, state}`,
+//! `command {plugin, name, args}` and `state {plugin, view, state}` (both
+//! ignored, returning null, when `plugin` names another UI plugin, so a
+//! client can call every provider). `state` stores a view's client state
+//! (a selected file, an expanded row), shared by the session's clients, and
+//! re-renders with it. Each `ui.view.updated` carries the view's `region`
+//! and `title` from the manifest's `[ui.views]` (docs/adr/0014).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,6 +41,22 @@ impl ServiceObj for Service<UiPlugin> {
                     let view = args["view"].as_str().unwrap_or_default();
                     self.render(view, args.get("state").cloned().unwrap_or(json!({})))
                         .await
+                }
+                "state" => {
+                    if args["plugin"]
+                        .as_str()
+                        .is_some_and(|p| p != self.loaded.manifest.id.as_str())
+                    {
+                        return Ok(Value::Null);
+                    }
+                    let view = args["view"].as_str().unwrap_or_default().to_owned();
+                    let state = args.get("state").cloned().unwrap_or(json!({}));
+                    self.view_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(view, state);
+                    publish(self).await;
+                    Ok(json!({ "plugin": self.loaded.manifest.id }))
                 }
                 "command" => {
                     if args["plugin"]
@@ -124,11 +144,25 @@ async fn publish(service: &Service<UiPlugin>) {
         }
     };
     for view in views {
-        match service.render(&view, json!({})).await {
+        let state = service
+            .view_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&view)
+            .cloned()
+            .unwrap_or(json!({}));
+        let meta = service.loaded.file.ui.views.get(&view);
+        let region = meta
+            .and_then(|m| m.region.clone())
+            .unwrap_or_else(|| "right".into());
+        let title = meta
+            .and_then(|m| m.title.clone())
+            .unwrap_or_else(|| view.clone());
+        match service.render(&view, state).await {
             Ok(tree) => {
                 let _ = service.ctx.emit(
                     "ui.view.updated",
-                    json!({ "plugin": service.loaded.manifest.id, "view": view, "tree": tree }),
+                    json!({ "plugin": service.loaded.manifest.id, "view": view, "tree": tree, "region": region, "title": title }),
                 );
             }
             Err(error) => {

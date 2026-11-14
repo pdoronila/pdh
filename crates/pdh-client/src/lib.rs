@@ -28,7 +28,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
 
 pub use pdh_protocol;
-pub use transcript::{Approval, Item, ToolCall, Transcript, Turn, TurnStatus};
+pub use transcript::{Approval, Item, Region, ToolCall, Transcript, Turn, TurnStatus, ViewMeta};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {

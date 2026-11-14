@@ -154,3 +154,9 @@ config = { dirs = ["../skills"] }
 [[plugin]]
 slot = "cost"
 wasm = "../plugins-dist/cost-panel"
+
+# Composer commands (/new, /fork, /retry, /model, skills as /<skill>) and @file
+# completion (docs/adr/0014).
+[[plugin]]
+slot = "commands"
+wasm = "../plugins-dist/commands-core"

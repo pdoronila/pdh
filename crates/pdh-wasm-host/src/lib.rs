@@ -14,6 +14,7 @@
 
 mod agent_loop;
 mod caps;
+mod commands;
 mod engine;
 mod error;
 mod load;
@@ -32,5 +33,5 @@ pub use caps::{EnvVar, Grants, NetRule};
 pub use engine::{HostConfig, WasmHost};
 pub use error::{HostError, LoadError};
 pub use load::{History, LoadOptions, LoadedPlugin};
-pub use manifest::{Capabilities, Kind, Limits, PluginManifest, World};
+pub use manifest::{Capabilities, Kind, Limits, PluginManifest, UiSection, ViewMeta, World};
 pub use reload::Reloader;

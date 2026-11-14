@@ -105,6 +105,7 @@ The worlds:
 - `loop-plugin`
 - `ui-plugin`
 - `prompt-plugin`
+- `command-plugin`
 
 ### tool-plugin: tools the agent can call
 
@@ -312,6 +313,85 @@ View tree nodes: `panel {title, children}`, `text`, `markdown`, `stat {label,
 value}`, `list {items}`, `table {columns, rows}`, `diff`, `terminal {stream,
 text}`, `button {label, command, args}`, `form {fields, submit}`. Unknown
 types render as a placeholder.
+
+### command-plugin: slash commands and completions for the composer
+
+```wit
+/// Slash commands and completions for the composer (docs/adr/0014).
+/// Commands only ask the client to do what a person could: send or insert
+/// text, show a note, or take a protocol action; policy and the log apply
+/// to anything that follows.
+interface commands {
+  use types.{json};
+  /// `[{name, aliases, summary, args, category}]`; `args` is a hint such
+  /// as `<title>`.
+  available: async func() -> json;
+  /// Runs `/name args`. `context` is `{session, workspace, turns: [{number,
+  /// user}], last_answer, agent, model}`. Returns one of `{submit: text}`,
+  /// `{insert: text}`, `{note: markdown}` or `{action: {kind, ...}}`
+  /// (kinds: new, fork, rename, agent, model, cancel, copy, clear, panel).
+  run: async func(name: string, args: string, context: json) -> result<json, string>;
+  /// Completions for a composer trigger (`@` files, ...): `[{label,
+  /// detail, insert}]`, best first.
+  complete: func(prefix: string, query: string) -> json;
+}
+```
+
+```rust
+//! example: composer commands (world `command-plugin`). Typing `/` in a
+//! client lists `available()`; choosing one calls `run`, whose result the
+//! client carries out: `{submit}` sends a message, `{insert}` fills the
+//! composer, `{note}` shows markdown, `{action: {kind, ...}}` asks the client
+//! to do something a person could (new, fork, rename, agent, model, ...).
+
+wit_bindgen::generate!({
+    path: "../../wit",
+    world: "command-plugin",
+});
+
+use exports::pdh::core::commands::Guest;
+use pdh::core::host;
+use serde_json::{Value, json};
+
+struct Plugin;
+
+impl Guest for Plugin {
+    async fn available() -> String {
+        json!([{
+            "name": "example",
+            "aliases": [],
+            "summary": "Say hello in the composer",
+            "args": "[name]",
+            "category": "examples"
+        }])
+        .to_string()
+    }
+
+    async fn run(name: String, args: String, _context: String) -> Result<String, String> {
+        if name != "example" {
+            return Err(format!("unknown command /{name}"));
+        }
+        let config: Value = serde_json::from_str(&host::config()).unwrap_or_default();
+        let greeting = config["greeting"].as_str().unwrap_or("Hello");
+        let who = if args.trim().is_empty() { "there" } else { args.trim() };
+        Ok(json!({ "insert": format!("{greeting}, {who}!") }).to_string())
+    }
+
+    fn complete(_prefix: String, _query: String) -> String {
+        "[]".to_owned()
+    }
+}
+
+export!(Plugin);
+```
+
+`run` returns what the client should do: `{submit: text}` sends a message,
+`{insert: text}` fills the composer, `{note: markdown}` shows a note, and
+`{action: {kind, ...}}` asks for something a person could do (`new {title}`,
+`fork {turn}`, `rename {title}`, `agent {name}`, `model {provider, model}`,
+`cancel`, `copy {text}`, `clear`, `panel {open}`). Commands never act on
+their own. Grant `fs = ["workspace:ro"]` to complete file names (the
+workspace is `/workspace`).
 
 ### policy-plugin: allow, deny or ask for each tool call
 

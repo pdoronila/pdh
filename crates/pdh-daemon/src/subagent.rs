@@ -214,17 +214,66 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// A Cargo `codegen-units` value for the workspace crates of the checkout at
-/// `checkout`, the same for the same path and (almost always) different for
-/// different ones. It only changes artifact hashes: rustc's default is 256,
-/// and this is 257 to 1280. The main checkout leaves it unset.
+/// The Cargo `codegen-units` value for the workspace crates of the checkout
+/// at `checkout`: the one its PDH-written config file records (subagent
+/// worktrees, see [`worktree_cargo_config`]), else one hashed from its path.
+/// Either way it differs from rustc's default (256), which the main checkout
+/// uses, and only changes artifact hashes.
 pub fn codegen_units_for(checkout: &Path) -> u32 {
+    recorded_units(checkout).unwrap_or_else(|| hashed_units(checkout))
+}
+
+/// Values available to worktrees: 257..=1280.
+const UNITS_FROM: u32 = 257;
+const UNITS_SPAN: u32 = 1024;
+
+fn hashed_units(checkout: &Path) -> u32 {
     let path = checkout
         .canonicalize()
         .unwrap_or_else(|_| checkout.to_owned());
     let hash = blake3::hash(path.to_string_lossy().as_bytes());
     let [a, b, c, d, ..] = *hash.as_bytes();
-    257 + u32::from_le_bytes([a, b, c, d]) % 1024
+    UNITS_FROM + u32::from_le_bytes([a, b, c, d]) % UNITS_SPAN
+}
+
+/// The value in a PDH-written `<checkout>/../.cargo/config.toml`.
+fn recorded_units(checkout: &Path) -> Option<u32> {
+    let path = checkout.parent()?.join(".cargo/config.toml");
+    units_in(&std::fs::read_to_string(path).ok()?)
+}
+
+fn units_in(config: &str) -> Option<u32> {
+    if !config.starts_with(WRITTEN_BY_PDH) {
+        return None;
+    }
+    let table: toml::Table = config.parse().ok()?;
+    u32::try_from(
+        table
+            .get("profile")?
+            .get("dev")?
+            .get("codegen-units")?
+            .as_integer()?,
+    )
+    .ok()
+}
+
+/// A value for a new worktree under `worktrees`: its hash, or the next one
+/// up that no other worktree's config uses (two worktrees sharing a value
+/// would share and overwrite each other's crates). Called under
+/// `WORKTREE_ADD`, so two new worktrees never pick at once.
+fn free_units(worktrees: &Path, checkout: &Path) -> u32 {
+    let used: std::collections::HashSet<u32> = std::fs::read_dir(worktrees)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path().join(".cargo/config.toml")).ok())
+        .filter_map(|text| units_in(&text))
+        .collect();
+    let start = hashed_units(checkout) - UNITS_FROM;
+    (0..UNITS_SPAN)
+        .map(|i| UNITS_FROM + (start + i) % UNITS_SPAN)
+        .find(|u| !used.contains(u))
+        .unwrap_or(UNITS_FROM + start)
 }
 
 const WRITTEN_BY_PDH: &str = "# Written by PDH";
@@ -243,17 +292,21 @@ fn worktree_cargo_config(
         return Ok(());
     }
     let target = target.map_or_else(|| top.join("target"), |t| top.join(t));
+    let dir = checkout
+        .parent()
+        .ok_or("a worktree checkout has a parent directory")?
+        .join(".cargo");
+    let worktrees = checkout
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("a worktree lives under the worktrees directory")?;
     let text = format!(
         "{WRITTEN_BY_PDH}: this worktree shares the parent checkout's compiled\n\
          # dependencies (build-dir); its codegen-units keeps its own crates apart.\n\
          [build]\nbuild-dir = {}\n\n[profile.dev]\ncodegen-units = {}\n",
         toml::Value::String(target.to_string_lossy().into_owned()),
-        codegen_units_for(checkout),
+        free_units(worktrees, checkout),
     );
-    let dir = checkout
-        .parent()
-        .ok_or("a worktree checkout has a parent directory")?
-        .join(".cargo");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("config.toml"), text).map_err(|e| e.to_string())
 }
@@ -627,5 +680,45 @@ impl ServiceObj for Service {
                 other => Err(ServiceError::UnknownMethod(other.to_owned())),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    fn config(dir: &Path, units: u32) {
+        std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+        std::fs::write(
+            dir.join(".cargo/config.toml"),
+            format!("{WRITTEN_BY_PDH}: test\n[profile.dev]\ncodegen-units = {units}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_new_worktree_never_reuses_another_ones_codegen_units() {
+        let root = tempfile::TempDir::new().unwrap();
+        let worktrees = root.path().join("worktrees");
+        let checkout = worktrees.join("b/repo");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let hashed = hashed_units(&checkout);
+        // Another worktree already holds this one's hashed value (and the
+        // next): the new one takes the first free value after them.
+        config(&worktrees.join("a"), hashed);
+        config(
+            &worktrees.join("c"),
+            UNITS_FROM + (hashed - UNITS_FROM + 1) % UNITS_SPAN,
+        );
+        let picked = free_units(&worktrees, &checkout);
+        assert_eq!(picked, UNITS_FROM + (hashed - UNITS_FROM + 2) % UNITS_SPAN);
+        // Once written, the recorded value is the worktree's value.
+        config(&worktrees.join("b"), picked);
+        assert_eq!(codegen_units_for(&checkout), picked);
+        // Without a PDH-written config, the hash decides.
+        assert_eq!(codegen_units_for(root.path()), hashed_units(root.path()));
+        assert!((UNITS_FROM..UNITS_FROM + UNITS_SPAN).contains(&hashed));
     }
 }

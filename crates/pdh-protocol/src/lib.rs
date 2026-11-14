@@ -236,6 +236,14 @@ pub enum Call {
     ProfileList(ProfileList),
     #[serde(rename = "session.rename")]
     SessionRename(SessionRename),
+    #[serde(rename = "command.list")]
+    CommandList(CommandList),
+    #[serde(rename = "command.run")]
+    CommandRun(CommandRun),
+    #[serde(rename = "command.complete")]
+    CommandComplete(CommandComplete),
+    #[serde(rename = "ui.state")]
+    UiState(UiState),
 }
 
 impl Call {
@@ -266,6 +274,10 @@ impl Call {
             Call::DaemonUpgrade(_) => DaemonUpgrade::NAME,
             Call::ProfileList(_) => ProfileList::NAME,
             Call::SessionRename(_) => SessionRename::NAME,
+            Call::CommandList(_) => CommandList::NAME,
+            Call::CommandRun(_) => CommandRun::NAME,
+            Call::CommandComplete(_) => CommandComplete::NAME,
+            Call::UiState(_) => UiState::NAME,
         }
     }
 }
@@ -610,6 +622,18 @@ pub struct UiCommand {
 }
 method!(UiCommand, UiCommand, "ui.command", Value);
 
+/// Sets a view's client state (a selected file, an expanded row); the
+/// plugin re-renders with it. Shared by the session's clients.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiState {
+    pub session_id: SessionRef,
+    pub plugin: String,
+    pub view: String,
+    #[serde(default)]
+    pub state: Value,
+}
+method!(UiState, UiState, "ui.state", Value);
+
 /// Agent profiles available (to a session's workspace, if given).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentList {
@@ -653,6 +677,72 @@ pub struct SessionRename {
     pub title: String,
 }
 method!(SessionRename, SessionRename, "session.rename", bool);
+
+/// The composer commands a session's `command@1` plugins offer
+/// (docs/adr/0014).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandList {
+    pub session_id: SessionRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandInfo {
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub summary: String,
+    /// A hint such as `<title>`.
+    #[serde(default)]
+    pub args: String,
+    #[serde(default)]
+    pub category: String,
+    /// The plugin that offers it.
+    #[serde(default)]
+    pub plugin: String,
+}
+method!(CommandList, CommandList, "command.list", Vec<CommandInfo>);
+
+/// Runs `/name args`. `context` is what the client knows (`turns`,
+/// `last_answer`, `agent`, `model`); the daemon adds the workspace. The
+/// result is one of `{submit}`, `{insert}`, `{note}` or `{action}`, for the
+/// client to carry out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandRun {
+    pub session_id: SessionRef,
+    pub name: String,
+    #[serde(default)]
+    pub args: String,
+    #[serde(default)]
+    pub context: Value,
+}
+method!(CommandRun, CommandRun, "command.run", Value);
+
+/// Completions for a composer trigger, e.g. `@` and a partial file name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandComplete {
+    pub session_id: SessionRef,
+    pub prefix: String,
+    #[serde(default)]
+    pub query: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Completion {
+    pub label: String,
+    #[serde(default)]
+    pub detail: String,
+    /// The text that replaces the trigger and query.
+    pub insert: String,
+    #[serde(default)]
+    pub plugin: String,
+}
+method!(
+    CommandComplete,
+    CommandComplete,
+    "command.complete",
+    Vec<Completion>
+);
 
 /// Switches a session's agent between turns (`/agent`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

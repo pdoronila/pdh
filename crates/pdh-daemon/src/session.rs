@@ -374,6 +374,108 @@ impl Session {
         Err(DaemonError::NotReady(format!("no UI plugin {plugin}")))
     }
 
+    fn driver(&self) -> Result<pdh_kernel::Context, DaemonError> {
+        self.inner
+            .driver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(DaemonError::NotReady("driver not mounted".into()))
+    }
+
+    /// Sets a UI plugin view's client state; the plugin re-renders.
+    pub async fn ui_state(
+        &self,
+        plugin: &str,
+        view: &str,
+        state: Value,
+    ) -> Result<Value, DaemonError> {
+        for ui in self.driver()?.inject_all(&svc("ui@1"))? {
+            let out = ui
+                .call(
+                    "state",
+                    json!({ "plugin": plugin, "view": view, "state": state }),
+                )
+                .await?;
+            if !out.is_null() {
+                return Ok(Value::Bool(true));
+            }
+        }
+        Err(DaemonError::NotReady(format!("no UI plugin {plugin}")))
+    }
+
+    /// Every composer command the session's `command@1` plugins offer
+    /// (docs/adr/0014), each tagged with its plugin.
+    pub async fn commands(&self) -> Result<Vec<Value>, DaemonError> {
+        let mut out = Vec::new();
+        for provider in self.driver()?.inject_all(&svc("command@1"))? {
+            match provider.call("available", json!({})).await {
+                Ok(Value::Array(list)) => out.extend(list),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "command@1 available"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Runs `/name args` (or an alias) in the plugin that offers it, with
+    /// `context` from the client plus the session's workspace.
+    pub async fn run_command(
+        &self,
+        name: &str,
+        args: &str,
+        mut context: Value,
+    ) -> Result<Value, DaemonError> {
+        let name = name.trim_start_matches('/');
+        let commands = self.commands().await?;
+        let offered = commands.iter().find(|c| {
+            c["name"] == name
+                || c["aliases"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|x| x == name))
+        });
+        let Some(command) = offered else {
+            return Err(DaemonError::NotReady(format!("no command /{name}")));
+        };
+        let plugin = command["plugin"].clone();
+        let canonical = command["name"].as_str().unwrap_or(name).to_owned();
+        if let Some(ctx) = context.as_object_mut() {
+            ctx.insert(
+                "workspace".into(),
+                json!(self.workspace().map(|w| w.display().to_string())),
+            );
+        }
+        for provider in self.driver()?.inject_all(&svc("command@1"))? {
+            let out = provider
+                .call(
+                    "run",
+                    json!({ "plugin": plugin, "name": canonical, "args": args, "context": context }),
+                )
+                .await?;
+            if !out.is_null() {
+                return Ok(out["result"].clone());
+            }
+        }
+        Err(DaemonError::NotReady(format!("no command /{name}")))
+    }
+
+    /// Completions for a composer trigger (`@` and a query) from every
+    /// `command@1` plugin.
+    pub async fn complete(&self, prefix: &str, query: &str) -> Result<Vec<Value>, DaemonError> {
+        let mut out = Vec::new();
+        for provider in self.driver()?.inject_all(&svc("command@1"))? {
+            match provider
+                .call("complete", json!({ "prefix": prefix, "query": query }))
+                .await
+            {
+                Ok(Value::Array(list)) => out.extend(list),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "command@1 complete"),
+            }
+        }
+        Ok(out)
+    }
+
     /// Approval requests no one has answered yet, oldest first.
     pub fn pending_approvals(&self) -> Vec<pdh_kernel::Event> {
         let mut pending: Vec<_> = self
@@ -897,6 +999,7 @@ fn driver(slot: Arc<Mutex<Option<Context>>>) -> Arc<dyn Plugin> {
     let manifest = Manifest::new("pdh.driver", env!("CARGO_PKG_VERSION"))
         .requires(svc("agent-loop@1"))
         .optionally(svc("ui@1"))
+        .optionally(svc("command@1"))
         .optionally(svc("model-catalog@1"))
         .optionally(svc("model@1"));
     Arc::new(Driver(manifest, slot))

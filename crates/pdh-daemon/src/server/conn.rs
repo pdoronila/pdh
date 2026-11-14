@@ -329,6 +329,36 @@ impl Connection {
                     .map_err(failed)?;
                 serde_json::json!({ "seq": seq })
             }
+            Call::UiState(req) => {
+                let running = s.running(&req.session_id).await?;
+                running
+                    .session
+                    .ui_state(&req.plugin, &req.view, req.state)
+                    .await
+                    .map_err(failed)?
+            }
+            Call::CommandList(req) => {
+                let running = s.running(&req.session_id).await?;
+                to_value(running.session.commands().await.map_err(failed)?)
+            }
+            Call::CommandRun(req) => {
+                let running = s.running(&req.session_id).await?;
+                running
+                    .session
+                    .run_command(&req.name, &req.args, req.context)
+                    .await
+                    .map_err(failed)?
+            }
+            Call::CommandComplete(req) => {
+                let running = s.running(&req.session_id).await?;
+                to_value(
+                    running
+                        .session
+                        .complete(&req.prefix, &req.query)
+                        .await
+                        .map_err(failed)?,
+                )
+            }
             Call::UiCommand(req) => {
                 let running = s.running(&req.session_id).await?;
                 running

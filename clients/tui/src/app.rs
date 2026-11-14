@@ -69,6 +69,18 @@ pub enum Modal {
 /// Something for the main loop to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
+    /// `/name args` through the session's `command@1` plugins.
+    RunCommand {
+        session: String,
+        name: String,
+        args: String,
+        context: serde_json::Value,
+    },
+    Rename {
+        session: String,
+        title: String,
+    },
+    Copy(String),
     Submit {
         session: String,
         text: String,
@@ -146,6 +158,16 @@ pub enum Slash {
 
 /// `/agent planner`, `/model openrouter/deepseek/deepseek-v4-flash`, ...;
 /// `None` for ordinary text (including unknown `/words`).
+/// `/name args` (not `//...`) as (name, args).
+pub fn parse_command(text: &str) -> Option<(String, String)> {
+    let rest = text.trim().strip_prefix('/')?;
+    if rest.is_empty() || rest.starts_with('/') {
+        return None;
+    }
+    let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    Some((name.to_owned(), args.trim().to_owned()))
+}
+
 pub fn parse_slash(text: &str) -> Option<Slash> {
     let text = text.trim();
     let (cmd, arg) = text
@@ -205,6 +227,8 @@ pub struct App {
     /// Sessions whose turn ended while you were looking elsewhere, and
     /// how (`true` = failed). Cleared when you switch to them.
     pub unread: BTreeMap<String, bool>,
+    /// What to do in a command's fork once it exists: (submit, insert).
+    pub after_fork: Option<(Option<String>, Option<String>)>,
     ctrl_c: Option<Instant>,
 }
 
@@ -240,7 +264,134 @@ impl App {
             focused: true,
             defaults: (profile.to_owned(), workspace.to_owned()),
             unread: BTreeMap::new(),
+            after_fork: None,
             ctrl_c: None,
+        }
+    }
+
+    /// What a command gets to know: the turns and the last answer.
+    pub fn command_context(&self) -> serde_json::Value {
+        let Some(t) = self.transcript() else {
+            return serde_json::json!({});
+        };
+        let turns: Vec<_> = t
+            .turns
+            .iter()
+            .filter(|t| t.number > 0)
+            .map(|t| serde_json::json!({ "number": t.number, "user": t.user }))
+            .collect();
+        let last_answer = t
+            .turns
+            .iter()
+            .rev()
+            .flat_map(|t| t.items.iter().rev())
+            .find_map(|i| match i {
+                pdh_client::Item::Text { text, .. } if !text.is_empty() => Some(text.clone()),
+                _ => None,
+            });
+        serde_json::json!({ "turns": turns, "last_answer": last_answer })
+    }
+
+    /// Carries out a command's result (docs/adr/0014): the actions to run.
+    pub fn command_result(&mut self, result: &serde_json::Value) -> Vec<Action> {
+        let Some(session) = self.current.clone() else {
+            return Vec::new();
+        };
+        if let Some(text) = result["submit"].as_str() {
+            if self.transcript().is_some_and(Transcript::running) {
+                self.composer = TextInput::new(text);
+                self.status = "a turn is running; the command's message is in the composer".into();
+                return Vec::new();
+            }
+            return vec![Action::Submit {
+                session,
+                text: text.to_owned(),
+                images: Vec::new(),
+            }];
+        }
+        if let Some(text) = result["insert"].as_str() {
+            self.composer = TextInput::new(text);
+            self.focus = Focus::Composer;
+            return Vec::new();
+        }
+        if let Some(note) = result["note"].as_str() {
+            self.status = note
+                .lines()
+                .map(|l| {
+                    l.trim_start_matches(['-', '*', ' '])
+                        .replace(['*', '`'], "")
+                })
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            return Vec::new();
+        }
+        let a = &result["action"];
+        let text = |k: &str| a[k].as_str().map(str::to_owned);
+        match a["kind"].as_str().unwrap_or_default() {
+            "new" | "clear" => {
+                let info = self.sessions.iter().find(|s| s.session_id == session);
+                match info.and_then(|s| Some((s.profile.clone()?, s.workspace.clone()?))) {
+                    Some((profile, workspace)) => vec![Action::Create {
+                        profile: profile.display().to_string(),
+                        workspace: workspace.display().to_string(),
+                    }],
+                    None => {
+                        self.open_new_session();
+                        Vec::new()
+                    }
+                }
+            }
+            "fork" => {
+                self.after_fork = Some((text("submit"), text("insert")));
+                vec![Action::Fork {
+                    session,
+                    turn: a["turn"].as_u64().unwrap_or(0),
+                }]
+            }
+            "rename" => text("title")
+                .map(|title| vec![Action::Rename { session, title }])
+                .unwrap_or_default(),
+            "agent" => vec![match text("name") {
+                Some(name) => Action::SwitchAgent { session, name },
+                None => Action::ListAgents(session),
+            }],
+            "model" => vec![match text("provider") {
+                Some(provider) => Action::SelectModel {
+                    session,
+                    provider,
+                    model: text("model"),
+                },
+                None => Action::ListModels(session),
+            }],
+            "cancel" => vec![Action::Cancel(session)],
+            "copy" => text("text")
+                .map(|t| vec![Action::Copy(t)])
+                .unwrap_or_default(),
+            "panel" => {
+                self.tab = Tab::Panels;
+                Vec::new()
+            }
+            other => {
+                self.status = format!("unknown command action {other:?}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// After a command's fork exists: resend or prefill.
+    pub fn forked(&mut self, id: &str) -> Vec<Action> {
+        match self.after_fork.take() {
+            Some((Some(text), _)) => vec![Action::Submit {
+                session: id.to_owned(),
+                text,
+                images: Vec::new(),
+            }],
+            Some((None, Some(text))) => {
+                self.composer = TextInput::new(&text);
+                Vec::new()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -538,6 +689,21 @@ impl App {
                             model,
                         },
                     }];
+                }
+                if let Some((name, args)) = parse_command(self.composer.text()) {
+                    self.composer.take();
+                    let context = self.command_context();
+                    self.status = format!("/{name}");
+                    return vec![Action::RunCommand {
+                        session,
+                        name,
+                        args,
+                        context,
+                    }];
+                }
+                if let Some(rest) = self.composer.text().trim().strip_prefix("//") {
+                    // `//text` sends `/text` as a message.
+                    self.composer = TextInput::new(&format!("/{rest}"));
                 }
                 if self.transcript().is_some_and(Transcript::running) {
                     self.status = "a turn is running (Ctrl-C cancels it)".into();

@@ -24,8 +24,39 @@ pub struct Transcript {
     pub forked_from: Option<String>,
     /// The latest tree of each UI plugin view, by (plugin, view).
     pub views: BTreeMap<(String, String), pdh_protocol::view::Node>,
+    /// Where each view goes and its title, by (plugin, view).
+    pub view_meta: BTreeMap<(String, String), ViewMeta>,
     /// Where each call sits: (turn index, item index).
     calls: HashMap<String, (usize, usize)>,
+}
+
+/// Where a UI plugin view goes (its manifest's `[ui.views]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewMeta {
+    pub region: Region,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Region {
+    /// A tab in the side panel.
+    #[default]
+    Right,
+    /// A pane under the transcript.
+    Bottom,
+    /// A compact item in the header.
+    Status,
+}
+
+impl Region {
+    /// Unknown or missing regions go on the right.
+    pub fn parse(s: Option<&str>) -> Self {
+        match s {
+            Some("bottom") => Self::Bottom,
+            Some("status") => Self::Status,
+            _ => Self::Right,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -363,6 +394,13 @@ impl Transcript {
                 let key = (
                     str_of(&p["plugin"]).unwrap_or_default(),
                     str_of(&p["view"]).unwrap_or_default(),
+                );
+                self.view_meta.insert(
+                    key.clone(),
+                    ViewMeta {
+                        region: Region::parse(p["region"].as_str()),
+                        title: str_of(&p["title"]).unwrap_or_else(|| key.1.clone()),
+                    },
                 );
                 self.views
                     .insert(key, pdh_protocol::view::Node::parse(&p["tree"]));

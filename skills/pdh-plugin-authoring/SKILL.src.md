@@ -110,6 +110,20 @@ value}`, `list {items}`, `table {columns, rows}`, `diff`, `terminal {stream,
 text}`, `button {label, command, args}`, `form {fields, submit}`. Unknown
 types render as a placeholder.
 
+### command-plugin: slash commands and completions for the composer
+
+<!-- wit:interface:commands -->
+
+<!-- template:command-plugin:src/lib.rs -->
+
+`run` returns what the client should do: `{submit: text}` sends a message,
+`{insert: text}` fills the composer, `{note: markdown}` shows a note, and
+`{action: {kind, ...}}` asks for something a person could do (`new {title}`,
+`fork {turn}`, `rename {title}`, `agent {name}`, `model {provider, model}`,
+`cancel`, `copy {text}`, `clear`, `panel {open}`). Commands never act on
+their own. Grant `fs = ["workspace:ro"]` to complete file names (the
+workspace is `/workspace`).
+
 ### policy-plugin: allow, deny or ask for each tool call
 
 <!-- wit:interface:policy -->

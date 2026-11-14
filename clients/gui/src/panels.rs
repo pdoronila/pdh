@@ -1,7 +1,8 @@
 //! UI plugin views (the declarative view tree), drawn natively: the same
 //! trees the TUI's Panels tab draws.
 
-use gpui::{AnyElement, Context, Hsla, div, prelude::*, px};
+use gpui::{AnyElement, Context, Hsla, SharedString, div, prelude::*, px};
+use pdh_client::Region;
 use pdh_client::pdh_protocol::view::Node;
 use pdh_client::view_model::{self, Action, Block};
 
@@ -10,8 +11,82 @@ use crate::theme;
 use crate::window::{Root, button};
 
 impl Root {
+    /// The views of `region`, in draw order: (plugin, view, title).
+    pub(crate) fn region_views(&self, region: Region) -> Vec<(String, String, String)> {
+        let Some(t) = self.transcript() else {
+            return Vec::new();
+        };
+        t.views
+            .keys()
+            .filter_map(|key| {
+                let meta = t.view_meta.get(key);
+                (meta.map(|m| m.region).unwrap_or_default() == region).then(|| {
+                    let title = meta
+                        .map(|m| m.title.clone())
+                        .unwrap_or_else(|| key.1.clone());
+                    (key.0.clone(), key.1.clone(), title)
+                })
+            })
+            .collect()
+    }
+
+    /// One view's tree, its buttons numbered as `view_model::actions`
+    /// numbers them across every view.
+    fn view_body(&self, plugin: &str, view: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = self.transcript()?;
+        let tree = t.views.get(&(plugin.to_owned(), view.to_owned()))?;
+        let actions = view_model::actions(&t.views);
+        let mut index = actions
+            .iter()
+            .position(|a| a.plugin == plugin && a.view == view)
+            .unwrap_or(actions.len());
+        Some(render_node(tree, &actions, &mut index, cx))
+    }
+
+    /// Tabs over `views`; the chosen one (or the first) is `Some`.
+    fn tabs(
+        &self,
+        region: Region,
+        views: &[(String, String, String)],
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, Option<(String, String)>) {
+        let chosen = self
+            .panel_tabs
+            .get(&region)
+            .filter(|k| views.iter().any(|(p, v, _)| (p, v) == (&k.0, &k.1)))
+            .cloned()
+            .or_else(|| views.first().map(|(p, v, _)| (p.clone(), v.clone())));
+        let bar =
+            div()
+                .flex()
+                .gap_1()
+                .children(views.iter().enumerate().map(|(i, (p, v, title))| {
+                    let key = (p.clone(), v.clone());
+                    let on = chosen.as_ref() == Some(&key);
+                    div()
+                        .id(SharedString::from(format!("tab-{region:?}-{i}")))
+                        .px_2()
+                        .py_px()
+                        .rounded_md()
+                        .text_xs()
+                        .cursor_pointer()
+                        .bg(if on { theme::raised() } else { theme::bg() })
+                        .text_color(if on { theme::fg() } else { theme::dim() })
+                        .hover(|s| s.text_color(theme::fg()))
+                        .child(title.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.panel_tabs.insert(region, key.clone());
+                            cx.notify();
+                        }))
+                }));
+        (bar.into_any_element(), chosen)
+    }
+
+    /// The side panel: `right` views as tabs.
     pub(crate) fn panels_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut col = div()
+        let views = self.region_views(Region::Right);
+        let (bar, chosen) = self.tabs(Region::Right, &views, cx);
+        div()
             .id("panels")
             .w(px(self.ui.panels_width))
             .flex_none()
@@ -23,22 +98,55 @@ impl Root {
             .gap_3()
             .bg(theme::bg())
             .border_l_1()
-            .border_color(theme::border());
-        let Some(t) = self.transcript() else {
-            return col;
-        };
-        let actions = view_model::actions(&t.views);
-        let mut index = 0usize;
-        for v in view_model::views(&t.views) {
-            col = col.child(
-                div()
-                    .text_xs()
-                    .text_color(theme::dim())
-                    .child(format!("{} · {}", v.plugin, v.view)),
-            );
-            col = col.child(render_node(v.tree, &actions, &mut index, cx));
+            .border_color(theme::border())
+            .when(views.len() > 1, |d| d.child(bar))
+            .children(chosen.and_then(|(p, v)| self.view_body(&p, &v, cx)))
+    }
+
+    /// `bottom` views under the transcript, as tabs.
+    pub(crate) fn bottom_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let views = self.region_views(Region::Bottom);
+        if views.is_empty() || !self.ui.panels_open {
+            return None;
         }
-        col
+        let (bar, chosen) = self.tabs(Region::Bottom, &views, cx);
+        Some(
+            div()
+                .id("bottom-panel")
+                .flex_none()
+                .max_h(px(260.))
+                .overflow_y_scroll()
+                .mx_3()
+                .mb_2()
+                .p_2()
+                .rounded_md()
+                .bg(theme::surface())
+                .border_1()
+                .border_color(theme::border())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(bar)
+                .children(chosen.and_then(|(p, v)| self.view_body(&p, &v, cx)))
+                .into_any_element(),
+        )
+    }
+
+    /// `status` views as compact items in the header.
+    pub(crate) fn status_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.region_views(Region::Status)
+            .into_iter()
+            .filter_map(|(p, v, _)| {
+                self.view_body(&p, &v, cx).map(|body| {
+                    div()
+                        .text_xs()
+                        .max_w(px(260.))
+                        .truncate()
+                        .child(body)
+                        .into_any_element()
+                })
+            })
+            .collect()
     }
 }
 

@@ -21,6 +21,27 @@ pub struct PluginManifest {
     pub config: ConfigSection,
     #[serde(default)]
     pub limits: Limits,
+    /// Where a `ui-plugin`'s views go (docs/adr/0014).
+    #[serde(default)]
+    pub ui: UiSection,
+}
+
+/// `[ui.views.<view>]`: placement hints for clients.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiSection {
+    #[serde(default)]
+    pub views: std::collections::BTreeMap<String, ViewMeta>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewMeta {
+    /// `right` (default), `bottom` or `status`; clients put unknown regions
+    /// on the right.
+    pub region: Option<String>,
+    /// Tab title; defaults to the view id.
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -51,6 +72,7 @@ pub enum World {
     LoopPlugin,
     UiPlugin,
     PromptPlugin,
+    CommandPlugin,
 }
 
 impl fmt::Display for World {
@@ -62,6 +84,7 @@ impl fmt::Display for World {
             Self::LoopPlugin => "loop-plugin",
             Self::UiPlugin => "ui-plugin",
             Self::PromptPlugin => "prompt-plugin",
+            Self::CommandPlugin => "command-plugin",
         })
     }
 }

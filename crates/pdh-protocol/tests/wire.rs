@@ -90,6 +90,39 @@ fn every_method_round_trips() {
             json!({"method":"profile.list","params":{}}),
         ),
         (
+            UiState {
+                session_id: s(),
+                plugin: "pdh.ui.changes".into(),
+                view: "changes".into(),
+                state: json!({"selected": "src/lib.rs"}),
+            }
+            .into(),
+            json!({"method":"ui.state","params":{"session_id":"0190-abc","plugin":"pdh.ui.changes","view":"changes","state":{"selected":"src/lib.rs"}}}),
+        ),
+        (
+            CommandList { session_id: s() }.into(),
+            json!({"method":"command.list","params":{"session_id":"0190-abc"}}),
+        ),
+        (
+            CommandRun {
+                session_id: s(),
+                name: "retry".into(),
+                args: String::new(),
+                context: json!({"turns": []}),
+            }
+            .into(),
+            json!({"method":"command.run","params":{"session_id":"0190-abc","name":"retry","args":"","context":{"turns":[]}}}),
+        ),
+        (
+            CommandComplete {
+                session_id: s(),
+                prefix: "@".into(),
+                query: "ca".into(),
+            }
+            .into(),
+            json!({"method":"command.complete","params":{"session_id":"0190-abc","prefix":"@","query":"ca"}}),
+        ),
+        (
             SessionFork {
                 session_id: s(),
                 turn: 2,

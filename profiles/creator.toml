@@ -68,3 +68,9 @@ slot = "creator"
 native = "creator"
 # Every promote runs the eval suite first (ADR 0012); a regression blocks it.
 config = { evals = "../evals", evals_required = true }
+
+# Composer commands (/new, /fork, /retry, /model, skills as /<skill>) and @file
+# completion (docs/adr/0014).
+[[plugin]]
+slot = "commands"
+wasm = "../plugins-dist/commands-core"

@@ -21,6 +21,7 @@ use pdh_client::{Endpoint, Transcript, attach};
 use tokio::sync::mpsc;
 
 use crate::bridge::{self, Cmd, Update};
+use crate::commands::PopoverKey;
 use crate::dialog::NewSession;
 use crate::input::{InputEvent, TextInput};
 use crate::persist::GuiState;
@@ -137,6 +138,21 @@ pub struct Root {
     pub(crate) profiles: Vec<proto::ProfileInfo>,
     pub(crate) agents: Vec<proto::AgentInfo>,
     pub(crate) models: Vec<String>,
+    /// The chosen tab of each panel region.
+    pub(crate) panel_tabs: HashMap<pdh_client::Region, (String, String)>,
+    /// The current session's commands (`commands_for` names the session
+    /// they belong to).
+    pub(crate) commands: Vec<proto::CommandInfo>,
+    pub(crate) commands_for: Option<String>,
+    pub(crate) completions: Vec<proto::Completion>,
+    pub(crate) completion_query: Option<String>,
+    pub(crate) popover_sel: usize,
+    /// The composer text the popover was closed for (Esc).
+    pub(crate) popover_closed: Option<String>,
+    /// A command's note, shown above the composer.
+    pub(crate) note: Option<String>,
+    /// What to do in a fork once it exists: (submit, insert).
+    pub(crate) after_fork: Option<(Option<String>, Option<String>)>,
     focused: bool,
     /// Desktop notifications (off in tests).
     notify: bool,
@@ -224,6 +240,15 @@ impl Root {
             profiles: Vec::new(),
             agents: Vec::new(),
             models: Vec::new(),
+            panel_tabs: HashMap::new(),
+            commands: Vec::new(),
+            commands_for: None,
+            completions: Vec::new(),
+            completion_query: None,
+            popover_sel: 0,
+            popover_closed: None,
+            note: None,
+            after_fork: None,
             focused: true,
             notify,
             focus,
@@ -294,6 +319,26 @@ impl Root {
             }
             Update::Agents(list) => self.agents = list,
             Update::Models(list) => self.models = list,
+            Update::Commands { session, list } => {
+                self.commands = list;
+                self.commands_for = Some(session);
+            }
+            Update::Completions { query, list } => {
+                self.completions = list;
+                self.completion_query = Some(query);
+            }
+            Update::CommandResult(result) => self.command_result(result, cx),
+            Update::Forked(id) => {
+                self.status = "forked".into();
+                self.switch_to(&id, cx);
+                match self.after_fork.take() {
+                    Some((Some(text), _)) => self.submit_now(id, text, Vec::new(), cx),
+                    Some((None, Some(text))) => {
+                        self.composer.update(cx, |c, cx| c.set_text(&text, cx));
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -448,19 +493,32 @@ impl Root {
 
     fn on_composer(&mut self, e: &InputEvent, cx: &mut Context<Self>) {
         match e {
-            InputEvent::Submit => self.submit(cx),
+            InputEvent::Submit => {
+                if !self.popover_step(PopoverKey::Accept, cx) {
+                    self.submit(cx);
+                }
+            }
             InputEvent::Changed => {
                 // Editing a recalled prompt makes it a new draft.
-                let text = self.composer.read(cx).text();
+                let text = self.composer.read(cx).text().to_owned();
                 if self
                     .history_pos
-                    .is_some_and(|i| self.history.get(i).map(String::as_str) != Some(text))
+                    .is_some_and(|i| self.history.get(i) != Some(&text))
                 {
                     self.history_pos = None;
                 }
+                self.composer_changed(&text);
             }
-            InputEvent::HistoryPrev => self.recall(true, cx),
-            InputEvent::HistoryNext => self.recall(false, cx),
+            InputEvent::HistoryPrev => {
+                if !self.popover_step(PopoverKey::Up, cx) {
+                    self.recall(true, cx);
+                }
+            }
+            InputEvent::HistoryNext => {
+                if !self.popover_step(PopoverKey::Down, cx) {
+                    self.recall(false, cx);
+                }
+            }
             InputEvent::PasteImage(image) => match media_type(image.format) {
                 Some(mt) => self.add_image(attach::image(mt, &image.bytes)),
                 None => self.status = "that image format can't be attached".into(),
@@ -515,6 +573,20 @@ impl Root {
         let Some(session) = self.current.clone() else {
             self.status = "no session yet: Cmd-N starts one (your message is kept)".into();
             return;
+        };
+        if let Some((name, args)) = crate::commands::parse(&text) {
+            // Unknown until the list arrives: let the daemon decide.
+            if self.knows(&name) || self.commands_for != self.current {
+                self.composer.update(cx, |c, cx| c.set_text("", cx));
+                self.run_command(name, args);
+            } else {
+                self.status = format!("no command /{name} (start with // to send it as text)");
+            }
+            return;
+        }
+        let text = match text.strip_prefix("//") {
+            Some(rest) => format!("/{rest}"),
+            None => text,
         };
         if self.running() {
             self.status = "a turn is running: Stop it first (Esc)".into();
@@ -612,6 +684,10 @@ impl Root {
     }
 
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.popover_step(PopoverKey::Close, cx) {
+            cx.notify();
+            return;
+        }
         if self.dialog.take().is_some()
             || self.picker.take().is_some()
             || self.renaming.take().is_some()
@@ -646,6 +722,11 @@ impl Root {
     /// Y / N answer the approval when the composer is empty.
     fn on_key_capture(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
+        if self.dialog.is_none() && self.renaming.is_none() && self.popover_keys(k, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.dialog.is_some()
             || self.renaming.is_some()
             || k.modifiers.platform
@@ -709,11 +790,9 @@ impl Render for Root {
         if !self.follow && at_bottom(&self.scroll) {
             self.follow = true;
         }
-        let views = self
-            .transcript()
-            .map(|t| pdh_client::view_model::views(&t.views).len())
-            .unwrap_or(0);
-        let panels = self.ui.panels_open && views > 0;
+        let views = self.transcript().map(|t| t.views.len()).unwrap_or(0);
+        let panels =
+            self.ui.panels_open && !self.region_views(pdh_client::Region::Right).is_empty();
         div()
             .id("root")
             .key_context(ROOT)
@@ -763,7 +842,10 @@ impl Render for Root {
                             .flex()
                             .flex_col()
                             .child(self.transcript_view(cx))
+                            .children(self.bottom_view(cx))
                             .children(self.approval_bar(cx))
+                            .children(self.note_view(cx))
+                            .children(self.popover_view(cx))
                             .child(self.composer_view(cx)),
                     )
                     .when(panels, |d| {
@@ -847,6 +929,7 @@ impl Root {
                 )
             })
             .child(div().flex_1())
+            .children(self.status_items(cx))
             .child(
                 div()
                     .text_xs()
@@ -1534,6 +1617,232 @@ mod tests {
                 })
                 .collect();
             root.expanded.extend(ids);
+        });
+        paint(cx);
+    }
+
+    fn command(name: &str, args: &str) -> proto::CommandInfo {
+        proto::CommandInfo {
+            name: name.into(),
+            aliases: Vec::new(),
+            summary: format!("{name} summary"),
+            args: args.into(),
+            category: String::new(),
+            plugin: "pdh.command.core".into(),
+        }
+    }
+
+    #[gpui::test]
+    fn slash_lists_plugin_commands_and_enter_runs_them(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+        });
+        h.sent();
+        cx.simulate_input("/re");
+        assert!(
+            h.sent().contains(&Cmd::ListCommands {
+                session: "s".into()
+            }),
+            "the list is fetched on the first /"
+        );
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Commands {
+                    session: "s".into(),
+                    list: vec![
+                        command("retry", ""),
+                        command("review", "[focus]"),
+                        command("title", "<title>"),
+                    ],
+                },
+                cx,
+            );
+        });
+        paint(cx);
+        let labels = h.root.read_with(cx, |r, cx| {
+            r.choices(r.composer.read(cx).text())
+                .into_iter()
+                .map(|c| c.label)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(labels, ["/retry", "/review [focus]"]);
+        // Enter runs the selected command instead of sending a message.
+        cx.simulate_keystrokes("enter");
+        let sent = h.sent();
+        assert!(
+            matches!(&sent[..], [Cmd::RunCommand { name, args, .. }] if name == "retry" && args.is_empty()),
+            "{sent:?}"
+        );
+        // A command with arguments: typed in full and sent with them.
+        cx.simulate_input("/title Calc fix");
+        cx.simulate_keystrokes("enter");
+        let sent = h.sent();
+        assert!(
+            matches!(&sent[..], [Cmd::RunCommand { name, args, .. }] if name == "title" && args == "Calc fix"),
+            "{sent:?}"
+        );
+        // Unknown commands are refused; // sends the text as a message.
+        cx.simulate_input("/nope");
+        cx.simulate_keystrokes("enter");
+        assert!(h.sent().is_empty());
+        h.root.update(cx, |root, cx| {
+            root.composer.update(cx, |c, cx| c.set_text("//nope", cx))
+        });
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            h.sent(),
+            [Cmd::Submit {
+                session: "s".into(),
+                text: "/nope".into(),
+                images: Vec::new()
+            }]
+        );
+    }
+
+    #[gpui::test]
+    fn command_results_are_carried_out(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        running(&h.root, cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Event("s".into(), event(2, "session.turn.finished", json!({}))),
+                cx,
+            );
+            root.apply(Update::CommandResult(json!({ "note": "**Commands**" })), cx);
+            assert_eq!(root.note.as_deref(), Some("**Commands**"));
+            root.apply(
+                Update::CommandResult(json!({ "submit": "Run git diff" })),
+                cx,
+            );
+        });
+        let sent = h.sent();
+        assert!(
+            sent.contains(&Cmd::Submit {
+                session: "s".into(),
+                text: "Run git diff".into(),
+                images: Vec::new()
+            }),
+            "{sent:?}"
+        );
+        // /rewind: fork, then put the old message back in the composer.
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::CommandResult(
+                    json!({ "action": { "kind": "fork", "turn": 0, "insert": "go" } }),
+                ),
+                cx,
+            );
+        });
+        assert!(h.sent().contains(&Cmd::Fork {
+            session: "s".into(),
+            turn: 0
+        }));
+        h.root
+            .update(cx, |root, cx| root.apply(Update::Forked("f".into()), cx));
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r.current.clone()).as_deref(),
+            Some("f")
+        );
+        assert_eq!(
+            h.root
+                .read_with(cx, |r, cx| r.composer.read(cx).text().to_owned()),
+            "go"
+        );
+        paint(cx);
+    }
+
+    #[gpui::test]
+    fn at_completes_file_names_from_plugins(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx)
+        });
+        h.sent();
+        cx.simulate_input("look at @cal");
+        let sent = h.sent();
+        assert!(
+            sent.contains(&Cmd::Complete {
+                session: "s".into(),
+                prefix: "@".into(),
+                query: "cal".into()
+            }),
+            "{sent:?}"
+        );
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Completions {
+                    query: "cal".into(),
+                    list: vec![
+                        proto::Completion {
+                            label: "calc.sh".into(),
+                            detail: "calc.sh".into(),
+                            insert: "@calc.sh ".into(),
+                            plugin: String::new(),
+                        },
+                        proto::Completion {
+                            label: "calc.md".into(),
+                            detail: "docs/calc.md".into(),
+                            insert: "@docs/calc.md ".into(),
+                            plugin: String::new(),
+                        },
+                    ],
+                },
+                cx,
+            );
+        });
+        paint(cx);
+        cx.simulate_keystrokes("down enter");
+        assert_eq!(
+            h.root
+                .read_with(cx, |r, cx| r.composer.read(cx).text().to_owned()),
+            "look at @docs/calc.md "
+        );
+        assert!(
+            !h.sent().iter().any(|c| matches!(c, Cmd::Submit { .. })),
+            "Enter took the completion"
+        );
+    }
+
+    #[gpui::test]
+    fn views_go_to_their_regions(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let view = |seq: u64, plugin: &str, region: &str, title: &str| {
+            event(
+                seq,
+                "ui.view.updated",
+                json!({ "plugin": plugin, "view": "v", "region": region, "title": title,
+                        "tree": { "type": "panel", "title": title, "children": [{ "type": "button", "label": "Go", "command": "go" }] } }),
+            )
+        };
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            for (seq, plugin, region, title) in [
+                (1, "a.right", "right", "Changes"),
+                (2, "b.right", "", "Cost"),
+                (3, "c.bottom", "bottom", "Terminal"),
+                (4, "d.status", "status", "Context"),
+            ] {
+                root.apply(
+                    Update::Event("s".into(), view(seq, plugin, region, title)),
+                    cx,
+                );
+            }
+            let titles = |r| {
+                root.region_views(r)
+                    .into_iter()
+                    .map(|v| v.2)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                titles(pdh_client::Region::Right),
+                ["Changes", "Cost"],
+                "unknown regions go right"
+            );
+            assert_eq!(titles(pdh_client::Region::Bottom), ["Terminal"]);
+            assert_eq!(titles(pdh_client::Region::Status), ["Context"]);
+            root.panel_tabs
+                .insert(pdh_client::Region::Right, ("b.right".into(), "v".into()));
         });
         paint(cx);
     }

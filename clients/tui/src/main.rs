@@ -160,7 +160,11 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint)
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         connecting = false;
                     }
-                    Some(outcome) => handle_outcome(app, &mut conn, outcome).await,
+                    Some(outcome) => {
+                        for action in handle_outcome(app, &mut conn, outcome).await {
+                            perform(app, &mut conn, action, &result_tx).await;
+                        }
+                    }
                     None => {}
                 }
             }
@@ -180,6 +184,7 @@ enum Outcome {
     Plugins(String, Vec<proto::PluginInfo>),
     Hits(Vec<proto::SearchHit>),
     Created(String),
+    CommandResult(serde_json::Value),
 }
 
 /// Refreshes the session list and attaches to every live session not yet
@@ -390,6 +395,48 @@ async fn perform(
                 }
             });
         }
+        Action::RunCommand {
+            session,
+            name,
+            args,
+            context,
+        } => {
+            tokio::spawn(async move {
+                let r = client
+                    .call(proto::CommandRun {
+                        session_id: session,
+                        name: name.clone(),
+                        args,
+                        context,
+                    })
+                    .await;
+                let _ = tx.send(match r {
+                    Ok(result) => Outcome::CommandResult(result),
+                    Err(e) => Outcome::Status(format!("/{name}: {e}")),
+                });
+            });
+        }
+        Action::Rename { session, title } => {
+            tokio::spawn(async move {
+                let r = client
+                    .call(proto::SessionRename {
+                        session_id: session,
+                        title: title.clone(),
+                    })
+                    .await;
+                let _ = tx.send(Outcome::Status(match r {
+                    Ok(true) => format!("renamed to {title}"),
+                    Ok(false) => "rename failed: no such session".into(),
+                    Err(e) => format!("rename failed: {e}"),
+                }));
+            });
+        }
+        Action::Copy(text) => {
+            app.status = match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+                Ok(()) => "copied".into(),
+                Err(e) => format!("copy failed: {e}"),
+            };
+        }
         Action::Cancel(session) => {
             tokio::spawn(async move {
                 let r = client
@@ -564,8 +611,25 @@ fn spawn_plugins(
     });
 }
 
-async fn handle_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome) {
+/// Applies a background result; returns the actions it leads to (a
+/// command's result, or what to do in a fork a command made).
+async fn handle_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome) -> Vec<Action> {
     match outcome {
+        Outcome::CommandResult(result) => app.command_result(&result),
+        Outcome::Created(id) => {
+            apply_outcome(app, conn, Outcome::Created(id.clone())).await;
+            app.forked(&id)
+        }
+        other => {
+            apply_outcome(app, conn, other).await;
+            Vec::new()
+        }
+    }
+}
+
+async fn apply_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome) {
+    match outcome {
+        Outcome::CommandResult(_) => {}
         Outcome::Status(s) => app.status = s,
         Outcome::Plugins(session, list) => {
             if app.current.as_deref() == Some(session.as_str()) {

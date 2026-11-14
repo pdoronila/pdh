@@ -10,3 +10,7 @@ provide = ["ui@1"]
 
 [config]
 schema = "config.schema.json"
+
+[ui.views.cost]
+region = "right"
+title = "Cost"

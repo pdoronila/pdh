@@ -160,7 +160,7 @@ fn specs() -> Value {
         ),
         tool(
             "plugin_scaffold",
-            "Create a new plugin from the template for a world; returns its files. Worlds: tool-plugin, prompt-plugin, ui-plugin, policy-plugin, model-plugin, loop-plugin.",
+            "Create a new plugin from the template for a world; returns its files. Worlds: tool-plugin, prompt-plugin, ui-plugin, command-plugin, policy-plugin, model-plugin, loop-plugin.",
             obj(
                 json!({ "name": {"type":"string", "description": "kebab-case"}, "world": {"type":"string"} }),
                 &["name", "world"]

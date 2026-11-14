@@ -65,6 +65,24 @@ pub enum Cmd {
         provider: String,
         model: Option<String>,
     },
+    Fork {
+        session: String,
+        turn: u64,
+    },
+    ListCommands {
+        session: String,
+    },
+    RunCommand {
+        session: String,
+        name: String,
+        args: String,
+        context: serde_json::Value,
+    },
+    Complete {
+        session: String,
+        prefix: String,
+        query: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +97,19 @@ pub enum Update {
     Agents(Vec<proto::AgentInfo>),
     /// `provider/model` ids.
     Models(Vec<String>),
+    /// A fork was created (its id).
+    Forked(String),
+    Commands {
+        session: String,
+        list: Vec<proto::CommandInfo>,
+    },
+    /// What a command asks the client to do (`{submit}`, `{insert}`,
+    /// `{note}` or `{action}`).
+    CommandResult(serde_json::Value),
+    Completions {
+        query: String,
+        list: Vec<proto::Completion>,
+    },
 }
 
 pub fn start(endpoint: Endpoint) -> (mpsc::UnboundedSender<Cmd>, mpsc::UnboundedReceiver<Update>) {
@@ -337,6 +368,87 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 .await
             {
                 status(format!("switching agent failed: {e}"));
+            }
+        }
+        Cmd::Fork { session, turn } => {
+            let profile = client
+                .call(proto::SessionList {})
+                .await
+                .ok()
+                .and_then(|l| l.into_iter().find(|s| s.session_id == session))
+                .and_then(|s| s.profile);
+            let env = profile
+                .as_deref()
+                .map(pdh_client::granted_env)
+                .unwrap_or_default();
+            match client
+                .call(proto::SessionFork {
+                    session_id: session,
+                    turn,
+                    env,
+                })
+                .await
+            {
+                Ok(c) => {
+                    let _ = up.send(Update::Forked(c.session_id));
+                }
+                Err(e) => status(format!("fork failed: {e}")),
+            }
+        }
+        Cmd::ListCommands { session } => {
+            match client
+                .call(proto::CommandList {
+                    session_id: session.clone(),
+                })
+                .await
+            {
+                Ok(list) => {
+                    let _ = up.send(Update::Commands { session, list });
+                }
+                // A session without command plugins has no commands.
+                Err(_) => {
+                    let _ = up.send(Update::Commands {
+                        session,
+                        list: Vec::new(),
+                    });
+                }
+            }
+        }
+        Cmd::RunCommand {
+            session,
+            name,
+            args,
+            context,
+        } => {
+            match client
+                .call(proto::CommandRun {
+                    session_id: session,
+                    name: name.clone(),
+                    args,
+                    context,
+                })
+                .await
+            {
+                Ok(result) => {
+                    let _ = up.send(Update::CommandResult(result));
+                }
+                Err(e) => status(format!("/{name}: {e}")),
+            }
+        }
+        Cmd::Complete {
+            session,
+            prefix,
+            query,
+        } => {
+            if let Ok(list) = client
+                .call(proto::CommandComplete {
+                    session_id: session,
+                    prefix,
+                    query: query.clone(),
+                })
+                .await
+            {
+                let _ = up.send(Update::Completions { query, list });
             }
         }
         Cmd::SetModel {

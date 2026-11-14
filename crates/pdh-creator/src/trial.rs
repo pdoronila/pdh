@@ -287,6 +287,17 @@ pub async fn run(
                 passed = false;
             }
         },
+        "command-plugin" => match call("command@1", "available", json!({})).await {
+            Ok(list) => {
+                let ok = list.as_array().is_some_and(|a| !a.is_empty());
+                checks.push(json!({ "check": "commands", "ok": ok, "commands": list }));
+                passed &= ok;
+            }
+            Err(e) => {
+                checks.push(json!({ "check": "commands", "ok": false, "error": e }));
+                passed = false;
+            }
+        },
         "policy-plugin" => {
             let r = call(
                 "policy@1",

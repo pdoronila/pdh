@@ -8,7 +8,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{mock_profile, workspace};
+use common::{dist, mock_profile, workspace};
 use pdh_client::pdh_protocol::{self as proto, Event, Notice};
 use pdh_client::{Client, Notices, Transcript};
 use pdh_daemon::server::{Daemon, DaemonConfig, ServeOptions};
@@ -839,5 +839,95 @@ async fn profiles_are_listed_and_sessions_renamed() {
             .unwrap();
         assert!(!ok, "{bad}");
     }
+    h.stop().await;
+}
+
+/// Composer commands come from `command@1` plugins: the built-in set lists,
+/// runs with the client's context (aliases too), and completes `@file`
+/// names from the workspace (docs/adr/0014).
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_list_run_and_complete_through_a_wasm_plugin() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    let patch = h.home.path().join("commands.toml");
+    std::fs::write(
+        &patch,
+        format!(
+            "[[plugin]]\nslot = \"commands\"\nwasm = \"{}\"\n",
+            dist().join("commands-core").display()
+        ),
+    )
+    .unwrap();
+    let (client, _notices) = h.client().await;
+    let id = client
+        .call(proto::SessionCreate {
+            profile: h.profile.clone(),
+            workspace: ws.path().to_owned(),
+            env: Default::default(),
+            title: None,
+            patches: vec![patch],
+            safe: false,
+            agent: None,
+        })
+        .await
+        .unwrap()
+        .session_id;
+
+    let list = client
+        .call(proto::CommandList {
+            session_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    let names: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
+    for want in ["new", "fork", "retry", "rewind", "model", "help"] {
+        assert!(names.contains(&want), "{want} in {names:?}");
+    }
+    assert!(list.iter().all(|c| c.plugin == "pdh.command.core"));
+
+    let run = |name: &str, args: &str| proto::CommandRun {
+        session_id: id.clone(),
+        name: name.into(),
+        args: args.into(),
+        context: json!({ "turns": [{ "number": 1, "user": "Fix the failing test" }] }),
+    };
+    assert_eq!(
+        client.call(run("retry", "")).await.unwrap(),
+        json!({ "action": { "kind": "fork", "turn": 0, "submit": "Fix the failing test" } })
+    );
+    // Aliases and a leading slash resolve to the command.
+    assert_eq!(
+        client.call(run("/rename", "Calc fix")).await.unwrap(),
+        json!({ "action": { "kind": "rename", "title": "Calc fix" } })
+    );
+    let help = client.call(run("help", "")).await.unwrap();
+    assert!(help["note"].as_str().unwrap().contains("/retry"), "{help}");
+    let unknown = client.call(run("nope", "")).await;
+    assert!(unknown.is_err());
+    let usage = client.call(run("title", "")).await;
+    assert!(
+        usage.is_err_and(|e| e.to_string().contains("usage: /title")),
+        "a command's own error reaches the client"
+    );
+
+    let files = client
+        .call(proto::CommandComplete {
+            session_id: id.clone(),
+            prefix: "@".into(),
+            query: "calc".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(files[0].detail, "calc.sh", "{files:?}");
+    assert_eq!(files[0].insert, "@calc.sh ");
+    let none = client
+        .call(proto::CommandComplete {
+            session_id: id,
+            prefix: "#".into(),
+            query: String::new(),
+        })
+        .await
+        .unwrap();
+    assert!(none.is_empty());
     h.stop().await;
 }

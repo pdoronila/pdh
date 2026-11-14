@@ -26,6 +26,8 @@ pub(crate) struct Service<B> {
     pub(crate) loaded: Arc<LoadedPlugin>,
     pub(crate) ctx: Context,
     pub(crate) instance: Mutex<Option<crate::runtime::Instance<B>>>,
+    /// UI views' state from clients (`ui@1.state`), by view id.
+    pub(crate) view_state: std::sync::Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
 }
 
 impl<B> Service<B> {
@@ -34,6 +36,7 @@ impl<B> Service<B> {
             loaded: Arc::clone(loaded),
             ctx: ctx.clone(),
             instance: Mutex::new(None),
+            view_state: std::sync::Mutex::default(),
         }
     }
 }
@@ -61,6 +64,9 @@ impl Plugin for WasmPlugin {
             Pre::Policy(_) => Arc::new(Service::<pdh_wit::policy::PolicyPlugin>::new(loaded, ctx)),
             Pre::Loop(_) => Arc::new(Service::<pdh_wit::agent_loop::LoopPlugin>::new(loaded, ctx)),
             Pre::Prompt(_) => Arc::new(Service::<pdh_wit::prompt::PromptPlugin>::new(loaded, ctx)),
+            Pre::Command(_) => {
+                Arc::new(Service::<pdh_wit::command::CommandPlugin>::new(loaded, ctx))
+            }
             Pre::Ui(_) => {
                 let service = Arc::new(Service::<pdh_wit::ui::UiPlugin>::new(loaded, ctx));
                 crate::ui::start_pump(&service, ctx)?;
