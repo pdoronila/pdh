@@ -57,3 +57,82 @@ dev: plugins
     set -euo pipefail
     ws=$(mktemp -d) && cp -R fixtures/sample-repo/. "$ws"
     cargo run -q -p pdh-daemon -- run --profile profiles/mock.toml --workspace "$ws" --yes "Fix the failing test"
+
+# ---- running PDH itself -----------------------------------------------------
+
+pdh_home := env_var_or_default("PDH_HOME", env_var("HOME") + "/.pdh")
+
+# Builds, tests and gates the commit in a throwaway worktree (always
+# removed), then asks before handing over; sessions resume. Extra args go to
+# `pdh upgrade`, e.g. `just upgrade HEAD --skip-tests`.
+[doc("Upgrade the running daemon to a commit (default HEAD)")]
+upgrade rev="HEAD" *args="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    commit=$(git rev-parse --verify "{{rev}}^{commit}")
+    short=${commit:0:12}
+    if [ "{{rev}}" = "HEAD" ] && [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+      echo "note: uncommitted changes are not part of this upgrade (it builds $short)"
+    fi
+    cargo build -q -p pdh-daemon --bin pdh
+    before=$(just _daemon-build)
+    if [ "$before" = "$short" ]; then echo "the daemon already runs $short"; exit 0; fi
+    wt="{{pdh_home}}/worktrees/upgrade-$short"
+    git worktree remove --force "$wt" 2>/dev/null || true
+    git worktree add -q --detach "$wt" "$commit"
+    trap 'git worktree remove --force "$wt" >/dev/null 2>&1 || true; git worktree prune' EXIT
+    ./target/debug/pdh upgrade --from "$wt" {{args}}
+    echo "$(date -u +%FT%TZ) $before -> $short" >> "{{pdh_home}}/upgrades.log"
+    echo "daemon now runs $short (was $before). Undo with: just rollback"
+
+# Rebuilt, tested and gated like any upgrade; running it twice toggles back.
+[doc("Hand the daemon back to the build before the last upgrade (or to a commit)")]
+rollback rev="" *args="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    target="{{rev}}"
+    if [ -z "$target" ]; then
+      log="{{pdh_home}}/upgrades.log"
+      [ -s "$log" ] || { echo "no upgrades recorded in $log; pass a commit: just rollback <rev>"; exit 1; }
+      target=$(tail -1 "$log" | awk '{print $2}')
+      case "$target" in dev|none) echo "the build before the last upgrade ($target) can't be rebuilt; pass a commit"; exit 1;; esac
+    fi
+    echo "rolling back to $target"
+    just upgrade "$target" {{args}}
+
+# What the daemon runs, and the upgrade history.
+daemon-status:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -q -p pdh-daemon --bin pdh
+    ./target/debug/pdh daemon info | jq '{pid, binary, started, sessions, upgraded_from: .upgraded_from.pid}'
+    echo "--- upgrades ({{pdh_home}}/upgrades.log)"
+    tail -5 "{{pdh_home}}/upgrades.log" 2>/dev/null || echo "(none yet)"
+    echo "--- gated builds ({{pdh_home}}/builds)"
+    ls -t "{{pdh_home}}/builds" 2>/dev/null | head -8
+
+[doc("Rebuild and start the native client (quit any open window first)")]
+gui:
+    cargo build -q -p pdh-daemon --bin pdh
+    cargo build -q -p pdh-gui
+    ./target/debug/pdh gui
+
+[doc("Delete old gated builds, keeping the running one and the newest `keep`")]
+clean-builds keep="3":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    current=$(just _daemon-build)
+    ls -t "{{pdh_home}}/builds" | grep -vx "$current" | tail -n +$(({{keep}} + 1)) | while read -r b; do
+      echo "removing build $b"; rm -rf "{{pdh_home}}/builds/$b"
+    done
+
+# The commit the running daemon was built from (12 chars), `dev` for a
+# local build, `none` when no daemon is running.
+_daemon-build:
+    #!/usr/bin/env bash
+    bin=$(./target/debug/pdh daemon info 2>/dev/null | jq -r '.binary // empty') || true
+    case "$bin" in
+      "") echo none ;;
+      "{{pdh_home}}"/builds/*) basename "$(dirname "$bin")" ;;
+      *) echo dev ;;
+    esac
