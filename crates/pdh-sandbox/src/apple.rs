@@ -15,6 +15,17 @@ use crate::{Backend, SandboxError, Spec};
 /// Host-only network for sandboxes without network access.
 pub const NO_NETWORK: &str = "pdh-none";
 
+/// Attempts at `container run` when the runtime fails transiently.
+const CREATE_TRIES: u32 = 2;
+
+/// Runtime hiccups worth one retry, as opposed to a bad spec or image.
+fn transient(e: &SandboxError) -> bool {
+    let text = e.to_string();
+    ["XPC timeout", "failed to bootstrap container"]
+        .iter()
+        .any(|m| text.contains(m))
+}
+
 pub struct AppleContainers {
     cli: String,
 }
@@ -30,6 +41,11 @@ impl Default for AppleContainers {
 impl AppleContainers {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Drives another `container`-compatible CLI (tests use a fake).
+    pub fn with_cli(cli: impl Into<String>) -> Self {
+        Self { cli: cli.into() }
     }
 
     /// Is the `container` service up?
@@ -201,8 +217,25 @@ impl Backend for AppleContainers {
                     .map(|d| d.as_millis())
                     .unwrap_or(0)
             );
-            self.run(&Self::run_args(spec, &name)).await?;
-            Ok(name)
+            // A failed run can leave a half-made container behind, and the
+            // runtime's XPC calls time out under load: remove what is left
+            // and try once more before giving up.
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                match self.run(&Self::run_args(spec, &name)).await {
+                    Ok(_) => return Ok(name),
+                    Err(e) => {
+                        let _ = self
+                            .run(&["delete".into(), "--force".into(), name.clone()])
+                            .await;
+                        if tries >= CREATE_TRIES || !transient(&e) {
+                            return Err(e);
+                        }
+                        tracing::warn!(error = %e, "container create failed; retrying");
+                    }
+                }
+            }
         })
     }
 
@@ -229,9 +262,11 @@ impl Backend for AppleContainers {
 
     fn destroy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), SandboxError>> {
         Box::pin(async move {
-            self.run(&["delete".into(), "--force".into(), id.into()])
-                .await
-                .map(|_| ())
+            let delete = ["delete".to_owned(), "--force".to_owned(), id.to_owned()];
+            match self.run(&delete).await {
+                Err(e) if transient(&e) => self.run(&delete).await.map(|_| ()),
+                other => other.map(|_| ()),
+            }
         })
     }
 }

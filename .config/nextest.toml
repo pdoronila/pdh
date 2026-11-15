@@ -4,10 +4,22 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 
 # Tests that run the whole eval suite (several agent sessions each) take a
 # lot of CPU; at most two at a time keeps them clear of the timeout.
-[test-groups]
-eval-suite = { max-threads = 2 }
+[test-groups.eval-suite]
+max-threads = 2
 
 [[profile.default.overrides]]
 filter = 'binary(eval) | binary(self_hosting) | test(the_eval_gate_blocks_a_promote) | test(creator_builds_trials_promotes)'
 test-group = 'eval-suite'
 slow-timeout = { period = "60s", terminate-after = 6 }
+
+# Apple's container runtime times out its XPC calls (create, stop, exec) when
+# several VMs boot at once on a busy machine. Run the tests that use it one at
+# a time, and give them one retry for the runtime's own hiccups; a real bug
+# fails both attempts.
+[test-groups.apple-containers]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'test(apple_sandbox_end_to_end) | test(apple_containers_meet_the_contract)'
+test-group = 'apple-containers'
+retries = 1

@@ -207,11 +207,22 @@ impl Sandboxes {
                     all.push(m);
                 }
             }
-            self.backend.destroy(&old.id).await?;
-            self.event(
-                "sandbox.destroyed",
-                serde_json::json!({ "sandbox_id": old.id, "reason": "recreated" }),
-            );
+            // The replacement matters more than the old one going away: a
+            // container the runtime cannot stop is left (labelled with the
+            // session) for `remove_labelled` and the call carries on.
+            match self.backend.destroy(&old.id).await {
+                Ok(()) => self.event(
+                    "sandbox.destroyed",
+                    serde_json::json!({ "sandbox_id": old.id, "reason": "recreated" }),
+                ),
+                Err(error) => {
+                    tracing::warn!(id = %old.id, %error, "could not remove a replaced sandbox");
+                    self.event(
+                        "sandbox.destroy.failed",
+                        serde_json::json!({ "sandbox_id": old.id, "error": error.to_string() }),
+                    );
+                }
+            }
         }
         for m in mounts {
             if !all.contains(m) {

@@ -133,6 +133,74 @@ async fn the_local_backend_meets_the_contract() {
     contract(Arc::new(LocalBackend::new()), "unused").await;
 }
 
+/// The local backend, except that removing a container always fails (the
+/// Apple runtime does this when its XPC calls time out under load).
+struct StuckDelete(LocalBackend);
+
+impl Backend for StuckDelete {
+    fn name(&self) -> &'static str {
+        "stuck-delete"
+    }
+    fn isolated(&self) -> bool {
+        self.0.isolated()
+    }
+    fn create<'a>(
+        &'a self,
+        spec: &'a Spec,
+    ) -> pdh_kernel::BoxFuture<'a, Result<String, pdh_sandbox::SandboxError>> {
+        self.0.create(spec)
+    }
+    fn command(
+        &self,
+        id: &str,
+        argv: &[String],
+        cwd: &str,
+        env: &BTreeMap<String, String>,
+        stdin: bool,
+    ) -> tokio::process::Command {
+        self.0.command(id, argv, cwd, env, stdin)
+    }
+    fn destroy<'a>(
+        &'a self,
+        _id: &'a str,
+    ) -> pdh_kernel::BoxFuture<'a, Result<(), pdh_sandbox::SandboxError>> {
+        Box::pin(async { Err(pdh_sandbox::SandboxError::Backend("XPC timeout".into())) })
+    }
+}
+
+#[tokio::test]
+async fn a_replacement_is_made_even_when_the_old_one_will_not_go() {
+    let ws = TempDir::new().unwrap();
+    let plugin = TempDir::new().unwrap();
+    let topics = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = topics.clone();
+    let s = Sandboxes::new(
+        Arc::new(StuckDelete(LocalBackend::new())),
+        "s",
+        ws.path(),
+        "img",
+    )
+    .with_events(Arc::new(move |topic, _| {
+        seen.lock().unwrap().push(topic.to_owned())
+    }));
+    let (first, _) = s.ensure(None, &[], false).await.unwrap();
+    let mount = Mount {
+        host: plugin.path().into(),
+        guest: "/plugins/p".into(),
+        readonly: true,
+    };
+    let (second, created) = s.ensure(None, &[mount], false).await.unwrap();
+    assert!(created && second != first, "{first} -> {second}");
+    assert_eq!(
+        *topics.lock().unwrap(),
+        [
+            "sandbox.created",
+            "sandbox.destroy.failed",
+            "sandbox.created"
+        ]
+    );
+}
+
 #[test]
 fn apple_run_args_lock_everything_down() {
     let spec = Spec {
@@ -182,6 +250,69 @@ fn apple_run_args_lock_everything_down() {
     )
     .join(" ");
     assert!(!open.contains("--network"), "{open}");
+}
+
+/// A fake `container` CLI that logs its calls and fails `run` the way the
+/// runtime does under load, `fails` times.
+fn fake_cli(dir: &std::path::Path, fails: u32, error: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("container");
+    let log = dir.join("calls");
+    let count = dir.join("runs");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\necho \"$1 $2 $3\" >> {log}\ncase \"$1\" in\n  network) exit 0 ;;\n  run) n=$(cat {count} 2>/dev/null || echo 0); echo $((n+1)) > {count}\n       if [ \"$n\" -lt {fails} ]; then echo '{error}' >&2; exit 1; fi ;;\nesac\nexit 0\n",
+            log = log.display(),
+            count = count.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.display().to_string()
+}
+
+fn calls(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("calls"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.starts_with("network"))
+        .map(|l| l.split(' ').next().unwrap_or("").to_owned())
+        .collect()
+}
+
+fn bare_spec() -> Spec {
+    Spec {
+        session: "0199-abcd".into(),
+        image: "img".into(),
+        mounts: vec![],
+        network: false,
+        limits: Limits::default(),
+        env: BTreeMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn a_runtime_timeout_cleans_up_and_retries_once() {
+    let timeout = r#"Error: internalError: "failed to bootstrap container" (cause: "XPC timeout for request")"#;
+    let dir = TempDir::new().unwrap();
+    let apple = AppleContainers::with_cli(fake_cli(dir.path(), 1, timeout));
+    let id = apple.create(&bare_spec()).await.unwrap();
+    assert!(id.starts_with("pdh-"), "{id}");
+    // The half-made container is deleted before the second run.
+    assert_eq!(calls(dir.path()), ["run", "delete", "run"]);
+
+    // Two timeouts in a row give up, still cleaning up.
+    let dir = TempDir::new().unwrap();
+    let apple = AppleContainers::with_cli(fake_cli(dir.path(), 2, timeout));
+    assert!(apple.create(&bare_spec()).await.is_err());
+    assert_eq!(calls(dir.path()), ["run", "delete", "run", "delete"]);
+
+    // Other errors (a bad image, say) are not retried.
+    let dir = TempDir::new().unwrap();
+    let apple = AppleContainers::with_cli(fake_cli(dir.path(), 1, "Error: image not found"));
+    assert!(apple.create(&bare_spec()).await.is_err());
+    assert_eq!(calls(dir.path()), ["run", "delete"]);
 }
 
 const IMAGE: &str = "docker.io/library/python:3.13-slim";
