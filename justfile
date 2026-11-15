@@ -136,3 +136,55 @@ _daemon-build:
       "{{pdh_home}}"/builds/*) basename "$(dirname "$bin")" ;;
       *) echo dev ;;
     esac
+
+# Removes `pdh/sub-*` worktrees under $PDH_HOME/worktrees whose branch is
+# merged into main and that have no uncommitted changes (with their build
+# output), then deletes merged `pdh/sub-*` branches with `git branch -d`.
+# Unmerged or dirty ones are listed, not touched. `just clean-worktrees true`
+# only shows what it would do.
+[doc("Remove merged subagent worktrees and branches (dry=true to preview)")]
+clean-worktrees dry="false":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root="{{pdh_home}}/worktrees"
+    run() { if [ "{{dry}}" = "true" ]; then echo "  would: $*"; else "$@"; fi; }
+    merged=$(git branch --merged main --format='%(refname:short)' --list 'pdh/sub-*')
+    registered=""
+    while read -r key value; do
+      case "$key" in
+        worktree) path="$value"; registered="$registered $path" ;;
+        branch)
+          branch="${value#refs/heads/}"
+          case "$path" in "$root"/*) ;; *) continue ;; esac
+          case "$branch" in pdh/sub-*) ;; *) continue ;; esac
+          if ! grep -qx "$branch" <<<"$merged"; then
+            echo "keep $path: $branch is not merged into main"; continue
+          fi
+          if [ -n "$(git -C "$path" status --porcelain 2>/dev/null)" ]; then
+            echo "keep $path: uncommitted changes"; continue
+          fi
+          echo "remove $path ($branch, merged)"
+          run git worktree remove --force "$path"
+          # New layout: worktrees/<id>/<repo>, with worktrees/<id>/.cargo.
+          parent=$(dirname "$path")
+          if [ "$parent" != "$root" ]; then run rm -rf "$parent"; fi
+          ;;
+      esac
+    done < <(git worktree list --porcelain)
+    run git worktree prune
+    for branch in $merged; do
+      if ! git worktree list --porcelain | grep -qx "branch refs/heads/$branch"; then
+        echo "delete branch $branch (merged)"
+        run git branch -d "$branch"
+      fi
+    done
+    # The old shared config's folder, once empty.
+    if [ -d "$root/.cargo" ] && [ -z "$(ls -A "$root/.cargo")" ]; then run rmdir "$root/.cargo"; fi
+    for dir in "$root"/*/; do
+      dir=${dir%/}
+      [ -d "$dir" ] || continue
+      case " $registered " in *" $dir "*) continue ;; esac
+      if ! git worktree list --porcelain | grep -q "^worktree $dir/"; then
+        echo "note: $dir is not a git worktree (left alone)"
+      fi
+    done
