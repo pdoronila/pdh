@@ -83,6 +83,11 @@ impl Pairing {
         }
     }
 
+    /// Some MCP request is still waiting for its `tool_use` block.
+    pub fn has_unmatched(&self) -> bool {
+        !self.unmatched.is_empty()
+    }
+
     #[cfg(test)]
     fn pending(&self) -> usize {
         self.proposed.len() + self.unmatched.len()
@@ -127,7 +132,9 @@ mod tests {
         let mut p = Pairing::default();
         let (tx, mut a) = request();
         p.attach("fs.read".into(), json!({"path": "x"}), tx);
+        assert!(p.has_unmatched());
         p.propose("a", "fs.read", json!({"path": "x"}));
+        assert!(!p.has_unmatched());
         assert_eq!(answered(&mut a), None);
         p.deliver("a", ("text".into(), false));
         assert_eq!(answered(&mut a).as_deref(), Some("text"));
