@@ -107,10 +107,15 @@ pub fn verify_gate(binary: &Path, gate: &Value) -> Result<String, DaemonError> {
     Ok(hash)
 }
 
+/// How long `<binary> version` may take. A freshly copied binary's first
+/// exec waits for macOS to assess its signature, which under load can take
+/// well over the second or so it normally does.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// `<binary> version --json` → `{version, protocol}`.
 pub async fn binary_version(binary: &Path) -> Result<Value, DaemonError> {
     let out = tokio::time::timeout(
-        Duration::from_secs(20),
+        VERSION_TIMEOUT,
         tokio::process::Command::new(binary)
             .args(["version", "--json"])
             .stdin(std::process::Stdio::null())

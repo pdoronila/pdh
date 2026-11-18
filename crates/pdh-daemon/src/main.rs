@@ -1101,8 +1101,9 @@ async fn upgrade(args: &[String]) -> Result<()> {
         let _ = std::io::stderr().flush();
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
-        if !line.trim().eq_ignore_ascii_case("y") {
-            bail!("not upgraded");
+        let answer = line.trim();
+        if !(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")) {
+            bail!("not upgraded (answer y to hand over; got {answer:?})");
         }
     }
     let info = pdh_client::pdh_protocol::runtime::read(&home).context("no daemon is running")?;

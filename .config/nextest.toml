@@ -23,3 +23,13 @@ max-threads = 1
 filter = 'test(apple_sandbox_end_to_end) | test(apple_containers_meet_the_contract)'
 test-group = 'apple-containers'
 retries = 1
+
+# Every other daemon integration test boots a daemon, compiles WASM plugins
+# and drives agent sessions. Ten at once load a 10-core machine to 40+ and
+# push sound tests past the timeout; four at a time stays clear of it.
+[test-groups.daemon-sessions]
+max-threads = 4
+
+[[profile.default.overrides]]
+filter = 'package(pdh-daemon) & kind(test)'
+test-group = 'daemon-sessions'
