@@ -391,9 +391,10 @@ async fn pdh_blocks_a_worse_change_then_ships_a_kernel_feature_and_survives_its_
         assert_eq!(upgrade["guarded"], true);
     }
 
-    // The handoff: the old daemon exits once the session is idle.
+    // The handoff: the old daemon exits once the session is idle. Allow as
+    // long as the daemon itself does (version check plus successor ready).
     let mut exited = false;
-    for _ in 0..600 {
+    for _ in 0..1800 {
         if rig.daemon.try_wait().unwrap().is_some() {
             exited = true;
             break;
