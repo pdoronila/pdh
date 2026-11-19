@@ -40,14 +40,23 @@ The kernel is the only path between parts, which is what makes the log complete 
 | Crate | Role | Depends on |
 | --- | --- | --- |
 | `pdh-kernel` | Scopes, registries, event bus, log writer | tokio, tracing |
-| `pdh-log` | Event record types, JSONL/SQLite sinks, reader, replay | serde |
-| `pdh-wit` | WIT files for all core worlds; generated bindings | wit-bindgen |
+| `pdh-log` | Event record types, JSONL sink, blobs, redaction, reader | serde |
+| `pdh-index` | SQLite index and full-text search over session logs | rusqlite |
+| `pdh-wit` | WIT files for all core worlds; generated bindings | wasmtime |
 | `pdh-wasm-host` | wasmtime embedding, component loading, file-watch reload | wasmtime |
 | `pdh-proc-host` | Spawn and supervise out-of-process plugins | tokio::process |
+| `pdh-native` | The few native plugins left: tool registry, host exec | pdh-kernel |
+| `pdh-sandbox` | `sandbox@1` providers (Apple Containers) | tokio::process |
+| `pdh-credentials` | OS keychain and the AWS credential chain behind `credentials@1` | keyring-core, aws-config |
+| `pdh-creator` | Creator mode: scaffold, build, trial, promote plugins | pdh-templates |
+| `pdh-templates` | `cargo pdh new-plugin` templates, one per world | |
+| `pdh-catalog`, `pdh-otel` | Pure data shared by the daemon and WASM plugins: model prices and lists; spans as OTLP JSON | serde_json |
 | `pdh-daemon` | Binary: boots kernel, loads profile, serves protocol | all above |
 | `pdh-protocol` | Client/daemon message types (shared with UIs) | serde |
+| `pdh-client` | Client logic shared by the TUI and native client | pdh-protocol |
 | `plugins/*` | One crate per first-party plugin, built as a WASI 0.3 component | pdh-wit |
-| `clients/tui` | First UI client | ratatui, pdh-protocol |
+| `proc-plugins/*` | Process plugins: Claude SDK model, MCP bridge, external agent CLIs | |
+| `clients/tui`, `clients/gui` | UI clients | ratatui / GPUI, pdh-client |
 
 **Profiles.** A profile is a TOML file listing plugins and their config, like dsh's profile plus patch files. `pdh --profile minimal` loads model + loop + shell + fs; other profiles add plugins. Config changes to a mounted plugin trigger its reload.
 

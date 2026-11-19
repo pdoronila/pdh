@@ -55,8 +55,10 @@ A plugin can only call services it lists in `require` or `optional`.
 
 **Capability ceiling for plugins PDH builds itself:** at most
 `fs = ["workspace:ro"]` (or `workspace:rw` when asked for), no `net`, no
-`env`, no `exec`. Anything wider must be requested at promote time, and the
-human sees it in the approval prompt.
+`env`, no `exec`, no `log` and no `[events] subscribe` (`dirs:ro` and
+`data:rw` are dropped too). Anything wider must be requested at promote
+time as `widen {fs, net, env, exec, log, events}`, and the human sees it in
+the approval prompt.
 
 ## Worlds
 

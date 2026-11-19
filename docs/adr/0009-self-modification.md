@@ -44,7 +44,7 @@ A system that can change itself needs limits it can't talk itself out of. The de
    - **No host code through the build:** cargo runs build scripts and proc macros on the host, so the model may not write `build.rs`, `Cargo.toml`, `Cargo.lock` or `.cargo/`. Dependencies are fixed to the template set: serde, serde_json, wit-bindgen, wasip3.
    - **Out of reach:** native extensions and the kernel.
 2. **Capability ceiling:**
-   - **Packaging:** each build's manifest is clamped to `fs ⊆ {workspace:ro, workspace:rw}` with `net`, `env` and `exec` emptied. What was dropped is reported (`capabilities_dropped`), so the model can ask.
+   - **Packaging:** each build's manifest is clamped to `fs ⊆ {workspace:ro, workspace:rw}` with `net`, `env` and `exec` emptied, `log` off and `[events] subscribe` removed (both read the session; ADR 0015). What was dropped is reported (`capabilities_dropped`), so the model can ask.
    - **Widening:** `plugin_promote {widen}` re-adds capabilities, and the arguments are in the approval prompt the human answers.
    - **Trials** run on a copy downgraded to `workspace:ro`, in a child kernel with its own temp log and mock providers for everything the plugin requires. The live kernel is never touched.
 3. **Mandatory approval:**

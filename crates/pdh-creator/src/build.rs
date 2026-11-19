@@ -385,7 +385,8 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), Creator
 }
 
 /// The capability ceiling for created plugins: workspace-only filesystem,
-/// no network, no env, no exec. Returns the clamped manifest and what was
+/// no network, no env, no exec, no reading the session (`log`, or events
+/// through `[events] subscribe`). Returns the clamped manifest and what was
 /// dropped (so a human can be asked to widen it at promote).
 pub fn clamp_capabilities(manifest: &str) -> Result<(String, Value), CreatorError> {
     let mut table: toml::Table = manifest
@@ -415,6 +416,7 @@ pub fn clamp_capabilities(manifest: &str) -> Result<(String, Value), CreatorErro
     let net = strings(caps.get("net"));
     let env = strings(caps.get("env"));
     let exec = caps.get("exec").and_then(|v| v.as_bool()).unwrap_or(false);
+    let log = caps.get("log").and_then(|v| v.as_bool()).unwrap_or(false);
     caps.insert(
         "fs".into(),
         toml::Value::Array(kept_fs.into_iter().map(toml::Value::String).collect()),
@@ -422,7 +424,14 @@ pub fn clamp_capabilities(manifest: &str) -> Result<(String, Value), CreatorErro
     caps.insert("net".into(), toml::Value::Array(Vec::new()));
     caps.insert("env".into(), toml::Value::Array(Vec::new()));
     caps.insert("exec".into(), toml::Value::Boolean(false));
-    let dropped = json!({ "fs": dropped_fs, "net": net, "env": env, "exec": exec });
+    caps.insert("log".into(), toml::Value::Boolean(false));
+    let events = table
+        .get_mut("events")
+        .and_then(|e| e.as_table_mut())
+        .and_then(|e| e.remove("subscribe"))
+        .map(|v| strings(Some(&v)))
+        .unwrap_or_default();
+    let dropped = json!({ "fs": dropped_fs, "net": net, "env": env, "exec": exec, "log": log, "events": events });
     let text = toml::to_string(&table).map_err(|e| CreatorError::Invalid(e.to_string()))?;
     Ok((text, dropped))
 }
@@ -444,8 +453,22 @@ pub fn widen(manifest: &str, widen: &Value) -> Result<String, CreatorError> {
                 }
             }
         }
-        if widen["exec"] == true {
-            caps.insert("exec".into(), toml::Value::Boolean(true));
+        for key in ["exec", "log"] {
+            if widen[key] == true {
+                caps.insert(key.into(), toml::Value::Boolean(true));
+            }
+        }
+    }
+    if let Some(list) = widen["events"].as_array().filter(|l| !l.is_empty()) {
+        let topics: Vec<toml::Value> = list
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| toml::Value::String(s.to_owned())))
+            .collect();
+        let events = table
+            .entry("events")
+            .or_insert_with(|| toml::Value::Table(Default::default()));
+        if let Some(events) = events.as_table_mut() {
+            events.insert("subscribe".into(), toml::Value::Array(topics));
         }
     }
     toml::to_string(&table).map_err(|e| CreatorError::Invalid(e.to_string()))
@@ -471,6 +494,33 @@ mod tests {
         assert_eq!(dropped["fs"][0], "/etc");
         let widened = widen(&clamped, &json!({ "net": ["api.example.com:443"] })).unwrap();
         assert!(widened.contains("api.example.com:443"));
+    }
+
+    #[test]
+    fn the_ceiling_drops_reading_the_session_until_a_human_widens_it() {
+        let m = "[plugin]\nid = \"x\"\n[capabilities]\nlog = true\nfs = [\"data:rw\"]\n[events]\nsubscribe = [\"*\"]\n";
+        let (clamped, dropped) = clamp_capabilities(m).unwrap();
+        let t: toml::Table = clamped.parse().unwrap();
+        assert_eq!(t["capabilities"]["log"].as_bool(), Some(false));
+        assert!(t["events"].get("subscribe").is_none());
+        assert_eq!(
+            (
+                dropped["log"].as_bool(),
+                dropped["events"][0].as_str(),
+                dropped["fs"][0].as_str()
+            ),
+            (Some(true), Some("*"), Some("data:rw"))
+        );
+        let widened: toml::Table =
+            widen(&clamped, &json!({ "log": true, "events": ["session.*"] }))
+                .unwrap()
+                .parse()
+                .unwrap();
+        assert_eq!(widened["capabilities"]["log"].as_bool(), Some(true));
+        assert_eq!(
+            widened["events"]["subscribe"][0].as_str(),
+            Some("session.*")
+        );
     }
 
     #[test]

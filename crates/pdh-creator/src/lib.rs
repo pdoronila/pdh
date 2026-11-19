@@ -128,8 +128,8 @@ Before writing one, call load_skill with \"pdh-plugin-authoring\". The loop: pdh
 what exists → plugin_scaffold {name, world} → plugin_build {name, files} and fix every compiler \
 error → plugin_trial {build_id, tests} and fix every failure → plugin_promote {build_id, slot}, \
 which asks the human for approval → then use the new capability right away. Created plugins are \
-WASM only and limited to reading or writing the workspace; if one needs more (network, env), \
-say why and pass it as `widen` to plugin_promote so the human sees it. If a promoted plugin \
+WASM only and limited to reading or writing the workspace; if one needs more (network, env, \
+exec, reading the session log or its events), say why and pass it as `widen` to plugin_promote so the human sees it. If a promoted plugin \
 misbehaves, plugin_rollback {slot}. mode_save {name} saves the current setup as a profile.";
 
 fn tool(name: &str, description: &str, schema: Value, guarded: bool) -> Value {
@@ -187,7 +187,7 @@ fn specs() -> Value {
         ),
         tool(
             "plugin_promote",
-            "Install a build (build_id or plugin name) that passed its trial and load it into this session in `slot`. Always asks the human. `widen` requests capabilities beyond the ceiling ({net, env, fs, exec}).",
+            "Install a build (build_id or plugin name) that passed its trial and load it into this session in `slot`. Always asks the human. `widen` requests capabilities beyond the ceiling ({net, env, fs, exec, log, events}).",
             obj(
                 json!({ "build_id": {"type":"string"}, "slot": {"type":"string"}, "config": {"type":"object"}, "widen": {"type":"object"} }),
                 &["build_id", "slot"]
