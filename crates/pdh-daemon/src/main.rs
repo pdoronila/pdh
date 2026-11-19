@@ -1242,7 +1242,7 @@ async fn models(args: &[String]) -> Result<()> {
                                 "api_key_env": key, "auth": c["auth"], "model": c["model"] })
         })
         .collect();
-    let cache = home.join("catalog.json");
+    let cache = pdh_daemon::catalog::cache_path(&home);
     if refresh {
         let creds = keychain(&home);
         let client = reqwest::Client::new();

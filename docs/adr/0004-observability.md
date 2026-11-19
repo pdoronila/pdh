@@ -48,9 +48,9 @@ Phase 4 adds the write-path safeguards and the tools to inspect, export and repl
    - **Spans:** session → `pdh.session`; turn → `invoke_agent pdh`; model call → `chat {model}` (Client); tool call → `execute_tool {name}`. Policy, approval and start are span events on the tool span.
    - **Attributes:** `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.usage.{input,output}_tokens`, `gen_ai.usage.cache_read.input_tokens`, `gen_ai.response.finish_reasons`, `gen_ai.tool.{name,call.id,type}`, `gen_ai.agent.name`, `gen_ai.conversation.id`.
    - **Why the names are spelled out locally:** the GenAI conventions moved to their own repository and the Rust semconv crate deprecates its copies.
-   - **IDs:** deterministic (trace from the session id, spans from seqs). Spans are built as `SpanData` and sent with the OTLP/HTTP protobuf exporter.
+   - **IDs:** deterministic (trace from the session id, spans from seqs). Spans are built as `SpanData` and sent with the OTLP/HTTP protobuf exporter. (Since ADR 0015: plain span data sent as OTLP/HTTP JSON, so it also builds for WASM.)
    - **Offline:** `pdh log export <session> --otlp <url>` works on any past session.
-   - **Live:** the native `otel-exporter` slot only subscribes to the bus. It exports at each `session.turn.finished`, resending the root span with an updated end, and unloading it can't affect the log.
+   - **Live:** the `otel-exporter` slot (a WASM plugin since ADR 0015) only reads the log. It exports at each `session.turn.finished`, resending the root span with an updated end, and unloading it can't affect the log.
 
 8. **Replay (`pdh replay`).**
    - **Profile:** comes from `session.started` or `--profile`. `--swap slot=profile.toml` takes a slot from another profile; `model@1=` means slot `model`.

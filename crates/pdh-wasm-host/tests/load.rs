@@ -160,6 +160,7 @@ fn capabilities_resolve_and_default_to_deny() {
         net: vec!["127.0.0.1:8080".into(), "*:443".into()],
         env: vec!["*_API_KEY".into()],
         exec: true,
+        log: false,
     };
     let grants = Grants::resolve(
         &caps,
@@ -315,4 +316,28 @@ fn profile_dirs_need_the_manifest_to_allow_them() {
     // Allowed but not granted: nothing to mount.
     let none = Grants::resolve(&caps, ws, &[], &Default::default()).unwrap();
     assert!(none.dirs.is_empty());
+}
+
+#[test]
+fn a_data_folder_needs_the_manifest_to_allow_it() {
+    let ws = Path::new("/tmp");
+    let data = PathBuf::from("/h/data/x");
+    let none = Grants::resolve(&Capabilities::default(), ws, &[], &Default::default()).unwrap();
+    assert!(matches!(
+        none.clone().with_data(&Capabilities::default(), Some(&data)),
+        Err(LoadError::Capability(c)) if c.contains("data:rw")
+    ));
+    let caps = Capabilities {
+        fs: vec!["data:rw".into()],
+        log: true,
+        ..Default::default()
+    };
+    let grants = Grants::resolve(&caps, ws, &[], &Default::default())
+        .unwrap()
+        .with_data(&caps, Some(&data))
+        .unwrap();
+    assert_eq!(grants.data, Some(data));
+    assert!(grants.log);
+    assert_eq!(grants.workspace, None, "data:rw grants no workspace");
+    assert!(!none.log, "no log without the capability");
 }

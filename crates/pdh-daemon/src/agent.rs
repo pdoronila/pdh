@@ -166,7 +166,7 @@ pub fn apply(profile: &mut Profile, agent: &Agent) -> Result<(), DaemonError> {
         |e: &crate::profile::Entry, name: &str| e.wasm.as_ref().is_some_and(|w| w.ends_with(name));
     // Models and budgets: the router.
     match profile.plugins.iter_mut().find(|e| e.slot == "model") {
-        Some(e) if e.native.as_deref() == Some("router") => {
+        Some(e) if e.native.as_deref() == Some("router") || is_wasm(e, "router") => {
             ensure_object(&mut e.config);
             if !agent.models.is_empty() {
                 e.config["models"] = json!(agent.models);
@@ -199,7 +199,7 @@ pub fn apply(profile: &mut Profile, agent: &Agent) -> Result<(), DaemonError> {
         }
         _ if !agent.models.is_empty() => {
             return Err(err(format!(
-                "agent {} names models, but the profile's model slot is not the router (native = \"router\")",
+                "agent {} names models, but the profile's model slot is not the router (plugins-dist/router)",
                 agent.name
             )));
         }

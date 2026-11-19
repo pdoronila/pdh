@@ -1,0 +1,18 @@
+[plugin]
+id = "pdh.session-store"
+version = "0.1.0"
+kind = "wasm"
+artifact = "session_store.wasm"
+world = "service-plugin"
+
+# The transcript, folded from the session log (read-log) on every call.
+[services]
+provide = ["session-store@1"]
+
+[capabilities]
+log = true
+
+# A long session's first fold reads every message event.
+[limits]
+memory_mb = 512
+fuel = 100_000_000_000

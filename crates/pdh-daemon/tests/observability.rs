@@ -198,3 +198,60 @@ async fn large_reads_go_to_blobs_and_hydrate_back() {
             .contains("line 1499: some generated content")
     );
 }
+
+/// The WASM OTel exporter sends each finished turn to the collector as
+/// OTLP/HTTP JSON, read from the log; unloading it leaves the log alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn finished_turns_are_exported_as_otlp_json() {
+    let collector = common::FakeServer::start(Vec::new()).await;
+    let ws = workspace("sample-repo");
+    std::fs::write(
+        ws.path().join(".pdh/obs.json"),
+        json!({ "responses": [{ "text": "hello" }] }).to_string(),
+    )
+    .unwrap();
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("session.jsonl");
+    let slots = format!(
+        "{}\n\n[[plugin]]\nslot = \"otel\"\nwasm = \"{{dist}}/otel-exporter\"\nconfig = {{ endpoint = \"{}\" }}",
+        mock_slot("obs"),
+        collector.url
+    );
+    let session = Session::start(SessionOptions {
+        profile: profile_with_model(dir.path(), "profile.toml", &slots),
+        workspace: ws.path().to_owned(),
+        log_path: log.clone(),
+        resume: false,
+        approvals: Approvals::Always(true),
+        transcript: None,
+        redaction_key: Some([1; 32]),
+        replay: None,
+        session_id: None,
+        env: Default::default(),
+        layers: None,
+    })
+    .await
+    .unwrap();
+    session.run_turn("hi").await.unwrap();
+    let mut got = Vec::new();
+    for _ in 0..100 {
+        got = collector.requests();
+        if !got.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    session.shutdown().await.unwrap();
+    let request = got.first().expect("an export");
+    assert_eq!(request.path, "/v1/traces");
+    assert_eq!(request.header("content-type"), Some("application/json"));
+    let spans = request.body["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap();
+    let names: Vec<&str> = spans.iter().filter_map(|s| s["name"].as_str()).collect();
+    assert!(names.contains(&"pdh.session"), "{names:?}");
+    assert!(names.contains(&"invoke_agent pdh"), "{names:?}");
+    assert!(names.iter().any(|n| n.starts_with("chat")), "{names:?}");
+    let session_id = events(&log)[0].session.to_string();
+    assert_eq!(spans[0]["traceId"], pdh_otel::trace_id(&session_id));
+}

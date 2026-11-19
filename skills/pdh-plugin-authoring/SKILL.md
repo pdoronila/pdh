@@ -37,9 +37,11 @@ optional = []                # callable if present; never blocks the mount
 [capabilities]               # all denied unless listed
 fs = []                      # "workspace:ro" | "workspace:rw"  (the workspace appears at /workspace)
                              # "dirs:ro": folders the profile grants in the slot's `dirs`, at /dirs/0, /dirs/1, ...
+                             # "data:rw": the plugin's own folder at /data ($PDH_HOME/data/<id>, or the slot's `data`)
 net = []                     # "host:port", "*" for any; also gates outgoing HTTP
 env = []                     # globs of env var names the profile may grant
 exec = false                 # may call exec@* / sandbox@* services
+log = false                  # may read the session's events (host.read-log)
 
 [config]
 schema = "config.schema.json" # JSON Schema; config is validated before load
@@ -71,6 +73,22 @@ interface host {
   /// Calls every provider of a collection service (`prompt-section@1`), in
   /// registration order: one result each, an empty list with none.
   call-service-all: async func(service: string, method: string, args: json) -> list<result<json, string>>;
+  /// `call-service` to one provider of a collection: `index` into the list
+  /// `call-service-all` returns.
+  call-service-at: async func(service: string, index: u32, method: string, args: json) -> result<json, string>;
+  /// Like `emit`, returning the event's seq. The event is caused by `cause`,
+  /// or by the current call's cause when none is given.
+  emit-caused: func(topic: string, payload: json, cause: option<u64>) -> result<u64, string>;
+  /// The session's events after seq `after` (from the start with none) whose
+  /// topic matches one of `topics` (globs; all with an empty list), in log
+  /// order: `{events: [{seq, ts, topic, source, cause, payload}], last}`,
+  /// where `last` is the newest seq read (pass it as `after` next time; null
+  /// for an empty log). Every event emitted before the call is included.
+  /// Needs the `log` capability.
+  read-log: func(after: option<u64>, topics: list<string>) -> result<json, string>;
+  /// `{session, utc_offset_s}`: the session id (empty outside a session) and
+  /// the host's local UTC offset right now, in seconds east.
+  session-info: func() -> json;
 }
 ```
 
@@ -457,7 +475,15 @@ manifest. Each arrives as `call("event", {seq, ts, topic, source,
 payload})`, live and in log order (never your own), and what you emit while
 handling it is caused by it (`plugins/hooks` follows
 `session.turn.finished`). `host.call-service-all` reaches every provider of
-a collection such as `prompt-section@1`.
+a collection such as `prompt-section@1`, and `host.call-service-at` one of
+them by its index in that list (`plugins/router`).
+
+With `log = true`, `host.read-log(after, topics)` returns the session's
+events since a seq, including everything emitted before the call; keep a
+fold of them as a cache and pass the returned `last` next time
+(`plugins/session-store`). `host.emit-caused` returns the new event's seq,
+to link later events to it. `host.session-info` gives the session id and
+the local UTC offset (WASI has no time zone).
 
 ### policy-plugin: allow, deny or ask for each tool call
 

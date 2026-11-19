@@ -6,11 +6,11 @@
 //! [`Session`] directly.
 
 pub mod agent;
-pub mod budget;
 pub mod catalog;
 pub mod credentials;
 pub mod eval;
 pub mod export;
+mod log_tail;
 pub mod logcli;
 pub mod printer;
 mod process;

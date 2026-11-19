@@ -51,7 +51,7 @@ native = "tool-registry"
 
 [[plugin]]
 slot = "session"
-native = "session-store"
+wasm = "../plugins-dist/session-store"
 
 [[plugin]]
 slot = "exec"

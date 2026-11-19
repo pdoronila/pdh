@@ -156,6 +156,8 @@ async fn mcp_tools_work_through_the_bridge() {
     .unwrap();
 
     session.run_turn("use the fake server").await.unwrap();
+    // The log is buffered; read it as written so far.
+    session.kernel().flush_log().unwrap();
     let events = events_hydrated(&log);
     let done: Vec<&Value> = events
         .iter()

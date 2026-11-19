@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "$defs": {
+    "budget": {
+      "type": "object",
+      "properties": {
+        "tokens": { "type": "integer", "minimum": 0 },
+        "dollars": { "type": "number", "minimum": 0 }
+      },
+      "additionalProperties": false
+    }
+  },
+  "properties": {
+    "models": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "provider/model refs in order of preference; a bare provider uses its configured model. Default: every provider in profile order."
+    },
+    "agent": { "type": "string", "description": "The agent these requests count against (default \"default\")." },
+    "budget": { "$ref": "#/$defs/budget", "description": "This agent's limit in the session." },
+    "session_budget": { "$ref": "#/$defs/budget", "description": "The session's limit, including subagents." },
+    "daily_budget": { "$ref": "#/$defs/budget", "description": "Per local day, across sessions, in the budget-ledger@1 ledger." },
+    "ledger": { "type": "string", "description": "Ledger name (default self-improvement)." },
+    "self_improvement": { "type": "boolean", "description": "Refuse every request without a session_budget, a daily_budget and the ledger." },
+    "cooldown_s": { "type": "integer", "minimum": 0, "description": "How long a failed provider waits (default 60; a retry-after wins)." },
+    "fallback_on": {
+      "type": "array",
+      "items": { "enum": ["rate_limit", "overloaded", "outage"] },
+      "description": "Failures that move on to the next model (default all three)."
+    }
+  },
+  "additionalProperties": true
+}

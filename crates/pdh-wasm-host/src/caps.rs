@@ -22,6 +22,11 @@ pub struct Grants {
     /// are skipped, leaving a gap; each is its own preopen, so guests probe
     /// the indices (`/dirs` itself cannot be listed).
     pub dirs: Vec<PathBuf>,
+    /// The plugin's own writable folder, preopened as `/data` (allowed by
+    /// `fs = ["data:rw"]`; the daemon picks the folder).
+    pub data: Option<PathBuf>,
+    /// Allows `read-log` (the session's events; ADR 0015).
+    pub log: bool,
 }
 
 /// An environment variable granted to a guest. `Debug` hides the value.
@@ -102,6 +107,8 @@ impl Grants {
                     dirs_allowed = true;
                     continue;
                 }
+                // Granted by [`Grants::with_data`].
+                "data:rw" => continue,
                 _ => return Err(LoadError::Capability(entry.clone())),
             };
             // rw wins if both are listed.
@@ -142,7 +149,30 @@ impl Grants {
             env: granted,
             exec: caps.exec,
             dirs: dirs.to_vec(),
+            data: None,
+            log: caps.log,
         })
+    }
+
+    /// Grants `data` as the plugin's writable `/data`, which the manifest
+    /// must allow with `fs = ["data:rw"]`. Without a folder there is no
+    /// `/data`.
+    pub fn with_data(
+        mut self,
+        caps: &Capabilities,
+        data: Option<&std::path::Path>,
+    ) -> Result<Self, LoadError> {
+        let allowed = caps.fs.iter().any(|f| f == "data:rw");
+        match data {
+            Some(_) if !allowed => Err(LoadError::Capability(
+                "data (the manifest does not allow fs \"data:rw\")".into(),
+            )),
+            Some(dir) => {
+                self.data = Some(dir.to_owned());
+                Ok(self)
+            }
+            None => Ok(self),
+        }
     }
 
     pub(crate) fn wasi_ctx(&self) -> Result<WasiCtx, LoadError> {
@@ -155,6 +185,13 @@ impl Grants {
         for (i, dir) in self.dirs.iter().enumerate().filter(|(_, d)| d.is_dir()) {
             builder
                 .preopened_dir(dir, format!("/dirs/{i}"), FsPerms::ReadOnly)
+                .map_err(|e| LoadError::Engine(format!("preopening {}: {e:#}", dir.display())))?;
+        }
+        if let Some(dir) = &self.data {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| LoadError::Engine(format!("creating {}: {e}", dir.display())))?;
+            builder
+                .preopened_dir(dir, "/data", FsPerms::ReadWrite)
                 .map_err(|e| LoadError::Engine(format!("preopening {}: {e:#}", dir.display())))?;
         }
         for var in &self.env {
@@ -176,7 +213,7 @@ impl Grants {
 }
 
 /// `*` matches any run of characters; everything else is literal.
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     let parts: Vec<&str> = pattern.split('*').collect();
     let (first, rest) = (parts[0], &parts[1..]);
     let Some(mut remaining) = text.strip_prefix(first) else {

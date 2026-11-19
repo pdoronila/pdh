@@ -1,0 +1,18 @@
+[plugin]
+id = "pdh.router"
+version = "0.1.0"
+kind = "wasm"
+artifact = "router.wasm"
+world = "service-plugin"
+
+# model@1 in front of the model-provider@1 collection: provider choice,
+# fallback, prices and budgets. Spend is folded from the log (read-log).
+[services]
+provide = ["model@1"]
+optional = ["model-provider@1", "model-catalog@1", "budget-ledger@1"]
+
+[capabilities]
+log = true
+
+[config]
+schema = "config.schema.json"

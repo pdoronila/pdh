@@ -25,6 +25,9 @@ pub(crate) struct HostState {
     /// Seq of the event that caused the current call (e.g. `tool.call.started`);
     /// forwarded to nested `call-service` calls that don't set their own.
     pub(crate) cause: Option<u64>,
+    /// The session's log, when the `log` capability is granted.
+    pub(crate) log: Option<crate::SessionLog>,
+    pub(crate) session: String,
     pub(crate) wasi: WasiCtx,
     pub(crate) http: WasiHttpCtx,
     pub(crate) http_gate: HttpGate,
@@ -175,6 +178,44 @@ impl host::Host for HostState {
     fn config(&mut self) -> String {
         self.config.clone()
     }
+
+    fn emit_caused(
+        &mut self,
+        topic: String,
+        payload: String,
+        cause: Option<u64>,
+    ) -> Result<u64, String> {
+        let payload = serde_json::from_str(&payload).unwrap_or(Value::String(payload));
+        match cause.or(self.cause) {
+            Some(cause) => self.ctx.emit_caused(&topic, payload, cause),
+            None => self.ctx.emit(&topic, payload),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    fn read_log(&mut self, after: Option<u64>, topics: Vec<String>) -> Result<String, String> {
+        let log = self
+            .log
+            .as_ref()
+            .ok_or("read-log needs the log capability (and a session)")?;
+        let keep =
+            |topic: &str| topics.is_empty() || topics.iter().any(|g| crate::ui::glob(g, topic));
+        let read = log.0.read(after, &keep)?;
+        let events: Vec<Value> = read
+            .events
+            .iter()
+            .map(|e| {
+                json!({ "seq": e.seq, "ts": e.ts, "topic": e.topic, "source": e.source.id,
+                        "cause": e.cause, "payload": e.payload })
+            })
+            .collect();
+        Ok(json!({ "events": events, "last": read.last }).to_string())
+    }
+
+    fn session_info(&mut self) -> String {
+        let offset = chrono::Local::now().offset().local_minus_utc();
+        json!({ "session": self.session, "utc_offset_s": offset }).to_string()
+    }
 }
 
 impl host::HostWithStore<HostState> for HasSelf<HostState> {
@@ -199,6 +240,40 @@ impl host::HostWithStore<HostState> for HasSelf<HostState> {
             .inject(&name)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("no provider for {name}"))?;
+        let mut args: Value =
+            serde_json::from_str(&args).map_err(|e| format!("args are not JSON: {e}"))?;
+        if let (Some(cause), Some(obj)) = (cause, args.as_object_mut()) {
+            obj.entry("cause").or_insert(cause.into());
+        }
+        let out = target
+            .call(&method, args)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(out.to_string())
+    }
+
+    /// `call_service` to the `index`th provider of a collection.
+    async fn call_service_at(
+        accessor: &Accessor<HostState, Self>,
+        service: String,
+        index: u32,
+        method: String,
+        args: String,
+    ) -> Result<String, String> {
+        let (ctx, exec, cause) = accessor.with(|mut access| {
+            let state = access.get();
+            (state.ctx.clone(), state.exec, state.cause)
+        });
+        let name = ServiceName::new(service).map_err(|e| e.to_string())?;
+        if !exec && (name.as_str().starts_with("exec@") || name.as_str().starts_with("sandbox@")) {
+            return Err(format!("{name} needs the exec capability"));
+        }
+        let target = ctx
+            .inject_all(&name)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .nth(index as usize)
+            .ok_or_else(|| format!("no provider {index} of {name}"))?;
         let mut args: Value =
             serde_json::from_str(&args).map_err(|e| format!("args are not JSON: {e}"))?;
         if let (Some(cause), Some(obj)) = (cause, args.as_object_mut()) {

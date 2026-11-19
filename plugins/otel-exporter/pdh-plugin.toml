@@ -1,0 +1,22 @@
+[plugin]
+id = "pdh.otel-exporter"
+version = "0.1.0"
+kind = "wasm"
+artifact = "otel_exporter.wasm"
+world = "service-plugin"
+
+# Exports each finished turn as OTLP/HTTP JSON. It only reads the log, so
+# unloading it never affects the session.
+[services]
+provide = ["otel-exporter@1"]
+
+# The collector is wherever config.endpoint says.
+[capabilities]
+log = true
+net = ["*:*"]
+
+[events]
+subscribe = ["session.turn.finished"]
+
+[config]
+schema = "config.schema.json"

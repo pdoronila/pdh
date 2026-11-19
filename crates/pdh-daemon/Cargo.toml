@@ -17,6 +17,7 @@ chrono.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 notify.workspace = true
+pdh-catalog.workspace = true
 pdh-client.workspace = true
 pdh-creator.workspace = true
 pdh-credentials.workspace = true

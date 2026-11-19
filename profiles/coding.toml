@@ -22,7 +22,7 @@
 # the list; /model overrides it. Add providers with profiles/providers/*.toml.
 [[plugin]]
 slot = "model"
-native = "router"
+wasm = "../plugins-dist/router"
 config = { models = ["claude-plan/claude-opus-5-5", "commandcode/deepseek/deepseek-v4-flash"], agent = "default" }
 
 # Claude on your plan's limits: each turn goes through the official `claude -p`
@@ -128,7 +128,7 @@ native = "tool-registry"
 
 [[plugin]]
 slot = "session"
-native = "session-store"
+wasm = "../plugins-dist/session-store"
 
 [[plugin]]
 slot = "exec"

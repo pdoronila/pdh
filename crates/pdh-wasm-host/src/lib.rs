@@ -33,7 +33,7 @@ mod ui;
 pub use caps::{EnvVar, Grants, NetRule};
 pub use engine::{HostConfig, WasmHost};
 pub use error::{HostError, LoadError};
-pub use load::{History, LoadOptions, LoadedPlugin};
+pub use load::{History, LoadOptions, LoadedPlugin, LogRead, LogSource, SessionLog};
 pub use manifest::{
     Capabilities, EventsSection, Kind, Limits, PluginManifest, UiSection, ViewMeta, World,
 };

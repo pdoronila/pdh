@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "endpoint": {
+      "type": "string",
+      "description": "OTLP/HTTP endpoint (default http://localhost:4318; /v1/traces is added if missing)."
+    }
+  },
+  "additionalProperties": false
+}

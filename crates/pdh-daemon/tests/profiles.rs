@@ -37,21 +37,10 @@ fn built_in_slots_come_first_and_the_profile_overrides_them() {
     );
     let c = compose(&profile, home.path(), &[]).unwrap();
     let slots: Vec<&str> = c.profile.plugins.iter().map(|e| e.slot.as_str()).collect();
-    // No `prompt`: it is a WASM plugin added from the profile's
-    // `plugins-dist`, and this profile's plugins come from `dist`.
-    assert_eq!(
-        slots,
-        [
-            "registry",
-            "session",
-            "exec",
-            "credentials",
-            "catalog",
-            "budgets",
-            "model",
-            "shell"
-        ]
-    );
+    // No `prompt`, `session`, `catalog` or `budgets`: they are WASM plugins
+    // added from the profile's `plugins-dist`, and this profile's plugins
+    // come from `dist`.
+    assert_eq!(slots, ["registry", "exec", "credentials", "model", "shell"]);
     assert_eq!(
         c.profile.entry("exec").unwrap().native.as_deref(),
         Some("sandbox-exec")

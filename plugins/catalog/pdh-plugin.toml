@@ -1,0 +1,22 @@
+[plugin]
+id = "pdh.catalog"
+version = "0.1.0"
+kind = "wasm"
+artifact = "catalog.wasm"
+world = "service-plugin"
+
+# model-catalog@1: shipped prices, live provider lists (refresh) cached in
+# /data, and the profile's own entries.
+[services]
+provide = ["model-catalog@1"]
+optional = ["model-provider@1"]
+
+# refresh fetches each provider's model list from wherever it is configured
+# (local servers included), with the key the profile grants it.
+[capabilities]
+fs = ["data:rw"]
+net = ["*:*"]
+env = ["*"]
+
+[config]
+schema = "config.schema.json"

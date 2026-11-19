@@ -120,7 +120,8 @@ pub struct Services {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Capabilities {
-    /// `workspace:ro` or `workspace:rw`.
+    /// `workspace:ro` or `workspace:rw`; `dirs:ro` (the profile's `dirs`);
+    /// `data:rw` (the plugin's own folder at `/data`).
     #[serde(default)]
     pub fs: Vec<String>,
     /// `host:port` entries; `*` matches any host or port.
@@ -133,6 +134,9 @@ pub struct Capabilities {
     /// `sandbox@*` services instead (see ADR 0003).
     #[serde(default)]
     pub exec: bool,
+    /// Allows reading the session's events with `read-log`.
+    #[serde(default)]
+    pub log: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]

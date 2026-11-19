@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "models": {
+      "type": "array",
+      "description": "Entries that win over shipped and live ones: {provider, model, context_window?, max_output?, tools?, thinking?, input?, output?, cached_input?, cache_write?} (prices in USD per million tokens).",
+      "items": {
+        "type": "object",
+        "required": ["provider", "model"],
+        "properties": {
+          "provider": { "type": "string" },
+          "model": { "type": "string" }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

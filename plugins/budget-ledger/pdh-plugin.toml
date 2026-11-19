@@ -1,0 +1,13 @@
+[plugin]
+id = "pdh.budget-ledger"
+version = "0.1.0"
+kind = "wasm"
+artifact = "budget_ledger.wasm"
+world = "service-plugin"
+
+# Spend across sessions by day, in its own folder (/data).
+[services]
+provide = ["budget-ledger@1"]
+
+[capabilities]
+fs = ["data:rw"]

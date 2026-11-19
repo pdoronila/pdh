@@ -55,6 +55,8 @@ impl Plugin for WasmPlugin {
                 "net": grants.net.len(),
                 "env": grants.env.iter().map(|v| v.name.clone()).collect::<Vec<_>>(),
                 "exec": grants.exec,
+                "log": grants.log,
+                "data": grants.data.is_some(),
             }),
         )?;
         let loaded = &self.loaded;

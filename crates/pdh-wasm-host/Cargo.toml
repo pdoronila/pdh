@@ -9,6 +9,7 @@ description = "Loads WASM component plugins into the PDH kernel and hot-reloads 
 [dependencies]
 blake3.workspace = true
 bytes.workspace = true
+chrono.workspace = true
 hex.workspace = true
 http.workspace = true
 http-body.workspace = true

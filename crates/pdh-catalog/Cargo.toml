@@ -1,0 +1,14 @@
+[package]
+name = "pdh-catalog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The model catalog's data: shipped prices, provider model lists, cross-provider lookup (shared by the daemon and the WASM catalog plugin)"
+
+[dependencies]
+serde_json.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

@@ -217,6 +217,7 @@ impl Running {
                     .unwrap_or_else(|| json!({})),
                 provide_as: current.as_ref().and_then(|c| c.provide_as.clone()),
                 dirs: current.as_ref().map(|c| c.dirs.clone()).unwrap_or_default(),
+                data: current.as_ref().and_then(|c| c.data.clone()),
                 env: current.map(|c| c.env).unwrap_or_default(),
             },
             (None, Some(current)) => current,

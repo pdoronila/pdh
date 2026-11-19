@@ -34,6 +34,32 @@ impl std::fmt::Debug for History {
     }
 }
 
+/// The session's log, read by guests with `read-log` (the `log` capability).
+pub trait LogSource: Send + Sync {
+    /// Events after seq `after` (all with `None`) for which `keep(topic)`
+    /// holds, in log order, and the newest seq read (kept or not). Every
+    /// event emitted before the call is included.
+    fn read(&self, after: Option<u64>, keep: &dyn Fn(&str) -> bool) -> Result<LogRead, String>;
+}
+
+/// What a [`LogSource::read`] returns.
+#[derive(Debug, Default)]
+pub struct LogRead {
+    pub events: Vec<std::sync::Arc<pdh_kernel::Event>>,
+    /// The newest seq the read covered; `None` for an empty log.
+    pub last: Option<u64>,
+}
+
+/// A shared [`LogSource`].
+#[derive(Clone)]
+pub struct SessionLog(pub std::sync::Arc<dyn LogSource>);
+
+impl std::fmt::Debug for SessionLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SessionLog(..)")
+    }
+}
+
 /// What the profile supplies when loading a plugin.
 #[derive(Debug, Clone, Default)]
 pub struct LoadOptions {
@@ -55,6 +81,12 @@ pub struct LoadOptions {
     pub label: Option<String>,
     /// Host directories granted read-only (`/dirs/<i>`; see [`Grants`]).
     pub dirs: Vec<PathBuf>,
+    /// The plugin's writable folder (`/data`), if its manifest allows one.
+    pub data: Option<PathBuf>,
+    /// The session's log, for plugins with the `log` capability.
+    pub log: Option<SessionLog>,
+    /// The session id guests see in `session-info`.
+    pub session: Option<String>,
 }
 
 impl From<Value> for LoadOptions {
@@ -151,7 +183,8 @@ impl WasmHost {
             &options.env,
             &options.env_values,
             &options.dirs,
-        )?;
+        )?
+        .with_data(&file.capabilities, options.data.as_deref())?;
         if let Some(schema) = &file.config.schema {
             validate_config(&dir.join(schema), &options.config)?;
         }

@@ -73,6 +73,10 @@ pub struct Entry {
     /// Relative to the profile file, like `wasm`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirs: Vec<PathBuf>,
+    /// A WASM plugin's writable folder (`/data`), when its manifest allows
+    /// `data:rw`. Default: `$PDH_HOME/data/<plugin id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<PathBuf>,
 }
 
 fn empty_object() -> Value {
@@ -105,7 +109,7 @@ impl Entry {
                 *path = base.join(&*path);
             }
         }
-        for dir in &mut self.dirs {
+        for dir in self.dirs.iter_mut().chain(self.data.as_mut()) {
             if dir.is_relative() {
                 *dir = normalize(&base.join(&*dir));
             }
@@ -150,22 +154,35 @@ impl Profile {
     /// plugins (see [`Profile::dist_for`]):
     /// - `native = "compactor-summarize" | "compactor-truncate"` → the
     ///   `compactor` with a matching `strategy`;
-    /// - `native = "prompt-assembler"` → the `prompt-assembler` plugin;
     /// - `native = "skills"` → the `skills` plugin, its `config.dirs` moved
     ///   to the slot's `dirs` grant;
-    /// - `native = "hooks"` → the `hooks` plugin.
+    /// - `native = "catalog" | "budget-ledger"` → the plugin, with the
+    ///   folder it kept its files in (`config.home`, else `$PDH_HOME`) as its
+    ///   `data`;
+    /// - `prompt-assembler`, `hooks`, `session-store`, `router` and
+    ///   `otel-exporter` → the plugin of the same name.
     fn migrate(&mut self) {
+        const MOVED: [&str; 9] = [
+            "compactor",
+            "prompt-assembler",
+            "skills",
+            "hooks",
+            "session-store",
+            "router",
+            "catalog",
+            "budget-ledger",
+            "otel-exporter",
+        ];
         let dists: std::collections::HashMap<&str, PathBuf> =
-            ["compactor", "prompt-assembler", "skills", "hooks"]
-                .into_iter()
-                .map(|p| (p, self.dist_for(p)))
-                .collect();
+            MOVED.into_iter().map(|p| (p, self.dist_for(p))).collect();
         for entry in &mut self.plugins {
-            let (plugin, strategy) = match entry.native.as_deref() {
-                Some("compactor-summarize") => ("compactor", Some("summarize")),
-                Some("compactor-truncate") => ("compactor", Some("truncate")),
-                Some("prompt-assembler") => ("prompt-assembler", None),
-                Some("skills") => {
+            let Some(native) = entry.native.clone() else {
+                continue;
+            };
+            let (plugin, strategy) = match native.as_str() {
+                "compactor-summarize" => ("compactor", Some("summarize")),
+                "compactor-truncate" => ("compactor", Some("truncate")),
+                "skills" => {
                     // Its folders move from config to the slot's `dirs` grant.
                     if let Some(dirs) = entry.config.as_object_mut().and_then(|c| c.remove("dirs"))
                     {
@@ -179,8 +196,32 @@ impl Profile {
                     }
                     ("skills", None)
                 }
-                Some("hooks") => ("hooks", None),
-                _ => continue,
+                "catalog" | "budget-ledger" => {
+                    let home = entry
+                        .config
+                        .as_object_mut()
+                        .and_then(|c| c.remove("home"))
+                        .and_then(|h| h.as_str().map(PathBuf::from))
+                        .unwrap_or_else(crate::pdh_home);
+                    let folder = if native == "catalog" {
+                        "catalog"
+                    } else {
+                        "budgets"
+                    };
+                    entry.data.get_or_insert_with(|| home.join(folder));
+                    (
+                        if native == "catalog" {
+                            "catalog"
+                        } else {
+                            "budget-ledger"
+                        },
+                        None,
+                    )
+                }
+                other => match MOVED.iter().find(|m| **m == other) {
+                    Some(m) => (*m, None),
+                    None => continue,
+                },
             };
             entry.native = None;
             entry.wasm = dists.get(plugin).map(|d| d.join(plugin));
@@ -306,17 +347,13 @@ fn leading_comment(text: &str) -> String {
 
 // ---- layering ---------------------------------------------------------------
 
-/// The slots every session needs, under every profile. The `prompt` slot
-/// (a WASM plugin since ADR 0015) is added after composing, from the
-/// profile's own `plugins-dist`, when no layer fills it.
+/// The slots every session needs, under every profile. The WASM ones
+/// ([`BUILT_IN_WASM`]) are added after composing, from the profile's own
+/// `plugins-dist`, when no layer fills them.
 const BUILT_IN: &str = r#"
 [[plugin]]
 slot = "registry"
 native = "tool-registry"
-
-[[plugin]]
-slot = "session"
-native = "session-store"
 
 [[plugin]]
 slot = "exec"
@@ -325,15 +362,16 @@ native = "host-exec"
 [[plugin]]
 slot = "credentials"
 native = "credentials"
-
-[[plugin]]
-slot = "catalog"
-native = "catalog"
-
-[[plugin]]
-slot = "budgets"
-native = "budget-ledger"
 "#;
+
+/// Built-in slots filled by WASM plugins (ADR 0015): slot, plugin, the
+/// folder under `$PDH_HOME` it keeps its files in.
+const BUILT_IN_WASM: [(&str, &str, Option<&str>); 4] = [
+    ("prompt", "prompt-assembler", None),
+    ("session", "session-store", None),
+    ("catalog", "catalog", Some("catalog")),
+    ("budgets", "budget-ledger", Some("budgets")),
+];
 
 /// One patch entry: like [`Entry`] but every field optional, plus `remove`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -354,6 +392,8 @@ pub struct PatchEntry {
     pub provide_as: Option<String>,
     #[serde(default)]
     pub dirs: Option<Vec<PathBuf>>,
+    #[serde(default)]
+    pub data: Option<PathBuf>,
     /// Drop this slot.
     #[serde(default)]
     pub remove: bool,
@@ -474,21 +514,23 @@ pub fn compose_with(
         });
     }
     out.migrate();
-    if out.entry("prompt").is_none() {
-        let dist = out.dist_for("prompt-assembler");
-        if dist.is_absolute() {
+    for (slot, plugin, folder) in BUILT_IN_WASM {
+        let dist = out.dist_for(plugin);
+        if out.entry(slot).is_none() && dist.is_absolute() {
             out.plugins.push(Entry {
-                slot: "prompt".into(),
-                wasm: Some(dist.join("prompt-assembler")),
+                slot: slot.into(),
+                wasm: Some(dist.join(plugin)),
                 process: None,
                 native: None,
                 config: empty_object(),
                 env: Vec::new(),
                 provide_as: None,
                 dirs: Vec::new(),
+                data: folder.map(|f| home.join(f)),
             });
         }
     }
+    grant_catalog_keys(&mut out);
     for entry in &out.plugins {
         entry.source(Path::new("/"))?;
     }
@@ -496,6 +538,30 @@ pub fn compose_with(
         profile: out,
         layers,
     })
+}
+
+/// The catalog fetches each provider's model list with that provider's key
+/// (its `config.api_key_env`), so a WASM catalog slot without its own `env`
+/// is granted the keys the profile grants the providers.
+fn grant_catalog_keys(profile: &mut Profile) {
+    let mut keys: Vec<String> = Vec::new();
+    for e in &profile.plugins {
+        if let Some(k) = e.config["api_key_env"].as_str()
+            && e.env.iter().any(|g| g == k)
+            && !keys.iter().any(|x| x == k)
+        {
+            keys.push(k.to_owned());
+        }
+    }
+    if let Some(catalog) = profile.plugins.iter_mut().find(|e| e.slot == "catalog") {
+        let is_wasm_catalog = catalog
+            .wasm
+            .as_ref()
+            .is_some_and(|w| w.file_name().is_some_and(|n| n == "catalog"));
+        if catalog.env.is_empty() && is_wasm_catalog {
+            catalog.env = keys;
+        }
+    }
 }
 
 impl Patch {
@@ -513,6 +579,7 @@ impl Patch {
                     env: Some(e.env),
                     provide_as: e.provide_as,
                     dirs: Some(e.dirs),
+                    data: e.data,
                     remove: false,
                 })
                 .collect(),
@@ -556,6 +623,9 @@ fn apply(out: &mut Profile, patch: Patch) {
                 if let Some(dirs) = p.dirs {
                     existing.dirs = dirs;
                 }
+                if p.data.is_some() {
+                    existing.data = p.data;
+                }
             }
             None => out.plugins.push(Entry {
                 slot: p.slot,
@@ -566,6 +636,7 @@ fn apply(out: &mut Profile, patch: Patch) {
                 env: p.env.unwrap_or_default(),
                 provide_as: p.provide_as,
                 dirs: p.dirs.unwrap_or_default(),
+                data: p.data,
             }),
         }
     }
@@ -598,7 +669,7 @@ fn parse_patch(text: &str, source: &str, base: &Path) -> Result<Patch, DaemonErr
                 *path = base.join(&*path);
             }
         }
-        for dir in p.dirs.iter_mut().flatten() {
+        for dir in p.dirs.iter_mut().flatten().chain(p.data.as_mut()) {
             if dir.is_relative() {
                 *dir = normalize(&base.join(&*dir));
             }
@@ -724,6 +795,63 @@ config = { threshold = 0.5 }
             (c.native.as_deref(), c.wasm.as_deref()),
             (None, Some(Path::new("/repo/plugins-dist/prompt-assembler")))
         );
+    }
+
+    #[test]
+    fn the_rest_of_the_moved_natives_become_wasm_with_their_folders_as_data() {
+        let p = read(
+            r#"
+[[plugin]]
+slot = "loop"
+wasm = "/repo/plugins-dist/loop-react"
+
+[[plugin]]
+slot = "session"
+native = "session-store"
+
+[[plugin]]
+slot = "model"
+native = "router"
+config = { models = ["a"] }
+
+[[plugin]]
+slot = "catalog"
+native = "catalog"
+config = { home = "/h", models = [] }
+
+[[plugin]]
+slot = "budgets"
+native = "budget-ledger"
+config = { home = "/h" }
+
+[[plugin]]
+slot = "otel"
+native = "otel-exporter"
+config = { endpoint = "http://localhost:4318" }
+"#,
+        );
+        for (slot, plugin) in [
+            ("session", "session-store"),
+            ("model", "router"),
+            ("catalog", "catalog"),
+            ("budgets", "budget-ledger"),
+            ("otel", "otel-exporter"),
+        ] {
+            let e = p.entry(slot).unwrap();
+            assert_eq!(e.native, None, "{slot}");
+            let want = Path::new("/repo/plugins-dist").join(plugin);
+            assert_eq!(e.wasm.as_deref(), Some(want.as_path()), "{slot}");
+        }
+        assert_eq!(p.entry("model").unwrap().config["models"][0], "a");
+        let catalog = p.entry("catalog").unwrap();
+        assert_eq!(catalog.data.as_deref(), Some(Path::new("/h/catalog")));
+        assert_eq!(
+            catalog.config,
+            serde_json::json!({ "models": [] }),
+            "home leaves the config"
+        );
+        let budgets = p.entry("budgets").unwrap();
+        assert_eq!(budgets.data.as_deref(), Some(Path::new("/h/budgets")));
     }
 
     #[test]

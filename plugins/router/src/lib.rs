@@ -1,0 +1,630 @@
+//! The router (`model@1`, world `service-plugin`): picks a provider for each
+//! model request from the active agent's model list, falls back on rate
+//! limits and outages, prices every call and enforces token and dollar
+//! budgets.
+//!
+//! ```toml
+//! [[plugin]]
+//! slot = "model"
+//! wasm = "../plugins-dist/router"
+//! config = { models = ["anthropic/claude-opus-5-5", "bedrock/anthropic.claude-…"],
+//!            agent = "planner", budget = { tokens = 2_000_000, dollars = 5.0 },
+//!            session_budget = { dollars = 20.0 }, cooldown_s = 60 }
+//! ```
+//!
+//! - **Providers** are the `model-provider@1` collection: model plugins whose
+//!   profile entry says `as = "model-provider@1"`, named by their slot (their
+//!   `info.provider`). A model is `<provider>/<model id>`; a bare provider
+//!   uses its configured model. With no `models`, every provider is tried in
+//!   profile order.
+//! - **Each request** emits `model.routed {provider, model, agent, attempt,
+//!   reason}`: `preferred`, `override` (from `/model`, a `model.selected`
+//!   event) or `fallback:<cause>`. A 429 is `rate_limit`, 529 or
+//!   "overloaded" is `overloaded`, 5xx/connect/timeout is `outage`: the
+//!   provider cools down (`cooldown_s`, or a `retry-after` in the error) and
+//!   the next model is tried. Other errors (a 400) fail the request.
+//! - **After each response** `model.cost {provider, model, agent, usage,
+//!   dollars}`, priced by `model-catalog@1` (null when unpriced).
+//! - **Budgets:** `budget` (this agent) and `session_budget` (the session,
+//!   including what subagents report in `subagent.finished`). Over budget,
+//!   the request is refused and `budget.exceeded` logged. Spend is folded
+//!   from the log (`model.cost`, `subagent.finished`) on every request, so it
+//!   survives reloads and resumes.
+//! - **Per-day budgets** (`daily_budget`) count every session's spend in a
+//!   `budget-ledger@1` ledger (`ledger`, default `self-improvement`).
+//! - **Self-improvement runs** (`self_improvement = true`, set by an agent
+//!   with `kind = "self-improvement"`) are hard-limited: without both a
+//!   `session_budget` (the task) and a `daily_budget`, or without the
+//!   ledger, every request is refused.
+//!
+//! Cooldowns live only in the instance: a reload forgets them.
+
+wit_bindgen::generate!({
+    path: "../../crates/pdh-wit/wit",
+    world: "service-plugin",
+});
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use exports::pdh::core::service::Guest;
+use pdh::core::host;
+use serde_json::{Value, json};
+
+#[derive(Clone, Debug, Default)]
+pub struct Budget {
+    pub tokens: Option<u64>,
+    pub dollars: Option<f64>,
+}
+
+impl Budget {
+    fn is_set(&self) -> bool {
+        self.tokens.is_some() || self.dollars.is_some()
+    }
+
+    fn from(v: &Value) -> Self {
+        Self {
+            tokens: v["tokens"].as_u64(),
+            dollars: v["dollars"].as_f64(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub models: Vec<String>,
+    pub agent: String,
+    pub budget: Budget,
+    pub session_budget: Budget,
+    pub daily_budget: Budget,
+    pub ledger: String,
+    pub self_improvement: bool,
+    pub cooldown: Duration,
+    pub fallback_on: Vec<String>,
+}
+
+impl Settings {
+    pub fn from_config(config: &Value) -> Self {
+        let strings = |v: &Value| -> Vec<String> {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.as_str().map(str::to_owned))
+                .collect()
+        };
+        let fallback_on = match strings(&config["fallback_on"]) {
+            v if v.is_empty() => vec!["rate_limit".into(), "overloaded".into(), "outage".into()],
+            v => v,
+        };
+        Self {
+            models: strings(&config["models"]),
+            agent: config["agent"].as_str().unwrap_or("default").to_owned(),
+            budget: Budget::from(&config["budget"]),
+            session_budget: Budget::from(&config["session_budget"]),
+            daily_budget: Budget::from(&config["daily_budget"]),
+            ledger: config["ledger"]
+                .as_str()
+                .unwrap_or("self-improvement")
+                .to_owned(),
+            self_improvement: config["self_improvement"].as_bool().unwrap_or(false),
+            cooldown: Duration::from_secs(config["cooldown_s"].as_u64().unwrap_or(60)),
+            fallback_on,
+        }
+    }
+}
+
+/// Spend so far: this session's model calls (by agent) and subagents'.
+#[derive(Default, Debug, Clone)]
+pub struct Spend {
+    pub tokens: u64,
+    pub dollars: f64,
+    pub by_agent: HashMap<String, (u64, f64)>,
+}
+
+impl Spend {
+    fn add(&mut self, agent: &str, tokens: u64, dollars: f64) {
+        self.tokens += tokens;
+        self.dollars += dollars;
+        let a = self.by_agent.entry(agent.to_owned()).or_default();
+        a.0 += tokens;
+        a.1 += dollars;
+    }
+}
+
+/// `(tokens, dollars)` of a ledger answer.
+fn totals(v: &Value) -> (u64, f64) {
+    (
+        v["tokens"].as_u64().unwrap_or(0),
+        v["dollars"].as_f64().unwrap_or(0.0),
+    )
+}
+
+pub fn tokens_of(usage: &Value) -> u64 {
+    usage["input_tokens"].as_u64().unwrap_or(0) + usage["output_tokens"].as_u64().unwrap_or(0)
+}
+
+/// `{provider, model}` from an event payload.
+fn model_ref(p: &Value) -> Option<String> {
+    let provider = p["provider"].as_str()?;
+    Some(match p["model"].as_str().filter(|m| !m.is_empty()) {
+        Some(m) => format!("{provider}/{m}"),
+        None => provider.to_owned(),
+    })
+}
+
+/// What the log says so far, and the instance's cooldowns.
+#[derive(Default, Debug)]
+pub struct State {
+    pub spend: Spend,
+    /// The `/model` override, as `provider/model`.
+    pub selected: Option<String>,
+    /// Provider → when it may be tried again.
+    pub cooling: HashMap<String, Instant>,
+    /// The newest seq folded.
+    pub last: Option<u64>,
+}
+
+impl State {
+    /// Folds one event (`{topic, payload}`).
+    pub fn fold(&mut self, e: &Value) {
+        let p = &e["payload"];
+        match e["topic"].as_str().unwrap_or_default() {
+            "model.cost" => self.spend.add(
+                p["agent"].as_str().unwrap_or("default"),
+                tokens_of(&p["usage"]),
+                p["dollars"].as_f64().unwrap_or(0.0),
+            ),
+            // Subagents count toward the session, not the parent's agent.
+            "subagent.finished" => {
+                self.spend.tokens += p["tokens"].as_u64().unwrap_or(0);
+                self.spend.dollars += p["dollars"].as_f64().unwrap_or(0.0);
+            }
+            "model.selected" => self.selected = model_ref(p),
+            _ => {}
+        }
+    }
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    let mut guard = STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(guard.get_or_insert_with(State::default))
+}
+
+/// Folds what the log has gained since the last call.
+fn catch_up() -> Result<(), String> {
+    let last = with_state(|s| s.last);
+    let topics = ["model.cost", "subagent.finished", "model.selected"].map(String::from);
+    let read: Value =
+        serde_json::from_str(&host::read_log(last, &topics)?).map_err(|e| e.to_string())?;
+    with_state(|s| {
+        for e in read["events"].as_array().into_iter().flatten() {
+            s.fold(e);
+        }
+        if let Some(seq) = read["last"].as_u64() {
+            s.last = Some(seq);
+        }
+    });
+    Ok(())
+}
+
+/// Why a provider failed, if it is worth trying the next one.
+pub fn classify(error: &str) -> Option<&'static str> {
+    let lower = error.to_ascii_lowercase();
+    let status = lower
+        .split("http ")
+        .skip(1)
+        .find_map(|rest| rest.get(..3).and_then(|s| s.parse::<u16>().ok()));
+    match status {
+        Some(429) => return Some("rate_limit"),
+        Some(529) => return Some("overloaded"),
+        Some(s) if s >= 500 => return Some("outage"),
+        Some(_) | None => {}
+    }
+    if lower.contains("overloaded") {
+        Some("overloaded")
+    } else if lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+    {
+        Some("rate_limit")
+    } else if status.is_none()
+        && [
+            "connect",
+            "timed out",
+            "timeout",
+            "connection",
+            "dns",
+            "unreachable",
+            "process plugin",
+        ]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
+        Some("outage")
+    } else {
+        None
+    }
+}
+
+/// A `retry-after` hint in an error message, in seconds.
+pub fn retry_after(error: &str) -> Option<u64> {
+    let lower = error.to_ascii_lowercase();
+    let i = lower.find("retry-after")?;
+    lower[i + 11..]
+        .trim_start_matches([':', ' ', '"', '='])
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn emit(topic: &str, payload: Value, cause: Option<u64>) -> Result<u64, String> {
+    host::emit_caused(topic, &payload.to_string(), cause)
+}
+
+async fn call_async(service: &str, method: &str, args: Value) -> Result<Value, String> {
+    let out = host::call_service(service.to_owned(), method.to_owned(), args.to_string()).await?;
+    serde_json::from_str(&out).map_err(|e| e.to_string())
+}
+
+struct Router {
+    settings: Settings,
+}
+
+impl Router {
+    /// Calls the ledger when per-day accounting is on; `None` when it is
+    /// off or no ledger is mounted.
+    async fn ledger(&self, method: &str, args: Value) -> Result<Option<Value>, String> {
+        if !(self.settings.daily_budget.is_set() || self.settings.self_improvement) {
+            return Ok(None);
+        }
+        match call_async("budget-ledger@1", method, args).await {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.starts_with("no provider for") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Today's `(tokens, dollars)` in the ledger, if there is one.
+    async fn today(&self) -> Result<Option<(u64, f64)>, String> {
+        Ok(self
+            .ledger("today", json!({ "ledger": self.settings.ledger }))
+            .await?
+            .map(|v| totals(&v)))
+    }
+
+    fn spent(&self) -> (Spend, (u64, f64)) {
+        with_state(|s| {
+            let agent = s
+                .spend
+                .by_agent
+                .get(&self.settings.agent)
+                .copied()
+                .unwrap_or_default();
+            (s.spend.clone(), agent)
+        })
+    }
+
+    async fn check_budgets(&self, cause: Option<u64>) -> Result<(), String> {
+        let today = self.today().await?;
+        let ledger = today.is_some();
+        if self.settings.self_improvement {
+            let mut missing = Vec::new();
+            if !self.settings.session_budget.is_set() {
+                missing.push("a task budget (session_budget)");
+            }
+            if !self.settings.daily_budget.is_set() {
+                missing.push("a daily_budget");
+            }
+            if !ledger {
+                missing.push("the budget-ledger@1 service");
+            }
+            if !missing.is_empty() {
+                emit(
+                    "budget.exceeded",
+                    json!({ "scope": "missing", "agent": self.settings.agent, "missing": missing }),
+                    cause,
+                )?;
+                return Err(format!(
+                    "budget missing: self-improvement runs need hard limits; missing {}",
+                    missing.join(", ")
+                ));
+            }
+        }
+        let day = today.unwrap_or((0, 0.0));
+        catch_up()?;
+        let (spend, agent) = self.spent();
+        let checks = [
+            ("agent", &self.settings.budget, agent.0, agent.1),
+            (
+                "session",
+                &self.settings.session_budget,
+                spend.tokens,
+                spend.dollars,
+            ),
+            ("day", &self.settings.daily_budget, day.0, day.1),
+        ];
+        for (scope, b, tokens, dollars) in checks {
+            let over = match (b.tokens, b.dollars) {
+                (Some(t), _) if tokens >= t => Some(json!({ "tokens": t, "spent_tokens": tokens })),
+                (_, Some(d)) if dollars >= d => {
+                    Some(json!({ "dollars": d, "spent_dollars": dollars }))
+                }
+                _ => None,
+            };
+            if let Some(limit) = over {
+                emit(
+                    "budget.exceeded",
+                    json!({ "scope": scope, "agent": self.settings.agent, "limit": limit }),
+                    cause,
+                )?;
+                return Err(format!(
+                    "budget exceeded ({scope} {}): {limit}",
+                    self.settings.agent
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `budget.status {agent, scope, limit, spent}` for each configured
+    /// budget (the cost panel shows them).
+    fn budget_status(&self, cause: u64, day: Option<(u64, f64)>) -> Result<(), String> {
+        catch_up()?;
+        let (spend, agent) = self.spent();
+        for (scope, b, tokens, dollars) in [
+            ("agent", &self.settings.budget, agent.0, agent.1),
+            (
+                "session",
+                &self.settings.session_budget,
+                spend.tokens,
+                spend.dollars,
+            ),
+            (
+                "day",
+                &self.settings.daily_budget,
+                day.map_or(0, |d| d.0),
+                day.map_or(0.0, |d| d.1),
+            ),
+        ] {
+            if !b.is_set() {
+                continue;
+            }
+            emit(
+                "budget.status",
+                json!({ "agent": self.settings.agent, "scope": scope,
+                        "limit": { "tokens": b.tokens, "dollars": b.dollars },
+                        "spent": { "tokens": tokens, "dollars": dollars } }),
+                Some(cause),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Every provider's `info`, by its index in the collection.
+    async fn providers(&self) -> Vec<Value> {
+        host::call_service_all(
+            "model-provider@1".to_owned(),
+            "info".to_owned(),
+            "{}".to_owned(),
+        )
+        .await
+        .into_iter()
+        .map(|r| {
+            r.ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_else(|| json!({}))
+        })
+        .collect()
+    }
+
+    async fn price(&self, provider: &str, model: &str, usage: &Value) -> Option<f64> {
+        let v = call_async(
+            "model-catalog@1",
+            "price",
+            json!({ "provider": provider, "model": model, "usage": usage }),
+        )
+        .await
+        .ok()?;
+        v["dollars"].as_f64()
+    }
+
+    /// The models to try, in order: the override, then the agent's list (or
+    /// every provider), cooling providers last.
+    fn candidates(&self, providers: &[Value]) -> Vec<(String, &'static str)> {
+        let (selected, cooling) = with_state(|s| (s.selected.clone(), s.cooling.clone()));
+        let mut candidates: Vec<(String, &'static str)> = Vec::new();
+        if let Some(s) = selected {
+            candidates.push((s, "override"));
+        }
+        if self.settings.models.is_empty() {
+            for info in providers {
+                if let Some(p) = info["provider"].as_str() {
+                    candidates.push((p.to_owned(), "preferred"));
+                }
+            }
+        } else {
+            candidates.extend(
+                self.settings
+                    .models
+                    .iter()
+                    .map(|m| (m.clone(), "preferred")),
+            );
+        }
+        let now = Instant::now();
+        // Cooling providers go last rather than nowhere.
+        candidates.sort_by_key(|(c, _)| {
+            cooling
+                .get(c.split('/').next().unwrap_or_default())
+                .is_some_and(|t| *t > now)
+        });
+        candidates
+    }
+
+    async fn complete(&self, args: Value) -> Result<Value, String> {
+        let cause = args["cause"].as_u64();
+        self.check_budgets(cause).await?;
+        let providers = self.providers().await;
+        if providers.is_empty() {
+            return Err("no model providers (add a slot with as = \"model-provider@1\")".into());
+        }
+        let mut failures: Vec<Value> = Vec::new();
+        let mut fallback_cause: Option<String> = None;
+        for (attempt, (candidate, why)) in self.candidates(&providers).iter().enumerate() {
+            let (provider, model) = match candidate.split_once('/') {
+                Some((p, m)) => (p.to_owned(), m.to_owned()),
+                None => (candidate.clone(), String::new()),
+            };
+            let Some(index) = providers
+                .iter()
+                .position(|i| i["provider"] == provider.as_str())
+            else {
+                failures.push(json!({ "provider": provider, "error": "no such provider" }));
+                continue;
+            };
+            let model = if model.is_empty() {
+                providers[index]["model"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                model
+            };
+            let reason = match &fallback_cause {
+                Some(c) => format!("fallback:{c}"),
+                None => (*why).to_owned(),
+            };
+            let routed = emit(
+                "model.routed",
+                json!({ "provider": provider, "model": model, "agent": self.settings.agent, "attempt": attempt + 1,
+                        "reason": reason, "failed": failures }),
+                cause,
+            )?;
+            let mut request = args.clone();
+            request["model"] = json!(model);
+            request["cause"] = json!(routed);
+            let result = host::call_service_at(
+                "model-provider@1".to_owned(),
+                index as u32,
+                "complete".to_owned(),
+                request.to_string(),
+            )
+            .await;
+            match result {
+                Ok(text) => {
+                    let response: Value =
+                        serde_json::from_str(&text).unwrap_or(Value::String(text));
+                    let usage = response["usage"].clone();
+                    let dollars = self.price(&provider, &model, &usage).await;
+                    let cost = emit(
+                        "model.cost",
+                        json!({ "provider": provider, "model": model, "agent": self.settings.agent,
+                                "usage": usage, "dollars": dollars }),
+                        Some(routed),
+                    )?;
+                    let day = self
+                        .ledger(
+                            "add",
+                            json!({ "ledger": self.settings.ledger, "tokens": tokens_of(&usage),
+                                    "dollars": dollars.unwrap_or(0.0), "agent": self.settings.agent }),
+                        )
+                        .await?
+                        .map(|v| totals(&v));
+                    self.budget_status(cost, day)?;
+                    return Ok(response);
+                }
+                Err(msg) => {
+                    let class =
+                        classify(&msg).filter(|c| self.settings.fallback_on.iter().any(|f| f == c));
+                    failures.push(json!({ "provider": provider, "model": model, "error": msg.chars().take(300).collect::<String>(), "class": class }));
+                    let Some(class) = class else {
+                        return Err(msg);
+                    };
+                    let wait = retry_after(&msg)
+                        .map(Duration::from_secs)
+                        .unwrap_or(self.settings.cooldown);
+                    with_state(|s| {
+                        s.cooling.insert(provider.clone(), Instant::now() + wait);
+                    });
+                    fallback_cause = Some(class.to_owned());
+                }
+            }
+        }
+        Err(format!("every provider failed: {}", Value::Array(failures)))
+    }
+}
+
+struct Plugin;
+
+impl Guest for Plugin {
+    async fn call(method: String, args: String) -> Result<String, String> {
+        let config: Value = serde_json::from_str(&host::config()).unwrap_or_default();
+        let router = Router {
+            settings: Settings::from_config(&config),
+        };
+        let args: Value = serde_json::from_str(&args).unwrap_or_default();
+        let out = match method.as_str() {
+            "complete" => router.complete(args).await?,
+            // The provider list (for `/model` pickers and the catalog).
+            "providers" => json!({
+                "providers": router.providers().await,
+                "models": router.settings.models,
+                "agent": router.settings.agent,
+            }),
+            other => return Err(format!("unknown method {other}")),
+        };
+        Ok(out.to_string())
+    }
+}
+
+export!(Plugin);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_are_classified() {
+        assert_eq!(
+            classify("HTTP 429 from https://api.anthropic.com/v1/messages: {...}"),
+            Some("rate_limit")
+        );
+        assert_eq!(
+            classify("HTTP 529 from x: overloaded_error"),
+            Some("overloaded")
+        );
+        assert_eq!(classify("HTTP 503 from x"), Some("outage"));
+        assert_eq!(classify("HTTP 400 from x: invalid model"), None);
+        assert_eq!(
+            classify("error sending request: connection refused"),
+            Some("outage")
+        );
+        assert_eq!(classify("model said no"), None);
+        assert_eq!(retry_after("HTTP 429 from x: retry-after: 7"), Some(7));
+        assert_eq!(retry_after("HTTP 429"), None);
+    }
+
+    #[test]
+    fn spend_and_the_override_fold_from_the_log() {
+        let mut s = State::default();
+        for e in [
+            json!({ "topic": "model.cost", "payload": { "agent": "planner", "usage": { "input_tokens": 100, "output_tokens": 20 }, "dollars": 0.5 } }),
+            json!({ "topic": "model.cost", "payload": { "usage": { "input_tokens": 10 }, "dollars": null } }),
+            json!({ "topic": "subagent.finished", "payload": { "tokens": 1000, "dollars": 2.0 } }),
+            json!({ "topic": "model.selected", "payload": { "provider": "bedrock", "model": "m" } }),
+        ] {
+            s.fold(&e);
+        }
+        assert_eq!((s.spend.tokens, s.spend.dollars), (1130, 2.5));
+        assert_eq!(s.spend.by_agent["planner"], (120, 0.5));
+        assert_eq!(s.spend.by_agent["default"], (10, 0.0));
+        assert_eq!(s.selected.as_deref(), Some("bedrock/m"));
+        s.fold(&json!({ "topic": "model.selected", "payload": { "provider": "anthropic" } }));
+        assert_eq!(s.selected.as_deref(), Some("anthropic"));
+    }
+}

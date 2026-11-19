@@ -32,21 +32,31 @@ Every kernel service is already `call(method, json) -> json` (`ServiceObj`). Eac
    - **Hooks:** `native = "hooks"` becomes the WASM `plugins/hooks` (still `pdh.hooks`, `hook@1`, `exec = true`, subscribed to `session.turn.finished`). Commands still run through `exec@1`. One difference: one instance serves every call, so hook runs for tool calls running in parallel now take turns instead of overlapping.
 9. **Creator can scaffold `service-plugin`s.** A service plugin can provide any service name, including single-provider slots such as `session-store@1`. That is safe only because every promote is guarded and needs a human (ADR 0009). That rule must not loosen for this world.
 
+10. **Four host functions and two grants, so plugins that read the log can move.** All additive; components built before them still load.
+    - `read-log(after, topics) -> {events, last}`: the session's events after a seq, filtered by topic globs, including everything emitted before the call. It needs the manifest's `log = true`. The daemon serves recent events from a live bus subscription (the last 8,192) and older ones from the file, so a plugin that folds the log keeps the fold as a cache and passes `last` back. Only plugins with the capability get it; the subscription is drained by their reads.
+    - `emit-caused(topic, payload, cause?) -> seq`: `emit` that returns the seq, to cause later events with it.
+    - `call-service-at(service, index, ...)`: one provider of a collection, by its index in `call-service-all`'s list. The index is only meaningful within one call: a remount in between can reorder providers.
+    - `session-info() -> {session, utc_offset_s}`: WASI has no time zone, and local dates matter for daily budgets.
+    - `fs = ["data:rw"]`: the plugin's own writable folder at `/data`. The daemon picks `$PDH_HOME/data/<plugin id>`, or the slot's `data` in the profile.
+11. **The session store, router, budget ledger, model catalog and OTel exporter are the fifth to ninth moves.** Each keeps its plugin id and service.
+    - **`session-store`** (`log`): folds `session.*`, `context.compacted` and `model.response` from `read-log` on every call. The view is a cache; a reload refolds from the start.
+    - **`router`** (`log`): spend (`model.cost`, `subagent.finished`) and the `/model` override (`model.selected`) are folded from the log each request, not added in memory. Provider cooldowns live only in the instance, so a reload or a cancelled turn forgets them. One instance serves every call, so a `providers` call waits behind a running `complete`.
+    - **`budget-ledger`** (`data:rw`): the same files, in `$PDH_HOME/budgets` (the built-in slot's `data`). Dates use `session-info`'s offset.
+    - **`catalog`** (`data:rw`, `net = ["*:*"]`, `env = ["*"]`): fetches provider lists wherever they are configured, with the keys the profile grants. A WASM catalog slot without its own `env` gets every provider's `api_key_env` the profile grants. The cache moves to `$PDH_HOME/catalog/catalog.json`, shared with `pdh models`. The pure parts (prices, list parsing, base-name lookup) are the `pdh-catalog` crate, used by both.
+    - **`otel-exporter`** (`log`, `net = ["*:*"]`, subscribed to `session.turn.finished`): reads the session, maps it with `pdh-otel`, and sends that turn's spans plus the root as OTLP/HTTP JSON. `pdh-otel` is now pure (no OpenTelemetry SDK), and `pdh log export` sends JSON too. Live root spans count every event but only read the topics spans need.
+    - **Profiles:** the built-in layer keeps only `registry`, `exec` and `credentials`; `prompt`, `session`, `catalog` and `budgets` come from the profile's `plugins-dist` after composing, like the prompt slot did. The migration in decision 6 also rewrites `session-store`, `router`, `catalog`, `budget-ledger` and `otel-exporter`, moving the catalog's and ledger's `config.home` to their `data`.
+
 ## What stays native, and why
 
-| Plugin | Why it is native today | Next step |
+| Plugin | Why it is native | Next step |
 |---|---|---|
 | `tool-registry` | On every tool call; waits for approvals | Stays (the dispatch path the log depends on) |
-| `session-store` | Reads the session file and the bus directly | Stays until a host `log.read` import exists |
 | `host-exec`, `sandbox-exec` | Spawn processes, drive containers | Stay (host access) |
 | `credentials` | OS keychain | Stays (host access) |
-| `router`, `budget-ledger`, `catalog` | Proxy `model@1` streams; read the log | `router` needs a streaming passthrough; candidates after one exists |
-| ~~`skills`~~ | Moved (decision 7) | |
-| ~~`prompt-assembler`~~ | Moved (decision 5) | |
-| ~~`compactor-*`~~ | Moved (decision 4) | |
-| ~~`hooks`~~ | Moved (decision 8) | |
 | `subagent`, `selfhost`, `driver` | Create kernels, worktrees, daemons | Stay (host access) |
-| `creator`, `otel-exporter` | Build plugins, export OTLP | Stay (host access) |
+| `creator` | Builds and trials plugins | Stays (host access) |
+| ~~`session-store`~~, ~~`router`~~, ~~`budget-ledger`~~, ~~`catalog`~~, ~~`otel-exporter`~~ | Moved (decisions 10–11) | |
+| ~~`skills`~~, ~~`prompt-assembler`~~, ~~`compactor-*`~~, ~~`hooks`~~ | Moved (decisions 4–8) | |
 
 ## Consequences
 

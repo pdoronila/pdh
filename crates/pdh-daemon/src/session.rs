@@ -103,6 +103,8 @@ struct Inner {
     session_id: String,
     /// A handle to itself, for plugins that need the session (Creator).
     me: std::sync::OnceLock<std::sync::Weak<Inner>>,
+    /// The log as WASM plugins read it (`read-log`), made on first use.
+    log_tail: std::sync::OnceLock<Arc<crate::log_tail::LogTail>>,
     approvals: Approvals,
     /// Where subagents run (in-process when not set).
     children: Option<Arc<dyn crate::subagent::Children>>,
@@ -259,6 +261,7 @@ impl Session {
             plugin_network,
             session_id: session_key.clone(),
             me: std::sync::OnceLock::new(),
+            log_tail: std::sync::OnceLock::new(),
             approvals: options.approvals,
             children: links.children,
             upgrader: links.upgrader,
@@ -651,6 +654,41 @@ impl Inner {
         }))
     }
 
+    /// The log for plugins with the `log` capability.
+    fn session_log(&self) -> Option<pdh_wasm_host::SessionLog> {
+        if let Some(tail) = self.log_tail.get() {
+            return Some(pdh_wasm_host::SessionLog(tail.clone()));
+        }
+        match crate::log_tail::LogTail::new(self.kernel.clone(), self.log_path.clone()) {
+            Ok(tail) => {
+                let tail = self.log_tail.get_or_init(|| Arc::new(tail));
+                Some(pdh_wasm_host::SessionLog(tail.clone()))
+            }
+            Err(error) => {
+                tracing::warn!(%error, "no session log for plugins");
+                None
+            }
+        }
+    }
+
+    /// The slot's `data` folder, or `$PDH_HOME/data/<plugin id>` when the
+    /// plugin's manifest allows `data:rw`.
+    fn data_dir(
+        &self,
+        entry: &Entry,
+        manifest: Option<&pdh_wasm_host::PluginManifest>,
+    ) -> Option<PathBuf> {
+        if entry.data.is_some() {
+            return entry.data.clone();
+        }
+        let file = manifest?;
+        file.capabilities
+            .fs
+            .iter()
+            .any(|f| f == "data:rw")
+            .then(|| crate::pdh_home().join("data").join(&file.plugin.id))
+    }
+
     /// A granted env name's value: the client's env, then the keychain,
     /// then this process's env.
     fn env_value(&self, name: &str) -> Option<String> {
@@ -704,6 +742,7 @@ impl Inner {
         match entry.source(self.base())? {
             Source::Wasm(dir) => {
                 let host = self.host.clone();
+                let manifest = pdh_wasm_host::PluginManifest::read(&dir).ok();
                 let options = LoadOptions {
                     config: entry.config.clone(),
                     env: entry.env.clone(),
@@ -719,6 +758,14 @@ impl Inner {
                     label: entry.provide_as.as_ref().map(|_| entry.slot.clone()),
                     history: Some(self.history()),
                     dirs: entry.dirs.clone(),
+                    data: self.data_dir(entry, manifest.as_ref()),
+                    // Only plugins that may read it get one: the tail is
+                    // drained by reads.
+                    log: manifest
+                        .as_ref()
+                        .filter(|m| m.capabilities.log)
+                        .and_then(|_| self.session_log()),
+                    session: Some(self.session_id.clone()),
                 };
                 let loaded = tokio::task::spawn_blocking(move || host.load(&dir, options))
                     .await
@@ -769,23 +816,6 @@ impl Inner {
                     target,
                 )))
             }
-            Source::Native(name) if name == "catalog" => {
-                let me = self.me.get().cloned();
-                let keys: crate::catalog::KeyLookup = Arc::new(move |name: &str| {
-                    me.as_ref()
-                        .and_then(std::sync::Weak::upgrade)
-                        .and_then(|inner| inner.env_value(name))
-                });
-                let home = entry.config["home"]
-                    .as_str()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(crate::pdh_home);
-                Ok(Arc::new(crate::catalog::CatalogPlugin::new(
-                    home,
-                    keys,
-                    entry.config.clone(),
-                )))
-            }
             Source::Native(name) if name == "selfhost" => {
                 let home = entry.config["home"]
                     .as_str()
@@ -802,19 +832,6 @@ impl Inner {
                     profile,
                     self.upgrader.clone(),
                 )))
-            }
-            Source::Native(name) if name == "budget-ledger" => {
-                let home = entry.config["home"]
-                    .as_str()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(crate::pdh_home);
-                let session = self
-                    .me
-                    .get()
-                    .and_then(std::sync::Weak::upgrade)
-                    .map(|i| i.session_id.clone())
-                    .unwrap_or_default();
-                Ok(Arc::new(crate::budget::LedgerPlugin::new(home, session)))
             }
             Source::Native(name) if name == "credentials" => {
                 Ok(Arc::new(crate::credentials::CredentialsPlugin::new(
@@ -844,9 +861,6 @@ impl Inner {
                     },
                 )))
             }
-            Source::Native(name) if name == "otel-exporter" => Ok(Arc::new(
-                pdh_otel::OtelExporter::new(pdh_otel::endpoint_from_config(&entry.config)),
-            )),
             Source::Native(name) => pdh_native::by_name(&name, &self.native, &entry.config)
                 .ok_or_else(|| DaemonError::Profile(format!("unknown native plugin {name:?}"))),
             Source::Process(dir) => {

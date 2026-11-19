@@ -33,6 +33,18 @@ pub fn dist() -> &'static Path {
             .status()
             .unwrap();
         assert!(status.success(), "building plugins failed");
+        // Each test process gets its own copy; drop copies a day old so
+        // they don't pile up (one per process, every run).
+        let day = std::time::Duration::from_secs(24 * 3600);
+        for entry in std::fs::read_dir(&target).unwrap().flatten() {
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > day));
+            if old && entry.file_name().to_string_lossy().starts_with("dist-") {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
         let dist = target.join(format!("dist-{}", std::process::id()));
         for entry in std::fs::read_dir(root.join("plugins")).unwrap() {
             let dir = entry.unwrap().path();

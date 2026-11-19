@@ -40,6 +40,12 @@ pub(crate) fn new_store(
         config: loaded.config.clone(),
         exec: loaded.grants.exec,
         cause: None,
+        log: loaded
+            .grants
+            .log
+            .then(|| loaded.options.log.clone())
+            .flatten(),
+        session: loaded.options.session.clone().unwrap_or_default(),
         wasi,
         http: WasiHttpCtx::new(),
         http_gate: HttpGate(Arc::new(loaded.grants.net.clone())),
