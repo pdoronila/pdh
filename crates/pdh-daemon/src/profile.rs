@@ -119,8 +119,9 @@ impl Profile {
     pub fn read(path: &Path) -> Result<Self, DaemonError> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| DaemonError::Profile(format!("reading {}: {e}", path.display())))?;
-        let profile: Self = toml::from_str(&text)
+        let mut profile: Self = toml::from_str(&text)
             .map_err(|e| DaemonError::Profile(format!("{}: {e}", path.display())))?;
+        profile.migrate();
         let mut slots = std::collections::HashSet::new();
         for entry in &profile.plugins {
             if !slots.insert(entry.slot.as_str()) {
@@ -131,6 +132,32 @@ impl Profile {
             }
         }
         Ok(profile)
+    }
+
+    /// Rewrites plugins that moved out of the daemon, so older profiles
+    /// (and the snapshots resumed sessions keep) still load:
+    /// `native = "compactor-summarize" | "compactor-truncate"` became the
+    /// WASM `compactor` with a `strategy` (ADR 0015). It is looked for next
+    /// to the profile's other `plugins-dist` plugins.
+    fn migrate(&mut self) {
+        let dist = self
+            .plugins
+            .iter()
+            .filter_map(|e| e.wasm.as_ref()?.parent())
+            .find(|d| d.file_name().is_some_and(|n| n == "plugins-dist"))
+            .map_or_else(|| PathBuf::from("../plugins-dist"), Path::to_path_buf);
+        for entry in &mut self.plugins {
+            let strategy = match entry.native.as_deref() {
+                Some("compactor-summarize") => "summarize",
+                Some("compactor-truncate") => "truncate",
+                _ => continue,
+            };
+            entry.native = None;
+            entry.wasm = Some(dist.join("compactor"));
+            if let Some(config) = entry.config.as_object_mut() {
+                config.entry("strategy").or_insert_with(|| strategy.into());
+            }
+        }
     }
 
     pub fn entry(&self, slot: &str) -> Option<&Entry> {
@@ -566,4 +593,51 @@ fn absolute_dir(path: &Path) -> PathBuf {
 
 fn hash(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex()[..16].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn read(text: &str) -> Profile {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("p.toml");
+        std::fs::write(&path, text).unwrap();
+        Profile::read(&path).unwrap()
+    }
+
+    #[test]
+    fn native_compactors_become_the_wasm_plugin_next_to_the_others() {
+        // A resumed session's snapshot: absolute plugins-dist paths.
+        let p = read(
+            r#"
+[[plugin]]
+slot = "loop"
+wasm = "/repo/plugins-dist/loop-react"
+
+[[plugin]]
+slot = "compactor"
+native = "compactor-truncate"
+config = { threshold = 0.5 }
+"#,
+        );
+        let c = p.entry("compactor").unwrap();
+        assert_eq!(c.native, None);
+        assert_eq!(
+            c.wasm.as_deref(),
+            Some(Path::new("/repo/plugins-dist/compactor"))
+        );
+        assert_eq!(c.config["strategy"], "truncate");
+        assert_eq!(c.config["threshold"], 0.5);
+
+        // No other plugins to go by: the repo layout, relative to the file.
+        let p = read("[[plugin]]\nslot = \"compactor\"\nnative = \"compactor-summarize\"\n");
+        let c = p.entry("compactor").unwrap();
+        assert_eq!(
+            c.wasm.as_deref(),
+            Some(Path::new("../plugins-dist/compactor"))
+        );
+        assert_eq!(c.config["strategy"], "summarize");
+    }
 }
