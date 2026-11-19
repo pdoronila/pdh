@@ -5,6 +5,9 @@
 //! Turn 1: proposes `fs.read {path: "calc.sh"}` over MCP, then answers with
 //! what the file defines. Turn 2 (same process): answers "Still here.".
 //!
+//! With `--fake-late-tool-use`, turn 1 sends its MCP `tools/call` before it
+//! prints the matching `tool_use` block.
+//!
 //! With `--fake-rate-limit`, every turn is refused the way a plan limit
 //! refuses it: a `rate_limit_event` with status `rejected`, then an error
 //! result.
@@ -105,15 +108,27 @@ fn main() -> Result<()> {
             if !names.contains(&"fs__read") {
                 bail!("fake-claude: fs__read not offered: {names:?}");
             }
-            print(json!({ "type": "assistant", "message": { "content": [
+            let proposal = json!({ "type": "assistant", "message": { "content": [
                 { "type": "text", "text": "Reading calc.sh. " },
                 { "type": "tool_use", "id": "toolu_1", "name": "mcp__pdh__fs__read", "input": { "path": "calc.sh" } }
-            ] } }));
+            ] } });
+            let call = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "fs__read", "arguments": { "path": "calc.sh" } } });
             // Blocks until PDH has run the tool through its own registry.
-            let result = post(
-                &url,
-                &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "fs__read", "arguments": { "path": "calc.sh" } } }),
-            )?;
+            let result = if args.iter().any(|a| a == "--fake-late-tool-use") {
+                // The MCP request reaches the plugin before the `tool_use`
+                // block does: what a busy machine does to the real CLI when
+                // the plugin's stdout reader runs late.
+                let url = url.clone();
+                let request = std::thread::spawn(move || post(&url, &call));
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                print(proposal);
+                request
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("tools/call thread panicked"))??
+            } else {
+                print(proposal);
+                post(&url, &call)?
+            };
             let text = result["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap_or_default()

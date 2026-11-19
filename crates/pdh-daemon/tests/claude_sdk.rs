@@ -96,27 +96,27 @@ async fn claude_sdk_runs_the_routed_model() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_sdk_only_proposes_and_pdh_executes() {
+    propose_then_continue(&[]).await;
+}
+
+/// Regression: under load the plugin can read Claude's MCP `tools/call`
+/// before the `tool_use` block that proposes it. The turn must still hand
+/// the call to PDH instead of waiting for a second request that never comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_call_requested_before_its_proposal_is_read_still_runs() {
+    propose_then_continue(&["--fake-late-tool-use"]).await;
+}
+
+/// Turn 1 proposes `fs.read` and PDH runs it; turn 2 reuses the process.
+async fn propose_then_continue(extra_args: &[&str]) {
     let (plugin_bin, fake) = binaries();
     let dir = TempDir::new().unwrap();
-    let plugin_dir = dir.path().join("model-claude-sdk");
-    std::fs::create_dir_all(&plugin_dir).unwrap();
-    let src = repo_root().join("proc-plugins/model-claude-sdk");
-    let manifest = std::fs::read_to_string(src.join("pdh-plugin.toml"))
-        .unwrap()
-        .replace(
-            r#"command = ["model-claude-sdk"]"#,
-            &format!("command = [{:?}]", plugin_bin.display().to_string()),
-        );
-    std::fs::write(plugin_dir.join("pdh-plugin.toml"), manifest).unwrap();
-    std::fs::copy(
-        src.join("config.schema.json"),
-        plugin_dir.join("config.schema.json"),
-    )
-    .unwrap();
+    let plugin_dir = plugin_dir(dir.path(), &plugin_bin);
     let slot = format!(
-        "[[plugin]]\nslot = \"model\"\nprocess = \"{}\"\nconfig = {{ claude_bin = \"{}\", model = \"test\" }}",
+        "[[plugin]]\nslot = \"model\"\nprocess = \"{}\"\nconfig = {{ claude_bin = \"{}\", model = \"test\", extra_args = {:?} }}",
         plugin_dir.display(),
-        fake.display()
+        fake.display(),
+        extra_args
     );
     let profile = profile_with_model(dir.path(), "profile.toml", &slot);
     let ws = workspace("sample-repo");
@@ -137,11 +137,16 @@ async fn claude_sdk_only_proposes_and_pdh_executes() {
     .await
     .unwrap();
 
-    let first = session.run_turn("What does calc.sh define?").await.unwrap();
+    let turn =
+        |prompt| tokio::time::timeout(std::time::Duration::from_secs(30), session.run_turn(prompt));
+    let first = turn("What does calc.sh define?")
+        .await
+        .expect("turn 1 hung")
+        .unwrap();
     assert_eq!(first["steps"], 2);
     assert_eq!(first["text"], "calc.sh defines add() and mul().");
     // Same claude process: it remembers this is turn 2.
-    let second = session.run_turn("Still there?").await.unwrap();
+    let second = turn("Still there?").await.expect("turn 2 hung").unwrap();
     assert_eq!(second["text"], "Still here.");
     session.shutdown().await.unwrap();
 

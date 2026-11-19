@@ -568,7 +568,19 @@ impl Session {
         let mut fresh: Vec<Value> = Vec::new();
         // The last plan rate-limit report that refused this turn, if any.
         let mut refused: Option<Value> = None;
+        // Claude has started running tools (an MCP request came in).
+        let mut requested = false;
         loop {
+            // Hand the proposals to PDH once Claude is running them and every
+            // request it made has its proposal. The two streams race: stdout
+            // (proposals) and MCP (requests) are read by different tasks, so
+            // either can be seen first, and whichever completes the pair has
+            // to end the turn: Claude prints nothing more on stdout until its
+            // requests are answered.
+            if requested && !fresh.is_empty() && !self.pairing.has_unmatched() {
+                reply.tool_calls = fresh;
+                return Ok(reply);
+            }
             tokio::select! {
                 event = self.events.recv() => {
                     let event = event.ok_or_else(|| anyhow!("claude exited"))?;
@@ -606,10 +618,7 @@ impl Session {
                         }
                     }
                     self.attach(call);
-                    if !fresh.is_empty() {
-                        reply.tool_calls = fresh;
-                        return Ok(reply);
-                    }
+                    requested = true;
                 }
             }
         }
