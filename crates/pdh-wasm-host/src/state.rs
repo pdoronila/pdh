@@ -204,6 +204,49 @@ impl host::HostWithStore<HostState> for HasSelf<HostState> {
             .map_err(|e| e.to_string())?;
         Ok(out.to_string())
     }
+
+    /// Like `call_service`, for every provider of a collection; the same
+    /// `require`/`optional` and exec rules apply.
+    async fn call_service_all(
+        accessor: &Accessor<HostState, Self>,
+        service: String,
+        method: String,
+        args: String,
+    ) -> Vec<Result<String, String>> {
+        let (ctx, exec, cause) = accessor.with(|mut access| {
+            let state = access.get();
+            (state.ctx.clone(), state.exec, state.cause)
+        });
+        let name = match ServiceName::new(service) {
+            Ok(n) => n,
+            Err(e) => return vec![Err(e.to_string())],
+        };
+        if !exec && (name.as_str().starts_with("exec@") || name.as_str().starts_with("sandbox@")) {
+            return vec![Err(format!("{name} needs the exec capability"))];
+        }
+        let targets = match ctx.inject_all(&name) {
+            Ok(t) => t,
+            Err(e) => return vec![Err(e.to_string())],
+        };
+        let mut args: Value = match serde_json::from_str(&args) {
+            Ok(a) => a,
+            Err(e) => return vec![Err(format!("args are not JSON: {e}"))],
+        };
+        if let (Some(cause), Some(obj)) = (cause, args.as_object_mut()) {
+            obj.entry("cause").or_insert(cause.into());
+        }
+        let mut out = Vec::with_capacity(targets.len());
+        for target in targets {
+            out.push(
+                target
+                    .call(&method, args.clone())
+                    .await
+                    .map(|v| v.to_string())
+                    .map_err(|e| e.to_string()),
+            );
+        }
+        out
+    }
 }
 
 #[cfg(test)]

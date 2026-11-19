@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "budget_tokens": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Token budget for the system prompt (chars/4 estimate); optional sections are dropped, lowest priority first, above it (default 6000)."
+    }
+  },
+  "additionalProperties": false
+}

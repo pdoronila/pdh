@@ -134,30 +134,38 @@ impl Profile {
         Ok(profile)
     }
 
-    /// Rewrites plugins that moved out of the daemon, so older profiles
-    /// (and the snapshots resumed sessions keep) still load:
-    /// `native = "compactor-summarize" | "compactor-truncate"` became the
-    /// WASM `compactor` with a `strategy` (ADR 0015). It is looked for next
-    /// to the profile's other `plugins-dist` plugins.
+    /// Rewrites plugins that moved out of the daemon into WASM (ADR 0015),
+    /// so older profiles, patches and the snapshots resumed sessions keep
+    /// still load. Each is looked for next to the profile's other
+    /// `plugins-dist` plugins:
+    /// - `native = "compactor-summarize" | "compactor-truncate"` → the
+    ///   `compactor` with a matching `strategy`;
+    /// - `native = "prompt-assembler"` → the `prompt-assembler` plugin.
     fn migrate(&mut self) {
-        let dist = self
-            .plugins
-            .iter()
-            .filter_map(|e| e.wasm.as_ref()?.parent())
-            .find(|d| d.file_name().is_some_and(|n| n == "plugins-dist"))
-            .map_or_else(|| PathBuf::from("../plugins-dist"), Path::to_path_buf);
+        let dist = self.dist();
         for entry in &mut self.plugins {
-            let strategy = match entry.native.as_deref() {
-                Some("compactor-summarize") => "summarize",
-                Some("compactor-truncate") => "truncate",
+            let (plugin, strategy) = match entry.native.as_deref() {
+                Some("compactor-summarize") => ("compactor", Some("summarize")),
+                Some("compactor-truncate") => ("compactor", Some("truncate")),
+                Some("prompt-assembler") => ("prompt-assembler", None),
                 _ => continue,
             };
             entry.native = None;
-            entry.wasm = Some(dist.join("compactor"));
-            if let Some(config) = entry.config.as_object_mut() {
+            entry.wasm = Some(dist.join(plugin));
+            if let (Some(strategy), Some(config)) = (strategy, entry.config.as_object_mut()) {
                 config.entry("strategy").or_insert_with(|| strategy.into());
             }
         }
+    }
+
+    /// The `plugins-dist` the profile's WASM plugins come from (else the
+    /// repo layout, relative to the profile file).
+    fn dist(&self) -> PathBuf {
+        self.plugins
+            .iter()
+            .filter_map(|e| e.wasm.as_ref()?.parent())
+            .find(|d| d.file_name().is_some_and(|n| n == "plugins-dist"))
+            .map_or_else(|| PathBuf::from("../plugins-dist"), Path::to_path_buf)
     }
 
     pub fn entry(&self, slot: &str) -> Option<&Entry> {
@@ -256,7 +264,9 @@ fn leading_comment(text: &str) -> String {
 
 // ---- layering ---------------------------------------------------------------
 
-/// The slots every session needs, under every profile.
+/// The slots every session needs, under every profile. The `prompt` slot
+/// (a WASM plugin since ADR 0015) is added after composing, from the
+/// profile's own `plugins-dist`, when no layer fills it.
 const BUILT_IN: &str = r#"
 [[plugin]]
 slot = "registry"
@@ -269,10 +279,6 @@ native = "session-store"
 [[plugin]]
 slot = "exec"
 native = "host-exec"
-
-[[plugin]]
-slot = "prompt"
-native = "prompt-assembler"
 
 [[plugin]]
 slot = "credentials"
@@ -422,6 +428,21 @@ pub fn compose_with(
             source: format!("--safe (dropped: {})", dropped.join(", ")),
             hash: String::new(),
         });
+    }
+    out.migrate();
+    if out.entry("prompt").is_none() {
+        let dist = out.dist();
+        if dist.is_absolute() {
+            out.plugins.push(Entry {
+                slot: "prompt".into(),
+                wasm: Some(dist.join("prompt-assembler")),
+                process: None,
+                native: None,
+                config: empty_object(),
+                env: Vec::new(),
+                provide_as: None,
+            });
+        }
     }
     for entry in &out.plugins {
         entry.source(Path::new("/"))?;
@@ -608,7 +629,7 @@ mod tests {
     }
 
     #[test]
-    fn native_compactors_become_the_wasm_plugin_next_to_the_others() {
+    fn moved_native_plugins_become_wasm_next_to_the_others() {
         // A resumed session's snapshot: absolute plugins-dist paths.
         let p = read(
             r#"
@@ -639,5 +660,44 @@ config = { threshold = 0.5 }
             Some(Path::new("../plugins-dist/compactor"))
         );
         assert_eq!(c.config["strategy"], "summarize");
+
+        let p = read(
+            "[[plugin]]\nslot = \"loop\"\nwasm = \"/repo/plugins-dist/loop-react\"\n\n[[plugin]]\nslot = \"prompt\"\nnative = \"prompt-assembler\"\n",
+        );
+        let c = p.entry("prompt").unwrap();
+        assert_eq!(
+            (c.native.as_deref(), c.wasm.as_deref()),
+            (None, Some(Path::new("/repo/plugins-dist/prompt-assembler")))
+        );
+    }
+
+    #[test]
+    fn composed_profiles_get_the_prompt_assembler_from_their_plugins_dist() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let profiles = dir.path().join("profiles");
+        std::fs::create_dir(&profiles).unwrap();
+        let path = profiles.join("p.toml");
+        std::fs::write(
+            &path,
+            "[[plugin]]\nslot = \"loop\"\nwasm = \"../plugins-dist/loop-react\"\n",
+        )
+        .unwrap();
+        let composed = compose_with(&path, dir.path(), &[], false).unwrap();
+        let prompt = composed.profile.entry("prompt").unwrap();
+        assert_eq!(
+            prompt.wasm.as_deref(),
+            Some(profiles.join("../plugins-dist/prompt-assembler").as_path())
+        );
+        // A profile's own prompt slot wins.
+        std::fs::write(
+            &path,
+            "[[plugin]]\nslot = \"loop\"\nwasm = \"../plugins-dist/loop-react\"\n\n[[plugin]]\nslot = \"prompt\"\nwasm = \"/elsewhere/assembler\"\n",
+        )
+        .unwrap();
+        let composed = compose_with(&path, dir.path(), &[], false).unwrap();
+        assert_eq!(
+            composed.profile.entry("prompt").unwrap().wasm.as_deref(),
+            Some(Path::new("/elsewhere/assembler"))
+        );
     }
 }

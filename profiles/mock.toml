@@ -39,7 +39,7 @@ native = "host-exec"
 
 [[plugin]]
 slot = "prompt"
-native = "prompt-assembler"
+wasm = "../plugins-dist/prompt-assembler"
 
 [[plugin]]
 slot = "prompt-base"

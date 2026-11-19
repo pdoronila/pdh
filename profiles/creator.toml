@@ -48,7 +48,7 @@ config = { max_steps = 40 }
 
 [[plugin]]
 slot = "prompt"
-native = "prompt-assembler"
+wasm = "../plugins-dist/prompt-assembler"
 
 [[plugin]]
 slot = "prompt-base"

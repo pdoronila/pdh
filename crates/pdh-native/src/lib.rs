@@ -16,7 +16,6 @@
 
 mod exec;
 pub mod hooks;
-pub mod prompt;
 mod registry;
 pub mod router;
 mod session;
@@ -51,9 +50,6 @@ pub fn by_name(
             deps.log_path.clone(),
         )),
         "host-exec" => Arc::new(HostExec::new(deps.workspace.clone())),
-        "prompt-assembler" => {
-            Arc::new(prompt::PromptAssembler::new(deps.workspace.clone(), config))
-        }
         "skills" => Arc::new(skills::Skills::new(config)),
         "hooks" => Arc::new(hooks::Hooks::new(config)),
         "router" => Arc::new(router::Router::new(

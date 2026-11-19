@@ -100,7 +100,7 @@ native = "host-exec"
 
 [[plugin]]
 slot = "prompt"
-native = "prompt-assembler"
+wasm = "{d}/prompt-assembler"
 {extra}
 "#
     );

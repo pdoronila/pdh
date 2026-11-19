@@ -30,6 +30,9 @@ interface host {
   log: func(level: string, msg: string);
   config: func() -> json;
   call-service: async func(service: string, method: string, args: json) -> result<json, string>;
+  /// Calls every provider of a collection service (`prompt-section@1`), in
+  /// registration order: one result each, an empty list with none.
+  call-service-all: async func(service: string, method: string, args: json) -> list<result<json, string>>;
 }
 
 interface model-provider {

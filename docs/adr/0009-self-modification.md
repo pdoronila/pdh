@@ -17,7 +17,7 @@ A system that can change itself needs limits it can't talk itself out of. The de
 
 1. **`prompt-section@1`** is a collection, served by WASM plugins in a new `prompt-plugin` world (`sections(context) -> json`) and by native ones (skills, Creator).
    - **The adapter** tags every WASM section with the providing plugin's id.
-   - **`prompt-assembler`** (native, in the built-in profile layer) provides `prompt@1.assemble`:
+   - **`prompt-assembler`** provides `prompt@1.assemble` (native, in the built-in profile layer, until ADR 0015 made it the WASM `plugins/prompt-assembler`):
      - it orders sections by `order`;
      - it estimates tokens as chars/4;
      - over the budget (default 6,000), it drops `optional` sections, lowest `priority` first;

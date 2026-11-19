@@ -1,0 +1,13 @@
+[plugin]
+id = "pdh.prompt-assembler"
+version = "0.1.0"
+kind = "wasm"
+artifact = "prompt_assembler.wasm"
+world = "service-plugin"
+
+[services]
+provide = ["prompt@1"]
+optional = ["prompt-section@1"]
+
+[config]
+schema = "config.schema.json"
