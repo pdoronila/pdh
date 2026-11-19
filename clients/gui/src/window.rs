@@ -1218,11 +1218,26 @@ fn drag_handle(id: &str, edge: Edge, cx: &mut Context<Root>) -> impl IntoElement
 /// macOS notification, off the UI thread.
 fn notify(text: String) {
     std::thread::spawn(move || {
+        notification_app();
         let _ = notify_rust::Notification::new()
             .summary("PDH")
             .body(&text)
             .show();
     });
+}
+
+/// Names the app notifications come from, once. Without it, notify-rust
+/// looks up a placeholder app name with AppleScript on the first
+/// notification, and macOS opens a modal "Where is use_default?" picker.
+fn notification_app() {
+    #[cfg(target_os = "macos")]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let app = std::env::var("PDH_NOTIFY_APP").unwrap_or_else(|_| "com.apple.Finder".into());
+            let _ = notify_rust::set_application(&app);
+        });
+    }
 }
 
 fn media_type(format: gpui::ImageFormat) -> Option<&'static str> {

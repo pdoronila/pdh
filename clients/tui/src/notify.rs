@@ -32,11 +32,26 @@ impl Notifier {
             let (title, body) = (title.to_owned(), body.to_owned());
             // Showing a notification can block briefly; keep it off the UI.
             std::thread::spawn(move || {
+                notification_app();
                 let _ = notify_rust::Notification::new()
                     .summary(&title)
                     .body(&body)
                     .show();
             });
         }
+    }
+}
+
+/// Names the app notifications come from, once. Without it, notify-rust
+/// looks up a placeholder app name with AppleScript on the first
+/// notification, and macOS opens a modal "Where is use_default?" picker.
+fn notification_app() {
+    #[cfg(target_os = "macos")]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let app = std::env::var("PDH_NOTIFY_APP").unwrap_or_else(|_| "com.apple.Finder".into());
+            let _ = notify_rust::set_application(&app);
+        });
     }
 }
