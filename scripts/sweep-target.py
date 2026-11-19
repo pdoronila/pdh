@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Delete cargo build units nothing has used for a few days.
+
+Cargo writes each compiled unit under a hash of its dependencies, features
+and flags (`.fingerprint/<name>-<hash>/`, `deps/<name>-<hash>[.ext]`,
+`build/<name>-<hash>/`) and never deletes old ones, so target/ grows by
+gigabytes a day. Every build reads the fingerprint of every unit in its
+graph, which updates the files' access time; a unit whose files nobody has
+read or written for `--days` is not part of any build that ran since. Such a
+unit is deleted whole (fingerprint, deps files and build folder together, as
+cargo-sweep does), so cargo sees it as never built rather than half there.
+
+`incremental/` is a cache cargo rebuilds as needed; its folders get the same
+age rule.
+
+Usage: sweep-target.py [--dry-run] [--days N] <target dir>...
+"""
+
+import argparse
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+
+HASHED = re.compile(r"^.+-(?P<hash>[0-9a-f]{16})(\..*)?$")
+INCR = re.compile(r"^.+-[0-9a-z]{13}$")
+
+
+def last_use(path: Path) -> float:
+    """Newest access or modification time of a file, or of anything in a folder."""
+    newest = 0.0
+    paths = [path] if not path.is_dir() else [
+        Path(root) / f for root, _, files in os.walk(path) for f in files
+    ] or [path]
+    for p in paths:
+        try:
+            st = p.lstat()
+        except OSError:
+            continue
+        newest = max(newest, st.st_atime, st.st_mtime)
+    return newest
+
+
+def disk(path: Path) -> int:
+    if not path.is_dir() or path.is_symlink():
+        try:
+            return path.lstat().st_blocks * 512
+        except OSError:
+            return 0
+    total = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(root, f)).st_blocks * 512
+            except OSError:
+                pass
+    return total
+
+
+def remove(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def profiles(target: Path):
+    """Profile folders: target/<profile>/ and target/<triple>/<profile>/."""
+    for child in target.iterdir():
+        if not child.is_dir():
+            continue
+        if (child / ".fingerprint").is_dir():
+            yield child
+        else:
+            for sub in child.iterdir():
+                if sub.is_dir() and (sub / ".fingerprint").is_dir():
+                    yield sub
+
+
+def stale_units(profile: Path, cutoff: float) -> list[Path]:
+    units: dict[str, list[Path]] = {}
+    for sub in (".fingerprint", "deps", "build"):
+        folder = profile / sub
+        if not folder.is_dir():
+            continue
+        for entry in folder.iterdir():
+            m = HASHED.match(entry.name)
+            if m:
+                units.setdefault(m["hash"], []).append(entry)
+    out = []
+    for entries in units.values():
+        # Only units cargo still tracks: without a fingerprint we can't tell.
+        if not any(e.parent.name == ".fingerprint" for e in entries):
+            continue
+        if max(last_use(e) for e in entries) < cutoff:
+            out.extend(entries)
+    incremental = profile / "incremental"
+    if incremental.is_dir():
+        out += [
+            e for e in incremental.iterdir()
+            if INCR.match(e.name) and last_use(e) < cutoff
+        ]
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--days", type=float, default=2)
+    ap.add_argument("targets", nargs="+", type=Path)
+    args = ap.parse_args()
+
+    cutoff = time.time() - args.days * 86400
+    freed = count = 0
+    for target in args.targets:
+        if not target.is_dir():
+            continue
+        for profile in profiles(target):
+            for p in stale_units(profile, cutoff):
+                n = disk(p)
+                if not args.dry_run:
+                    try:
+                        remove(p)
+                    except OSError as e:
+                        print(f"skip {p}: {e}", file=sys.stderr)
+                        continue
+                freed += n
+                count += 1
+    verb = "would free" if args.dry_run else "freed"
+    print(f"sweep: {count} entries unused for {args.days:g} days, {verb} {freed / 1e9:.1f} GB")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

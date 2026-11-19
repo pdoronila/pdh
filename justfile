@@ -4,8 +4,10 @@ check:
     cargo check --workspace --all-targets
 
 test:
+    @just sweep
     cargo nextest run --workspace
     cd plugins && cargo test -q --target "$(rustc -vV | sed -n 's/host: //p')" -p tool-edit -p tool-search -p tool-diagnostics -p tool-git -p web-fetch -p web-search -p model-bedrock -p commands-core -p compactor -p prompt-assembler -p skills -p hooks -p session-store -p router -p budget-ledger -p otel-exporter
+    @just sweep
 
 lint:
     cargo fmt --all --check
@@ -15,6 +17,13 @@ lint:
 fmt:
     cargo fmt --all
     cd plugins && cargo fmt --all
+
+# Cargo never deletes build units it no longer uses (tens of GB within days).
+# Deletes units no build has read for 2 days; runs at the start of `just test`,
+# so it also runs when tests keep failing.
+[doc("Delete stale build artifacts in target/ and plugins/target (dry=true to preview)")]
+sweep dry="false":
+    @python3 scripts/sweep-target.py {{ if dry == "true" { "--dry-run" } else { "" } }} target plugins/target
 
 # Kernel lines excluding tests (budget: 5,000)
 loc:
