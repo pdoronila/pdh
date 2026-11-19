@@ -45,7 +45,7 @@ The kernel is the only path between parts, which is what makes the log complete 
 | `pdh-wit` | WIT files for all core worlds; generated bindings | wasmtime |
 | `pdh-wasm-host` | wasmtime embedding, component loading, file-watch reload | wasmtime |
 | `pdh-proc-host` | Spawn and supervise out-of-process plugins | tokio::process |
-| `pdh-native` | The few native plugins left: tool registry, host exec | pdh-kernel |
+| `pdh-native` | Native plugin factories and `NativeHost` (ADR 0016); the tool registry and host exec | pdh-kernel |
 | `pdh-sandbox` | `sandbox@1` providers (Apple Containers) | tokio::process |
 | `pdh-credentials` | OS keychain and the AWS credential chain behind `credentials@1` | keyring-core, aws-config |
 | `pdh-creator` | Creator mode: scaffold, build, trial, promote plugins | pdh-templates |

@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use pdh_kernel::Plugin;
-use pdh_native::NativeDeps;
+use pdh_native::NativeHost;
 use pdh_proc_host::SandboxMode;
 
 use crate::DaemonError;
@@ -24,7 +24,7 @@ use crate::profile::Entry;
 pub(crate) async fn load(
     dir: &Path,
     entry: &Entry,
-    deps: &NativeDeps,
+    deps: &NativeHost,
     sandboxes: Option<&Arc<pdh_sandbox::Sandboxes>>,
     plugin_network: bool,
     granted: BTreeMap<String, String>,

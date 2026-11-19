@@ -8,6 +8,7 @@ description = "sandbox@1: per-session containers for tools and process plugins (
 
 [dependencies]
 pdh-kernel.workspace = true
+pdh-native.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

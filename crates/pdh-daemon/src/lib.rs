@@ -12,6 +12,7 @@ pub mod eval;
 pub mod export;
 mod log_tail;
 pub mod logcli;
+mod natives;
 pub mod printer;
 mod process;
 pub mod profile;

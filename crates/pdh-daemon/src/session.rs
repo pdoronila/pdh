@@ -9,7 +9,7 @@ use pdh_kernel::{
     BoxError, Context, Kernel, KernelBuilder, Manifest, Plugin, PluginId, PluginState, Redactor,
     ServiceName,
 };
-use pdh_native::NativeDeps;
+use pdh_native::{NativeHost, Natives};
 use pdh_wasm_host::{HostConfig, LoadOptions, WasmHost};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -81,17 +81,19 @@ pub struct Session {
     _watcher: RecommendedWatcher,
 }
 
-struct Inner {
+pub(crate) struct Inner {
     kernel: Kernel,
     host: WasmHost,
-    native: NativeDeps,
+    /// What native plugins get from this session, and the factories that
+    /// build them (crate::natives).
+    native: NativeHost,
+    natives: Natives,
     profile_path: PathBuf,
     log_path: PathBuf,
     /// Slot → (entry it was mounted from, plugin id).
     slots: AsyncMutex<BTreeMap<String, (Entry, PluginId)>>,
     driver: Arc<Mutex<Option<Context>>>,
     redactor: Arc<Redactor>,
-    replay: Option<Vec<pdh_native::RecordedCall>>,
     env: BTreeMap<String, String>,
     /// Artifact hash (hex) of each loaded plugin, by plugin id.
     hashes: Mutex<BTreeMap<String, String>>,
@@ -102,13 +104,9 @@ struct Inner {
     /// This session's id (also the kernel's).
     session_id: String,
     /// A handle to itself, for plugins that need the session (Creator).
-    me: std::sync::OnceLock<std::sync::Weak<Inner>>,
+    me: Arc<std::sync::OnceLock<std::sync::Weak<Inner>>>,
     /// The log as WASM plugins read it (`read-log`), made on first use.
     log_tail: std::sync::OnceLock<Arc<crate::log_tail::LogTail>>,
-    approvals: Approvals,
-    /// Where subagents run (in-process when not set).
-    children: Option<Arc<dyn crate::subagent::Children>>,
-    upgrader: Option<Arc<dyn crate::selfhost::Upgrader>>,
     credentials: Option<pdh_credentials::Credentials>,
 }
 
@@ -136,45 +134,35 @@ fn redactor(profile: &Profile, key: Option<[u8; 32]>) -> Result<Redactor, Daemon
     Ok(redactor)
 }
 
-/// The profile's sandbox slot (`native = "sandbox-apple"` or
-/// `"sandbox-local"`), if any, as this session's [`pdh_sandbox::Sandboxes`].
-/// Config: `image`, `network` (tool container), `plugin_network`,
-/// `memory_mb`, `cpus`, `pids`.
+/// The profile's sandbox slot, if any (the first native slot
+/// [`pdh_sandbox::for_slot`] knows as a backend), as this session's
+/// [`pdh_sandbox::Sandboxes`], and whether sandboxed process plugins may
+/// have network.
 fn sandboxes(
     profile: &Profile,
     session: &str,
     workspace: &Path,
     kernel: &Kernel,
 ) -> (Option<Arc<pdh_sandbox::Sandboxes>>, bool) {
-    let Some(entry) = profile.plugins.iter().find(|e| {
-        e.native
-            .as_deref()
-            .is_some_and(|n| matches!(n, "sandbox-apple" | "sandbox-local"))
-    }) else {
-        return (None, false);
-    };
-    let backend: Arc<dyn pdh_sandbox::Backend> = match entry.native.as_deref() {
-        Some("sandbox-apple") => Arc::new(pdh_sandbox::apple::AppleContainers::new()),
-        _ => Arc::new(pdh_sandbox::local::LocalBackend::new()),
-    };
-    let c = &entry.config;
-    let image = c["image"]
-        .as_str()
-        .unwrap_or("docker.io/library/python:3.13-slim");
     let events = kernel.clone();
-    let mut sandboxes = pdh_sandbox::Sandboxes::new(backend, session, workspace, image)
-        .with_events(Arc::new(move |topic, payload| {
-            if let Err(error) = events.emit(topic, payload) {
-                tracing::warn!(%error, "could not record a sandbox event");
-            }
-        }));
-    sandboxes.limits = pdh_sandbox::Limits {
-        memory_mb: c["memory_mb"].as_u64(),
-        cpus: c["cpus"].as_u64().map(|n| n as u32),
-        pids: c["pids"].as_u64().map(|n| n as u32),
-    };
-    let plugin_network = c["plugin_network"].as_bool().unwrap_or(false);
-    (Some(Arc::new(sandboxes)), plugin_network)
+    let events: pdh_sandbox::EventSink = Arc::new(move |topic, payload| {
+        if let Err(error) = events.emit(topic, payload) {
+            tracing::warn!(%error, "could not record a sandbox event");
+        }
+    });
+    profile
+        .plugins
+        .iter()
+        .find_map(|e| {
+            pdh_sandbox::for_slot(
+                e.native.as_deref()?,
+                &e.config,
+                session,
+                workspace,
+                Arc::clone(&events),
+            )
+        })
+        .map_or((None, false), |(s, net)| (Some(Arc::new(s)), net))
 }
 
 fn svc(name: &str) -> ServiceName {
@@ -240,31 +228,47 @@ impl Session {
             host_config.chunk_batch = std::time::Duration::from_millis(ms);
         }
         let host = WasmHost::new(host_config)?;
-        let native = NativeDeps {
-            kernel: kernel.clone(),
-            log_path: options.log_path.clone(),
-            workspace: options.workspace.clone(),
-        };
+        let me: Arc<std::sync::OnceLock<std::sync::Weak<Inner>>> = Arc::default();
+        let mut native = NativeHost::new(
+            kernel.clone(),
+            options.log_path.clone(),
+            options.workspace.clone(),
+            session_key.clone(),
+            crate::pdh_home(),
+        )
+        .with(Arc::new(crate::natives::SessionParts {
+            profile_path: options.profile.clone(),
+            env: options.env.clone(),
+            approvals: options.approvals,
+            children: links.children,
+            upgrader: links.upgrader,
+            credentials: links.credentials.clone(),
+            redactor: Arc::clone(&redactor),
+            session: Arc::clone(&me),
+        }));
+        if let Some(recorded) = options.replay {
+            native = native.with(Arc::new(pdh_native::Replay(recorded)));
+        }
+        if let Some(sandboxes) = &sandboxes {
+            native = native.with(Arc::clone(sandboxes));
+        }
         let inner = Arc::new(Inner {
             kernel: kernel.clone(),
             host,
             native,
+            natives: crate::natives::natives(),
             profile_path: options.profile.clone(),
             log_path: options.log_path.clone(),
             slots: AsyncMutex::new(BTreeMap::new()),
             driver: Arc::default(),
             redactor,
-            replay: options.replay,
             env: options.env,
             hashes: Mutex::default(),
             sandboxes,
             plugin_network,
             session_id: session_key.clone(),
-            me: std::sync::OnceLock::new(),
+            me,
             log_tail: std::sync::OnceLock::new(),
-            approvals: options.approvals,
-            children: links.children,
-            upgrader: links.upgrader,
             credentials: links.credentials,
         });
         let _ = inner.me.set(Arc::downgrade(&inner));
@@ -772,97 +776,16 @@ impl Inner {
                     .map_err(|e| DaemonError::Profile(format!("load task failed: {e}")))??;
                 Ok(loaded.into_plugin())
             }
-            Source::Native(name) if name == "tool-registry" && self.replay.is_some() => {
-                let recorded = self.replay.clone().unwrap_or_default();
-                Ok(Arc::new(
-                    pdh_native::ToolRegistry::replaying(recorded).with_config(&entry.config),
-                ))
-            }
-            Source::Native(name) if name.starts_with("sandbox-") && name != "sandbox-exec" => {
-                let sandboxes = self.sandboxes.clone().ok_or_else(|| {
-                    DaemonError::Profile(format!("unknown sandbox backend {name:?}"))
-                })?;
-                let network = entry.config["network"].as_bool().unwrap_or(false);
-                Ok(Arc::new(pdh_sandbox::SandboxPlugin::new(
-                    sandboxes, network,
-                )))
-            }
-            Source::Native(name) if name == "sandbox-exec" => {
-                Ok(Arc::new(pdh_sandbox::SandboxExec::new()))
-            }
-            Source::Native(name) if name == "creator" => {
-                let me =
-                    self.me.get().cloned().ok_or_else(|| {
-                        DaemonError::NotReady("session not ready for creator".into())
-                    })?;
-                let home = entry.config["home"]
-                    .as_str()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(crate::pdh_home);
-                let target = entry.config["target_dir"].as_str().map(PathBuf::from);
-                let evals = entry.config["evals"].as_str().map(PathBuf::from);
-                let evals_required = entry.config["evals_required"]
-                    .as_bool()
-                    .unwrap_or(evals.is_some());
-                let evals_dist = entry.config["evals_dist"].as_str().map(PathBuf::from);
-                Ok(Arc::new(pdh_creator::Creator::new(
-                    Arc::new(CreatorBridge {
-                        inner: me,
-                        home,
-                        evals,
-                        evals_required,
-                        evals_dist,
-                    }),
-                    target,
-                )))
-            }
-            Source::Native(name) if name == "selfhost" => {
-                let home = entry.config["home"]
-                    .as_str()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(crate::pdh_home);
-                let profile = self
-                    .me
-                    .get()
-                    .and_then(std::sync::Weak::upgrade)
-                    .map(|i| i.profile_path.clone())
-                    .unwrap_or_default();
-                Ok(Arc::new(crate::selfhost::SelfHost::new(
-                    crate::selfhost::Config::from_json(&entry.config, home),
-                    profile,
-                    self.upgrader.clone(),
-                )))
-            }
-            Source::Native(name) if name == "credentials" => {
-                Ok(Arc::new(crate::credentials::CredentialsPlugin::new(
-                    self.credentials.clone(),
-                    Arc::clone(&self.redactor),
-                    entry.config.clone(),
-                )))
-            }
-            Source::Native(name) if name == "subagent" => {
-                let home = entry.config["home"]
-                    .as_str()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(crate::pdh_home);
-                let children = self.children.clone().unwrap_or_else(|| {
-                    Arc::new(crate::subagent::LocalChildren { home: home.clone() })
-                });
-                Ok(Arc::new(crate::subagent::Subagent::new(
-                    crate::subagent::ParentInfo {
-                        session_id: self.session_id.clone(),
-                        workspace: self.native.workspace.clone(),
-                        profile_path: self.profile_path.clone(),
-                        env: self.env.clone(),
-                        approvals: self.approvals,
-                        children,
-                        home,
-                        credentials: self.credentials.clone(),
-                    },
-                )))
-            }
-            Source::Native(name) => pdh_native::by_name(&name, &self.native, &entry.config)
-                .ok_or_else(|| DaemonError::Profile(format!("unknown native plugin {name:?}"))),
+            Source::Native(name) => self
+                .natives
+                .build(&self.native, &name, &entry.config)
+                .ok_or_else(|| {
+                    DaemonError::Profile(format!(
+                        "unknown native plugin {name:?} (known: {})",
+                        self.natives.names().join(", ")
+                    ))
+                })?
+                .map_err(|e| DaemonError::Profile(format!("native plugin {name:?}: {e}"))),
             Source::Process(dir) => {
                 let granted = self.granted(&entry.env);
                 crate::process::load(
@@ -1137,15 +1060,15 @@ async fn reload_on_change(inner: Arc<Inner>, mut changes: mpsc::UnboundedReceive
 }
 
 /// `pdh.creator`'s view of this session.
-struct CreatorBridge {
-    inner: std::sync::Weak<Inner>,
-    home: PathBuf,
+pub(crate) struct CreatorBridge {
+    pub(crate) inner: std::sync::Weak<Inner>,
+    pub(crate) home: PathBuf,
     /// The trusted eval suite promotes are gated on (Phase 10).
-    evals: Option<PathBuf>,
-    evals_required: bool,
+    pub(crate) evals: Option<PathBuf>,
+    pub(crate) evals_required: bool,
     /// The plugins the suite runs with; default: the session's own
     /// (the directory its `loop` plugin lives in).
-    evals_dist: Option<PathBuf>,
+    pub(crate) evals_dist: Option<PathBuf>,
 }
 
 impl CreatorBridge {

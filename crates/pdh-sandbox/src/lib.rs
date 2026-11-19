@@ -29,6 +29,60 @@ use tokio::sync::{Mutex, mpsc};
 
 pub use plugin::{SandboxExec, SandboxPlugin};
 
+/// The session's sandboxes for a profile slot named `native = name`, if it
+/// is a backend (`sandbox-apple`, `sandbox-local`). Config: `image`,
+/// `memory_mb`, `cpus`, `pids`, and `plugin_network` (returned: whether
+/// sandboxed process plugins that ask for network get it). `events` records
+/// what the sandboxes do.
+pub fn for_slot(
+    name: &str,
+    config: &serde_json::Value,
+    session: &str,
+    workspace: &Path,
+    events: EventSink,
+) -> Option<(Sandboxes, bool)> {
+    let backend: Arc<dyn Backend> = match name {
+        "sandbox-apple" => Arc::new(apple::AppleContainers::new()),
+        "sandbox-local" => Arc::new(local::LocalBackend::new()),
+        _ => return None,
+    };
+    let image = config["image"]
+        .as_str()
+        .unwrap_or("docker.io/library/python:3.13-slim");
+    let mut sandboxes = Sandboxes::new(backend, session, workspace, image).with_events(events);
+    sandboxes.limits = Limits {
+        memory_mb: config["memory_mb"].as_u64(),
+        cpus: config["cpus"].as_u64().map(|n| n as u32),
+        pids: config["pids"].as_u64().map(|n| n as u32),
+    };
+    Some((
+        sandboxes,
+        config["plugin_network"].as_bool().unwrap_or(false),
+    ))
+}
+
+/// This crate's native plugins: `sandbox-exec`, and `sandbox-<backend>`
+/// (`sandbox@1` over the session's [`Sandboxes`], which the session adds to
+/// the host when its profile has a sandbox slot).
+pub fn factories() -> [pdh_native::Factory; 2] {
+    [
+        pdh_native::Factory {
+            name: "sandbox-exec",
+            build: |_, _, _| Ok(Arc::new(SandboxExec::new())),
+        },
+        pdh_native::Factory {
+            name: "sandbox-*",
+            build: |host, name, config| {
+                let sandboxes = host
+                    .get::<Sandboxes>()
+                    .ok_or_else(|| format!("unknown sandbox backend {name:?}"))?;
+                let network = config["network"].as_bool().unwrap_or(false);
+                Ok(Arc::new(SandboxPlugin::new(sandboxes, network)))
+            },
+        },
+    ]
+}
+
 /// Where the workspace appears inside every sandbox.
 pub const WORKSPACE: &str = "/workspace";
 /// Plugin directories are mounted read-only under this path.

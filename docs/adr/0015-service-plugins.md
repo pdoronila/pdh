@@ -58,6 +58,8 @@ Every kernel service is already `call(method, json) -> json` (`ServiceObj`). Eac
 | ~~`session-store`~~, ~~`router`~~, ~~`budget-ledger`~~, ~~`catalog`~~, ~~`otel-exporter`~~ | Moved (decisions 10–11) | |
 | ~~`skills`~~, ~~`prompt-assembler`~~, ~~`compactor-*`~~, ~~`hooks`~~ | Moved (decisions 4–8) | |
 
+Since ADR 0016, each of these is built by its crate's factory; the daemon names none of them.
+
 ## Consequences
 
 - One more world. Its adapter is about 40 lines. The template, `cargo pdh new-plugin --world service-plugin`, the generated skill and CI cover it like the others.

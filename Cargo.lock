@@ -5635,6 +5635,7 @@ name = "pdh-sandbox"
 version = "0.1.0"
 dependencies = [
  "pdh-kernel",
+ "pdh-native",
  "serde",
  "serde_json",
  "tempfile",
