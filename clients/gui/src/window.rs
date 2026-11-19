@@ -1,4 +1,4 @@
-//! The window: header (session, agent and model pickers), a collapsible
+//! The window: header (agent and model pickers), a collapsible
 //! sidebar of sessions, the transcript, approvals, the composer, and UI
 //! plugin panels drawn from the same view trees as the TUI.
 //!
@@ -861,16 +861,6 @@ impl Render for Root {
 impl Root {
     fn header(&self, views: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.current.clone();
-        let title = current
-            .as_deref()
-            .map(|c| sessions::title_of(&self.sessions, c))
-            .unwrap_or_else(|| "No session".into());
-        let workspace = current
-            .as_deref()
-            .and_then(|c| self.info(c))
-            .and_then(|s| s.workspace.as_ref())
-            .and_then(|w| w.file_name())
-            .map(|n| n.to_string_lossy().into_owned());
         let agent = current.as_deref().and_then(|c| self.agent.get(c)).cloned();
         let model = current.as_deref().and_then(|c| self.model.get(c)).cloned();
         div()
@@ -891,14 +881,6 @@ impl Root {
                         cx.notify();
                     },
                 )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .child(div().truncate().child(title))
-                    .children(workspace.map(|w| div().text_xs().text_color(theme::dim()).child(w))),
             )
             .when(current.is_some(), |d| {
                 d.child(
