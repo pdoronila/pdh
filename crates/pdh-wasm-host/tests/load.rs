@@ -296,3 +296,23 @@ async fn read_write_workspace_can_be_written() {
     let out = probe_fs("\"workspace:rw\"", "write").await;
     assert_eq!(out, json!({ "status": "ok", "output": "written" }));
 }
+
+#[test]
+fn profile_dirs_need_the_manifest_to_allow_them() {
+    let ws = Path::new("/tmp");
+    let dirs = [PathBuf::from("/a"), PathBuf::from("/b")];
+    assert!(matches!(
+        Grants::resolve_with_dirs(&Capabilities::default(), ws, &[], &Default::default(), &dirs),
+        Err(LoadError::Capability(c)) if c.contains("dirs:ro")
+    ));
+    let caps = Capabilities {
+        fs: vec!["dirs:ro".into()],
+        ..Default::default()
+    };
+    let grants = Grants::resolve_with_dirs(&caps, ws, &[], &Default::default(), &dirs).unwrap();
+    assert_eq!(grants.dirs, dirs);
+    assert_eq!(grants.workspace, None, "dirs:ro grants no workspace");
+    // Allowed but not granted: nothing to mount.
+    let none = Grants::resolve(&caps, ws, &[], &Default::default()).unwrap();
+    assert!(none.dirs.is_empty());
+}

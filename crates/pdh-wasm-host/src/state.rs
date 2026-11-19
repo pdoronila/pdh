@@ -144,7 +144,13 @@ impl host::Host for HostState {
     fn emit(&mut self, topic: String, payload: String) {
         // Guests promise JSON; keep a malformed payload visible rather than drop it.
         let payload = serde_json::from_str(&payload).unwrap_or(Value::String(payload));
-        if let Err(error) = self.ctx.emit(&topic, payload) {
+        // Inside a caused call (a tool invocation, a service call with
+        // `cause`), what the guest emits hangs off that event.
+        let emitted = match self.cause {
+            Some(cause) => self.ctx.emit_caused(&topic, payload, cause).map(|_| ()),
+            None => self.ctx.emit(&topic, payload).map(|_| ()),
+        };
+        if let Err(error) = emitted {
             tracing::warn!(plugin = %self.ctx.plugin_id(), %topic, %error, "guest emit rejected");
         }
     }

@@ -19,6 +19,11 @@ fs = []        # "workspace:ro" or "workspace:rw"
 net = []       # "host:port", "*" matches any
 exec = false
 
+# Bus events to receive, as call("event", {seq, ts, topic, source, payload}):
+# live, in log order, never this plugin's own. Topic globs; `*` matches any.
+[events]
+subscribe = []
+
 [config]
 schema = "config.schema.json"
 

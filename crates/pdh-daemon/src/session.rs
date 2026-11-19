@@ -718,6 +718,7 @@ impl Inner {
                         })?,
                     label: entry.provide_as.as_ref().map(|_| entry.slot.clone()),
                     history: Some(self.history()),
+                    dirs: entry.dirs.clone(),
                 };
                 let loaded = tokio::task::spawn_blocking(move || host.load(&dir, options))
                     .await

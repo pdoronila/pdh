@@ -68,7 +68,10 @@ impl Plugin for WasmPlugin {
                 Arc::new(Service::<pdh_wit::command::CommandPlugin>::new(loaded, ctx))
             }
             Pre::Service(_) => {
-                Arc::new(Service::<pdh_wit::service::ServicePlugin>::new(loaded, ctx))
+                let service =
+                    Arc::new(Service::<pdh_wit::service::ServicePlugin>::new(loaded, ctx));
+                crate::service::start_events(&service, ctx)?;
+                service
             }
             Pre::Ui(_) => {
                 let service = Arc::new(Service::<pdh_wit::ui::UiPlugin>::new(loaded, ctx));

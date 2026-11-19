@@ -34,5 +34,7 @@ pub use caps::{EnvVar, Grants, NetRule};
 pub use engine::{HostConfig, WasmHost};
 pub use error::{HostError, LoadError};
 pub use load::{History, LoadOptions, LoadedPlugin};
-pub use manifest::{Capabilities, Kind, Limits, PluginManifest, UiSection, ViewMeta, World};
+pub use manifest::{
+    Capabilities, EventsSection, Kind, Limits, PluginManifest, UiSection, ViewMeta, World,
+};
 pub use reload::Reloader;

@@ -53,6 +53,8 @@ pub struct LoadOptions {
     pub provide_as: Option<pdh_kernel::ServiceName>,
     /// The profile slot: names the provider in `model.*` events and `info`.
     pub label: Option<String>,
+    /// Host directories granted read-only (`/dirs/<i>`; see [`Grants`]).
+    pub dirs: Vec<PathBuf>,
 }
 
 impl From<Value> for LoadOptions {
@@ -143,11 +145,12 @@ impl WasmHost {
                 format!("{:?}", file.plugin.kind).to_lowercase(),
             ));
         }
-        let grants = Grants::resolve(
+        let grants = Grants::resolve_with_dirs(
             &file.capabilities,
             &self.config.workspace,
             &options.env,
             &options.env_values,
+            &options.dirs,
         )?;
         if let Some(schema) = &file.config.schema {
             validate_config(&dir.join(schema), &options.config)?;

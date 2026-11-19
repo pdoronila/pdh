@@ -24,6 +24,20 @@ pub struct PluginManifest {
     /// Where a `ui-plugin`'s views go (docs/adr/0014).
     #[serde(default)]
     pub ui: UiSection,
+    /// Bus events a `service-plugin` receives (docs/adr/0015).
+    #[serde(default)]
+    pub events: EventsSection,
+}
+
+/// `[events]`: topics delivered to a `service-plugin` as
+/// `call("event", {seq, ts, topic, source, payload})`, live and in order.
+/// Other worlds ignore it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventsSection {
+    /// Topic globs (`*` matches any run of characters).
+    #[serde(default)]
+    pub subscribe: Vec<String>,
 }
 
 /// `[ui.views.<view>]`: placement hints for clients.

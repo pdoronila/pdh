@@ -17,6 +17,11 @@ pub struct Grants {
     pub env: Vec<EnvVar>,
     /// Allows calls to `exec@*` / `sandbox@*` services (see ADR 0003).
     pub exec: bool,
+    /// Host directories preopened read-only as `/dirs/0`, `/dirs/1`, ...
+    /// (the profile's `dirs`, allowed by `fs = ["dirs:ro"]`). Missing ones
+    /// are skipped, leaving a gap; each is its own preopen, so guests probe
+    /// the indices (`/dirs` itself cannot be listed).
+    pub dirs: Vec<PathBuf>,
 }
 
 /// An environment variable granted to a guest. `Debug` hides the value.
@@ -75,11 +80,28 @@ impl Grants {
         env: &[String],
         values: &std::collections::BTreeMap<String, String>,
     ) -> Result<Self, LoadError> {
+        Self::resolve_with_dirs(caps, workspace, env, values, &[])
+    }
+
+    /// [`Grants::resolve`], plus the profile's read-only `dirs`, which the
+    /// manifest must allow with `fs = ["dirs:ro"]`.
+    pub fn resolve_with_dirs(
+        caps: &Capabilities,
+        workspace: &std::path::Path,
+        env: &[String],
+        values: &std::collections::BTreeMap<String, String>,
+        dirs: &[PathBuf],
+    ) -> Result<Self, LoadError> {
         let mut grant_ws = None;
+        let mut dirs_allowed = false;
         for entry in &caps.fs {
             let perms = match entry.as_str() {
                 "workspace:ro" => FsPerms::ReadOnly,
                 "workspace:rw" => FsPerms::ReadWrite,
+                "dirs:ro" => {
+                    dirs_allowed = true;
+                    continue;
+                }
                 _ => return Err(LoadError::Capability(entry.clone())),
             };
             // rw wins if both are listed.
@@ -109,11 +131,17 @@ impl Grants {
                 });
             }
         }
+        if !dirs.is_empty() && !dirs_allowed {
+            return Err(LoadError::Capability(
+                "dirs (the manifest does not allow fs \"dirs:ro\")".into(),
+            ));
+        }
         Ok(Self {
             workspace: grant_ws.map(|perms| (workspace.to_owned(), perms)),
             net,
             env: granted,
             exec: caps.exec,
+            dirs: dirs.to_vec(),
         })
     }
 
@@ -122,6 +150,11 @@ impl Grants {
         if let Some((dir, perms)) = &self.workspace {
             builder
                 .preopened_dir(dir, "/workspace", *perms)
+                .map_err(|e| LoadError::Engine(format!("preopening {}: {e:#}", dir.display())))?;
+        }
+        for (i, dir) in self.dirs.iter().enumerate().filter(|(_, d)| d.is_dir()) {
+            builder
+                .preopened_dir(dir, format!("/dirs/{i}"), FsPerms::ReadOnly)
                 .map_err(|e| LoadError::Engine(format!("preopening {}: {e:#}", dir.display())))?;
         }
         for var in &self.env {

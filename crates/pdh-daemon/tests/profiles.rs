@@ -171,10 +171,8 @@ fn the_shipped_patches_compose_onto_the_shipped_profiles() {
             cost.display()
         );
         assert!(c.profile.entry("pytool").is_some() && c.profile.entry("subagent").is_some());
-        assert_eq!(
-            c.profile.entry("hooks").unwrap().native.as_deref(),
-            Some("hooks")
-        );
+        let hooks = c.profile.entry("hooks").unwrap().wasm.clone().unwrap();
+        assert!(hooks.ends_with("plugins-dist/hooks"), "{}", hooks.display());
         let mcp = c.profile.entry("mcp").unwrap().process.clone().unwrap();
         assert!(
             mcp.ends_with("plugins-dist/mcp-bridge"),

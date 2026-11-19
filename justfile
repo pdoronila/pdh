@@ -5,7 +5,7 @@ check:
 
 test:
     cargo nextest run --workspace
-    cd plugins && cargo test -q --target "$(rustc -vV | sed -n 's/host: //p')" -p tool-edit -p tool-search -p tool-diagnostics -p tool-git -p web-fetch -p web-search -p model-bedrock -p commands-core -p compactor -p prompt-assembler
+    cd plugins && cargo test -q --target "$(rustc -vV | sed -n 's/host: //p')" -p tool-edit -p tool-search -p tool-diagnostics -p tool-git -p web-fetch -p web-search -p model-bedrock -p commands-core -p compactor -p prompt-assembler -p skills -p hooks
 
 lint:
     cargo fmt --all --check

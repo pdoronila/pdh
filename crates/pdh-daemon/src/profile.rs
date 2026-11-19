@@ -68,6 +68,11 @@ pub struct Entry {
     /// slot name labels the provider.
     #[serde(default, rename = "as", skip_serializing_if = "Option::is_none")]
     pub provide_as: Option<String>,
+    /// Directories a WASM plugin may read, mounted read-only at `/dirs/0`,
+    /// `/dirs/1`, ... in this order (its manifest must allow `dirs:ro`).
+    /// Relative to the profile file, like `wasm`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirs: Vec<PathBuf>,
 }
 
 fn empty_object() -> Value {
@@ -98,6 +103,11 @@ impl Entry {
         for path in [&mut self.wasm, &mut self.process].into_iter().flatten() {
             if path.is_relative() {
                 *path = base.join(&*path);
+            }
+        }
+        for dir in &mut self.dirs {
+            if dir.is_relative() {
+                *dir = normalize(&base.join(&*dir));
             }
         }
     }
@@ -136,36 +146,68 @@ impl Profile {
 
     /// Rewrites plugins that moved out of the daemon into WASM (ADR 0015),
     /// so older profiles, patches and the snapshots resumed sessions keep
-    /// still load. Each is looked for next to the profile's other
-    /// `plugins-dist` plugins:
+    /// still load. Each is looked for next to the profile's other WASM
+    /// plugins (see [`Profile::dist_for`]):
     /// - `native = "compactor-summarize" | "compactor-truncate"` → the
     ///   `compactor` with a matching `strategy`;
-    /// - `native = "prompt-assembler"` → the `prompt-assembler` plugin.
+    /// - `native = "prompt-assembler"` → the `prompt-assembler` plugin;
+    /// - `native = "skills"` → the `skills` plugin, its `config.dirs` moved
+    ///   to the slot's `dirs` grant;
+    /// - `native = "hooks"` → the `hooks` plugin.
     fn migrate(&mut self) {
-        let dist = self.dist();
+        let dists: std::collections::HashMap<&str, PathBuf> =
+            ["compactor", "prompt-assembler", "skills", "hooks"]
+                .into_iter()
+                .map(|p| (p, self.dist_for(p)))
+                .collect();
         for entry in &mut self.plugins {
             let (plugin, strategy) = match entry.native.as_deref() {
                 Some("compactor-summarize") => ("compactor", Some("summarize")),
                 Some("compactor-truncate") => ("compactor", Some("truncate")),
                 Some("prompt-assembler") => ("prompt-assembler", None),
+                Some("skills") => {
+                    // Its folders move from config to the slot's `dirs` grant.
+                    if let Some(dirs) = entry.config.as_object_mut().and_then(|c| c.remove("dirs"))
+                    {
+                        entry.dirs.extend(
+                            dirs.as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .map(PathBuf::from),
+                        );
+                    }
+                    ("skills", None)
+                }
+                Some("hooks") => ("hooks", None),
                 _ => continue,
             };
             entry.native = None;
-            entry.wasm = Some(dist.join(plugin));
+            entry.wasm = dists.get(plugin).map(|d| d.join(plugin));
             if let (Some(strategy), Some(config)) = (strategy, entry.config.as_object_mut()) {
                 config.entry("strategy").or_insert_with(|| strategy.into());
             }
         }
     }
 
-    /// The `plugins-dist` the profile's WASM plugins come from (else the
-    /// repo layout, relative to the profile file).
-    fn dist(&self) -> PathBuf {
-        self.plugins
+    /// Where to find the WASM plugin `name`: the folder of the profile's
+    /// other WASM plugins that holds it, else one named `plugins-dist`,
+    /// else the repo layout relative to the profile file.
+    fn dist_for(&self, name: &str) -> PathBuf {
+        let parents: Vec<&Path> = self
+            .plugins
             .iter()
             .filter_map(|e| e.wasm.as_ref()?.parent())
-            .find(|d| d.file_name().is_some_and(|n| n == "plugins-dist"))
-            .map_or_else(|| PathBuf::from("../plugins-dist"), Path::to_path_buf)
+            .collect();
+        parents
+            .iter()
+            .find(|d| d.join(name).join("pdh-plugin.toml").is_file())
+            .or_else(|| {
+                parents
+                    .iter()
+                    .find(|d| d.file_name().is_some_and(|n| n == "plugins-dist"))
+            })
+            .map_or_else(|| PathBuf::from("../plugins-dist"), |d| d.to_path_buf())
     }
 
     pub fn entry(&self, slot: &str) -> Option<&Entry> {
@@ -310,6 +352,8 @@ pub struct PatchEntry {
     pub env: Option<Vec<String>>,
     #[serde(default, rename = "as")]
     pub provide_as: Option<String>,
+    #[serde(default)]
+    pub dirs: Option<Vec<PathBuf>>,
     /// Drop this slot.
     #[serde(default)]
     pub remove: bool,
@@ -431,7 +475,7 @@ pub fn compose_with(
     }
     out.migrate();
     if out.entry("prompt").is_none() {
-        let dist = out.dist();
+        let dist = out.dist_for("prompt-assembler");
         if dist.is_absolute() {
             out.plugins.push(Entry {
                 slot: "prompt".into(),
@@ -441,6 +485,7 @@ pub fn compose_with(
                 config: empty_object(),
                 env: Vec::new(),
                 provide_as: None,
+                dirs: Vec::new(),
             });
         }
     }
@@ -467,6 +512,7 @@ impl Patch {
                     config: Some(e.config),
                     env: Some(e.env),
                     provide_as: e.provide_as,
+                    dirs: Some(e.dirs),
                     remove: false,
                 })
                 .collect(),
@@ -507,6 +553,9 @@ fn apply(out: &mut Profile, patch: Patch) {
                 if p.provide_as.is_some() {
                     existing.provide_as = p.provide_as;
                 }
+                if let Some(dirs) = p.dirs {
+                    existing.dirs = dirs;
+                }
             }
             None => out.plugins.push(Entry {
                 slot: p.slot,
@@ -516,6 +565,7 @@ fn apply(out: &mut Profile, patch: Patch) {
                 config: p.config.unwrap_or_else(empty_object),
                 env: p.env.unwrap_or_default(),
                 provide_as: p.provide_as,
+                dirs: p.dirs.unwrap_or_default(),
             }),
         }
     }
@@ -546,6 +596,11 @@ fn parse_patch(text: &str, source: &str, base: &Path) -> Result<Patch, DaemonErr
         for path in [&mut p.wasm, &mut p.process].into_iter().flatten() {
             if path.is_relative() {
                 *path = base.join(&*path);
+            }
+        }
+        for dir in p.dirs.iter_mut().flatten() {
+            if dir.is_relative() {
+                *dir = normalize(&base.join(&*dir));
             }
         }
         if let Some(config) = &mut p.config {
@@ -669,6 +724,35 @@ config = { threshold = 0.5 }
             (c.native.as_deref(), c.wasm.as_deref()),
             (None, Some(Path::new("/repo/plugins-dist/prompt-assembler")))
         );
+    }
+
+    #[test]
+    fn native_skills_become_wasm_with_their_folders_as_dirs() {
+        let p = read(
+            r#"
+[[plugin]]
+slot = "loop"
+wasm = "/repo/plugins-dist/loop-react"
+
+[[plugin]]
+slot = "skills"
+native = "skills"
+config = { dirs = ["/repo/skills", "/home/me/.pdh/skills"] }
+"#,
+        );
+        let c = p.entry("skills").unwrap();
+        assert_eq!(
+            (c.native.as_deref(), c.wasm.as_deref()),
+            (None, Some(Path::new("/repo/plugins-dist/skills")))
+        );
+        assert_eq!(
+            c.dirs,
+            [
+                PathBuf::from("/repo/skills"),
+                PathBuf::from("/home/me/.pdh/skills")
+            ]
+        );
+        assert_eq!(c.config, serde_json::json!({}), "dirs leave the config");
     }
 
     #[test]

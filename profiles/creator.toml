@@ -60,8 +60,8 @@ wasm = "../plugins-dist/prompt-project-rules"
 
 [[plugin]]
 slot = "skills"
-native = "skills"
-config = { dirs = ["../skills"] }
+wasm = "../plugins-dist/skills"
+dirs = ["../skills"]
 
 [[plugin]]
 slot = "creator"

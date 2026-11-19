@@ -332,6 +332,8 @@ async fn tools_refuse_clearly_and_report_diagnostics() {
     );
 }
 
+// The old native form on purpose: composing rewrites it to the WASM hooks
+// plugin next to the profile's other plugins (ADR 0015).
 const HOOKS: &str = r#"
 [[plugin]]
 slot = "hooks"

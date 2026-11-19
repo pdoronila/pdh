@@ -36,6 +36,7 @@ optional = []                # callable if present; never blocks the mount
 
 [capabilities]               # all denied unless listed
 fs = []                      # "workspace:ro" | "workspace:rw"  (the workspace appears at /workspace)
+                             # "dirs:ro": folders the profile grants in the slot's `dirs`, at /dirs/0, /dirs/1, ...
 net = []                     # "host:port", "*" for any; also gates outgoing HTTP
 env = []                     # globs of env var names the profile may grant
 exec = false                 # may call exec@* / sandbox@* services
@@ -135,6 +136,13 @@ and passes each `call(method, args)` through; the guest owns the method
 names. Use it for a service no other world fits (`compactor@1` is one:
 `plugins/compactor`). Keep no state in the instance; read what you need
 from other services on each call.
+
+To react to bus events, list topic globs under `[events] subscribe` in the
+manifest. Each arrives as `call("event", {seq, ts, topic, source,
+payload})`, live and in log order (never your own), and what you emit while
+handling it is caused by it (`plugins/hooks` follows
+`session.turn.finished`). `host.call-service-all` reaches every provider of
+a collection such as `prompt-section@1`.
 
 ### policy-plugin: allow, deny or ask for each tool call
 

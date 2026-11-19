@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "hooks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "on": {
+            "enum": ["before_tool", "after_tool", "after_edit", "end_of_turn"],
+            "description": "after_edit is after_tool for edit.* and fs.write calls that succeeded."
+          },
+          "tools": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Tool name globs a call must match (empty: any)."
+          },
+          "paths": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Path globs the call must touch (empty: any)."
+          },
+          "command": { "type": "string" },
+          "mode": {
+            "enum": ["annotate", "block"],
+            "description": "annotate adds the output to what the model sees; block stops the action when the command exits non-zero."
+          },
+          "timeout_s": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["on", "command"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

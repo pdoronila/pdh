@@ -22,8 +22,15 @@ Every kernel service is already `call(method, json) -> json` (`ServiceObj`). Eac
    - **The workspace:** sections get `{workspace: "/workspace"}`, the path WASM plugins see, instead of the host path. No section read it.
    - **Logging only changes:** the fingerprint of the last prompt lives in the instance. After a reload the sections are logged once more.
    - **The built-in profile layer** no longer lists the prompt slot (a WASM path needs a `plugins-dist`). After composing, a profile with no prompt slot gets `prompt-assembler` from the `plugins-dist` its other WASM plugins come from.
-6. **Old profiles keep loading.** Reading or composing a profile rewrites the moved native names (`compactor-summarize`, `compactor-truncate`, `prompt-assembler`) to the WASM plugin next to the profile's other `plugins-dist` plugins. This matters most for the profile snapshots that resumed sessions keep, which a self-upgrade resumes.
-7. **Creator can scaffold `service-plugin`s.** A service plugin can provide any service name, including single-provider slots such as `session-store@1`. That is safe only because every promote is guarded and needs a human (ADR 0009). That rule must not loosen for this world.
+6. **Old profiles keep loading.** Reading or composing a profile rewrites the moved native names (`compactor-summarize`, `compactor-truncate`, `prompt-assembler`, `skills`, `hooks`) to the WASM plugin next to the profile's other `plugins-dist` plugins. This matters most for the profile snapshots that resumed sessions keep, which a self-upgrade resumes.
+7. **Skills is the third.** `native = "skills"` becomes the WASM `plugins/skills` (still `pdh.skills`), one component providing `skill@1`, `prompt-section@1` and the `load_skill` tool (`tool@1`); their method names don't overlap.
+   - **Folders outside the workspace:** a profile entry gains `dirs = [...]`, folders granted read-only and mounted at `/dirs/0`, `/dirs/1`, ... in order. The manifest must allow them with `fs = ["dirs:ro"]`, as `env` names must fit the manifest's `env` ceiling. Each is its own preopen, so guests probe the indices; a folder missing at load is skipped and appears after a reload. The migration moves a native skills slot's `config.dirs` to `dirs`.
+   - **Caused emits:** inside a call that carries a `cause` (a tool invocation, or a service call whose args have `cause`), events a guest emits are linked to it. `load_skill`'s `context.injected` hangs off its `tool.call.started` as before, and other WASM tools' events now do too.
+8. **Service plugins can receive events; hooks is the fourth.** A manifest's `[events] subscribe = ["topic.glob", ...]` delivers matching bus events as `call("event", {seq, ts, topic, source, payload})`.
+   - **Delivery:** live only (no history, since service plugins keep no state), in log order, one at a time through the same instance as other calls, and never the plugin's own events. The host forwards events into a queue without waiting on the guest, so a slow handler never lags the bus. What the guest emits while handling one is caused by it.
+   - **No WIT change:** events reuse `call`, so service plugins that subscribe to nothing are unaffected.
+   - **Hooks:** `native = "hooks"` becomes the WASM `plugins/hooks` (still `pdh.hooks`, `hook@1`, `exec = true`, subscribed to `session.turn.finished`). Commands still run through `exec@1`. One difference: one instance serves every call, so hook runs for tool calls running in parallel now take turns instead of overlapping.
+9. **Creator can scaffold `service-plugin`s.** A service plugin can provide any service name, including single-provider slots such as `session-store@1`. That is safe only because every promote is guarded and needs a human (ADR 0009). That rule must not loosen for this world.
 
 ## What stays native, and why
 
@@ -34,10 +41,10 @@ Every kernel service is already `call(method, json) -> json` (`ServiceObj`). Eac
 | `host-exec`, `sandbox-exec` | Spawn processes, drive containers | Stay (host access) |
 | `credentials` | OS keychain | Stays (host access) |
 | `router`, `budget-ledger`, `catalog` | Proxy `model@1` streams; read the log | `router` needs a streaming passthrough; candidates after one exists |
-| `skills` | Reads skill files from disk | Candidate with `fs = ["workspace:ro"]` plus a skills-dir grant |
+| ~~`skills`~~ | Moved (decision 7) | |
 | ~~`prompt-assembler`~~ | Moved (decision 5) | |
 | ~~`compactor-*`~~ | Moved (decision 4) | |
-| `hooks` | Runs shell commands on bus events | Needs event subscriptions in `service-plugin` |
+| ~~`hooks`~~ | Moved (decision 8) | |
 | `subagent`, `selfhost`, `driver` | Create kernels, worktrees, daemons | Stay (host access) |
 | `creator`, `otel-exporter` | Build plugins, export OTLP | Stay (host access) |
 

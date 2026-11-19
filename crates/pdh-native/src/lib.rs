@@ -8,18 +8,17 @@
 //!   session log so it survives remounts and restarts.
 //! - [`HostExec`] (`exec@1`): runs shell commands in the workspace with no
 //!   sandbox, streaming output to the log. Replaced by `sandbox@1` later.
+//! - [`router::Router`] (`model@1`): provider choice, fallback and budgets.
 //!
-//! - [`hooks::Hooks`] (`hook@1`): user shell commands bound to tool calls
-//!   and turn ends, annotating or blocking.
+//! The compactor, prompt assembler, skills and hooks moved to WASM
+//! service plugins (docs/adr/0015).
 //!
 //! See docs/adr/0003-minimal-agent.md for the service contracts.
 
 mod exec;
-pub mod hooks;
 mod registry;
 pub mod router;
 mod session;
-pub mod skills;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -50,8 +49,6 @@ pub fn by_name(
             deps.log_path.clone(),
         )),
         "host-exec" => Arc::new(HostExec::new(deps.workspace.clone())),
-        "skills" => Arc::new(skills::Skills::new(config)),
-        "hooks" => Arc::new(hooks::Hooks::new(config)),
         "router" => Arc::new(router::Router::new(
             deps.kernel.clone(),
             deps.log_path.clone(),

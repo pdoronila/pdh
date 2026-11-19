@@ -245,7 +245,7 @@ impl Registry {
     }
 
     fn allowed(&self, name: &str) -> bool {
-        self.tools.is_empty() || self.tools.iter().any(|g| crate::hooks::glob(g, name))
+        self.tools.is_empty() || self.tools.iter().any(|g| glob(g, name))
     }
 
     /// The specs the active agent may use.
@@ -559,6 +559,32 @@ fn add_notes(detail: &mut Value, notes: Vec<Value>) {
             .collect();
         detail["message"] = Value::String(format!("{message}\n{}", lines.join("\n")));
     }
+}
+
+/// Tool-name glob: `**` spans `/`, `*` doesn't cross `/`, `?` is one
+/// character. A pattern without `/` matches the last `/`-separated part.
+fn glob(pattern: &str, text: &str) -> bool {
+    fn go(p: &[u8], t: &[u8]) -> bool {
+        match (p.first(), t.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) if p.get(1) == Some(&b'*') => {
+                let rest = p[2..].strip_prefix(b"/").unwrap_or(&p[2..]);
+                (0..=t.len()).any(|i| go(rest, &t[i..]))
+            }
+            (Some(b'*'), _) => (0..=t.len())
+                .take_while(|&i| i == 0 || t[i - 1] != b'/')
+                .any(|i| go(&p[1..], &t[i..])),
+            (Some(b'?'), Some(c)) if *c != b'/' => go(&p[1..], &t[1..]),
+            (Some(a), Some(b)) if a == b => go(&p[1..], &t[1..]),
+            _ => false,
+        }
+    }
+    let text = text.strip_prefix("./").unwrap_or(text);
+    if !pattern.contains('/') {
+        let name = text.rsplit('/').next().unwrap_or(text);
+        return go(pattern.as_bytes(), name.as_bytes());
+    }
+    go(pattern.as_bytes(), text.as_bytes())
 }
 
 #[cfg(test)]

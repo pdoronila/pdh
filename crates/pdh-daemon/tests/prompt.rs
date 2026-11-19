@@ -145,6 +145,8 @@ async fn skills_are_indexed_in_the_prompt_and_loaded_on_demand() {
         r#"{"responses":[{"tool_calls":[{"name":"load_skill","input":{"name":"greeting"}}]},{"text":"Saluton!"}]}"#,
     )
     .unwrap();
+    // The old native form on purpose: composing rewrites it to the WASM
+    // skills plugin with `dirs` (ADR 0015), so this covers that migration.
     let profile = compose(
         dir.path(),
         "[[plugin]]\nslot = \"model\"\nconfig = { fixture = \".pdh/skill.json\" }\n\n[[plugin]]\nslot = \"skills\"\nnative = \"skills\"\nconfig = { dirs = [\"./skills\"] }\n\n[[plugin]]\nslot = \"policy\"\nconfig = { rules = [{ tool = \"load_skill\", action = \"allow\" }] }\n",

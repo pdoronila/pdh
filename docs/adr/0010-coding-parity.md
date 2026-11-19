@@ -39,7 +39,7 @@ Outside content (pages, search results, MCP output) must reach the model as data
 
 ### Hooks
 
-8. **The native `hooks` plugin provides `hook@1`.** The registry calls it (an optional dependency) before a tool starts (`before_tool`) and after it finishes (`after_tool`, `after_edit`).
+8. **The `hooks` plugin provides `hook@1`** (native until ADR 0015 made it WASM). The registry calls it (an optional dependency) before a tool starts (`before_tool`) and after it finishes (`after_tool`, `after_edit`).
    - **Matching:** hooks match tool-name and path globs. Paths come from the call's `path` or a diff's `+++` lines.
    - **`annotate`** adds the command's output to the result the model sees (`hook_notes`).
    - **`block`** stops a call (status `blocked`) or turns its result into an error.

@@ -1,0 +1,22 @@
+[plugin]
+id = "pdh.hooks"
+version = "0.1.0"
+kind = "wasm"
+artifact = "hooks.wasm"
+world = "service-plugin"
+
+# The tool registry asks hook@1 before and after each tool call; commands
+# run through exec@1 (sandboxed when the profile has a sandbox).
+[services]
+provide = ["hook@1"]
+require = ["exec@1"]
+
+[capabilities]
+exec = true
+
+# end_of_turn hooks.
+[events]
+subscribe = ["session.turn.finished"]
+
+[config]
+schema = "config.schema.json"

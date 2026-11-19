@@ -176,8 +176,8 @@ config = {{ rules = [{rules}{{ tool = "plugin_scaffold", action = "allow" }}, {{
 
 [[plugin]]
 slot = "skills"
-native = "skills"
-config = {{ dirs = ["{skills}"] }}
+wasm = "{dist}/skills"
+dirs = ["{skills}"]
 
 [[plugin]]
 slot = "creator"
@@ -185,6 +185,7 @@ native = "creator"
 config = {{ home = "{home}", target_dir = "{target}"{evals} }}
 "#,
                 skills = repo_root().join("skills").display(),
+                dist = common::dist().display(),
                 evals = if self.evals {
                     format!(", evals = \"{}\"", repo_root().join("evals").display())
                 } else {

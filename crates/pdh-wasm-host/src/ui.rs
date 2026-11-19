@@ -237,7 +237,7 @@ pub(crate) fn start_pump(service: &Arc<Service<UiPlugin>>, ctx: &Context) -> Res
 }
 
 /// `*` matches any run of characters.
-fn glob(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob(pattern: &str, text: &str) -> bool {
     match pattern.split_once('*') {
         None => pattern == text,
         Some((prefix, rest)) => {
