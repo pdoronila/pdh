@@ -18,6 +18,7 @@ pub const WORLDS: &[&str] = &[
     "ui-plugin",
     "prompt-plugin",
     "command-plugin",
+    "service-plugin",
 ];
 
 /// A template's files: (path inside the plugin directory, contents).
@@ -156,6 +157,25 @@ const COMMAND_PLUGIN: Files = &[
     ),
 ];
 
+const SERVICE_PLUGIN: Files = &[
+    (
+        "Cargo.toml",
+        include_str!("../templates/service-plugin/Cargo.toml"),
+    ),
+    (
+        "pdh-plugin.toml",
+        include_str!("../templates/service-plugin/pdh-plugin.toml"),
+    ),
+    (
+        "config.schema.json",
+        include_str!("../templates/service-plugin/config.schema.json"),
+    ),
+    (
+        "src/lib.rs",
+        include_str!("../templates/service-plugin/src/lib.rs"),
+    ),
+];
+
 /// The template for `world`, if there is one.
 pub fn template(world: &str) -> Option<Files> {
     Some(match world {
@@ -166,6 +186,7 @@ pub fn template(world: &str) -> Option<Files> {
         "ui-plugin" => UI_PLUGIN,
         "prompt-plugin" => PROMPT_PLUGIN,
         "command-plugin" => COMMAND_PLUGIN,
+        "service-plugin" => SERVICE_PLUGIN,
         _ => return None,
     })
 }

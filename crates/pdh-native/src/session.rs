@@ -49,13 +49,29 @@ pub fn fold_messages<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<Val
 pub struct View {
     pub messages: Vec<Value>,
     pub seqs: Vec<u64>,
+    /// `{input_tokens, provider, model}` of the last `model.response` since
+    /// the last compaction: how big the model's view really was.
+    pub last_response: Option<Value>,
 }
 
 impl View {
     pub fn fold(&mut self, event: &Event) {
-        if event.topic == "context.compacted" {
-            self.compact(&event.payload);
-            return;
+        match event.topic.as_str() {
+            "context.compacted" => {
+                self.compact(&event.payload);
+                self.last_response = None;
+                return;
+            }
+            "model.response" => {
+                let p = &event.payload;
+                self.last_response = Some(json!({
+                    "input_tokens": p["usage"]["input_tokens"],
+                    "provider": p["provider"],
+                    "model": p["model"],
+                }));
+                return;
+            }
+            _ => {}
         }
         fold(&mut self.messages, event);
         // New messages get this event's seq; merged ones keep theirs.
@@ -296,12 +312,17 @@ impl ServiceObj for Store {
                         .map_err(|e| ServiceError::Failed(e.to_string()))?;
                     Ok(Value::Array(self.lock().view.messages.clone()))
                 }
-                // The messages with the seq that started each (compactors).
+                // The messages with the seq that started each, and the last
+                // model response's size and model (compactors).
                 "view" => {
                     self.catch_up()
                         .map_err(|e| ServiceError::Failed(e.to_string()))?;
                     let state = self.lock();
-                    Ok(json!({ "messages": state.view.messages, "seqs": state.view.seqs }))
+                    Ok(json!({
+                        "messages": state.view.messages,
+                        "seqs": state.view.seqs,
+                        "last_response": state.view.last_response,
+                    }))
                 }
                 other => Err(ServiceError::UnknownMethod(other.to_owned())),
             }

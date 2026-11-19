@@ -106,6 +106,7 @@ The worlds:
 - `ui-plugin`
 - `prompt-plugin`
 - `command-plugin`
+- `service-plugin`
 
 ### tool-plugin: tools the agent can call
 
@@ -392,6 +393,60 @@ export!(Plugin);
 `cancel`, `copy {text}`, `clear`, `panel {open}`). Commands never act on
 their own. Grant `fs = ["workspace:ro"]` to complete file names (the
 workspace is `/workspace`).
+
+### service-plugin: any service with JSON methods
+
+```wit
+/// A service whose contract is JSON methods (`compactor@1`, ...): the host
+/// provides it under every name in the manifest's `provide` and routes each
+/// `service.call(method, args)` here (docs/adr/0015).
+interface service {
+  use types.{json};
+  call: async func(method: string, args: json) -> result<json, string>;
+}
+```
+
+```rust
+//! example: a PDH service (world `service-plugin`). Every method is
+//! `call(method, args)` with JSON in and out; other plugins reach it with
+//! `call-service("example@1", method, args)`. Keep state in the log (emit
+//! events, read them back through a service such as `session-store@1`), not
+//! in the instance: a reload or a cancelled call starts a fresh one.
+
+wit_bindgen::generate!({
+    path: "../../wit",
+    world: "service-plugin",
+});
+
+use exports::pdh::core::service::Guest;
+use pdh::core::host;
+use serde_json::{Value, json};
+
+struct Plugin;
+
+impl Guest for Plugin {
+    async fn call(method: String, args: String) -> Result<String, String> {
+        let args: Value = serde_json::from_str(&args).unwrap_or_default();
+        let config: Value = serde_json::from_str(&host::config()).unwrap_or_default();
+        match method.as_str() {
+            "greet" => {
+                let greeting = config["greeting"].as_str().unwrap_or("hello");
+                let name = args["name"].as_str().unwrap_or("world");
+                Ok(json!({ "text": format!("{greeting}, {name}") }).to_string())
+            }
+            other => Err(format!("unknown method {other}")),
+        }
+    }
+}
+
+export!(Plugin);
+```
+
+The host provides the component under every name in `[services] provide`
+and passes each `call(method, args)` through; the guest owns the method
+names. Use it for a service no other world fits (`compactor@1` is one:
+`plugins/compactor`). Keep no state in the instance; read what you need
+from other services on each call.
 
 ### policy-plugin: allow, deny or ask for each tool call
 

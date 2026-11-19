@@ -124,6 +124,18 @@ types render as a placeholder.
 their own. Grant `fs = ["workspace:ro"]` to complete file names (the
 workspace is `/workspace`).
 
+### service-plugin: any service with JSON methods
+
+<!-- wit:interface:service -->
+
+<!-- template:service-plugin:src/lib.rs -->
+
+The host provides the component under every name in `[services] provide`
+and passes each `call(method, args)` through; the guest owns the method
+names. Use it for a service no other world fits (`compactor@1` is one:
+`plugins/compactor`). Keep no state in the instance; read what you need
+from other services on each call.
+
 ### policy-plugin: allow, deny or ask for each tool call
 
 <!-- wit:interface:policy -->

@@ -40,3 +40,4 @@ world!(agent_loop, "loop-plugin");
 world!(ui, "ui-plugin");
 world!(prompt, "prompt-plugin");
 world!(command, "command-plugin");
+world!(service, "service-plugin");

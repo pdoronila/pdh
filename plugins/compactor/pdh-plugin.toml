@@ -1,0 +1,15 @@
+[plugin]
+id = "pdh.compactor"
+version = "0.1.0"
+kind = "wasm"
+artifact = "compactor.wasm"
+world = "service-plugin"
+
+# model@1 is only called by the summarize strategy.
+[services]
+provide = ["compactor@1"]
+require = ["session-store@1"]
+optional = ["model@1", "model-catalog@1"]
+
+[config]
+schema = "config.schema.json"

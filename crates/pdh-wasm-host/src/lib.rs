@@ -25,6 +25,7 @@ mod policy;
 mod prompt;
 mod reload;
 mod runtime;
+mod service;
 mod state;
 mod tool;
 mod ui;

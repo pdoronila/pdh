@@ -73,6 +73,7 @@ pub enum World {
     UiPlugin,
     PromptPlugin,
     CommandPlugin,
+    ServicePlugin,
 }
 
 impl fmt::Display for World {
@@ -85,6 +86,7 @@ impl fmt::Display for World {
             Self::UiPlugin => "ui-plugin",
             Self::PromptPlugin => "prompt-plugin",
             Self::CommandPlugin => "command-plugin",
+            Self::ServicePlugin => "service-plugin",
         })
     }
 }

@@ -112,10 +112,10 @@ native = "subagent"
 
 [[plugin]]
 slot = "compactor"
-native = "compactor-summarize"
-# Swap to "compactor-truncate" to drop old turns without a model call. The
+wasm = "../plugins-dist/compactor"
+# Set strategy = "truncate" to drop old turns without a model call. The
 # context window comes from the model catalog (set context_window to force one).
-config = { threshold = 0.75, keep_turns = 2 }
+config = { strategy = "summarize", threshold = 0.75, keep_turns = 2 }
 
 [[plugin]]
 slot = "loop"

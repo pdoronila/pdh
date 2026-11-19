@@ -9,13 +9,14 @@ mod common;
 
 use std::path::Path;
 
-use common::{events_hydrated, mock_profile, workspace};
+use common::{dist, events_hydrated, mock_profile, workspace};
 use pdh_daemon::{Approvals, Session, SessionOptions};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 fn profile(dir: &Path, fixture: &str, compactor: &str) -> std::path::PathBuf {
     let base = std::fs::read_to_string(mock_profile(dir)).unwrap();
+    let compactor = compactor.replace("../plugins-dist", &dist().display().to_string());
     let text = format!(
         "{}\n{compactor}\n",
         base.replace(".pdh/mock-fix.json", fixture)
@@ -73,8 +74,8 @@ async fn summaries_replace_old_turns_and_survive_resume() {
     let compactor = r#"
 [[plugin]]
 slot = "compactor"
-native = "compactor-summarize"
-config = { context_window = 1200, threshold = 0.5, keep_turns = 2 }
+wasm = "../plugins-dist/compactor"
+config = { strategy = "summarize", context_window = 1200, threshold = 0.5, keep_turns = 2 }
 "#;
     let profile = profile(dir.path(), ".pdh/turns.json", compactor);
 
@@ -153,12 +154,13 @@ async fn a_long_turn_continues_across_the_threshold_with_truncation() {
     .unwrap();
     let dir = TempDir::new().unwrap();
     let log = dir.path().join("s.jsonl");
-    // The truncate strategy swaps in for summarize: same slot, other plugin.
+    // The truncate strategy swaps in for summarize: same slot and plugin,
+    // other config.
     let compactor = r#"
 [[plugin]]
 slot = "compactor"
-native = "compactor-truncate"
-config = { context_window = 4000, threshold = 0.5, keep_messages = 4 }
+wasm = "../plugins-dist/compactor"
+config = { strategy = "truncate", context_window = 4000, threshold = 0.5, keep_messages = 4 }
 "#;
     let profile = profile(dir.path(), ".pdh/long.json", compactor);
     let session = start(&profile, ws.path(), &log, false).await;

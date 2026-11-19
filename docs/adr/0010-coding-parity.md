@@ -57,8 +57,10 @@ Outside content (pages, search results, MCP output) must reach the model as data
     - **Trigger:** a strategy compacts above `threshold × context_window` tokens (defaults 0.75 and 128,000; Phase 9's model catalog will supply the window). The token count is the larger of the last `model.response` input tokens and a chars/4 estimate.
     - **The cut** keeps the last `keep_turns` user turns. Within one long turn, it keeps the last `keep_messages` messages and cuts before an assistant message, so tool calls and results stay paired. Long single-turn tasks therefore compact too.
     - **Strategies** are separate native plugins for the same slot, which makes them swappable:
-      - `compactor-summarize` asks `model@1` (`purpose: "compaction"` in the request);
-      - `compactor-truncate` drops the old messages with a note, carrying earlier notes forward.
+      - `summarize` asks `model@1` (`purpose: "compaction"` in the request);
+      - `truncate` drops the old messages with a note, carrying earlier notes forward.
+
+      (Since ADR 0015 both are the `strategy` config of one WASM plugin, `plugins/compactor`.)
 
 ### Subagents
 

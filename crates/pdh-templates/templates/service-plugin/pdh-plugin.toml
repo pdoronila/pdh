@@ -1,0 +1,27 @@
+[plugin]
+id = "pdh.service.{{name}}"
+version = "0.1.0"
+kind = "wasm"
+artifact = "{{snake}}.wasm"
+world = "service-plugin"
+
+# The host provides the component under every name in `provide` and routes
+# each call to `service.call`. Name the services this one calls in
+# `require` (mount waits for them) or `optional`.
+[services]
+provide = ["{{name}}@1"]
+require = []
+optional = []
+
+# Everything is denied unless granted here.
+[capabilities]
+fs = []        # "workspace:ro" or "workspace:rw"
+net = []       # "host:port", "*" matches any
+exec = false
+
+[config]
+schema = "config.schema.json"
+
+[limits]
+fuel = 1000000000
+memory_mb = 32

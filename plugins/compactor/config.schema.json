@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "strategy": {
+      "enum": ["summarize", "truncate"],
+      "description": "summarize asks model@1 for a summary of the old messages; truncate drops them with a one-line note (default summarize)."
+    },
+    "threshold": {
+      "type": "number",
+      "minimum": 0.05,
+      "maximum": 1,
+      "description": "Compact above this share of the context window (default 0.75)."
+    },
+    "context_window": {
+      "type": "integer",
+      "minimum": 256,
+      "description": "Tokens; default: the model catalog's window for the last model used, else 128000."
+    },
+    "keep_turns": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "User turns kept verbatim (default 2)."
+    },
+    "keep_messages": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Inside one long turn, messages kept verbatim (default 6)."
+    }
+  },
+  "additionalProperties": false
+}

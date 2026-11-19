@@ -110,6 +110,14 @@ interface commands {
   complete: func(prefix: string, query: string) -> json;
 }
 
+/// A service whose contract is JSON methods (`compactor@1`, ...): the host
+/// provides it under every name in the manifest's `provide` and routes each
+/// `service.call(method, args)` here (docs/adr/0015).
+interface service {
+  use types.{json};
+  call: async func(method: string, args: json) -> result<json, string>;
+}
+
 world tool-plugin { import host; export tool; }
 world model-plugin { import host; export model-provider; }
 world policy-plugin { import host; export policy; }
@@ -117,3 +125,4 @@ world loop-plugin { import host; export agent-loop; }
 world ui-plugin { import host; export ui-contribution; }
 world prompt-plugin { import host; export prompt-section; }
 world command-plugin { import host; export commands; }
+world service-plugin { import host; export service; }
