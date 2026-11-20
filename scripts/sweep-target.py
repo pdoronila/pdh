@@ -3,7 +3,7 @@
 
 Cargo writes each compiled unit under a hash of its dependencies, features
 and flags (`.fingerprint/<name>-<hash>/`, `deps/<name>-<hash>[.ext]`,
-`build/<name>-<hash>/`) and never deletes old ones, so target/ grows by
+`build/<name>-<hash>/`, `examples/<name>-<hash>[.ext]`) and never deletes old ones, so target/ grows by
 gigabytes a day. Every build reads the fingerprint of every unit in its
 graph, which updates the files' access time; a unit whose files nobody has
 read or written for `--days` is not part of any build that ran since. Such a
@@ -13,7 +13,11 @@ cargo-sweep does), so cargo sees it as never built rather than half there.
 `incremental/` is a cache cargo rebuilds as needed; its folders get the same
 age rule.
 
-Usage: sweep-target.py [--dry-run] [--days N] <target dir>...
+Linked executables in `deps/` (test binaries, 100-200 MB each) go sooner,
+after `--bin-hours` (default 6) unused: every rebuild links a new one under a
+new hash, and cargo relinks a missing one from the libraries it keeps.
+
+Usage: sweep-target.py [--dry-run] [--days N] [--bin-hours H] <target dir>...
 """
 
 import argparse
@@ -79,9 +83,16 @@ def profiles(target: Path):
                     yield sub
 
 
-def stale_units(profile: Path, cutoff: float) -> list[Path]:
+def is_linked_binary(p: Path) -> bool:
+    try:
+        return p.is_file() and "." not in p.name and os.access(p, os.X_OK)
+    except OSError:
+        return False
+
+
+def stale_units(profile: Path, cutoff: float, bin_cutoff: float) -> list[Path]:
     units: dict[str, list[Path]] = {}
-    for sub in (".fingerprint", "deps", "build"):
+    for sub in (".fingerprint", "deps", "build", "examples"):
         folder = profile / sub
         if not folder.is_dir():
             continue
@@ -90,12 +101,15 @@ def stale_units(profile: Path, cutoff: float) -> list[Path]:
             if m:
                 units.setdefault(m["hash"], []).append(entry)
     out = []
+    deps = profile / "deps"
+    if deps.is_dir():
+        out += [e for e in deps.iterdir() if is_linked_binary(e) and last_use(e) < bin_cutoff]
     for entries in units.values():
         # Only units cargo still tracks: without a fingerprint we can't tell.
         if not any(e.parent.name == ".fingerprint" for e in entries):
             continue
         if max(last_use(e) for e in entries) < cutoff:
-            out.extend(entries)
+            out.extend(e for e in entries if e not in out)
     incremental = profile / "incremental"
     if incremental.is_dir():
         out += [
@@ -109,6 +123,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--days", type=float, default=2)
+    ap.add_argument("--bin-hours", type=float, default=6)
     ap.add_argument("targets", nargs="+", type=Path)
     args = ap.parse_args()
 
@@ -118,7 +133,7 @@ def main() -> int:
         if not target.is_dir():
             continue
         for profile in profiles(target):
-            for p in stale_units(profile, cutoff):
+            for p in stale_units(profile, cutoff, time.time() - args.bin_hours * 3600):
                 n = disk(p)
                 if not args.dry_run:
                     try:

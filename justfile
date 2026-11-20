@@ -19,7 +19,7 @@ fmt:
     cd plugins && cargo fmt --all
 
 # Cargo never deletes build units it no longer uses (tens of GB within days).
-# Deletes units no build has read for 2 days; runs at the start of `just test`,
+# Deletes units no build has read for 2 days (linked test binaries after 6 hours); runs at the start of `just test`,
 # so it also runs when tests keep failing.
 [doc("Delete stale build artifacts in target/ and plugins/target (dry=true to preview)")]
 sweep dry="false":
