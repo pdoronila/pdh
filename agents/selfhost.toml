@@ -17,6 +17,7 @@ policy = [
   { tool = "self.check", action = "allow" },
   { tool = "self.eval", action = "allow" },
   { tool = "agent.run", action = "allow" },
+  { tool = "ui.screenshot", action = "allow" },
 ]
 instructions = """
 You are improving PDH, the harness you are running in. Before anything else,

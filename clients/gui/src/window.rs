@@ -7,7 +7,7 @@
 //! `pdh_client` so the TUI behaves the same.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     AnyElement, App, Application, Bounds, Context, Entity, ExternalPaths, FocusHandle, Focusable,
@@ -42,7 +42,61 @@ actions!(
 
 const ROOT: &str = "Root";
 
+/// The `pdh-gui` next to the daemon's executable, if it is not this one:
+/// after `pdh upgrade` the daemon runs from `$PDH_HOME/builds/<commit>/`,
+/// where the build's clients are kept too.
+pub fn newer_gui(daemon: &Path, me: &Path) -> Option<PathBuf> {
+    let gui = daemon.with_file_name("pdh-gui");
+    let canon = |p: &Path| std::fs::canonicalize(p).ok();
+    (gui.is_file() && canon(&gui) != canon(me)).then_some(gui)
+}
+
+/// Command-line options. `--preview` is for screenshots of a build
+/// (`ui.screenshot`): it remembers nothing (gui.json is read, never
+/// written) and sends no notifications.
+#[derive(Debug, Default, PartialEq)]
+pub struct Options {
+    pub preview: bool,
+    pub session: Option<String>,
+    pub size: Option<(f32, f32)>,
+}
+
+impl Options {
+    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
+        let mut o = Self::default();
+        let mut args = args.into_iter();
+        while let Some(a) = args.next() {
+            match a.as_str() {
+                "--preview" => o.preview = true,
+                "--session" => o.session = Some(args.next().ok_or("--session needs an id")?),
+                "--size" => {
+                    let v = args.next().ok_or("--size needs WIDTHxHEIGHT")?;
+                    let (w, h) = v
+                        .split_once('x')
+                        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+                        .filter(|&(w, h): &(f32, f32)| w >= 400. && h >= 300.)
+                        .ok_or_else(|| {
+                            format!("--size {v}: expected WIDTHxHEIGHT, at least 400x300")
+                        })?;
+                    o.size = Some((w, h));
+                }
+                other => return Err(format!("unknown option {other}")),
+            }
+        }
+        Ok(o)
+    }
+}
+
 pub fn run() {
+    let options = match Options::parse(std::env::args().skip(1)) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!(
+                "pdh-gui: {e}\nusage: pdh-gui [--preview] [--session <id>] [--size WIDTHxHEIGHT]"
+            );
+            std::process::exit(2);
+        }
+    };
     let home = std::env::var_os("PDH_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pdh")))
@@ -57,13 +111,24 @@ pub fn run() {
     let (cmds, updates) = bridge::start(endpoint);
     Application::new().run(move |cx: &mut App| {
         bind_keys(cx);
-        let bounds = Bounds::centered(None, size(px(1320.), px(860.)), cx);
+        let (w, h) = options.size.unwrap_or((1320., 860.));
+        let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
+        let (preview, session) = (options.preview, options.session.clone());
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| Root::new(home, cmds, updates, true, window, cx)),
+            |window, cx| {
+                cx.new(|cx| {
+                    let mut root = Root::new(home, cmds, updates, !preview, window, cx);
+                    root.persist = !preview;
+                    if session.is_some() {
+                        root.ui.last_session = session;
+                    }
+                    root
+                })
+            },
         );
         if let Err(e) = opened {
             eprintln!("could not open a window: {e}");
@@ -156,6 +221,11 @@ pub struct Root {
     focused: bool,
     /// Desktop notifications (off in tests).
     notify: bool,
+    /// Writes gui.json (off in `--preview`).
+    persist: bool,
+    /// `(new pdh-gui, daemon's pdh)`: the daemon was upgraded to a build
+    /// whose GUI is not this one.
+    pub(crate) new_build: Option<(PathBuf, PathBuf)>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -251,6 +321,8 @@ impl Root {
             after_fork: None,
             focused: true,
             notify,
+            persist: true,
+            new_build: None,
             focus,
             _subscriptions: subscriptions,
         }
@@ -272,8 +344,23 @@ impl Root {
         self.sessions.iter().find(|s| s.session_id == id)
     }
 
-    fn save_ui(&self) {
-        self.ui.save(&self.home);
+    /// Starts the upgraded build's GUI and quits this one; sessions and
+    /// layout carry over (gui.json, the daemon).
+    fn restart_into(&mut self, gui: &Path, daemon: &Path, cx: &mut Context<Self>) {
+        self.save_ui();
+        match std::process::Command::new(gui)
+            .env("PDH_BIN", daemon)
+            .spawn()
+        {
+            Ok(_) => cx.quit(),
+            Err(e) => self.status = format!("could not start {}: {e}", gui.display()),
+        }
+    }
+
+    pub(crate) fn save_ui(&self) {
+        if self.persist {
+            self.ui.save(&self.home);
+        }
     }
 
     // ---- daemon updates --------------------------------------------------
@@ -283,6 +370,13 @@ impl Root {
             Update::Connected(version) => {
                 self.connected = true;
                 self.status = format!("connected to daemon {version}");
+            }
+            Update::DaemonBinary(daemon) => {
+                self.new_build = std::env::current_exe()
+                    .ok()
+                    .and_then(|me| newer_gui(&daemon, &me))
+                    .filter(|_| self.persist)
+                    .map(|gui| (gui, daemon));
             }
             Update::Disconnected(why) => {
                 self.connected = false;
@@ -911,6 +1005,13 @@ impl Root {
                 )
             })
             .child(div().flex_1())
+            .when_some(self.new_build.clone(), |d, (gui, daemon)| {
+                d.child(
+                    button("restart-new-build", "New build · Restart", theme::accent()).on_click(
+                        cx.listener(move |this, _, _, cx| this.restart_into(&gui, &daemon, cx)),
+                    ),
+                )
+            })
             .children(self.status_items(cx))
             .child(
                 div()
@@ -1283,6 +1384,49 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_daemon_from_another_build_offers_its_gui() {
+        let dir = tempfile_dir();
+        let (old, new) = (dir.join("old"), dir.join("new"));
+        for d in [&old, &new] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("pdh"), "").unwrap();
+        }
+        std::fs::write(old.join("pdh-gui"), "").unwrap();
+        // Same build: nothing to offer.
+        assert_eq!(newer_gui(&old.join("pdh"), &old.join("pdh-gui")), None);
+        // Upgraded daemon without kept clients: nothing either.
+        assert_eq!(newer_gui(&new.join("pdh"), &old.join("pdh-gui")), None);
+        std::fs::write(new.join("pdh-gui"), "").unwrap();
+        assert_eq!(
+            newer_gui(&new.join("pdh"), &old.join("pdh-gui")),
+            Some(new.join("pdh-gui"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn tempfile_dir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pdh-gui-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn options_parse_preview_session_and_size() {
+        let args = |a: &str| a.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(
+            Options::parse(args("--preview --session abc --size 1200x800")).unwrap(),
+            Options {
+                preview: true,
+                session: Some("abc".into()),
+                size: Some((1200., 800.))
+            }
+        );
+        assert_eq!(Options::parse(args("")).unwrap(), Options::default());
+        assert!(Options::parse(args("--size 10x10")).is_err());
+        assert!(Options::parse(args("--bogus")).is_err());
+    }
 
     struct Harness {
         root: Entity<Root>,

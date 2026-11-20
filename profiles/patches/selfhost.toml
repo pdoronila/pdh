@@ -11,6 +11,13 @@
 # replace the running target/debug/pdh. Kept builds go to
 # $PDH_HOME/builds/<commit>/.
 
+# ui.screenshot: builds the worktree's pdh-gui and shows the model a
+# screenshot of it (macOS; Screen Recording permission for the app that
+# started the daemon).
+[[plugin]]
+slot = "ui"
+wasm = "../../plugins-dist/tool-ui"
+
 [[plugin]]
 slot = "selfhost"
 native = "selfhost"

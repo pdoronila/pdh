@@ -17,11 +17,17 @@
 //! slot = "selfhost"
 //! native = "selfhost"
 //! config = { repo = "..", evals = "../evals",
-//!            build = [["cargo", "build", "-q", "-p", "pdh-daemon", "--bin", "pdh"]],
+//!            build = [["cargo", "build", "-q", "-p", "pdh-daemon", "--bin", "pdh"],
+//!                     ["cargo", "build", "-q", "-p", "pdh-tui", "-p", "pdh-gui"]],
 //!            test = [["cargo", "nextest", "run", "--workspace"]],
 //!            target_dir = "../target/selfhost", build_dir = "../target",
-//!            binary = "debug/pdh" }
+//!            binary = "debug/pdh", clients = ["pdh-tui", "pdh-gui"] }
 //! ```
+//!
+//! A judged build keeps `pdh` and the `clients` built next to it under
+//! `$PDH_HOME/builds/<commit>/`, so after an upgrade `pdh tui` / `pdh gui`
+//! start the same build's clients and a running GUI offers to restart into
+//! it.
 //!
 //! Command output (build, eval and test commands, each after a `$ <command>`
 //! header) streams live as `tool.call.output` events for the call.
@@ -69,6 +75,8 @@ pub struct Config {
     pub evals: PathBuf,
     pub build: Vec<Vec<String>>,
     pub test: Vec<Vec<String>>,
+    /// Client binaries kept with a judged build (next to `binary`).
+    pub clients: Vec<String>,
     pub target_dir: PathBuf,
     /// Cargo's `build-dir` for worktree builds: shared intermediate artifacts
     /// (default the repo's `target/`).
@@ -156,15 +164,18 @@ impl Config {
                 .map_or_else(|| repo.join("plugins-dist"), PathBuf::from),
             build: commands(
                 "build",
-                vec![vec![
-                    "cargo",
-                    "build",
-                    "-q",
-                    "-p",
-                    "pdh-daemon",
-                    "--bin",
-                    "pdh",
-                ]],
+                vec![
+                    vec!["cargo", "build", "-q", "-p", "pdh-daemon", "--bin", "pdh"],
+                    vec!["cargo", "build", "-q", "-p", "pdh-tui", "-p", "pdh-gui"],
+                ],
+            ),
+            clients: config["clients"].as_array().map_or_else(
+                || vec!["pdh-tui".to_owned(), "pdh-gui".to_owned()],
+                |a| {
+                    a.iter()
+                        .filter_map(|c| c.as_str().map(str::to_owned))
+                        .collect()
+                },
             ),
             test: commands("test", vec![vec!["cargo", "nextest", "run", "--workspace"]]),
             binary: path("binary", "debug/pdh"),
@@ -677,6 +688,21 @@ pub struct Judged {
     pub pass: Option<Pass>,
 }
 
+/// Copies the configured clients built next to `built` beside `keep`, so the
+/// kept build's `pdh gui` starts its own GUI. A client that was not built
+/// (a build command without it) is skipped.
+fn keep_clients(config: &Config, built: &Path, keep: &Path) {
+    for client in &config.clients {
+        let from = built.with_file_name(client);
+        if from.is_file() {
+            let to = keep.with_file_name(client);
+            if let Err(error) = std::fs::copy(&from, &to) {
+                tracing::warn!(%error, client, "selfhost: could not keep a client binary");
+            }
+        }
+    }
+}
+
 /// Builds `wt` (at `commit`), keeps the binary under `<home>/builds/`,
 /// runs that build's `eval run --json` against the configured (trusted)
 /// suite and gates it against the suite's baseline and thresholds.
@@ -715,6 +741,7 @@ pub async fn judge(
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     std::fs::copy(&built, &keep).map_err(|e| format!("{}: {e}", built.display()))?;
+    keep_clients(config, &built, &keep);
     let hash = crate::eval::file_hash(&keep).ok_or("cannot hash the build")?;
     let out_file = keep.with_file_name("eval.json");
     let _ = std::fs::remove_file(&out_file);
@@ -901,6 +928,29 @@ mod tests {
             m.contains("main has moved on: it has 1 commit(s)") && m.contains("git rebase main"),
             "{m}"
         );
+    }
+
+    #[test]
+    fn judged_builds_keep_their_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        let (built, keep) = (
+            dir.path().join("t/debug/pdh"),
+            dir.path().join("builds/abc/pdh"),
+        );
+        for p in [&built, &keep] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "pdh").unwrap();
+        }
+        std::fs::write(built.with_file_name("pdh-gui"), "gui").unwrap();
+        let config = Config::from_json(&json!({}), dir.path().to_owned());
+        assert_eq!(config.clients, ["pdh-tui", "pdh-gui"]);
+        keep_clients(&config, &built, &keep);
+        assert_eq!(
+            std::fs::read_to_string(keep.with_file_name("pdh-gui")).unwrap(),
+            "gui"
+        );
+        // Not built, not kept.
+        assert!(!keep.with_file_name("pdh-tui").exists());
     }
 
     #[test]

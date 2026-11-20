@@ -88,6 +88,8 @@ pub enum Cmd {
 #[derive(Debug, Clone)]
 pub enum Update {
     Connected(String),
+    /// The running daemon's executable (from `daemon.info`).
+    DaemonBinary(std::path::PathBuf),
     Disconnected(String),
     Sessions(Vec<proto::SessionInfo>),
     Event(String, Box<Event>),
@@ -147,6 +149,11 @@ async fn run(
         };
         let client = Arc::new(client);
         let _ = up.send(Update::Connected(client.info.daemon_version.clone()));
+        if let Ok(info) = client.call(proto::DaemonInfo {}).await
+            && let Some(binary) = info.binary
+        {
+            let _ = up.send(Update::DaemonBinary(binary));
+        }
         let mut tick = tokio::time::interval(Duration::from_millis(1500));
         loop {
             tokio::select! {

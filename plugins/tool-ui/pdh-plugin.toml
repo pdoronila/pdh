@@ -1,0 +1,16 @@
+[plugin]
+id = "pdh.tool.ui"
+version = "0.1.0"
+kind = "wasm"
+artifact = "tool_ui.wasm"
+world = "tool-plugin"
+
+[services]
+provide = ["tool@1"]
+require = ["exec@1"]
+
+[capabilities]
+# The build, the GUI and the capture run through exec@1 (ADR 0003). macOS
+# only: screencapture needs Screen Recording permission for the app that
+# started the daemon.
+exec = true

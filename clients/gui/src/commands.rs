@@ -308,7 +308,7 @@ impl Root {
             }
             "panel" => {
                 self.ui.panels_open = !self.ui.panels_open;
-                self.ui.save(&self.home);
+                self.save_ui();
             }
             other => self.status = format!("unknown command action {other:?}"),
         }

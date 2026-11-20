@@ -26,6 +26,12 @@ You are running inside the program you are about to change. Every change goes th
    Both are guarded: a human must approve them, and they refuse without a passing `self.eval` for that exact commit (and an unchanged build).
 5. **After an upgrade:** your turn ends, the daemon waits until every session is idle, then the new daemon takes over the socket and resumes every session from its log, yours included, with full history (ADR 0013). In your next turn, confirm with `pdh daemon info` (via shell, if you have it) or by the `daemon.handoff.finished` event: `upgraded_from` is the old pid, and `binary_hash` is the build you evaluated.
 
+## GUI changes
+
+The native client is `clients/gui` (GPUI, macOS). `self.check` runs its GPUI tests with the rest of the workspace; add tests there for behaviour. To see how a change looks, call `ui.screenshot {worktree}` with the worktree's path: it builds that worktree's `pdh-gui`, opens it with `--preview` on the running daemon showing a session (default: the calling one; `session`, `size` and `wait_s` change it), and returns the window as an image. Preview mode writes no `gui.json` and sends no notifications, so it never disturbs the human's own window. Compare against a screenshot taken before the change, and say what you saw in your summary.
+
+After `self.upgrade`, the build's `pdh-gui` and `pdh-tui` are kept next to its `pdh`, and the human's running GUI shows **New build · Restart**; tell them to click it (sessions and layout carry over).
+
 ## When things go wrong
 
 | You see | Meaning | Do |
@@ -42,3 +48,5 @@ You are running inside the program you are about to change. Every change goes th
 | `daemon.upgrade.failed` in the log | the new daemon didn't come up | the old daemon kept running with every session; read the reason (`$PDH_HOME/daemon.log`), fix, re-eval |
 | `budget exceeded (day …)` / `(session …)` | hard limit | stop and report; a human decides |
 | approval denied | the human said no | stop; ask what they want instead |
+| `ui.screenshot`: `screencapture failed` | no Screen Recording permission | ask the human to grant it to the app that started the daemon (System Settings > Privacy & Security), then retry |
+| `ui.screenshot`: `pdh-gui did not build` | the GUI doesn't compile | fix it like any build error |
