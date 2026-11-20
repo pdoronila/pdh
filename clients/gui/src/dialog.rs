@@ -13,7 +13,7 @@ use pdh_client::pdh_protocol as proto;
 use crate::bridge::Cmd;
 use crate::input::{InputEvent, TextInput};
 use crate::patches::PatchInfo;
-use crate::persist::GuiState;
+use crate::persist::{DialogState, GuiState};
 use crate::theme;
 use crate::window::{Root, button};
 
@@ -119,6 +119,27 @@ impl NewSession {
     /// Drops selected patches that are no longer listed.
     pub fn patches_loaded(&mut self, all: &[PatchInfo]) {
         self.patches.retain(|p| all.iter().any(|x| &x.path == p));
+    }
+
+    /// The fields as typed and chosen, for a restart's handoff.
+    pub fn snapshot(&self, cx: &App) -> DialogState {
+        DialogState {
+            workspace: self.workspace.read(cx).text().to_owned(),
+            title: self.title.read(cx).text().to_owned(),
+            profile: self.profile.clone(),
+            agent: self.agent.clone(),
+            patches: self.patches.clone(),
+        }
+    }
+
+    /// Puts back the fields of a [`NewSession::snapshot`].
+    pub fn restore(&mut self, s: DialogState, cx: &mut App) {
+        self.workspace
+            .update(cx, |i, cx| i.set_text(&s.workspace, cx));
+        self.title.update(cx, |i, cx| i.set_text(&s.title, cx));
+        self.profile = s.profile.or(self.profile.take());
+        self.agent = s.agent;
+        self.patches = s.patches;
     }
 
     /// The `session.create` this dialog describes, if it is complete.

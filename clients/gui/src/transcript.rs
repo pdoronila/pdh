@@ -22,6 +22,8 @@ impl Root {
             .flex_col()
             .gap_3()
             .on_scroll_wheel(cx.listener(|this, e: &gpui::ScrollWheelEvent, _, cx| {
+                // Your own scrolling wins over a handed-over position.
+                this.pending_scroll = None;
                 // Scrolling up stops following; reaching the end resumes it.
                 if e.delta.pixel_delta(px(16.)).y > px(0.) {
                     this.follow = false;

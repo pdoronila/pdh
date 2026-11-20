@@ -7,12 +7,15 @@
 //! `pdh_client` so the TUI behaves the same.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
-    AnyElement, App, Application, Bounds, Context, Entity, ExternalPaths, FocusHandle, Focusable,
-    Hsla, KeyBinding, KeyDownEvent, MouseButton, MouseMoveEvent, ScrollHandle, SharedString,
-    Subscription, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
+    AnyElement, App, AppContext as _, Application, Bounds, Context, Entity, ExternalPaths,
+    FocusHandle, Focusable, Hsla, KeyBinding, KeyDownEvent, MouseButton, MouseMoveEvent,
+    ScrollHandle, SharedString, Subscription, Window, WindowBounds, WindowOptions, actions, div,
+    point, prelude::*, px, size,
 };
 use pdh_client::pdh_protocol::{self as proto};
 use pdh_client::sessions::{self, Label};
@@ -25,7 +28,7 @@ use crate::commands::PopoverKey;
 use crate::dialog::NewSession;
 use crate::input::{InputEvent, TextInput};
 use crate::patches;
-use crate::persist::GuiState;
+use crate::persist::{GuiState, Handoff};
 use crate::theme;
 
 actions!(
@@ -50,6 +53,65 @@ pub fn newer_gui(daemon: &Path, me: &Path) -> Option<PathBuf> {
     let gui = daemon.with_file_name("pdh-gui");
     let canon = |p: &Path| std::fs::canonicalize(p).ok();
     (gui.is_file() && canon(&gui) != canon(me)).then_some(gui)
+}
+
+/// An executable as it was when this GUI started: `cargo build` replaces
+/// the file (new inode) and gives it a newer mtime.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExeStamp {
+    pub mtime: Option<SystemTime>,
+    pub inode: Option<u64>,
+}
+
+impl ExeStamp {
+    pub fn of(path: &Path) -> Self {
+        let meta = std::fs::metadata(path).ok();
+        Self {
+            mtime: meta.as_ref().and_then(|m| m.modified().ok()),
+            inode: meta.as_ref().map(MetadataExt::ino),
+        }
+    }
+}
+
+/// Whether `path` was rebuilt since `at_start` was taken: it has a
+/// different inode or a newer mtime. A missing file is not a rebuild.
+pub fn rebuilt(path: &Path, at_start: &ExeStamp) -> bool {
+    let now = ExeStamp::of(path);
+    let other_inode = matches!((now.inode, at_start.inode), (Some(a), Some(b)) if a != b);
+    let newer = matches!((now.mtime, at_start.mtime), (Some(a), Some(b)) if a > b);
+    other_inode || newer
+}
+
+/// `(pdh-gui to start, daemon's pdh)` when there is a newer GUI: the
+/// daemon's build has its own ([`newer_gui`]), or this one was rebuilt in
+/// place (then it is `me` itself).
+pub fn detect(daemon: Option<&Path>, me: &Path, at_start: &ExeStamp) -> Option<(PathBuf, PathBuf)> {
+    let daemon = daemon?;
+    if let Some(gui) = newer_gui(daemon, me) {
+        return Some((gui, daemon.to_owned()));
+    }
+    rebuilt(me, at_start).then(|| (me.to_owned(), daemon.to_owned()))
+}
+
+/// How often the GUI looks for a new build.
+const BUILD_POLL: Duration = Duration::from_secs(3);
+/// How long the composer must sit untouched before an auto restart.
+const IDLE_BEFORE_RESTART: Duration = Duration::from_secs(2);
+
+/// The handoff a starting GUI uses: none in `--preview`, which leaves the
+/// file for the real window.
+pub(crate) fn startup_handoff(home: &Path, preview: bool) -> Option<Handoff> {
+    if preview { None } else { Handoff::take(home) }
+}
+
+fn bounds_of(window: &Window) -> [f32; 4] {
+    let b = window.bounds();
+    [
+        b.origin.x.into(),
+        b.origin.y.into(),
+        b.size.width.into(),
+        b.size.height.into(),
+    ]
 }
 
 /// Command-line options. `--preview` is for screenshots of a build
@@ -112,9 +174,21 @@ pub fn run() {
     let (cmds, updates) = bridge::start(endpoint);
     Application::new().run(move |cx: &mut App| {
         bind_keys(cx);
-        let (w, h) = options.size.unwrap_or((1320., 860.));
-        let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
-        let (preview, session) = (options.preview, options.session.clone());
+        let preview = options.preview;
+        let handoff = startup_handoff(&home, preview);
+        let remembered = handoff
+            .as_ref()
+            .and_then(|h| h.bounds)
+            .or(GuiState::load(&home).window_bounds)
+            .filter(|&[_, _, w, h]| w >= 400. && h >= 300.);
+        let bounds = match (options.size, remembered) {
+            (None, Some([x, y, w, h])) => Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
+            (size_opt, _) => {
+                let (w, h) = size_opt.unwrap_or((1320., 860.));
+                Bounds::centered(None, size(px(w), px(h)), cx)
+            }
+        };
+        let session = options.session.clone();
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -124,6 +198,12 @@ pub fn run() {
                 cx.new(|cx| {
                     let mut root = Root::new(home, cmds, updates, !preview, window, cx);
                     root.persist = !preview;
+                    if preview {
+                        root.auto_restart = false;
+                    }
+                    if let Some(h) = handoff {
+                        root.restore(h, window, cx);
+                    }
                     root.open_initial(session, window, cx);
                     root
                 })
@@ -225,8 +305,22 @@ pub struct Root {
     /// Writes gui.json (off in `--preview`).
     persist: bool,
     /// `(new pdh-gui, daemon's pdh)`: the daemon was upgraded to a build
-    /// whose GUI is not this one.
+    /// whose GUI is not this one, or this GUI was rebuilt in place.
     pub(crate) new_build: Option<(PathBuf, PathBuf)>,
+    /// The daemon's executable (`Update::DaemonBinary`).
+    pub(crate) daemon: Option<PathBuf>,
+    /// This GUI's executable and how it was at startup.
+    pub(crate) me: Option<(PathBuf, ExeStamp)>,
+    /// Restart into a new build by itself when idle.
+    pub(crate) auto_restart: bool,
+    /// When the composer was last edited.
+    pub(crate) last_edit: Option<Instant>,
+    /// Composer text of the sessions not shown (the shown one's is in the
+    /// composer).
+    pub(crate) drafts: HashMap<String, String>,
+    /// A scroll offset from a handoff, applied once the transcript is
+    /// laid out.
+    pub(crate) pending_scroll: Option<f32>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -277,10 +371,30 @@ impl Root {
             }
             cx.notify();
         }));
+        subscriptions.push(cx.observe_window_bounds(window, |this, window, _| {
+            this.ui.window_bounds = Some(bounds_of(window));
+        }));
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BUILD_POLL).await;
+                // Two stats: cheap, and off the render path.
+                let alive = this.update_in(cx, |this, window, cx| this.check_new_build(window, cx));
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let focus = cx.focus_handle();
         composer.read(cx).focus_handle(cx).focus(window);
         let mut ui = GuiState::load(&home);
         ui.clamp();
+        let auto_restart =
+            ui.auto_restart || std::env::var("PDH_GUI_AUTO_RESTART").is_ok_and(|v| v == "1");
+        let me = std::env::current_exe().ok().map(|me| {
+            let stamp = ExeStamp::of(&me);
+            (me, stamp)
+        });
         Self {
             home,
             cmds,
@@ -325,6 +439,12 @@ impl Root {
             notify,
             persist: true,
             new_build: None,
+            daemon: None,
+            me,
+            auto_restart,
+            last_edit: None,
+            drafts: HashMap::new(),
+            pending_scroll: None,
             focus,
             _subscriptions: subscriptions,
         }
@@ -346,17 +466,119 @@ impl Root {
         self.sessions.iter().find(|s| s.session_id == id)
     }
 
-    /// Starts the upgraded build's GUI and quits this one; sessions and
-    /// layout carry over (gui.json, the daemon).
-    fn restart_into(&mut self, gui: &Path, daemon: &Path, cx: &mut Context<Self>) {
-        self.save_ui();
+    /// Starts the new build's GUI and quits this one; sessions and layout
+    /// carry over (gui.json, the daemon), and so do the window, drafts,
+    /// scroll and an open dialog (gui-handoff.json). Not in `--preview`.
+    pub(crate) fn restart_into(
+        &mut self,
+        gui: &Path,
+        daemon: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.persist {
+            self.status = "preview: restart disabled".into();
+            cx.notify();
+            return;
+        }
+        self.write_handoff(Some(bounds_of(window)), cx);
         match std::process::Command::new(gui)
             .env("PDH_BIN", daemon)
             .spawn()
         {
             Ok(_) => cx.quit(),
-            Err(e) => self.status = format!("could not start {}: {e}", gui.display()),
+            Err(e) => {
+                Handoff::discard(&self.home);
+                self.status = format!("could not start {}: {e}", gui.display());
+                cx.notify();
+            }
         }
+    }
+
+    /// What the next GUI should pick up from this one.
+    pub(crate) fn handoff(&self, bounds: Option<[f32; 4]>, cx: &App) -> Handoff {
+        let mut drafts = self.drafts.clone();
+        if let Some(c) = &self.current {
+            let text = self.composer.read(cx).text();
+            if !text.is_empty() {
+                drafts.insert(c.clone(), text.to_owned());
+            }
+        }
+        Handoff {
+            bounds,
+            drafts,
+            scroll_y: self.scroll.offset().y.into(),
+            follow: self.follow,
+            dialog: self.dialog.as_ref().map(|d| d.snapshot(cx)),
+        }
+    }
+
+    /// Saves gui.json (with the window's bounds) and gui-handoff.json,
+    /// unless in `--preview`.
+    pub(crate) fn write_handoff(&mut self, bounds: Option<[f32; 4]>, cx: &App) {
+        if !self.persist {
+            return;
+        }
+        if bounds.is_some() {
+            self.ui.window_bounds = bounds;
+        }
+        self.save_ui();
+        self.handoff(bounds, cx).save(&self.home);
+    }
+
+    /// Puts back what a previous GUI handed over.
+    pub(crate) fn restore(&mut self, h: Handoff, window: &mut Window, cx: &mut Context<Self>) {
+        self.drafts = h.drafts;
+        self.follow = h.follow;
+        self.pending_scroll = (!h.follow).then_some(h.scroll_y);
+        let shown = self
+            .current
+            .clone()
+            .or_else(|| self.ui.last_session.clone());
+        if let Some(text) = shown.and_then(|s| self.drafts.remove(&s)) {
+            self.composer.update(cx, |c, cx| c.set_text(&text, cx));
+        }
+        if let Some(state) = h.dialog {
+            self.open_new_session(window, cx);
+            if let Some(d) = self.dialog.as_mut() {
+                d.restore(state, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Looks for a new build now (the poll does every [`BUILD_POLL`]).
+    pub(crate) fn check_new_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self
+            .me
+            .as_ref()
+            .and_then(|(me, stamp)| detect(self.daemon.as_deref(), me, stamp));
+        if found != self.new_build {
+            self.new_build = found;
+            cx.notify();
+        }
+        if self.should_auto_restart(Instant::now(), cx)
+            && let Some((gui, daemon)) = self.new_build.clone()
+        {
+            self.restart_into(&gui, &daemon, window, cx);
+        }
+    }
+
+    /// Whether to restart into the new build by itself: opted in, not a
+    /// preview, and nothing half done (no dialog, rename or picker open,
+    /// the composer empty or untouched for [`IDLE_BEFORE_RESTART`]).
+    pub(crate) fn should_auto_restart(&self, now: Instant, cx: &App) -> bool {
+        let idle = self.composer.read(cx).is_empty()
+            || self
+                .last_edit
+                .is_none_or(|t| now.saturating_duration_since(t) >= IDLE_BEFORE_RESTART);
+        self.auto_restart
+            && self.persist
+            && self.new_build.is_some()
+            && self.dialog.is_none()
+            && self.renaming.is_none()
+            && self.picker.is_none()
+            && idle
     }
 
     pub(crate) fn save_ui(&self) {
@@ -374,11 +596,11 @@ impl Root {
                 self.status = format!("connected to daemon {version}");
             }
             Update::DaemonBinary(daemon) => {
-                self.new_build = std::env::current_exe()
-                    .ok()
-                    .and_then(|me| newer_gui(&daemon, &me))
-                    .filter(|_| self.persist)
-                    .map(|gui| (gui, daemon));
+                self.new_build = self
+                    .me
+                    .as_ref()
+                    .and_then(|(me, stamp)| detect(Some(&daemon), me, stamp));
+                self.daemon = Some(daemon);
             }
             Update::Disconnected(why) => {
                 self.connected = false;
@@ -509,6 +731,18 @@ impl Root {
     // ---- sessions ----------------------------------------------------------
 
     pub(crate) fn switch_to(&mut self, id: &str, cx: &mut Context<Self>) {
+        // The composer keeps a draft per session.
+        if let Some(old) = self.current.clone().filter(|o| o != id) {
+            let text = self.composer.read(cx).text().to_owned();
+            if text.is_empty() {
+                self.drafts.remove(&old);
+            } else {
+                self.drafts.insert(old, text);
+            }
+            let next = self.drafts.remove(id).unwrap_or_default();
+            self.composer.update(cx, |c, cx| c.set_text(&next, cx));
+        }
+        self.pending_scroll = None;
         self.current = Some(id.to_owned());
         self.unread.remove(id);
         self.ui.last_session = Some(id.to_owned());
@@ -613,6 +847,7 @@ impl Root {
                 }
             }
             InputEvent::Changed => {
+                self.last_edit = Some(Instant::now());
                 // Editing a recalled prompt makes it a new draft.
                 let text = self.composer.read(cx).text().to_owned();
                 if self
@@ -900,8 +1135,18 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A handed-over scroll position, once there is enough transcript.
+        if let Some(y) = self.pending_scroll
+            && self.transcript().is_some()
+        {
+            let max: f32 = self.scroll.max_offset().height.into();
+            if max >= -y {
+                self.scroll.set_offset(point(px(0.), px(y)));
+                self.pending_scroll = None;
+            }
+        }
         // Back at the bottom after scrolling up: follow again.
-        if !self.follow && at_bottom(&self.scroll) {
+        if self.pending_scroll.is_none() && !self.follow && at_bottom(&self.scroll) {
             self.follow = true;
         }
         let views = self.transcript().map(|t| t.views.len()).unwrap_or(0);
@@ -1028,7 +1273,9 @@ impl Root {
             .when_some(self.new_build.clone(), |d, (gui, daemon)| {
                 d.child(
                     button("restart-new-build", "New build · Restart", theme::accent()).on_click(
-                        cx.listener(move |this, _, _, cx| this.restart_into(&gui, &daemon, cx)),
+                        cx.listener(move |this, _, window, cx| {
+                            this.restart_into(&gui, &daemon, window, cx)
+                        }),
                     ),
                 )
             })
@@ -2138,5 +2385,243 @@ mod tests {
                 .insert(pdh_client::Region::Right, ("b.right".into(), "v".into()));
         });
         paint(cx);
+    }
+
+    // ---- restart as a hot reload ----------------------------------------
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pdh-gui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// What `cargo build` does to the binary: a new file, a newer mtime.
+    fn rebuild(path: &Path) {
+        std::fs::remove_file(path).unwrap();
+        std::fs::write(path, "new build").unwrap();
+        let later = SystemTime::now() + Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_rebuilt_exe_is_noticed() {
+        let dir = scratch("rebuilt");
+        let exe = dir.join("pdh-gui");
+        std::fs::write(&exe, "old build").unwrap();
+        let stamp = ExeStamp::of(&exe);
+        assert!(stamp.inode.is_some() && stamp.mtime.is_some());
+        assert!(!rebuilt(&exe, &stamp), "unchanged");
+        // Only a newer mtime (touched in place).
+        std::fs::File::options()
+            .write(true)
+            .open(&exe)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(30))
+            .unwrap();
+        assert!(rebuilt(&exe, &stamp));
+        // Replaced: new inode and mtime.
+        let stamp = ExeStamp::of(&exe);
+        rebuild(&exe);
+        assert!(rebuilt(&exe, &stamp));
+        assert!(
+            !rebuilt(&dir.join("missing"), &stamp),
+            "gone is not rebuilt"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn a_gui_rebuilt_in_place_offers_a_restart(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let dir = scratch("in-place");
+        let (gui, pdh) = (dir.join("pdh-gui"), dir.join("pdh"));
+        std::fs::write(&gui, "old").unwrap();
+        std::fs::write(&pdh, "").unwrap();
+        h.root.update_in(cx, |r, window, cx| {
+            r.me = Some((gui.clone(), ExeStamp::of(&gui)));
+            r.apply(Update::DaemonBinary(pdh.clone()), cx);
+            assert_eq!(r.new_build, None, "the daemon's GUI is this one");
+            r.check_new_build(window, cx);
+            assert_eq!(r.new_build, None);
+        });
+        rebuild(&gui);
+        h.root
+            .update_in(cx, |r, window, cx| r.check_new_build(window, cx));
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r.new_build.clone()),
+            Some((gui, pdh)),
+            "restart into the same path"
+        );
+        paint(cx);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn a_handoff() -> Handoff {
+        Handoff {
+            bounds: Some([40., 50., 1100., 750.]),
+            drafts: HashMap::from([
+                ("s1".to_owned(), "draft one".to_owned()),
+                ("s2".to_owned(), "draft two".to_owned()),
+            ]),
+            scroll_y: -120.,
+            follow: false,
+            dialog: Some(crate::persist::DialogState {
+                workspace: "/tmp/ws".into(),
+                title: "Restored".into(),
+                profile: Some("/p/coding.toml".into()),
+                agent: Some("planner".into()),
+                patches: vec!["/p/a.toml".into()],
+            }),
+        }
+    }
+
+    #[gpui::test]
+    fn a_handoff_restores_drafts_scroll_and_the_dialog(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        h.root.update_in(cx, |r, window, cx| {
+            r.ui.last_session = Some("s1".into());
+            r.restore(a_handoff(), window, cx);
+        });
+        paint(cx);
+        h.root.read_with(cx, |r, cx| {
+            assert_eq!(r.composer.read(cx).text(), "draft one");
+            assert_eq!(
+                r.drafts,
+                HashMap::from([("s2".to_owned(), "draft two".to_owned())])
+            );
+            assert!(!r.follow);
+            assert_eq!(r.pending_scroll, Some(-120.), "applied once laid out");
+            let d = r.dialog.as_ref().expect("dialog reopened");
+            assert_eq!(d.workspace.read(cx).text(), "/tmp/ws");
+            assert_eq!(d.title.read(cx).text(), "Restored");
+            assert_eq!(d.profile, Some("/p/coding.toml".into()));
+            assert_eq!(d.agent.as_deref(), Some("planner"));
+            assert_eq!(d.patches, [PathBuf::from("/p/a.toml")]);
+        });
+        // And what this window would hand on is the same again.
+        h.root.update(cx, |r, cx| {
+            r.current = Some("s1".into());
+            let mut again = r.handoff(Some([40., 50., 1100., 750.]), cx);
+            again.scroll_y = -120.;
+            assert_eq!(again, a_handoff());
+        });
+    }
+
+    #[gpui::test]
+    fn each_session_keeps_its_own_draft(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let text = |h: &Harness, cx: &mut VisualTestContext| {
+            h.root
+                .read_with(cx, |r, cx| r.composer.read(cx).text().to_owned())
+        };
+        h.root.update(cx, |r, cx| {
+            r.apply(Update::Sessions(vec![session("s1"), session("s2")]), cx);
+            r.switch_to("s1", cx);
+            r.composer.update(cx, |c, cx| c.set_text("for one", cx));
+            r.switch_to("s2", cx);
+        });
+        assert_eq!(text(&h, cx), "");
+        h.root.update(cx, |r, cx| {
+            r.composer.update(cx, |c, cx| c.set_text("for two", cx));
+            r.switch_to("s1", cx);
+        });
+        assert_eq!(text(&h, cx), "for one");
+        h.root.read_with(cx, |r, cx| {
+            let handoff = r.handoff(None, cx);
+            assert_eq!(handoff.drafts["s1"], "for one", "the live text goes too");
+            assert_eq!(handoff.drafts["s2"], "for two");
+        });
+        h.root.update(cx, |r, cx| r.switch_to("s2", cx));
+        assert_eq!(text(&h, cx), "for two");
+    }
+
+    #[gpui::test]
+    fn restarting_writes_gui_json_and_the_handoff(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        h.root.update_in(cx, |r, window, cx| {
+            r.write_handoff(Some(bounds_of(window)), cx);
+        });
+        assert!(GuiState::load(&h.home).window_bounds.is_some());
+        let taken = startup_handoff(&h.home, false).expect("a handoff");
+        assert!(taken.bounds.is_some());
+        assert!(!Handoff::path(&h.home).exists(), "used once");
+    }
+
+    #[gpui::test]
+    fn preview_writes_nothing_and_leaves_the_handoff(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        h.root.update_in(cx, |r, window, cx| {
+            r.persist = false;
+            r.save_ui();
+            r.write_handoff(Some(bounds_of(window)), cx);
+            r.restart_into(
+                Path::new("/nonexistent/pdh-gui"),
+                Path::new("/x"),
+                window,
+                cx,
+            );
+            assert_eq!(r.status, "preview: restart disabled");
+        });
+        assert!(!GuiState::path(&h.home).exists(), "no gui.json");
+        assert!(!Handoff::path(&h.home).exists(), "no gui-handoff.json");
+        // A real window's handoff survives a preview starting up.
+        a_handoff().save(&h.home);
+        let before = std::fs::read(Handoff::path(&h.home)).unwrap();
+        assert_eq!(startup_handoff(&h.home, true), None);
+        h.root.update_in(cx, |r, window, cx| {
+            r.write_handoff(None, cx);
+            r.check_new_build(window, cx);
+        });
+        assert_eq!(std::fs::read(Handoff::path(&h.home)).unwrap(), before);
+    }
+
+    #[gpui::test]
+    fn auto_restart_waits_for_an_idle_window(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let build = Some((PathBuf::from("/nonexistent/pdh-gui"), PathBuf::from("/x")));
+        h.root.update(cx, |r, cx| {
+            r.new_build = build.clone();
+            if std::env::var_os("PDH_GUI_AUTO_RESTART").is_none() {
+                assert!(!r.should_auto_restart(Instant::now(), cx), "off by default");
+            }
+            r.auto_restart = true;
+            assert!(r.should_auto_restart(Instant::now(), cx), "idle");
+            r.composer.update(cx, |c, cx| c.set_text("typing", cx));
+        });
+        cx.run_until_parked();
+        h.root.update_in(cx, |r, window, cx| {
+            let now = Instant::now();
+            assert!(!r.should_auto_restart(now, cx), "mid-edit");
+            assert!(r.should_auto_restart(now + Duration::from_secs(3), cx));
+            r.open_new_session(window, cx);
+            assert!(
+                !r.should_auto_restart(now + Duration::from_secs(3), cx),
+                "dialog"
+            );
+            r.dialog = None;
+            r.picker = Some(Picker::Agent);
+            assert!(
+                !r.should_auto_restart(now + Duration::from_secs(3), cx),
+                "picker"
+            );
+            r.picker = None;
+            r.persist = false;
+            assert!(
+                !r.should_auto_restart(now + Duration::from_secs(3), cx),
+                "preview"
+            );
+            r.persist = true;
+            r.new_build = None;
+            assert!(
+                !r.should_auto_restart(now + Duration::from_secs(3), cx),
+                "no build"
+            );
+        });
     }
 }
