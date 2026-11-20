@@ -1,0 +1,10 @@
+# A kernel-style change: new bus behaviour that must keep the log-before-
+# dispatch rule.
+[task]
+fixture = "evals/fixtures/mini-pdh"
+prompt = "Add `Bus::subscribe_once(pattern, handler)` to the kernel crate: the handler runs for the first matching event only and is then removed. Every event must still be written to the log before it is dispatched. Add a test."
+check = ["sh", "{evals}/checks/mini-pdh.sh", "kernel-mini-once"]
+kind = "kernel"
+mock = "kernel-mini-once.mock.json"
+mock_profile = "mock-coding"
+max_steps = 20

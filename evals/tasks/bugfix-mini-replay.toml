@@ -1,0 +1,11 @@
+# A cross-crate bug in a PDH-shaped workspace: the kernel's replay test
+# fails, the cause is in the log crate.
+[task]
+fixture = "evals/fixtures/mini-pdh"
+overlay = "evals/fixtures/mini-pdh-bugs/replay"
+prompt = "cargo test fails in the kernel crate: a reader that reconnects gets an event it has already seen. Find the cause and fix it."
+check = ["sh", "{evals}/checks/mini-pdh.sh", "bugfix-mini-replay"]
+kind = "bugfix"
+mock = "bugfix-mini-replay.mock.json"
+mock_profile = "mock-coding"
+max_steps = 20

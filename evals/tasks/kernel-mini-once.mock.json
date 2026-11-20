@@ -1,0 +1,51 @@
+{
+  "responses": [
+    {
+      "text": "Let me find the bus.",
+      "tool_calls": [
+        {
+          "name": "search.grep",
+          "input": {
+            "pattern": "fn (emit|subscribe)",
+            "path": "crates/kernel"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Reading the kernel.",
+      "tool_calls": [
+        {
+          "name": "fs.read",
+          "input": {
+            "path": "crates/kernel/src/lib.rs"
+          }
+        }
+      ]
+    },
+    {
+      "thinking": "Mark subscribers as once and drop them after they fire, in emit, after the log append so the order stays log-then-dispatch.",
+      "text": "Adding a `once` flag to subscribers; emit keeps writing to the log first, then drops once-subscribers after they fire.",
+      "tool_calls": [
+        {
+          "name": "edit.patch",
+          "input": {
+            "diff": "--- a/crates/kernel/src/lib.rs\n+++ b/crates/kernel/src/lib.rs\n@@ -32,6 +32,8 @@\n     /// A topic, or a prefix ending in `*`.\n     pattern: String,\n     handler: Handler,\n+    /// Removed after its first matching event.\n+    once: bool,\n }\n \n fn matches(pattern: &str, topic: &str) -> bool {\n@@ -53,17 +55,30 @@\n         self.subscribers.push(Subscriber {\n             pattern: pattern.to_owned(),\n             handler: Box::new(handler),\n+            once: false,\n+        });\n+    }\n+\n+    /// Like `subscribe`, but the handler runs for the first matching event\n+    /// only and is then removed.\n+    pub fn subscribe_once(&mut self, pattern: &str, handler: impl FnMut(&Event) + 'static) {\n+        self.subscribers.push(Subscriber {\n+            pattern: pattern.to_owned(),\n+            handler: Box::new(handler),\n+            once: true,\n         });\n     }\n \n     pub fn emit(&mut self, topic: &str, payload: &str) -> u64 {\n         let seq = self.log.append(topic, payload);\n         let event = self.log.events()[seq as usize - 1].clone();\n-        for s in &mut self.subscribers {\n-            if matches(&s.pattern, &event.topic) {\n-                (s.handler)(&event);\n+        self.subscribers.retain_mut(|s| {\n+            if !matches(&s.pattern, &event.topic) {\n+                return true;\n             }\n-        }\n+            (s.handler)(&event);\n+            !s.once\n+        });\n         seq\n     }\n \n@@ -96,6 +111,18 @@\n     }\n \n     #[test]\n+    fn once_handlers_fire_once() {\n+        let n = Rc::new(RefCell::new(0));\n+        let mut bus = Bus::default();\n+        let c = Rc::clone(&n);\n+        bus.subscribe_once(\"tool.*\", move |_| *c.borrow_mut() += 1);\n+        bus.emit(\"tool.called\", \"a\");\n+        bus.emit(\"tool.called\", \"b\");\n+        assert_eq!(*n.borrow(), 1);\n+        assert_eq!(bus.log().last_seq(), 2);\n+    }\n+\n+    #[test]\n     fn prefix_patterns_match() {\n         assert!(matches(\"tool.*\", \"tool.called\"));\n         assert!(!matches(\"tool.called\", \"tool.failed\"));\n"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Running the tests.",
+      "tool_calls": [
+        {
+          "name": "cargo.test",
+          "input": {}
+        }
+      ]
+    },
+    {
+      "text": "Added `Bus::subscribe_once`: the subscriber is removed after its first matching event. `emit` still appends to the log before dispatching. Tested in the kernel crate; all workspace tests pass."
+    }
+  ]
+}

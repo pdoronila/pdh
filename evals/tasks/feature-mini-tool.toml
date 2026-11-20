@@ -1,0 +1,9 @@
+# A new plugin-shaped piece: a tool in the registry, logged like the others.
+[task]
+fixture = "evals/fixtures/mini-pdh"
+prompt = "Add a `count` tool to the tools crate. It returns the number of whitespace-separated words in its input, as text (\"a b  c\" gives \"3\"). Make it one of Registry::default_tools() and add a test."
+check = ["sh", "{evals}/checks/mini-pdh.sh", "feature-mini-tool"]
+kind = "feature"
+mock = "feature-mini-tool.mock.json"
+mock_profile = "mock-coding"
+max_steps = 20

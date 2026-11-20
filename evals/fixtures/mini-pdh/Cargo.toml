@@ -1,0 +1,7 @@
+[workspace]
+members = ["crates/log", "crates/kernel", "crates/tools"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"

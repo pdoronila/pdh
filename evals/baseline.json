@@ -10,12 +10,36 @@
       "tokens": 1444,
       "millis": 0
     },
+    "bugfix-mini-replay": {
+      "kind": "bugfix",
+      "pass": true,
+      "turns": 1,
+      "steps": 5,
+      "tokens": 4045,
+      "millis": 0
+    },
     "feature-calc": {
       "kind": "feature",
       "pass": true,
       "turns": 1,
       "steps": 4,
       "tokens": 1418,
+      "millis": 0
+    },
+    "feature-mini-tool": {
+      "kind": "feature",
+      "pass": true,
+      "turns": 1,
+      "steps": 7,
+      "tokens": 8848,
+      "millis": 0
+    },
+    "kernel-mini-once": {
+      "kind": "kernel",
+      "pass": true,
+      "turns": 1,
+      "steps": 5,
+      "tokens": 6129,
       "millis": 0
     },
     "refactor-calc": {
@@ -34,11 +58,29 @@
       "steps": 4,
       "tokens": 1444
     },
+    "bugfix-mini-replay": {
+      "identical": true,
+      "diverged": 0,
+      "steps": 5,
+      "tokens": 4045
+    },
     "feature-calc": {
       "identical": true,
       "diverged": 0,
       "steps": 4,
       "tokens": 1418
+    },
+    "feature-mini-tool": {
+      "identical": true,
+      "diverged": 0,
+      "steps": 7,
+      "tokens": 8848
+    },
+    "kernel-mini-once": {
+      "identical": true,
+      "diverged": 0,
+      "steps": 5,
+      "tokens": 6129
     },
     "refactor-calc": {
       "identical": true,

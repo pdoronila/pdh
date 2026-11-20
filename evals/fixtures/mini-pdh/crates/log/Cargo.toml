@@ -1,0 +1,4 @@
+[package]
+name = "log"
+version.workspace = true
+edition.workspace = true

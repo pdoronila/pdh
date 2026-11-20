@@ -1,0 +1,77 @@
+{
+  "responses": [
+    {
+      "text": "Reading the tools crate.",
+      "tool_calls": [
+        {
+          "name": "fs.read",
+          "input": {
+            "path": "crates/tools/src/lib.rs"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Adding the Count tool next to Upper.",
+      "tool_calls": [
+        {
+          "name": "edit.replace",
+          "input": {
+            "path": "crates/tools/src/lib.rs",
+            "old": "        Ok(input.to_uppercase())\n    }\n}",
+            "new": "        Ok(input.to_uppercase())\n    }\n}\n\n/// Counts the whitespace-separated words in its input.\npub struct Count;\n\nimpl Tool for Count {\n    fn name(&self) -> &str {\n        \"count\"\n    }\n    fn call(&self, input: &str) -> Result<String, String> {\n        Ok(input.split_whitespace().count().to_string())\n    }\n}"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Registering it as a default tool.",
+      "tool_calls": [
+        {
+          "name": "edit.replace",
+          "input": {
+            "path": "crates/tools/src/lib.rs",
+            "old": "        r.register(Box::new(Upper));\n",
+            "new": "        r.register(Box::new(Upper));\n        r.register(Box::new(Count));\n"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Adding a test.",
+      "tool_calls": [
+        {
+          "name": "edit.replace",
+          "input": {
+            "path": "crates/tools/src/lib.rs",
+            "old": "        assert_eq!(topics, [\"tool.called\", \"tool.finished\", \"tool.called\", \"tool.failed\"]);\n    }",
+            "new": "        assert_eq!(topics, [\"tool.called\", \"tool.finished\", \"tool.called\", \"tool.failed\"]);\n    }\n\n    #[test]\n    fn count_counts_words() {\n        let mut bus = Bus::default();\n        let r = Registry::default_tools();\n        assert_eq!(r.call(&mut bus, \"count\", \"a b  c\"), Ok(\"3\".into()));\n        assert_eq!(r.call(&mut bus, \"count\", \"\"), Ok(\"0\".into()));\n    }"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Running the tests.",
+      "tool_calls": [
+        {
+          "name": "cargo.test",
+          "input": {}
+        }
+      ]
+    },
+    {
+      "text": "Checking the change.",
+      "tool_calls": [
+        {
+          "name": "git.diff",
+          "input": {
+            "stat": true
+          }
+        }
+      ]
+    },
+    {
+      "text": "Added `count` to crates/tools: it returns the number of whitespace-separated words, is registered in `Registry::default_tools()`, and has a test. All workspace tests pass."
+    }
+  ]
+}
