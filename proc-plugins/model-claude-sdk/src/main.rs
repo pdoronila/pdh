@@ -18,6 +18,7 @@
 mod mcp;
 mod pairing;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -332,6 +333,62 @@ struct Reply {
     usage: Value,
 }
 
+/// PDH's usage convention (the catalog prices by it): `input_tokens` is the
+/// whole prompt, cache reads and writes included; `cached_tokens` is the part
+/// read from the cache.
+fn usage_of(u: &Value) -> Value {
+    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+    json!({
+        "input_tokens": n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens"),
+        "output_tokens": n("output_tokens"),
+        "cached_tokens": n("cache_read_input_tokens"),
+    })
+}
+
+/// Usage per API message. `claude` prints one `assistant` event per content
+/// block, each carrying its message's usage, so a message is counted once,
+/// with the largest numbers any of its events reported.
+#[derive(Default)]
+struct Metered {
+    by_message: BTreeMap<String, Value>,
+}
+
+impl Metered {
+    fn record(&mut self, message: &Value) {
+        let (Some(id), true) = (message["id"].as_str(), message["usage"].is_object()) else {
+            return;
+        };
+        let u = usage_of(&message["usage"]);
+        let entry = self
+            .by_message
+            .entry(id.to_owned())
+            .or_insert_with(|| u.clone());
+        for k in ["input_tokens", "output_tokens", "cached_tokens"] {
+            let max = entry[k]
+                .as_u64()
+                .unwrap_or(0)
+                .max(u[k].as_u64().unwrap_or(0));
+            entry[k] = json!(max);
+        }
+    }
+
+    /// The total of the messages not yet billed, which are then billed.
+    fn take(&mut self, billed: &mut BTreeSet<String>) -> Option<Value> {
+        let mut total = json!({ "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0 });
+        let mut any = false;
+        for (id, u) in &self.by_message {
+            if billed.insert(id.clone()) {
+                any = true;
+                for k in ["input_tokens", "output_tokens", "cached_tokens"] {
+                    total[k] = json!(total[k].as_u64().unwrap_or(0) + u[k].as_u64().unwrap_or(0));
+                }
+            }
+        }
+        self.by_message.clear();
+        any.then_some(total)
+    }
+}
+
 struct Session {
     child: Child,
     stdin: ChildStdin,
@@ -344,6 +401,8 @@ struct Session {
     tools_key: String,
     seen: Vec<Value>,
     pairing: Pairing,
+    /// API messages whose usage a step already reported.
+    billed: BTreeSet<String>,
 }
 
 /// An empty working directory for `claude`, so no project settings,
@@ -522,6 +581,7 @@ impl Session {
                 .join(","),
             seen: Vec::new(),
             pairing: Pairing::default(),
+            billed: BTreeSet::new(),
         })
     }
 
@@ -566,6 +626,9 @@ impl Session {
             usage: json!({}),
         };
         let mut fresh: Vec<Value> = Vec::new();
+        // Each step reports the usage of the API messages it saw, so budgets
+        // see every step, not one total at the end of Claude's turn.
+        let mut metered = Metered::default();
         // The last plan rate-limit report that refused this turn, if any.
         let mut refused: Option<Value> = None;
         // Claude has started running tools (an MCP request came in).
@@ -579,13 +642,19 @@ impl Session {
             // requests are answered.
             if requested && !fresh.is_empty() && !self.pairing.has_unmatched() {
                 reply.tool_calls = fresh;
+                if let Some(u) = metered.take(&mut self.billed) {
+                    reply.usage = u;
+                }
                 return Ok(reply);
             }
             tokio::select! {
                 event = self.events.recv() => {
                     let event = event.ok_or_else(|| anyhow!("claude exited"))?;
                     match event["type"].as_str() {
-                        Some("assistant") => self.absorb(&event, host, &mut reply, &mut fresh),
+                        Some("assistant") => {
+                            metered.record(&event["message"]);
+                            self.absorb(&event, host, &mut reply, &mut fresh)
+                        }
                         Some("rate_limit_event") => {
                             let info = &event["rate_limit_info"];
                             if info["status"] == "rejected" {
@@ -593,12 +662,14 @@ impl Session {
                             }
                         }
                         Some("result") => {
-                            let u = &event["usage"];
-                            reply.usage = json!({
-                                "input_tokens": u["input_tokens"],
-                                "output_tokens": u["output_tokens"],
-                                "cached_tokens": u["cache_read_input_tokens"],
-                            });
+                            // `result` sums Claude's whole turn, which earlier
+                            // steps already reported; it is only the fallback
+                            // when no message carried usage.
+                            reply.usage = match metered.take(&mut self.billed) {
+                                Some(u) => u,
+                                None if self.billed.is_empty() => usage_of(&event["usage"]),
+                                None => json!({}),
+                            };
                             if event["is_error"].as_bool().unwrap_or(false) {
                                 return Err(anyhow!(turn_error(&event, refused.as_ref(), unix_now())));
                             }
@@ -614,6 +685,7 @@ impl Session {
                     // collect any tool_use blocks still queued, then hand off.
                     while let Ok(event) = self.events.try_recv() {
                         if event["type"] == "assistant" {
+                            metered.record(&event["message"]);
                             self.absorb(&event, host, &mut reply, &mut fresh);
                         }
                     }
@@ -663,6 +735,29 @@ mod tests {
 
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn each_api_message_is_billed_once_with_its_cache() {
+        let msg = |id: &str, out: u64| {
+            json!({ "id": id, "usage": { "input_tokens": 3, "cache_creation_input_tokens": 100,
+                    "cache_read_input_tokens": 4000, "output_tokens": out } })
+        };
+        let mut billed = BTreeSet::new();
+        let mut m = Metered::default();
+        // Two content blocks of one message, the second with the final count.
+        m.record(&msg("a", 1));
+        m.record(&msg("a", 40));
+        assert_eq!(
+            m.take(&mut billed),
+            Some(json!({ "input_tokens": 4103, "output_tokens": 40, "cached_tokens": 4000 }))
+        );
+        // A later step sees "a" again (never twice billed) and "b".
+        m.record(&msg("a", 40));
+        m.record(&msg("b", 7));
+        assert_eq!(m.take(&mut billed).unwrap()["output_tokens"], 7);
+        assert_eq!(m.take(&mut billed), None);
+        assert!(m.by_message.is_empty());
+    }
 
     #[test]
     fn plan_rate_limits_read_as_429_with_the_reset_time() {

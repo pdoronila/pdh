@@ -184,7 +184,11 @@ impl Stream {
             "metadata" => {
                 let u = &payload["usage"];
                 Out::Usage {
-                    input: u["inputTokens"].as_u64().unwrap_or(0),
+                    // PDH counts the whole prompt as input; Converse leaves
+                    // cache reads and writes out of `inputTokens`.
+                    input: u["inputTokens"].as_u64().unwrap_or(0)
+                        + u["cacheReadInputTokens"].as_u64().unwrap_or(0)
+                        + u["cacheWriteInputTokens"].as_u64().unwrap_or(0),
                     output: u["outputTokens"].as_u64().unwrap_or(0),
                     cached: u["cacheReadInputTokens"].as_u64().unwrap_or(0),
                 }

@@ -20,6 +20,8 @@ interface types {
   record tool-spec { name: string, description: string, input-schema: json }
   record tool-call { call-id: string, name: string, input: json }
   variant tool-result { ok(json), error(string), denied(string) }
+  /// `input-tokens` is the whole prompt, cache reads and writes included;
+  /// `cached-tokens` is the part of it read from a cache.
   record usage { input-tokens: u32, output-tokens: u32, cached-tokens: u32 }
 }
 

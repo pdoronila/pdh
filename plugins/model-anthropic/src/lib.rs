@@ -216,9 +216,13 @@ impl Guest for Anthropic {
                     match data["type"].as_str().unwrap_or_default() {
                         "message_start" => {
                             let u = &data["message"]["usage"];
-                            usage.input_tokens = u["input_tokens"].as_u64().unwrap_or(0) as u32;
-                            usage.cached_tokens =
-                                u["cache_read_input_tokens"].as_u64().unwrap_or(0) as u32;
+                            // PDH counts the whole prompt as input; the
+                            // API leaves cache reads and writes out of it.
+                            let n = |k: &str| u[k].as_u64().unwrap_or(0) as u32;
+                            usage.input_tokens = n("input_tokens")
+                                + n("cache_creation_input_tokens")
+                                + n("cache_read_input_tokens");
+                            usage.cached_tokens = n("cache_read_input_tokens");
                         }
                         "content_block_start" => {
                             let block = &data["content_block"];

@@ -203,9 +203,11 @@ async fn model_swap_via_profile_change_keeps_the_session() {
         usage[1],
         json!({ "input_tokens": 11, "output_tokens": 7, "cached_tokens": 3 })
     );
+    // Anthropic leaves cache reads out of input_tokens; PDH counts the
+    // whole prompt (42 + 2 read from the cache), as openai-compat does.
     assert_eq!(
         usage[2],
-        json!({ "input_tokens": 42, "output_tokens": 9, "cached_tokens": 2 })
+        json!({ "input_tokens": 44, "output_tokens": 9, "cached_tokens": 2 })
     );
 }
 
