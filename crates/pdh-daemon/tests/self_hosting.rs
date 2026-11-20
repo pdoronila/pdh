@@ -116,12 +116,15 @@ impl Rig {
             &repo_root().join("fixtures/sample-repo"),
             &r.join("fixtures/sample-repo"),
         );
+        // The profiles the eval tasks run on (`mock_profile`).
         std::fs::create_dir_all(r.join("profiles")).unwrap();
-        std::fs::copy(
-            repo_root().join("profiles/mock.toml"),
-            r.join("profiles/mock.toml"),
-        )
-        .unwrap();
+        for p in ["mock.toml", "mock-coding.toml"] {
+            std::fs::copy(
+                repo_root().join("profiles").join(p),
+                r.join("profiles").join(p),
+            )
+            .unwrap();
+        }
         std::fs::write(r.join("build.sh"), GOOD_BUILD).unwrap();
         std::fs::write(
             r.join("test.sh"),
