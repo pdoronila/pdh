@@ -19,6 +19,8 @@ mod markdown;
 #[cfg(target_os = "macos")]
 mod panels;
 #[cfg(target_os = "macos")]
+mod patches;
+#[cfg(target_os = "macos")]
 mod persist;
 #[cfg(target_os = "macos")]
 mod sidebar;

@@ -24,6 +24,7 @@ use crate::bridge::{self, Cmd, Update};
 use crate::commands::PopoverKey;
 use crate::dialog::NewSession;
 use crate::input::{InputEvent, TextInput};
+use crate::patches;
 use crate::persist::GuiState;
 use crate::theme;
 
@@ -199,6 +200,8 @@ pub struct Root {
     pub(crate) follow: bool,
     pub(crate) drag: Option<Edge>,
     pub(crate) profiles: Vec<proto::ProfileInfo>,
+    /// Patches the New session dialog offers (`patches::discover`).
+    pub(crate) patches: Vec<patches::PatchInfo>,
     pub(crate) agents: Vec<proto::AgentInfo>,
     pub(crate) models: Vec<String>,
     /// The chosen tab of each panel region.
@@ -306,6 +309,7 @@ impl Root {
             follow: true,
             drag: None,
             profiles: Vec::new(),
+            patches: Vec::new(),
             agents: Vec::new(),
             models: Vec::new(),
             panel_tabs: HashMap::new(),
@@ -404,8 +408,10 @@ impl Root {
             }
             Update::Status(s) => self.status = s,
             Update::Profiles(list) => {
+                self.patches = patches::discover(&patches::dirs(&self.home, &list));
                 if let Some(d) = self.dialog.as_mut() {
                     d.profiles_loaded(&list, &self.ui);
+                    d.patches_loaded(&self.patches);
                 }
                 self.profiles = list;
             }
@@ -553,6 +559,7 @@ impl Root {
                 .first()
                 .cloned()
                 .or_else(|| std::env::current_dir().ok());
+            self.patches = patches::discover(&patches::dirs(&self.home, &self.profiles));
             let dialog =
                 NewSession::new(workspace.as_deref(), &self.ui, &self.profiles, window, cx);
             self.send(Cmd::ListProfiles { workspace });
@@ -1645,6 +1652,7 @@ mod tests {
                 workspace: std::path::absolute(&workspace).unwrap(),
                 agent: None,
                 title: None,
+                patches: Vec::new(),
             }
         );
         h.root.update(cx, |root, cx| {
@@ -1670,6 +1678,104 @@ mod tests {
         assert_eq!(
             state.recent_workspaces[0],
             std::path::absolute(&workspace).unwrap()
+        );
+    }
+
+    /// A profiles folder in the harness home with `x.toml` and two patches;
+    /// opens the dialog with it listed and the workspace set.
+    fn dialog_with_patches(h: &Harness, cx: &mut VisualTestContext) -> PathBuf {
+        let dir = h.home.join("repo/profiles");
+        std::fs::create_dir_all(dir.join("patches")).unwrap();
+        std::fs::write(dir.join("x.toml"), "# X\n").unwrap();
+        std::fs::write(dir.join("patches/b.toml"), "# B patch\n").unwrap();
+        std::fs::write(dir.join("patches/a.toml"), "# A patch\n").unwrap();
+        cx.simulate_keystrokes("cmd-n");
+        let workspace = h.home.clone();
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Profiles(vec![proto::ProfileInfo {
+                    name: "x".into(),
+                    path: dir.join("x.toml"),
+                    description: String::new(),
+                }]),
+                cx,
+            );
+            let d = root.dialog.as_ref().unwrap();
+            let text = workspace.display().to_string();
+            d.workspace.update(cx, |i, cx| i.set_text(&text, cx));
+        });
+        paint(cx);
+        dir.join("patches")
+    }
+
+    fn create_patches(h: &Harness, cx: &mut VisualTestContext) -> Vec<PathBuf> {
+        match h
+            .root
+            .read_with(cx, |r, cx| r.dialog.as_ref().unwrap().create(cx))
+        {
+            Some(Cmd::Create { patches, .. }) => patches,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn the_dialog_lists_patches_and_sends_them_in_display_order(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let dir = dialog_with_patches(&h, cx);
+        let a = std::path::absolute(dir.join("a.toml")).unwrap();
+        let b = std::path::absolute(dir.join("b.toml")).unwrap();
+        let listed = h.root.read_with(cx, |r, _| r.patches.clone());
+        let named: Vec<_> = listed
+            .iter()
+            .map(|p| (p.name.as_str(), p.summary.as_str(), p.path.clone()))
+            .collect();
+        assert_eq!(
+            named,
+            [("a", "A patch", a.clone()), ("b", "B patch", b.clone())]
+        );
+        let toggle = |path: &PathBuf, cx: &mut VisualTestContext| {
+            h.root.update(cx, |root, cx| {
+                let all = root.patches.clone();
+                root.dialog.as_mut().unwrap().toggle_patch(path, &all);
+                cx.notify();
+            });
+        };
+        toggle(&b, cx);
+        toggle(&a, cx);
+        paint(cx);
+        assert_eq!(create_patches(&h, cx), [a.clone(), b.clone()]);
+        toggle(&a, cx);
+        assert_eq!(create_patches(&h, cx), std::slice::from_ref(&b));
+        // A reload without `b` drops it from the selection.
+        std::fs::remove_file(&b).unwrap();
+        h.root.update(cx, |root, cx| {
+            let list = root.profiles.clone();
+            root.apply(Update::Profiles(list), cx);
+        });
+        assert!(create_patches(&h, cx).is_empty());
+        cx.simulate_keystrokes("enter");
+        let create = h
+            .sent()
+            .into_iter()
+            .find(|c| matches!(c, Cmd::Create { .. }))
+            .expect("session.create");
+        assert!(matches!(create, Cmd::Create { patches, .. } if patches.is_empty()));
+    }
+
+    #[gpui::test]
+    fn without_toggles_create_has_no_patches(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        dialog_with_patches(&h, cx);
+        assert_eq!(h.root.read_with(cx, |r, _| r.patches.len()), 2);
+        cx.simulate_keystrokes("enter");
+        let create = h
+            .sent()
+            .into_iter()
+            .find(|c| matches!(c, Cmd::Create { .. }))
+            .expect("session.create");
+        assert!(
+            matches!(&create, Cmd::Create { patches, .. } if patches.is_empty()),
+            "{create:?}"
         );
     }
 

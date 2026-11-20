@@ -1,5 +1,6 @@
 //! The new-session dialog: workspace (typed, chosen, or recent), profile
-//! (`profile.list` for that workspace), agent (optional) and title.
+//! (`profile.list` for that workspace), agent (optional), profile patches
+//! (optional, any number) and title.
 
 use std::path::{Path, PathBuf};
 
@@ -11,6 +12,7 @@ use pdh_client::pdh_protocol as proto;
 
 use crate::bridge::Cmd;
 use crate::input::{InputEvent, TextInput};
+use crate::patches::PatchInfo;
 use crate::persist::GuiState;
 use crate::theme;
 use crate::window::{Root, button};
@@ -20,6 +22,8 @@ pub struct NewSession {
     pub title: Entity<TextInput>,
     pub profile: Option<PathBuf>,
     pub agent: Option<String>,
+    /// Selected patches, in the order they are listed (and applied).
+    pub patches: Vec<PathBuf>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -69,6 +73,7 @@ impl NewSession {
             title,
             profile: None,
             agent: ui.last_agent.clone(),
+            patches: Vec::new(),
             _subscriptions: subs,
         };
         dialog.profiles_loaded(profiles, ui);
@@ -96,6 +101,26 @@ impl NewSession {
             .or_else(|| list.first().map(|p| p.path.clone()));
     }
 
+    /// Selects or deselects `path`, keeping the selection in `all`'s order.
+    pub fn toggle_patch(&mut self, path: &Path, all: &[PatchInfo]) {
+        let on = !self.patches.iter().any(|p| p == path);
+        let mut chosen = std::mem::take(&mut self.patches);
+        chosen.retain(|p| p != path);
+        if on {
+            chosen.push(path.to_path_buf());
+        }
+        self.patches = all
+            .iter()
+            .filter(|p| chosen.contains(&p.path))
+            .map(|p| p.path.clone())
+            .collect();
+    }
+
+    /// Drops selected patches that are no longer listed.
+    pub fn patches_loaded(&mut self, all: &[PatchInfo]) {
+        self.patches.retain(|p| all.iter().any(|x| &x.path == p));
+    }
+
     /// The `session.create` this dialog describes, if it is complete.
     pub fn create(&self, cx: &App) -> Option<Cmd> {
         let workspace = PathBuf::from(self.workspace.read(cx).text().trim());
@@ -109,6 +134,7 @@ impl NewSession {
             workspace,
             agent: self.agent.clone(),
             title: (!title.is_empty()).then_some(title),
+            patches: self.patches.clone(),
         })
     }
 }
@@ -196,6 +222,40 @@ impl Root {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(d) = this.dialog.as_mut() {
                             d.agent = name.clone();
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut patches = div().flex().flex_wrap().gap_1();
+        for (i, p) in self.patches.iter().enumerate() {
+            let selected = d.patches.contains(&p.path);
+            let path = p.path.clone();
+            let tip = (!p.summary.is_empty()).then(|| Tip {
+                text: p.summary.clone().into(),
+                detail: Some(p.path.display().to_string().into()),
+            });
+            patches = patches.child(
+                div()
+                    .id(SharedString::from(format!("patch-{i}")))
+                    .px_2()
+                    .py_px()
+                    .rounded_md()
+                    .text_xs()
+                    .cursor_pointer()
+                    .bg(if selected {
+                        theme::accent()
+                    } else {
+                        theme::raised()
+                    })
+                    .text_color(if selected { theme::bg() } else { theme::fg() })
+                    .child(p.name.clone())
+                    .when_some(tip, |s, tip| {
+                        s.tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(d) = this.dialog.as_mut() {
+                            d.toggle_patch(&path, &this.patches);
                         }
                         cx.notify();
                     })),
@@ -320,6 +380,10 @@ impl Root {
             )
             .child(div().text_xs().text_color(theme::dim()).child("Agent"))
             .child(agents)
+            .when(!self.patches.is_empty(), |c| {
+                c.child(div().text_xs().text_color(theme::dim()).child("Patches"))
+                    .child(patches)
+            })
             .child(field("Title", d.title.clone()))
             .child(
                 div()
@@ -360,5 +424,31 @@ impl Root {
                 .child(card)
                 .into_any_element(),
         )
+    }
+}
+
+/// A hover tooltip: a line of text and an optional dim second line.
+#[derive(Clone)]
+pub struct Tip {
+    pub text: SharedString,
+    pub detail: Option<SharedString>,
+}
+
+impl Render for Tip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(420.))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(theme::raised())
+            .border_1()
+            .border_color(theme::border())
+            .text_xs()
+            .text_color(theme::fg())
+            .child(self.text.clone())
+            .when_some(self.detail.clone(), |s, d| {
+                s.child(div().text_color(theme::dim()).child(d))
+            })
     }
 }

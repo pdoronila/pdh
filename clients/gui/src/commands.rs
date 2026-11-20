@@ -262,6 +262,7 @@ impl Root {
                             workspace,
                             agent: self.agent.get(&session).cloned(),
                             title: text("title"),
+                            patches: Vec::new(),
                         });
                         self.status = "starting a new session…".into();
                     }

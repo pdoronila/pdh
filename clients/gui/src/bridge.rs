@@ -41,6 +41,8 @@ pub enum Cmd {
         workspace: PathBuf,
         agent: Option<String>,
         title: Option<String>,
+        /// Profile patches, applied in this order.
+        patches: Vec<PathBuf>,
     },
     Close(String),
     Rename {
@@ -274,6 +276,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
             workspace,
             agent,
             title,
+            patches,
         } => {
             let env = pdh_client::granted_env(&profile);
             match client
@@ -282,7 +285,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                     workspace,
                     env,
                     title,
-                    patches: Vec::new(),
+                    patches,
                     safe: false,
                     agent,
                 })
