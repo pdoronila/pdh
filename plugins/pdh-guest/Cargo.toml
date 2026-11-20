@@ -4,8 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Helpers shared by PDH guest plugins: outbound HTTP (wasi:http 0.3) and SSE parsing"
+description = "Helpers shared by PDH guest plugins: outbound HTTP (wasi:http 0.3), SSE parsing and workspace paths"
 
 [dependencies]
+serde_json.workspace = true
 wasip3.workspace = true
 wit-bindgen.workspace = true

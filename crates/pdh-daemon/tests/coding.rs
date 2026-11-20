@@ -258,7 +258,11 @@ async fn tools_refuse_clearly_and_report_diagnostics() {
             { "name": "edit.replace", "input": { "path": "shapes/src/lib.rs", "old": "    pub fn area(&self) -> u32 {\n        self.w + self.h", "new": "    pub fn area(&self) -> u32 {\n        \"oops\"" } },
             { "name": "cargo.check", "input": { "package": "shapes" } },
             { "name": "git.status", "input": {} },
-            { "name": "git.diff", "input": { "stat": true } }
+            { "name": "git.diff", "input": { "stat": true } },
+            // Absolute paths into the workspace work; others say where the tools reach.
+            { "name": "fs.read", "input": { "path": format!("{}/shapes/Cargo.toml", ws.path().display()) } },
+            { "name": "search.files", "input": { "path": format!("{}/shapes", ws.path().display()) } },
+            { "name": "fs.read", "input": { "path": "/etc/hosts" } }
         ] },
         { "text": "done" }
     ] });
@@ -329,6 +333,14 @@ async fn tools_refuse_clearly_and_report_diagnostics() {
             .as_str()
             .unwrap()
             .contains("1 file changed")
+    );
+    assert_eq!(done[11]["status"], "ok", "{:?}", done[11]);
+    assert_eq!(done[11]["output"]["path"], "shapes/Cargo.toml");
+    assert_eq!(done[12]["status"], "ok", "{:?}", done[12]);
+    let (s, m) = by(13);
+    assert!(
+        s == "error" && m.contains("outside this session's workspace") && m.contains("agent.run"),
+        "{m}"
     );
 }
 

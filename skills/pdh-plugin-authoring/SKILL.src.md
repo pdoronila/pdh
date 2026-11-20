@@ -153,8 +153,11 @@ With `log = true`, `host.read-log(after, topics)` returns the session's
 events since a seq, including everything emitted before the call; keep a
 fold of them as a cache and pass the returned `last` next time
 (`plugins/session-store`). `host.emit-caused` returns the new event's seq,
-to link later events to it. `host.session-info` gives the session id and
-the local UTC offset (WASI has no time zone).
+to link later events to it. `host.session-info` gives the session id,
+the local UTC offset (WASI has no time zone) and the workspace's host path;
+tools taking a `path` call `pdh_guest::paths::localize` so absolute paths
+into the workspace work and others get an error that says where the tools
+reach.
 
 ### policy-plugin: allow, deny or ask for each tool call
 

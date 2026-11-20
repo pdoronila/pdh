@@ -7,7 +7,8 @@
 //!   `eval run --json` against the *trusted* suite, gate it (ADR 0012); a
 //!   pass is recorded for that commit and binary hash, in memory;
 //! - `self.merge {worktree}` (guarded): fast-forward the repo's current
-//!   branch to that commit; needs a pass for it;
+//!   branch to that commit; needs a pass for it. Uncommitted work in the
+//!   checkout stays unless it touches the files the merge changes;
 //! - `self.upgrade {worktree}` (guarded): hand the daemon over to that
 //!   build when this turn ends (ADR 0013); needs a pass for it.
 //!
@@ -456,8 +457,8 @@ impl Service {
 
     /// A worktree of the configured repo, with a clean tree; its HEAD.
     fn worktree(&self, input: &Value) -> Result<(PathBuf, String), Refusal> {
-        let wt = match input["worktree"].as_str() {
-            Some(w) => PathBuf::from(w),
+        let wt = match input["worktree"].as_str().filter(|w| !w.trim().is_empty()) {
+            Some(w) => expand_path(w.trim(), &self.config.repo),
             None => self
                 .latest
                 .lock()
@@ -543,10 +544,8 @@ impl Service {
         self.check_agent()?;
         let (_, commit, _) = self.pass_for(input, "self.merge", cause)?;
         let repo = &self.config.repo;
-        if !git(repo, &["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
-            return Err(refuse("the main checkout has uncommitted changes"));
-        }
         let into = git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+        merge_blocker(repo, &into, &commit)?;
         git(repo, &["merge", "--ff-only", "-q", &commit])?;
         self.emit(
             "selfhost.merged",
@@ -578,6 +577,58 @@ impl Service {
             json!({ "scheduled": true, "commit": commit, "binary": pass.binary,
                    "note": "the daemon hands over to this build when the turn ends; this session resumes there with its history" }),
         )
+    }
+}
+
+/// Why `commit` can't be fast-forwarded into the main checkout, if it
+/// can't. Uncommitted work there is fine (people keep working on main while
+/// PDH works in a worktree) unless the commit changes the same files; git
+/// carries the rest across the fast-forward untouched.
+fn merge_blocker(repo: &Path, into: &str, commit: &str) -> Result<(), Refusal> {
+    let ancestor = std::process::Command::new("git")
+        .args(["merge-base", "--is-ancestor", "HEAD", commit])
+        .current_dir(repo)
+        .status()
+        .map_err(|e| refuse(format!("git: {e}")))?;
+    if !ancestor.success() {
+        let behind = git(repo, &["rev-list", "--count", &format!("{commit}..HEAD")])?;
+        return Err(refuse(format!(
+            "{into} has moved on: it has {behind} commit(s) the worktree's branch doesn't. \
+             Rebase the branch onto {into} in the worktree (agent.run with `worktree` set to its path, \
+             task: run `git rebase {into}` and resolve any conflicts), then run self.check and self.eval again"
+        )));
+    }
+    let changed: std::collections::BTreeSet<String> =
+        git(repo, &["diff", "--name-only", "HEAD", commit])?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+    // Tracked files changed (staged or not) and untracked ones.
+    let mut local = git(repo, &["diff", "--name-only", "HEAD"])?;
+    local.push('\n');
+    local.push_str(&git(repo, &["ls-files", "--others", "--exclude-standard"])?);
+    let overlap: Vec<&str> = local.lines().filter(|p| changed.contains(*p)).collect();
+    if !overlap.is_empty() {
+        return Err(refuse(format!(
+            "the main checkout has uncommitted changes to files this merge changes: {}. \
+             Ask the user to commit or stash them, then run self.merge again",
+            overlap.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// A path a model wrote: `~` is the home directory, relative paths are
+/// relative to `base`.
+pub fn expand_path(path: &str, base: &Path) -> PathBuf {
+    let home = || std::env::var_os("HOME").map(PathBuf::from);
+    match path.strip_prefix("~") {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => match home() {
+            Some(h) => h.join(rest.trim_start_matches('/')),
+            None => PathBuf::from(path),
+        },
+        _ if Path::new(path).is_absolute() => PathBuf::from(path),
+        _ => base.join(path),
     }
 }
 
@@ -746,7 +797,7 @@ fn specs() -> Value {
     json!([
         { "name": "self.check", "description": "Run PDH's tests in a worktree (its HEAD, committed). Returns pass/fail and the end of each command's output.", "input_schema": wt },
         { "name": "self.eval", "description": "Build the worktree's HEAD and run the eval suite with that build against the trusted baseline (the eval gate). A pass is required before self.merge or self.upgrade.", "input_schema": wt },
-        { "name": "self.merge", "description": "Fast-forward the main checkout's branch to the worktree's HEAD. Needs a passing self.eval for that commit; a human must approve.", "input_schema": wt, "requires_approval": true },
+        { "name": "self.merge", "description": "Fast-forward the main checkout's branch to the worktree's HEAD. Uncommitted work in the main checkout is kept unless it touches the same files. Needs a passing self.eval for that commit; a human must approve.", "input_schema": wt, "requires_approval": true },
         { "name": "self.upgrade", "description": "Hand the running daemon over to the worktree's evaluated build when this turn ends; every session, this one included, resumes there with its history. Needs a passing self.eval; a human must approve.", "input_schema": wt, "requires_approval": true },
     ])
 }
@@ -785,6 +836,94 @@ impl ServiceObj for Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sh(dir: &Path, script: &str) {
+        let ok = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "{script}");
+    }
+
+    /// A repo with files a, b, c on main and a worktree branch that changes a.
+    fn repo_with_branch() -> (tempfile::TempDir, PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap_or_else(|e| panic!("{e}"));
+        sh(
+            &repo,
+            "git init -q -b main && echo a>a && echo b>b && echo c>c && git add . && git commit -qm init",
+        );
+        sh(
+            &repo,
+            "git worktree add -q -b br ../wt && cd ../wt && echo a2>a && git commit -qam a2",
+        );
+        let commit = git(&dir.path().join("wt"), &["rev-parse", "HEAD"])
+            .unwrap_or_else(|Refusal(m)| panic!("{m}"));
+        (dir, repo, commit)
+    }
+
+    #[test]
+    fn merging_carries_unrelated_local_changes_across() {
+        let (_dir, repo, commit) = repo_with_branch();
+        sh(&repo, "echo b2>b && echo c2>c && git add c && echo n>new");
+        assert!(merge_blocker(&repo, "main", &commit).is_ok());
+        git(&repo, &["merge", "--ff-only", "-q", &commit])
+            .unwrap_or_else(|Refusal(m)| panic!("{m}"));
+        let read = |f: &str| std::fs::read_to_string(repo.join(f)).unwrap_or_default();
+        assert_eq!(
+            (read("a"), read("b"), read("c")),
+            ("a2\n".into(), "b2\n".into(), "c2\n".into())
+        );
+    }
+
+    #[test]
+    fn merging_refuses_local_changes_to_the_same_files_and_a_moved_main() {
+        let (_dir, repo, commit) = repo_with_branch();
+        sh(&repo, "echo a3>a");
+        let Err(Refusal(m)) = merge_blocker(&repo, "main", &commit) else {
+            panic!("merged over a")
+        };
+        assert!(m.contains("files this merge changes: a."), "{m}");
+        sh(
+            &repo,
+            "git checkout -q a && echo b3>b && git commit -qam b3",
+        );
+        let Err(Refusal(m)) = merge_blocker(&repo, "main", &commit) else {
+            panic!("not a fast-forward")
+        };
+        assert!(
+            m.contains("main has moved on: it has 1 commit(s)") && m.contains("git rebase main"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn model_written_paths_expand_home_and_resolve_against_the_base() {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        assert_eq!(
+            expand_path("~/.pdh/worktrees/x", Path::new("/r")),
+            home.join(".pdh/worktrees/x")
+        );
+        assert_eq!(expand_path("~", Path::new("/r")), home);
+        assert_eq!(
+            expand_path("/abs/x", Path::new("/r")),
+            PathBuf::from("/abs/x")
+        );
+        assert_eq!(
+            expand_path("wt/x", Path::new("/r")),
+            PathBuf::from("/r/wt/x")
+        );
+        assert_eq!(
+            expand_path("~other/x", Path::new("/r")),
+            PathBuf::from("/r/~other/x")
+        );
+    }
 
     fn cmd(script: &str) -> Vec<String> {
         vec!["sh".into(), "-c".into(), script.into()]

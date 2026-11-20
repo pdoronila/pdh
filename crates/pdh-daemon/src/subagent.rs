@@ -2,7 +2,7 @@
 //! concurrently, each optionally in a fresh git worktree.
 //!
 //! ```text
-//! agent.run {tasks: [{task, agent?, profile?, worktree?, max_steps?, max_tokens?}]}
+//! agent.run {tasks: [{task, agent?, profile?, worktree?: bool | path, max_steps?, max_tokens?}]}
 //! ```
 //!
 //! - **Each child** is a real session (its own log under `sessions/<id>`)
@@ -14,6 +14,11 @@
 //!   `$PDH_HOME/worktrees/<id>/<repo>` on a new branch `pdh/sub-<id8>` from
 //!   the parent workspace's HEAD; whatever it changed is committed there, so
 //!   the branch carries its work.
+//! - **With `worktree: "<path>"`** (a worktree of the parent's repository,
+//!   such as the `workspace` an earlier task returned), the child continues
+//!   there on that worktree's branch and its changes are committed the same
+//!   way. This is how a parent fixes a worktree: its own tools only reach
+//!   its own workspace.
 //! - **In a Rust workspace**, `$PDH_HOME/worktrees/<id>/.cargo/config.toml`
 //!   (Cargo reads config from parent directories) makes the parent
 //!   checkout's `target/` the worktree's `build-dir`, so compiled crates.io
@@ -335,9 +340,70 @@ struct Task {
     profile: Option<String>,
     /// An agent profile (agents/<name>.toml) applied to the child's profile.
     agent: Option<String>,
-    worktree: bool,
+    worktree: Worktree,
     max_steps: Option<u64>,
     max_tokens: Option<u64>,
+}
+
+/// Where a task's child works.
+#[derive(Debug, Clone, PartialEq)]
+enum Worktree {
+    /// The parent's workspace.
+    No,
+    /// A fresh worktree on a new branch.
+    New,
+    /// An existing worktree of the parent's repository (a path an earlier
+    /// `agent.run` returned), to continue or fix its work on its branch.
+    Existing(String),
+}
+
+impl Worktree {
+    fn from_input(v: &Value) -> Self {
+        match v {
+            Value::Bool(true) => Self::New,
+            Value::String(s) if !s.trim().is_empty() => Self::Existing(s.trim().to_owned()),
+            _ => Self::No,
+        }
+    }
+}
+
+/// An existing worktree of `repo`'s repository (not `repo` itself): its top
+/// directory and branch.
+fn existing_worktree(repo: &Path, path: &str) -> Result<(PathBuf, String), String> {
+    let wt = crate::selfhost::expand_path(path, repo);
+    let top = PathBuf::from(
+        git(&wt, &["rev-parse", "--show-toplevel"])
+            .map_err(|e| format!("{}: not a git worktree ({e})", wt.display()))?,
+    );
+    let common = |dir: &Path| {
+        git(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .map(|c| PathBuf::from(c).canonicalize().ok())
+    };
+    if common(&top)? != common(repo)? {
+        return Err(format!(
+            "{} is not a worktree of {}",
+            top.display(),
+            repo.display()
+        ));
+    }
+    if top.canonicalize().ok() == repo.canonicalize().ok() {
+        return Err(String::from(
+            "that is this session's own checkout; pass the path of a worktree agent.run made",
+        ));
+    }
+    let branch = git(&top, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .ok()
+        .filter(|b| !b.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "{}: HEAD is detached; the worktree needs a branch",
+                top.display()
+            )
+        })?;
+    Ok((top, branch))
 }
 
 impl Service {
@@ -394,7 +460,22 @@ impl Service {
         let short = uuid[uuid.len() - 8..].to_owned();
         let mut branch = None;
         let mut workspace = self.parent.workspace.clone();
-        if t.worktree {
+        if let Worktree::Existing(path) = &t.worktree {
+            let (repo, path) = (self.parent.workspace.clone(), path.clone());
+            match blocking(move || existing_worktree(&repo, &path))
+                .await
+                .and_then(|r| r)
+            {
+                Ok((dir, name)) => {
+                    workspace = dir;
+                    branch = Some(name);
+                }
+                Err(e) => {
+                    return json!({ "task": t.task, "status": "error", "error": format!("worktree: {e}") });
+                }
+            }
+        }
+        if t.worktree == Worktree::New {
             let repo_name = self
                 .parent
                 .workspace
@@ -626,13 +707,13 @@ impl ServiceObj for Service {
             match method {
                 "specs" => Ok(json!([{
                     "name": "agent.run",
-                    "description": "Run tasks with subagents, concurrently. Each subagent is a separate session with its own tools and budget; with worktree=true it works on its own git branch, so parallel tasks don't touch each other's files. Returns each task's final answer, changed files and branch.",
+                    "description": "Run tasks with subagents, concurrently. Each subagent is a separate session with its own tools and budget; with worktree=true it works on its own git branch, so parallel tasks don't touch each other's files, and with worktree=<path> it continues in that worktree. Returns each task's final answer, changed files and branch.",
                     "input_schema": { "type": "object", "properties": { "tasks": { "type": "array", "items": {
                         "type": "object", "properties": {
                             "task": { "type": "string", "description": "complete instructions; the subagent sees nothing else" },
                             "agent": { "type": "string", "description": "agent profile name (agents/<name>.toml): its models, tools, prompt and budget" },
                             "profile": { "type": "string", "description": "a whole profile file instead; default this session's" },
-                            "worktree": { "type": "boolean", "description": "work in a fresh git worktree and branch" },
+                            "worktree": { "type": ["boolean", "string"], "description": "true: work in a fresh git worktree and branch. A path (the `workspace` an earlier agent.run returned): continue in that worktree on its branch, e.g. to fix what self.check reported" },
                             "max_steps": { "type": "integer" },
                             "max_tokens": { "type": "integer" } },
                         "required": ["task"] } } }, "required": ["tasks"] },
@@ -652,7 +733,7 @@ impl ServiceObj for Service {
                                     .to_owned(),
                                 profile: t["profile"].as_str().map(str::to_owned),
                                 agent: t["agent"].as_str().map(str::to_owned),
-                                worktree: t["worktree"] == true,
+                                worktree: Worktree::from_input(&t["worktree"]),
                                 max_steps: t["max_steps"].as_u64(),
                                 max_tokens: t["max_tokens"].as_u64(),
                             })
@@ -688,6 +769,65 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn a_task_can_continue_in_an_existing_worktree_on_its_branch() {
+        assert_eq!(Worktree::from_input(&json!(true)), Worktree::New);
+        assert_eq!(Worktree::from_input(&json!(false)), Worktree::No);
+        assert_eq!(Worktree::from_input(&json!(" ")), Worktree::No);
+        assert_eq!(
+            Worktree::from_input(&json!("/w")),
+            Worktree::Existing("/w".into())
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let sh = |d: &Path, s: &str| {
+            let ok = Command::new("sh")
+                .args(["-c", s])
+                .current_dir(d)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{s}");
+        };
+        sh(
+            &repo,
+            "git init -q -b main && echo a>a && git add . && git commit -qm init && git worktree add -q -b pdh/sub-1 ../wt && mkdir ../other && cd ../other && git init -q",
+        );
+        let (top, branch) = existing_worktree(&repo, "../wt/").unwrap();
+        assert_eq!(
+            top.canonicalize().unwrap(),
+            dir.path().join("wt").canonicalize().unwrap()
+        );
+        assert_eq!(branch, "pdh/sub-1");
+        assert!(
+            existing_worktree(&repo, ".")
+                .unwrap_err()
+                .contains("own checkout")
+        );
+        assert!(
+            existing_worktree(&repo, "../other")
+                .unwrap_err()
+                .contains("not a worktree of")
+        );
+        assert!(
+            existing_worktree(&repo, "../missing")
+                .unwrap_err()
+                .contains("not a git worktree")
+        );
+        sh(&dir.path().join("wt"), "git checkout -q --detach");
+        assert!(
+            existing_worktree(&repo, "../wt")
+                .unwrap_err()
+                .contains("detached")
+        );
+    }
 
     fn config(dir: &Path, units: u32) {
         std::fs::create_dir_all(dir.join(".cargo")).unwrap();

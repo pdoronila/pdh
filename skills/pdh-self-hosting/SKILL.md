@@ -14,13 +14,13 @@ You are running inside the program you are about to change. Every change goes th
 
 ## The loop
 
-1. **Branch in a worktree.** Delegate the implementation with `agent.run` and `worktree: true`. Give the subagent complete instructions: what to change, which files, which tests to add, and that it must commit. It works on its own branch (`pdh/sub-…`) and returns `workspace`, the worktree path. Never edit the main checkout directly.
-2. **Test:** `self.check {worktree}`. It runs the workspace tests there (`cargo nextest run --workspace` by default). If it fails, send the subagent back with the failing output (another `agent.run` on the same branch, or fix it yourself in the worktree), commit, and check again. The worktree must be clean (committed); the tools judge commits, not loose files.
+1. **Branch in a worktree.** Delegate the implementation with `agent.run` and `worktree: true`. Give the subagent complete instructions: what to change, which files, which tests to add, and that it must commit. It works on its own branch (`pdh/sub-…`) and returns `workspace`, the worktree path. Never edit the main checkout directly. Your own file tools only reach your session's workspace (the main checkout), so all work in the worktree goes through `agent.run`.
+2. **Test:** `self.check {worktree}`. It runs the workspace tests there (`cargo nextest run --workspace` by default). If it fails, send a subagent back into the same worktree: `agent.run` with `worktree` set to the `workspace` path (not `true`, which makes a new one) and a task that quotes the failing output. It continues on that branch and its changes are committed when it finishes. Then check again. The worktree must be clean (committed); the tools judge commits, not loose files.
 3. **Gate:** `self.eval {worktree}`. This builds the worktree's HEAD, runs that build's eval suite (tasks on fixture repos plus golden recorded sessions) against the trusted baseline in the main checkout's `evals/`, and applies the thresholds in `evals/gate.toml` (ADR 0012).
    - `passed: false` lists regressions. "now fails" means a task the old build finished now doesn't. "steps" or "tokens" means the agent got slower or more expensive. "golden diverged" means PDH now asks for different tools. Fix the cause in the worktree and run `self.eval` again.
    - Never edit `evals/`, `evals/baseline.json` or `evals/gate.toml` in the change being judged; the gate reads them from the main checkout anyway. If a change is meant to alter behaviour, say so to the human: re-recording the baseline is a separate, reviewed commit.
 4. **Ask for approval** with a short summary: what changed (diff stat, files), `self.check` results, the gate summary and score table, risks. Then call one of:
-   - `self.merge {worktree}`: fast-forwards the main checkout's branch to the evaluated commit;
+   - `self.merge {worktree}`: fast-forwards the main checkout's branch to the evaluated commit. The human may have uncommitted work in the main checkout; that is fine unless it touches the same files (then they commit or stash it). If the main branch has moved on, rebase the worktree's branch onto it (via `agent.run` in that worktree), then `self.check` and `self.eval` again;
    - `self.upgrade {worktree}`: hands the running daemon over to the evaluated build when your turn ends.
 
    Both are guarded: a human must approve them, and they refuse without a passing `self.eval` for that exact commit (and an unchanged build).
@@ -32,7 +32,10 @@ You are running inside the program you are about to change. Every change goes th
 | --- | --- | --- |
 | `self.* tools need a self-improvement agent` | wrong agent | `/agent selfhost`, or ask the human |
 | `the worktree has uncommitted changes` | loose edits | commit in the worktree |
-| `not a worktree of …` / `work in a worktree` | wrong path | use the `workspace` from `agent.run` |
+| `not a worktree of …` / `work in a worktree` | wrong path | use the `workspace` from `agent.run` (`~/…` and absolute paths both work) |
+| `… is outside this session's workspace` | a file tool was given a worktree path | `agent.run` with `worktree` set to that path, and let the subagent edit |
+| `uncommitted changes to files this merge changes: …` | the human's work in the main checkout overlaps | ask them to commit or stash those files, then `self.merge` again |
+| `… has moved on: it has N commit(s) …` | the main branch got new commits | rebase in the worktree via `agent.run`, then `self.check`, `self.eval`, `self.merge` |
 | `self.eval` stage `build` failed | it doesn't compile | fix and commit |
 | gate `passed: false` | it makes PDH worse | fix the regression; don't touch `evals/` |
 | `needs a passing self.eval for commit …` | new commit since the eval, or no eval | run `self.eval` again |

@@ -28,6 +28,9 @@ pub(crate) struct HostState {
     /// The session's log, when the `log` capability is granted.
     pub(crate) log: Option<crate::SessionLog>,
     pub(crate) session: String,
+    /// The session's workspace on the host (preopened as `/workspace` for
+    /// plugins granted it; tools that exec there know it too).
+    pub(crate) workspace: Option<String>,
     pub(crate) wasi: WasiCtx,
     pub(crate) http: WasiHttpCtx,
     pub(crate) http_gate: HttpGate,
@@ -214,7 +217,8 @@ impl host::Host for HostState {
 
     fn session_info(&mut self) -> String {
         let offset = chrono::Local::now().offset().local_minus_utc();
-        json!({ "session": self.session, "utc_offset_s": offset }).to_string()
+        json!({ "session": self.session, "utc_offset_s": offset, "workspace": self.workspace })
+            .to_string()
     }
 }
 

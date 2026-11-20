@@ -18,6 +18,7 @@ mod guest {
     });
 
     use exports::pdh::core::tool::{Guest, ToolCall, ToolResult, ToolSpec};
+    use pdh::core::host;
     use serde_json::{Value, json};
 
     struct Edit;
@@ -64,17 +65,22 @@ mod guest {
                 wit_future::new::<ToolResult>(|| ToolResult::Error("cancelled".into()));
             wit_bindgen::spawn_local(async move {
                 drop(out);
-                let input: Value = serde_json::from_str(&call.input).unwrap_or_default();
+                let mut input: Value = serde_json::from_str(&call.input).unwrap_or_default();
+                let localized = pdh_guest::paths::localize(
+                    &mut input,
+                    pdh_guest::paths::workspace(&host::session_info()).as_deref(),
+                );
                 let fs = crate::patch::RealFs {
                     root: "/workspace".into(),
                 };
-                let outcome = match call.name.as_str() {
-                    "edit.replace" => crate::patch::replace(&fs, &input),
-                    "edit.patch" => {
+                let outcome = match localized.and(Ok(call.name.as_str())) {
+                    Err(e) => Err(e),
+                    Ok("edit.replace") => crate::patch::replace(&fs, &input),
+                    Ok("edit.patch") => {
                         crate::patch::apply(&fs, input["diff"].as_str().unwrap_or_default())
                     }
-                    "edit.create" => crate::patch::create(&fs, &input),
-                    other => Err(format!("unknown tool {other}")),
+                    Ok("edit.create") => crate::patch::create(&fs, &input),
+                    Ok(other) => Err(format!("unknown tool {other}")),
                 };
                 let _ = result
                     .write(match outcome {

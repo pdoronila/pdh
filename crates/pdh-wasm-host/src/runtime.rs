@@ -46,6 +46,8 @@ pub(crate) fn new_store(
             .then(|| loaded.options.log.clone())
             .flatten(),
         session: loaded.options.session.clone().unwrap_or_default(),
+        workspace: Some(loaded.host.config.workspace.to_string_lossy().into_owned())
+            .filter(|w| !w.is_empty()),
         wasi,
         http: WasiHttpCtx::new(),
         http_gate: HttpGate(Arc::new(loaded.grants.net.clone())),

@@ -46,8 +46,10 @@ interface host {
   /// for an empty log). Every event emitted before the call is included.
   /// Needs the `log` capability.
   read-log: func(after: option<u64>, topics: list<string>) -> result<json, string>;
-  /// `{session, utc_offset_s}`: the session id (empty outside a session) and
-  /// the host's local UTC offset right now, in seconds east.
+  /// `{session, utc_offset_s, workspace}`: the session id (empty outside a
+  /// session), the host's local UTC offset right now in seconds east, and the
+  /// session's workspace on the host (what `/workspace` is, for plugins
+  /// granted it), so tools can accept absolute paths into it.
   session-info: func() -> json;
 }
 

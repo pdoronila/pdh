@@ -654,6 +654,7 @@ dependencies = [
 name = "pdh-guest"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "wasip3",
  "wit-bindgen",
 ]
@@ -1161,6 +1162,7 @@ dependencies = [
 name = "tool-edit"
 version = "0.1.0"
 dependencies = [
+ "pdh-guest",
  "serde_json",
  "wit-bindgen",
 ]
@@ -1169,6 +1171,7 @@ dependencies = [
 name = "tool-fs"
 version = "0.1.0"
 dependencies = [
+ "pdh-guest",
  "serde_json",
  "wit-bindgen",
 ]
@@ -1177,6 +1180,7 @@ dependencies = [
 name = "tool-git"
 version = "0.1.0"
 dependencies = [
+ "pdh-guest",
  "serde_json",
  "wit-bindgen",
 ]
@@ -1185,6 +1189,7 @@ dependencies = [
 name = "tool-search"
 version = "0.1.0"
 dependencies = [
+ "pdh-guest",
  "serde_json",
  "wit-bindgen",
 ]

@@ -5,6 +5,8 @@
 //!   The host only lets it through to authorities in the plugin's `net`
 //!   capability.
 //! - [`sse::Parser`]: incremental server-sent-events parsing.
+//! - [`paths::localize`]: a tool input's `path` made relative to the
+//!   workspace, accepting absolute paths inside it.
 
 pub mod http {
     use wasip3::http::types::{ErrorCode, Fields, Method, Request, Response, Scheme};
@@ -200,6 +202,129 @@ pub mod sse {
                 }
             }
             out
+        }
+    }
+}
+
+pub mod paths {
+    //! Workspace paths for tools whose files the host preopens at
+    //! `/workspace`. Models often pass the absolute path they saw in a tool
+    //! result or the prompt; those are fine when they point into the
+    //! workspace, and get an error that says where the tools reach otherwise.
+
+    use serde_json::Value;
+
+    /// `path` relative to the workspace (`""` for its root). `workspace` is
+    /// the host path (`host::session-info().workspace`), when known.
+    pub fn in_workspace(path: &str, workspace: Option<&str>) -> Result<String, String> {
+        let p = path.trim();
+        let rel = if let Some(rest) = strip_dir(p, "/workspace") {
+            rest
+        } else if let Some(rest) = workspace.and_then(|w| strip_dir(p, w.trim_end_matches('/'))) {
+            rest
+        } else if p.starts_with('/') || p.starts_with('~') {
+            let root = workspace.map_or_else(String::new, |w| format!(" ({w})"));
+            return Err(format!(
+                "{path} is outside this session's workspace{root}. These tools only reach the workspace; \
+                 use a path relative to it. To change files in a worktree, run agent.run with `worktree` set to that worktree's path."
+            ));
+        } else {
+            p
+        };
+        let mut rel = rel.trim_start_matches('/');
+        while let Some(r) = rel.strip_prefix("./") {
+            rel = r;
+        }
+        if rel.split('/').any(|seg| seg == "..") {
+            return Err(format!(
+                "{path}: use a path inside the workspace, without `..`"
+            ));
+        }
+        Ok(if rel == "." {
+            String::new()
+        } else {
+            rel.trim_end_matches('/').to_owned()
+        })
+    }
+
+    fn strip_dir<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+        if dir.is_empty() {
+            return None;
+        }
+        match path.strip_prefix(dir)? {
+            "" => Some(""),
+            rest if rest.starts_with('/') => Some(rest),
+            _ => None,
+        }
+    }
+
+    /// Rewrites `input.path` (when it is a string) with [`in_workspace`].
+    pub fn localize(input: &mut Value, workspace: Option<&str>) -> Result<(), String> {
+        if let Some(p) = input.get("path").and_then(Value::as_str) {
+            let rel = in_workspace(p, workspace)?;
+            input["path"] = Value::String(rel);
+        }
+        Ok(())
+    }
+
+    /// The workspace's host path from a `session-info` result.
+    pub fn workspace(session_info: &str) -> Option<String> {
+        serde_json::from_str::<Value>(session_info)
+            .ok()?
+            .get("workspace")?
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #![allow(clippy::unwrap_used)]
+        use super::*;
+
+        const WS: Option<&str> = Some("/Users/me/.pdh/worktrees/ab12/pdh");
+
+        #[test]
+        fn absolute_paths_inside_the_workspace_become_relative() {
+            assert_eq!(
+                in_workspace("/Users/me/.pdh/worktrees/ab12/pdh/crates/a.rs", WS).unwrap(),
+                "crates/a.rs"
+            );
+            assert_eq!(
+                in_workspace("/Users/me/.pdh/worktrees/ab12/pdh", WS).unwrap(),
+                ""
+            );
+            assert_eq!(
+                in_workspace("/workspace/src/lib.rs", WS).unwrap(),
+                "src/lib.rs"
+            );
+            assert_eq!(in_workspace("./src/", None).unwrap(), "src");
+            assert_eq!(in_workspace(".", None).unwrap(), "");
+            assert_eq!(in_workspace("src/lib.rs", WS).unwrap(), "src/lib.rs");
+        }
+
+        #[test]
+        fn paths_elsewhere_say_where_the_tools_reach() {
+            let e = in_workspace("/Users/me/git/pdh/src/a.rs", WS).unwrap_err();
+            assert!(
+                e.contains("outside this session's workspace (/Users/me/.pdh/worktrees/ab12/pdh)"),
+                "{e}"
+            );
+            assert!(e.contains("agent.run"), "{e}");
+            assert!(in_workspace("~/.pdh/x", WS).is_err());
+            // A sibling folder that merely shares the prefix is outside.
+            assert!(in_workspace("/Users/me/.pdh/worktrees/ab12/pdh-other/a", WS).is_err());
+            assert!(in_workspace("src/../../etc", WS).is_err());
+        }
+
+        #[test]
+        fn localize_rewrites_only_the_path() {
+            let mut input = serde_json::json!({ "path": "/workspace/a.rs", "old": "/x" });
+            localize(&mut input, None).unwrap();
+            assert_eq!(input, serde_json::json!({ "path": "a.rs", "old": "/x" }));
+            assert_eq!(
+                workspace(r#"{"session":"s","workspace":"/w"}"#).as_deref(),
+                Some("/w")
+            );
         }
     }
 }

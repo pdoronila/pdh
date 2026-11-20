@@ -20,6 +20,8 @@ wit_bindgen::generate!({
 mod plugin {
     use serde_json::{Value, json};
 
+    use crate::pdh::core::host;
+
     use crate::git;
     use crate::glue::guest::{Guest, ToolCall, ToolResult, ToolSpec, exec, respond, spec};
 
@@ -88,7 +90,11 @@ mod plugin {
             wit_bindgen::FutureReader<ToolResult>,
         ) {
             respond(async move {
-                let input: Value = serde_json::from_str(&call.input).unwrap_or_default();
+                let mut input: Value = serde_json::from_str(&call.input).unwrap_or_default();
+                pdh_guest::paths::localize(
+                    &mut input,
+                    pdh_guest::paths::workspace(&host::session_info()).as_deref(),
+                )?;
                 let cmd = git::command(&call.name, &input)?;
                 let out = exec(&call.call_id, &cmd, 120, 1024 * 1024).await?;
                 git::parse(&call.name, &out)

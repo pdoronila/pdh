@@ -164,13 +164,21 @@ impl Guest for Fs {
         wit_bindgen::StreamReader<String>,
         wit_bindgen::FutureReader<ToolResult>,
     ) {
-        let input: Value = serde_json::from_str(&call.input).unwrap_or(Value::Null);
-        let outcome = match call.name.as_str() {
-            "fs.read" => read(&input),
-            "fs.write" => write(&input),
-            "fs.list" => list(&input),
-            "fs.search" => search(&input),
-            other => Err(format!("unknown tool {other}")),
+        let mut input: Value = serde_json::from_str(&call.input).unwrap_or(Value::Null);
+        let outcome = match pdh_guest::paths::localize(
+            &mut input,
+            pdh_guest::paths::workspace(&host::session_info()).as_deref(),
+        )
+        .and(Ok(call.name.as_str()))
+        {
+            Err(e) => Err(e),
+            Ok(name) => match name {
+                "fs.read" => read(&input),
+                "fs.write" => write(&input),
+                "fs.list" => list(&input),
+                "fs.search" => search(&input),
+                other => Err(format!("unknown tool {other}")),
+            },
         };
         let result = match outcome {
             Ok(value) => ToolResult::Ok(value.to_string()),
