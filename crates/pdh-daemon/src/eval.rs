@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! evals/
-//!   tasks/<name>.toml          [task] fixture, prompt, check, kind, mock, max_steps
+//!   tasks/<name>.toml          [task] fixture, overlay, prompt, check, kind, mock, mock_profile, max_steps
+//!   checks/                    acceptance scripts and held-out tests (`{evals}` in `check`)
 //!   tasks/<name>.mock.json     model-mock script for the deterministic suite
 //!   golden/<name>/session.jsonl (+ blobs/, golden.toml: task = "<name>")
 //!   baseline.json              scores of the deterministic suite
@@ -35,11 +36,18 @@ fn err(msg: impl Into<String>) -> DaemonError {
 pub struct Task {
     pub name: String,
     pub fixture: PathBuf,
+    /// Copied over the fixture: the few files that make this task's
+    /// starting point (a seeded bug) differ from the shared fixture.
+    pub overlay: Option<PathBuf>,
     pub prompt: String,
     pub check: Vec<String>,
     pub kind: String,
     /// The model-mock script (responses) for the deterministic suite.
     pub mock: Option<Value>,
+    /// The profile (`profiles/<name>.toml`) the deterministic suite runs
+    /// the task on; `mock` unless the task needs the coding tools. Live runs
+    /// always use `coding`.
+    pub mock_profile: String,
     pub max_steps: Option<u64>,
 }
 
@@ -156,11 +164,18 @@ fn load_task(path: &Path, repo: &Path) -> Result<Task, DaemonError> {
         }
         None => None,
     };
+    // `{evals}` is the suite directory, so a check can use scripts and
+    // held-out tests the agent never sees in its workspace.
+    let evals = path
+        .parent()
+        .and_then(Path::parent)
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let check: Vec<String> = t["check"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|s| s.as_str().map(str::to_owned))
+        .filter_map(|s| s.as_str().map(|s| s.replace("{evals}", &evals)))
         .collect();
     if check.is_empty() {
         return Err(err(format!(
@@ -171,10 +186,12 @@ fn load_task(path: &Path, repo: &Path) -> Result<Task, DaemonError> {
     Ok(Task {
         name,
         fixture: repo.join(field("fixture")?),
+        overlay: t["overlay"].as_str().map(|o| repo.join(o)),
         prompt: field("prompt")?,
         check,
         kind: t["kind"].as_str().unwrap_or("task").to_owned(),
         mock,
+        mock_profile: t["mock_profile"].as_str().unwrap_or("mock").to_owned(),
         max_steps: t["max_steps"].as_u64(),
     })
 }
@@ -548,7 +565,7 @@ impl RunCtx<'_> {
     fn profile(&self, task: &Task, dir: &Path) -> Result<PathBuf, DaemonError> {
         let base = match self.agent {
             Some(_) => "coding",
-            None => "mock",
+            None => task.mock_profile.as_str(),
         };
         let path = self
             .suite
@@ -599,6 +616,9 @@ impl RunCtx<'_> {
         let ws = dir.join("workspace");
         let _ = std::fs::remove_dir_all(&ws);
         copy_dir(&task.fixture, &ws)?;
+        if let Some(overlay) = &task.overlay {
+            copy_dir(overlay, &ws)?;
+        }
         let git = |args: &[&str]| {
             std::process::Command::new("git")
                 .arg("-C")
@@ -1075,6 +1095,33 @@ pub fn gate(candidate: &Report, baseline: &Report, t: &Thresholds) -> GateReport
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn tasks_name_their_overlay_profile_and_held_out_checks() {
+        let repo = tempfile::tempdir().unwrap();
+        let tasks = repo.path().join("evals/tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        let path = tasks.join("t.toml");
+        std::fs::write(
+            &path,
+            "[task]\nfixture = \"f\"\noverlay = \"o\"\nprompt = \"p\"\nmock_profile = \"mock-coding\"\ncheck = [\"sh\", \"{evals}/checks/c.sh\", \"t\"]\n",
+        )
+        .unwrap();
+        let t = load_task(&path, repo.path()).unwrap();
+        assert_eq!(t.overlay, Some(repo.path().join("o")));
+        assert_eq!(t.mock_profile, "mock-coding");
+        assert_eq!(
+            t.check[1],
+            format!("{}/checks/c.sh", repo.path().join("evals").display())
+        );
+        std::fs::write(
+            &path,
+            "[task]\nfixture = \"f\"\nprompt = \"p\"\ncheck = [\"true\"]\n",
+        )
+        .unwrap();
+        let t = load_task(&path, repo.path()).unwrap();
+        assert_eq!((t.overlay, t.mock_profile.as_str()), (None, "mock"));
+    }
 
     #[test]
     fn dist_redirects_normalized_plugin_paths() {

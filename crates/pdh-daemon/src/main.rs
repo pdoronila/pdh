@@ -27,7 +27,7 @@ const USAGE: &str = "usage:
   pdh auth add|remove|test <provider|ENV_NAME> ; pdh auth list   (secrets in the OS keychain)
   pdh models [--refresh] [--provider <slot>] [--profile <p>] [--patch <file>]...   (the model catalog)
   pdh eval run [--suite <evals dir>] [--agent <name> [--repeat <n>]] [--dist <plugins-dist>] [--patch <file>]...
-               [--task <glob>] [--json] [--out <file>] [--update-baseline] [--record-golden] [--no-gate]
+               [--task <glob>] [--json] [--out <file>] [--update-baseline] [--record-golden] [--no-gate] [--keep]
   pdh eval gate --report <report.json> [--suite <evals dir>] [--baseline <file>] [--json]
   pdh upgrade --from <worktree> [--repo <dir>] [--skip-tests] [--yes]   (build, test, gate, hand the daemon over)";
 
@@ -921,6 +921,7 @@ async fn eval(args: &[String]) -> Result<()> {
     let mut update_baseline = false;
     let mut record_golden = false;
     let mut no_gate = false;
+    let mut keep = false;
     let mut repeat = None;
     let mut report_arg = None;
     let mut baseline_arg = None;
@@ -938,6 +939,7 @@ async fn eval(args: &[String]) -> Result<()> {
             "--update-baseline" => update_baseline = true,
             "--record-golden" => record_golden = true,
             "--no-gate" => no_gate = true,
+            "--keep" => keep = true,
             "--repeat" => {
                 repeat = Some(value()?.parse::<u32>().context("--repeat takes a number")?)
             }
@@ -971,7 +973,11 @@ async fn eval(args: &[String]) -> Result<()> {
                 record_golden,
             })
             .await;
-            let _ = std::fs::remove_dir_all(&work_dir);
+            if keep {
+                eprintln!("kept sessions and workspaces: {}", work_dir.display());
+            } else {
+                let _ = std::fs::remove_dir_all(&work_dir);
+            }
             let report = report?;
             let saved = out.unwrap_or_else(|| {
                 home.join("evals/runs").join(format!(
