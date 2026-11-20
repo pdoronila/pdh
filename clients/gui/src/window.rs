@@ -92,7 +92,7 @@ pub fn run() {
         Ok(o) => o,
         Err(e) => {
             eprintln!(
-                "pdh-gui: {e}\nusage: pdh-gui [--preview] [--session <id>] [--size WIDTHxHEIGHT]"
+                "pdh-gui: {e}\nusage: pdh-gui [--preview] [--session <id|new>] [--size WIDTHxHEIGHT]"
             );
             std::process::exit(2);
         }
@@ -123,9 +123,7 @@ pub fn run() {
                 cx.new(|cx| {
                     let mut root = Root::new(home, cmds, updates, !preview, window, cx);
                     root.persist = !preview;
-                    if session.is_some() {
-                        root.ui.last_session = session;
-                    }
+                    root.open_initial(session, window, cx);
                     root
                 })
             },
@@ -530,6 +528,21 @@ impl Root {
         let next = (at + delta).rem_euclid(roots.len() as isize) as usize;
         let id = roots[next].clone();
         self.switch_to(&id, cx);
+    }
+
+    /// What `--session` asks for at startup: `new` opens the New session
+    /// dialog; any other id becomes the session to attach.
+    pub(crate) fn open_initial(
+        &mut self,
+        session: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match session {
+            Some(s) if s == "new" => self.open_new_session(window, cx),
+            Some(s) => self.ui.last_session = Some(s),
+            None => {}
+        }
     }
 
     pub(crate) fn open_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1529,6 +1542,39 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn session_new_opens_the_new_session_dialog(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let before = h.root.read_with(cx, |r, _| r.ui.last_session.clone());
+        h.root.update_in(cx, |root, window, cx| {
+            root.open_initial(Some("new".into()), window, cx)
+        });
+        assert!(h.root.read_with(cx, |r, _| r.dialog.is_some()));
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r.ui.last_session.clone()),
+            before,
+            "no session named `new` is attached"
+        );
+        assert!(
+            h.sent()
+                .iter()
+                .any(|c| matches!(c, Cmd::ListProfiles { .. }))
+        );
+    }
+
+    #[gpui::test]
+    fn session_id_still_selects_that_session(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        h.root.update_in(cx, |root, window, cx| {
+            root.open_initial(Some("abc".into()), window, cx)
+        });
+        assert!(h.root.read_with(cx, |r, _| r.dialog.is_none()));
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r.ui.last_session.clone()),
+            Some("abc".into())
+        );
     }
 
     #[gpui::test]
