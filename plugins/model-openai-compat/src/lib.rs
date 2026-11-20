@@ -67,10 +67,27 @@ fn to_openai(messages: &[Message]) -> Vec<Value> {
                 out.push(m);
             }
             "tool" => {
+                let mut images = Vec::new();
                 for part in &message.content {
-                    if let ContentPart::ToolResult(r) = part {
-                        out.push(json!({ "role": "tool", "tool_call_id": r.call_id, "content": r.output }));
+                    match part {
+                        ContentPart::ToolResult(r) => out.push(
+                            json!({ "role": "tool", "tool_call_id": r.call_id, "content": r.output }),
+                        ),
+                        ContentPart::Image(i) => images.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": format!("data:{};base64,{}", i.media_type, i.data) },
+                        })),
+                        _ => {}
                     }
+                }
+                // Chat completions take no images in tool messages; they
+                // follow as a user message.
+                if !images.is_empty() {
+                    let mut parts = vec![
+                        json!({ "type": "text", "text": "Images from the tool result above:" }),
+                    ];
+                    parts.extend(images);
+                    out.push(json!({ "role": "user", "content": parts }));
                 }
             }
             role => {

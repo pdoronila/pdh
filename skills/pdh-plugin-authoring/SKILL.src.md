@@ -83,7 +83,11 @@ The worlds:
 Tool names are dotted (`todo.count`). `input_schema` is a JSON Schema
 string; `call.input` is JSON text. Write streamed output to the stream and
 the final result to the future. `ToolResult::Ok` carries JSON text (a
-string is fine), `Error`/`Denied` a message.
+string is fine), `Error`/`Denied` a message. To show the model images
+(a screenshot, a chart), put them in an object output as
+`"images": [{"media_type": "image/png", "data": "<base64>"}]`: the session
+store moves them out of the text into image parts that follow the result,
+and every model provider attaches them to it (see `plugins/tool-ui`).
 
 Two spec flags ride in the input schema as `"x-pdh": {...}` (the host lifts
 them out before the model sees the schema):

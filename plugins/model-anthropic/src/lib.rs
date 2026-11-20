@@ -55,30 +55,28 @@ fn to_anthropic(messages: &[Message]) -> (String, Vec<Value>) {
             "assistant" => "assistant",
             _ => "user",
         };
-        let blocks: Vec<Value> = message
-            .content
-            .iter()
-            .filter_map(|part| match part {
-                ContentPart::Text(t) if !t.is_empty() => Some(json!({ "type": "text", "text": t })),
-                ContentPart::Image(i) => Some(json!({
+        let mut blocks: Vec<Value> = Vec::new();
+        for part in &message.content {
+            // An image following a tool result belongs to it (a screenshot
+            // tool's output): Anthropic takes images inside tool_result.
+            if let (ContentPart::Image(i), Some(last)) = (part, blocks.last_mut())
+                && last["type"] == "tool_result"
+            {
+                let image = json!({
                     "type": "image",
                     "source": { "type": "base64", "media_type": i.media_type, "data": i.data },
-                })),
-                ContentPart::ToolCall(c) => Some(json!({
-                    "type": "tool_use",
-                    "id": c.call_id,
-                    "name": encode_name(&c.name),
-                    "input": serde_json::from_str::<Value>(&c.input).unwrap_or_else(|_| json!({})),
-                })),
-                ContentPart::ToolResult(r) => Some(json!({
-                    "type": "tool_result",
-                    "tool_use_id": r.call_id,
-                    "content": r.output,
-                    "is_error": r.is_error,
-                })),
-                _ => None,
-            })
-            .collect();
+                });
+                match last["content"].take() {
+                    Value::Array(mut parts) => {
+                        parts.push(image);
+                        last["content"] = parts.into();
+                    }
+                    text => last["content"] = json!([{ "type": "text", "text": text }, image]),
+                }
+                continue;
+            }
+            blocks.extend(block_of(part));
+        }
         if blocks.is_empty() {
             continue;
         }
@@ -92,6 +90,29 @@ fn to_anthropic(messages: &[Message]) -> (String, Vec<Value>) {
         .map(|(role, content)| json!({ "role": role, "content": content }))
         .collect();
     (system.join("\n\n"), turns)
+}
+
+fn block_of(part: &ContentPart) -> Option<Value> {
+    match part {
+        ContentPart::Text(t) if !t.is_empty() => Some(json!({ "type": "text", "text": t })),
+        ContentPart::Image(i) => Some(json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": i.media_type, "data": i.data },
+        })),
+        ContentPart::ToolCall(c) => Some(json!({
+            "type": "tool_use",
+            "id": c.call_id,
+            "name": encode_name(&c.name),
+            "input": serde_json::from_str::<Value>(&c.input).unwrap_or_else(|_| json!({})),
+        })),
+        ContentPart::ToolResult(r) => Some(json!({
+            "type": "tool_result",
+            "tool_use_id": r.call_id,
+            "content": r.output,
+            "is_error": r.is_error,
+        })),
+        _ => None,
+    }
 }
 
 enum Block {

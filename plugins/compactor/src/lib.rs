@@ -65,13 +65,27 @@ impl Settings {
     }
 }
 
-/// chars/4 over the messages' JSON.
+/// What one image costs a model, roughly (Anthropic: about 1,600 tokens for
+/// a 1568 px image); its base64 is not text the model reads.
+const IMAGE_TOKENS: u64 = 1600;
+
+/// chars/4 over the messages' JSON, with images at a flat cost.
 pub fn estimate(messages: &[Value]) -> u64 {
-    messages
+    let mut images = 0;
+    let chars: u64 = messages
         .iter()
-        .map(|m| m.to_string().len() as u64)
-        .sum::<u64>()
-        / 4
+        .map(|m| {
+            let mut m = m.clone();
+            for part in m["content"].as_array_mut().into_iter().flatten() {
+                if part["type"] == "image" {
+                    images += 1;
+                    part["data"] = Value::Null;
+                }
+            }
+            m.to_string().len() as u64
+        })
+        .sum();
+    chars / 4 + images * IMAGE_TOKENS
 }
 
 /// Where to cut: the index of the first kept message, or `None` if there is
@@ -279,6 +293,17 @@ mod tests {
 
     fn user(t: &str) -> Value {
         json!({ "role": "user", "content": [{ "type": "text", "text": t }] })
+    }
+
+    #[test]
+    fn images_cost_a_flat_estimate_not_their_base64() {
+        let big = "A".repeat(400_000);
+        let m = json!({ "role": "tool", "content": [
+            { "type": "tool_result", "call_id": "c", "output": "ok", "is_error": false },
+            { "type": "image", "media_type": "image/png", "data": big },
+        ] });
+        let e = estimate(&[m]);
+        assert!((IMAGE_TOKENS..IMAGE_TOKENS + 100).contains(&e), "{e}");
     }
     fn assistant() -> Value {
         json!({ "role": "assistant", "content": [{ "type": "tool_call", "call_id": "c", "name": "x", "input": {} }] })

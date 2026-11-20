@@ -9,7 +9,8 @@
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-pub type Answer = (String, bool);
+/// `(text, is_error, images)`; images as MCP image content.
+pub type Answer = (String, bool, Vec<Value>);
 
 struct Proposed {
     call_id: String,
@@ -106,7 +107,7 @@ mod tests {
     }
 
     fn answered(rx: &mut oneshot::Receiver<Answer>) -> Option<String> {
-        rx.try_recv().ok().map(|(text, _)| text)
+        rx.try_recv().ok().map(|(text, _, _)| text)
     }
 
     /// The hang seen in a real session: two calls proposed together, the
@@ -118,8 +119,8 @@ mod tests {
         p.propose("b", "git.diff", json!({"stat": true}));
         let (tx, mut a) = request();
         p.attach("git.status".into(), json!({}), tx);
-        p.deliver("a", ("clean".into(), false));
-        p.deliver("b", ("1 file".into(), false));
+        p.deliver("a", ("clean".into(), false, Vec::new()));
+        p.deliver("b", ("1 file".into(), false, Vec::new()));
         assert_eq!(answered(&mut a).as_deref(), Some("clean"));
         let (tx, mut b) = request();
         p.attach("git.diff".into(), json!({"stat": true}), tx);
@@ -136,7 +137,7 @@ mod tests {
         p.propose("a", "fs.read", json!({"path": "x"}));
         assert!(!p.has_unmatched());
         assert_eq!(answered(&mut a), None);
-        p.deliver("a", ("text".into(), false));
+        p.deliver("a", ("text".into(), false, Vec::new()));
         assert_eq!(answered(&mut a).as_deref(), Some("text"));
         assert_eq!(p.pending(), 0);
     }
@@ -150,8 +151,8 @@ mod tests {
         let (tx2, mut r2) = request();
         p.attach("shell.exec".into(), json!({"cmd": "date"}), tx1);
         p.attach("shell.exec".into(), json!({"cmd": "date"}), tx2);
-        p.deliver("b", ("second".into(), false));
-        p.deliver("a", ("first".into(), false));
+        p.deliver("b", ("second".into(), false, Vec::new()));
+        p.deliver("a", ("first".into(), false, Vec::new()));
         assert_eq!(answered(&mut r1).as_deref(), Some("first"));
         assert_eq!(answered(&mut r2).as_deref(), Some("second"));
         assert_eq!(p.pending(), 0);

@@ -74,6 +74,21 @@ pub fn messages(input: &[(String, Vec<Part>)]) -> (Vec<Value>, Vec<Value>) {
                 _ => None,
             })
             .collect();
+        // An image following a tool result belongs to it (a screenshot
+        // tool's output): Converse takes images inside toolResult content.
+        let mut merged: Vec<Value> = Vec::new();
+        for block in blocks {
+            if block.get("image").is_some()
+                && let Some(content) = merged
+                    .last_mut()
+                    .and_then(|b| b["toolResult"]["content"].as_array_mut())
+            {
+                content.push(block);
+                continue;
+            }
+            merged.push(block);
+        }
+        let blocks = merged;
         if blocks.is_empty() {
             continue;
         }
@@ -202,6 +217,30 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn images_after_a_tool_result_go_inside_it() {
+        let (_, turns) = messages(&[(
+            "tool".into(),
+            vec![
+                Part::ToolResult {
+                    call_id: "c".into(),
+                    output: "\"shot\"".into(),
+                    is_error: false,
+                },
+                Part::Image {
+                    media_type: "image/png".into(),
+                    data: "iVBO".into(),
+                },
+            ],
+        )]);
+        let content = &turns[0]["content"];
+        assert_eq!(content.as_array().unwrap().len(), 1);
+        assert_eq!(
+            content[0]["toolResult"]["content"][1]["image"]["format"],
+            "png"
+        );
+    }
 
     #[test]
     fn messages_alternate_and_tools_round_trip() {

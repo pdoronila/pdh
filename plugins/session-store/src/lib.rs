@@ -194,16 +194,40 @@ fn fold(messages: &mut Vec<Value>, topic: &str, p: &Value) {
             }
             messages.push(json!({ "role": "assistant", "content": content }));
         }
-        "session.tool_result" => messages.push(json!({
-            "role": "tool",
-            "content": [{
+        "session.tool_result" => {
+            let (output, images) = split_images(&p["output"]);
+            let mut content = vec![json!({
                 "type": "tool_result",
                 "call_id": p["call_id"],
-                "output": p["output"],
+                "output": output,
                 "is_error": p["is_error"].as_bool().unwrap_or(false),
-            }],
-        })),
+            })];
+            content.extend(images);
+            messages.push(json!({ "role": "tool", "content": content }));
+        }
         _ => {}
+    }
+}
+
+/// A tool output `{..., "images": [{media_type, data}, ...]}` (a screenshot,
+/// say) as the output without them and one image part each, which follow
+/// the tool result in its message so models see them as part of it.
+fn split_images(output: &Value) -> (Value, Vec<Value>) {
+    let is_image = |i: &Value| i["media_type"].is_string() && i["data"].is_string();
+    match output["images"].as_array() {
+        Some(images) if !images.is_empty() && images.iter().all(is_image) => {
+            let parts = images
+                .iter()
+                .map(|i| json!({ "type": "image", "media_type": i["media_type"], "data": i["data"] }))
+                .collect();
+            let mut rest = output.clone();
+            if let Some(obj) = rest.as_object_mut() {
+                obj.remove("images");
+                obj.insert("images_attached".into(), json!(images.len()));
+            }
+            (rest, parts)
+        }
+        _ => (output.clone(), Vec::new()),
     }
 }
 
@@ -261,6 +285,32 @@ mod tests {
             view.fold(e);
         }
         view
+    }
+
+    #[test]
+    fn images_in_a_tool_output_follow_its_result() {
+        let img = json!({ "media_type": "image/png", "data": "iVBORw0" });
+        let view = folded(&[ev(
+            1,
+            "session.tool_result",
+            json!({ "call_id": "c1", "output": { "window": "PDH", "images": [img] } }),
+        )]);
+        let content = &view.messages[0]["content"];
+        assert_eq!(
+            content[0]["output"],
+            json!({ "window": "PDH", "images_attached": 1 })
+        );
+        assert_eq!(
+            content[1],
+            json!({ "type": "image", "media_type": "image/png", "data": "iVBORw0" })
+        );
+        // Anything else called `images` is left alone.
+        let view = folded(&[ev(
+            1,
+            "session.tool_result",
+            json!({ "call_id": "c1", "output": { "images": ["a.png"] } }),
+        )]);
+        assert_eq!(view.messages[0]["content"].as_array().unwrap().len(), 1);
     }
 
     #[test]

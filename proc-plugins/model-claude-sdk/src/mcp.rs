@@ -13,7 +13,7 @@ pub struct McpCall {
     pub name: String,
     pub arguments: Value,
     /// `(output text, is_error)`.
-    pub reply: oneshot::Sender<(String, bool)>,
+    pub reply: oneshot::Sender<crate::pairing::Answer>,
 }
 
 /// Serves `tools` until the receiver is dropped; returns the port.
@@ -192,10 +192,12 @@ async fn handle(
                     json!({ "content": [{ "type": "text", "text": "PDH session ended" }], "isError": true }),
                 );
             }
-            let (text, is_error) = answer
+            let (text, is_error, images) = answer
                 .await
-                .unwrap_or_else(|_| ("PDH dropped this call".into(), true));
-            ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
+                .unwrap_or_else(|_| ("PDH dropped this call".into(), true, Vec::new()));
+            let mut content = vec![json!({ "type": "text", "text": text })];
+            content.extend(images);
+            ok(json!({ "content": content, "isError": is_error }))
         }
         other => (
             200,

@@ -202,8 +202,15 @@ impl Plugin {
             for message in &new {
                 match message["role"].as_str() {
                     Some("tool") => {
-                        for part in message["content"].as_array().into_iter().flatten() {
-                            session.deliver_result(part);
+                        let parts = message["content"].as_array().cloned().unwrap_or_default();
+                        // Images in a tool message belong to its result.
+                        let images: Vec<Value> = parts
+                            .iter()
+                            .filter(|p| p["type"] == "image")
+                            .map(|p| json!({ "type": "image", "data": p["data"], "mimeType": p["media_type"] }))
+                            .collect();
+                        for part in parts.iter().filter(|p| p["type"] == "tool_result") {
+                            session.deliver_result(part, images.clone());
                         }
                     }
                     Some("user") => {
@@ -598,7 +605,7 @@ impl Session {
     }
 
     /// PDH ran a proposed call: answer Claude's waiting MCP request.
-    fn deliver_result(&mut self, part: &Value) {
+    fn deliver_result(&mut self, part: &Value, images: Vec<Value>) {
         let Some(call_id) = part["call_id"].as_str() else {
             return;
         };
@@ -607,7 +614,7 @@ impl Session {
             other => other.to_string(),
         };
         let is_error = part["is_error"].as_bool().unwrap_or(false);
-        self.pairing.deliver(call_id, (output, is_error));
+        self.pairing.deliver(call_id, (output, is_error, images));
     }
 
     /// Pairs an MCP request with the proposed call it belongs to.
