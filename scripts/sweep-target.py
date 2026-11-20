@@ -17,7 +17,15 @@ Linked executables in `deps/` (test binaries, 100-200 MB each) go sooner,
 after `--bin-hours` (default 6) unused: every rebuild links a new one under a
 new hash, and cargo relinks a missing one from the libraries it keeps.
 
-Usage: sweep-target.py [--dry-run] [--days N] [--bin-hours H] <target dir>...
+With `--min-free-gb G`, when the disk still has less than G GB free after
+that, it keeps deleting, least recently used first and linked executables
+before everything else, until G GB are free or nothing older than
+`--keep-minutes` (default 30, so a running build keeps its files) is left.
+Agent worktrees share this build dir and each `self.check` links a fresh
+set of test binaries, so age alone can let a busy day fill the disk.
+
+Usage: sweep-target.py [--dry-run] [--days N] [--bin-hours H]
+                       [--min-free-gb G] [--keep-minutes M] <target dir>...
 """
 
 import argparse
@@ -119,11 +127,42 @@ def stale_units(profile: Path, cutoff: float, bin_cutoff: float) -> list[Path]:
     return out
 
 
+def all_units(profile: Path) -> list[tuple[float, int, list[Path]]]:
+    """Every deletable thing in a profile as (last use, rank, paths): rank 0
+    for linked executables (cargo relinks them cheaply), 1 for the rest."""
+    units: dict[str, list[Path]] = {}
+    for sub in (".fingerprint", "deps", "build", "examples"):
+        folder = profile / sub
+        if folder.is_dir():
+            for entry in folder.iterdir():
+                m = HASHED.match(entry.name)
+                if m and not is_linked_binary(entry):
+                    units.setdefault(m["hash"], []).append(entry)
+    out = []
+    deps = profile / "deps"
+    if deps.is_dir():
+        out += [(last_use(e), 0, [e]) for e in deps.iterdir() if is_linked_binary(e)]
+    for entries in units.values():
+        if any(e.parent.name == ".fingerprint" for e in entries):
+            out.append((max(last_use(e) for e in entries), 1, entries))
+    incremental = profile / "incremental"
+    if incremental.is_dir():
+        out += [(last_use(e), 1, [e]) for e in incremental.iterdir() if INCR.match(e.name)]
+    return out
+
+
+def free_bytes(path: Path) -> int:
+    st = os.statvfs(path)
+    return st.f_bavail * st.f_frsize
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--days", type=float, default=2)
     ap.add_argument("--bin-hours", type=float, default=6)
+    ap.add_argument("--min-free-gb", type=float, default=0)
+    ap.add_argument("--keep-minutes", type=float, default=30)
     ap.add_argument("targets", nargs="+", type=Path)
     args = ap.parse_args()
 
@@ -145,6 +184,33 @@ def main() -> int:
                 count += 1
     verb = "would free" if args.dry_run else "freed"
     print(f"sweep: {count} entries unused for {args.days:g} days, {verb} {freed / 1e9:.1f} GB")
+
+    targets = [t for t in args.targets if t.is_dir()]
+    want = int(args.min_free_gb * 1e9)
+    if want and targets and free_bytes(targets[0]) - (freed if args.dry_run else 0) < want:
+        recent = time.time() - args.keep_minutes * 60
+        pool = sorted(
+            (u for t in targets for p in profiles(t) for u in all_units(p) if u[0] < recent),
+            key=lambda u: (u[1], u[0]),
+        )
+        short = want - free_bytes(targets[0])
+        more = n_more = 0
+        for _, _, paths in pool:
+            if short - more <= 0:
+                break
+            for p in paths:
+                size = disk(p)
+                if not args.dry_run:
+                    try:
+                        remove(p)
+                    except OSError as e:
+                        print(f"skip {p}: {e}", file=sys.stderr)
+                        continue
+                more += size
+                n_more += 1
+        left = free_bytes(targets[0]) / 1e9
+        print(f"sweep: under {args.min_free_gb:g} GB free; {verb} {more / 1e9:.1f} GB more "
+              f"({n_more} entries, least recently used first); {left:.1f} GB free")
     return 0
 
 

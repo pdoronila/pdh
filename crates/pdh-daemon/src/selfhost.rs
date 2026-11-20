@@ -21,8 +21,13 @@
 //!                     ["cargo", "build", "-q", "-p", "pdh-tui", "-p", "pdh-gui"]],
 //!            test = [["cargo", "nextest", "run", "--workspace"]],
 //!            target_dir = "../target/selfhost", build_dir = "../target",
-//!            binary = "debug/pdh", clients = ["pdh-tui", "pdh-gui"] }
+//!            binary = "debug/pdh", clients = ["pdh-tui", "pdh-gui"],
+//!            sweep = [["just", "sweep"]] }
 //! ```
+//!
+//! `sweep` commands run in `repo` before self.check's tests and self.eval's
+//! build: worktrees share the repo's build dir, and every check links a new
+//! set of test binaries there. A failing sweep is reported, never fatal.
 //!
 //! A judged build keeps `pdh` and the `clients` built next to it under
 //! `$PDH_HOME/builds/<commit>/`, so after an upgrade `pdh tui` / `pdh gui`
@@ -75,6 +80,8 @@ pub struct Config {
     pub evals: PathBuf,
     pub build: Vec<Vec<String>>,
     pub test: Vec<Vec<String>>,
+    /// Commands run in `repo` before tests and builds to free disk space.
+    pub sweep: Vec<Vec<String>>,
     /// Client binaries kept with a judged build (next to `binary`).
     pub clients: Vec<String>,
     pub target_dir: PathBuf,
@@ -178,6 +185,7 @@ impl Config {
                 },
             ),
             test: commands("test", vec![vec!["cargo", "nextest", "run", "--workspace"]]),
+            sweep: commands("sweep", vec![]),
             binary: path("binary", "debug/pdh"),
             candidate_dist: config["candidate_dist"].as_str().map(PathBuf::from),
             repo,
@@ -719,6 +727,7 @@ pub async fn judge(
         binary_hash: None,
         pass: None,
     };
+    sweep(config, sink).await;
     for command in &config.build {
         let r = run(
             command,
@@ -806,8 +815,23 @@ pub async fn judge(
     })
 }
 
+/// Runs the `sweep` commands in the repo; their output streams like the
+/// rest, and a failure is shown but does not stop the check or build.
+async fn sweep(config: &Config, sink: Sink<'_>) {
+    for command in &config.sweep {
+        let r = run(command, &config.repo, &[], Duration::from_secs(600), sink).await;
+        if !r.ok {
+            sink(
+                "stderr",
+                &format!("sweep failed (continuing): {}\n", tail(&r.output, 400)),
+            );
+        }
+    }
+}
+
 /// Runs the configured test commands in `wt`; stops at the first failure.
 pub async fn run_tests(config: &Config, wt: &Path, sink: Sink<'_>) -> (bool, Vec<Value>) {
+    sweep(config, sink).await;
     let mut outputs = Vec::new();
     for command in &config.test {
         let r = run(command, wt, &config.test_env(wt), config.test_timeout, sink).await;
@@ -1014,6 +1038,41 @@ mod tests {
             test.output.contains(&format!("t=unset b=unset cgu={cgu}")),
             "{}",
             test.output
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_runs_in_the_repo_first_and_never_stops_the_tests() {
+        let repo = tempfile::TempDir::new().unwrap();
+        let wt = tempfile::TempDir::new().unwrap();
+        let config = Config::from_json(
+            &json!({
+                "repo": repo.path(),
+                "sweep": [["sh", "-c", "pwd > swept; exit 3"]],
+                "test": [["sh", "-c", "echo tested"]],
+            }),
+            std::env::temp_dir(),
+        );
+        let seen = Mutex::new(String::new());
+        let sink = |_: &'static str, text: &str| seen.lock().unwrap().push_str(text);
+        let (passed, results) = run_tests(&config, wt.path(), &sink).await;
+        assert!(passed, "{results:?}");
+        let swept = std::fs::read_to_string(repo.path().join("swept")).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(swept.trim()).unwrap(),
+            std::fs::canonicalize(repo.path()).unwrap()
+        );
+        let seen = seen.into_inner().unwrap();
+        let (sweep, test) = (
+            seen.find("sweep failed").unwrap(),
+            seen.find("tested").unwrap(),
+        );
+        assert!(sweep < test, "{seen}");
+        // Off unless configured.
+        assert!(
+            Config::from_json(&json!({}), std::env::temp_dir())
+                .sweep
+                .is_empty()
         );
     }
 

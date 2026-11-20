@@ -19,11 +19,12 @@ fmt:
     cd plugins && cargo fmt --all
 
 # Cargo never deletes build units it no longer uses (tens of GB within days).
-# Deletes units no build has read for 2 days (linked test binaries after 6 hours); runs at the start of `just test`,
-# so it also runs when tests keep failing.
-[doc("Delete stale build artifacts in target/ and plugins/target (dry=true to preview)")]
+# Deletes units no build has read for 2 days (linked test binaries after 6 hours), then, while
+# under 20 GB are free, the least recently used rest. Runs at the start of `just test` (so also
+# when tests keep failing) and before every self.check / self.eval (profiles/patches/selfhost.toml).
+[doc("Delete stale build artifacts in target/ and plugins/target (`just sweep true` previews)")]
 sweep dry="false":
-    @python3 scripts/sweep-target.py {{ if dry == "true" { "--dry-run" } else { "" } }} target plugins/target
+    @python3 scripts/sweep-target.py --min-free-gb 20 {{ if dry == "true" { "--dry-run" } else { "" } }} target plugins/target
 
 # Kernel lines excluding tests (budget: 5,000)
 loc:
@@ -151,7 +152,7 @@ _daemon-build:
 # output), then deletes merged `pdh/sub-*` branches with `git branch -d`.
 # Unmerged or dirty ones are listed, not touched. `just clean-worktrees true`
 # only shows what it would do.
-[doc("Remove merged subagent worktrees and branches (dry=true to preview)")]
+[doc("Remove merged subagent worktrees and branches (`just sweep true` previews)")]
 clean-worktrees dry="false":
     #!/usr/bin/env bash
     set -euo pipefail

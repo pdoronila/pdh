@@ -9,7 +9,9 @@
 # Worktree builds share this checkout's compiled dependencies (Cargo
 # build-dir = target/) but put their binaries in target/selfhost, so they never
 # replace the running target/debug/pdh. Kept builds go to
-# $PDH_HOME/builds/<commit>/.
+# $PDH_HOME/builds/<commit>/. Every self.check links a new set of test
+# binaries into the shared target/, so `just sweep` runs first (stale units,
+# then least recently used ones while under 20 GB are free).
 
 # ui.screenshot: builds the worktree's pdh-gui and shows the model a
 # screenshot of it (macOS; Screen Recording permission for the app that
@@ -21,4 +23,4 @@ wasm = "../../plugins-dist/tool-ui"
 [[plugin]]
 slot = "selfhost"
 native = "selfhost"
-config = { repo = "../..", evals = "../../evals", dist = "../../plugins-dist", target_dir = "../../target/selfhost", build_dir = "../../target" }
+config = { repo = "../..", evals = "../../evals", dist = "../../plugins-dist", target_dir = "../../target/selfhost", build_dir = "../../target", sweep = [["just", "sweep"]] }
