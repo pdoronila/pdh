@@ -133,7 +133,9 @@ pub fn create(fs: &dyn Files, input: &Value) -> Result<Value, String> {
 }
 
 struct Hunk {
-    old_start: usize,
+    /// The `-start` of `@@ -start,len +start,len @@`; `None` for a bare
+    /// `@@` (or `@@ <context> @@`), which is found by its lines alone.
+    old_start: Option<usize>,
     old: Vec<String>,
     new: Vec<String>,
 }
@@ -176,7 +178,7 @@ fn parse(diff: &str) -> Result<Vec<FilePatch>, String> {
             i += 2;
             continue;
         }
-        if let Some(header) = l.strip_prefix("@@ ") {
+        if let Some(header) = l.strip_prefix("@@") {
             let file = files
                 .last_mut()
                 .ok_or("a hunk before any `---`/`+++` header")?;
@@ -185,15 +187,17 @@ fn parse(diff: &str) -> Result<Vec<FilePatch>, String> {
                 .next()
                 .and_then(|r| r.strip_prefix('-'))
                 .and_then(|r| r.split(',').next())
-                .and_then(|n| n.parse::<usize>().ok())
-                .ok_or_else(|| format!("line {}: bad hunk header {l:?}", i + 1))?;
+                .and_then(|n| n.parse::<usize>().ok());
             let mut hunk = Hunk {
                 old_start,
                 old: Vec::new(),
                 new: Vec::new(),
             };
+            // Empty lines at the end of a hunk are usually the diff's own
+            // trailing newline, not blank context; they are dropped below.
+            let mut trailing_empty = 0;
             i += 1;
-            while i < lines.len() && !lines[i].starts_with("@@ ") && !lines[i].starts_with("--- ") {
+            while i < lines.len() && !lines[i].starts_with("@@") && !lines[i].starts_with("--- ") {
                 let line = lines[i];
                 match line.chars().next() {
                     Some(' ') => {
@@ -206,12 +210,24 @@ fn parse(diff: &str) -> Result<Vec<FilePatch>, String> {
                     None => {
                         hunk.old.push(String::new());
                         hunk.new.push(String::new());
+                        trailing_empty += 1;
+                        i += 1;
+                        continue;
                     }
                     Some(_) => {
                         return Err(format!("line {}: unexpected {line:?} in a hunk", i + 1));
                     }
                 }
+                trailing_empty = 0;
                 i += 1;
+            }
+            hunk.old.truncate(hunk.old.len() - trailing_empty);
+            hunk.new.truncate(hunk.new.len() - trailing_empty);
+            if hunk.old_start.is_none() && hunk.old.is_empty() {
+                return Err(format!(
+                    "line {}: a hunk without line numbers needs context lines (` ` or `-`) to place it",
+                    i
+                ));
             }
             file.hunks.push(hunk);
             continue;
@@ -220,6 +236,13 @@ fn parse(diff: &str) -> Result<Vec<FilePatch>, String> {
     }
     if files.is_empty() {
         return Err("no `---`/`+++` file headers found; is this a unified diff?".into());
+    }
+    if let Some(f) = files.iter().find(|f| f.hunks.is_empty()) {
+        let path = f.new_path.as_ref().or(f.old_path.as_ref());
+        return Err(format!(
+            "{}: no hunks (`@@` lines followed by ` `, `-` and `+` lines); nothing was changed",
+            path.map_or("the diff", String::as_str)
+        ));
     }
     Ok(files)
 }
@@ -247,18 +270,32 @@ pub fn apply(fs: &dyn Files, diff: &str) -> Result<Value, String> {
         };
         let trailing_newline = original.ends_with('\n') || original.is_empty();
         let mut lines: Vec<String> = original.lines().map(str::to_owned).collect();
-        // Apply hunks bottom-up so earlier offsets stay valid.
-        let mut order: Vec<&Hunk> = f.hunks.iter().collect();
-        order.sort_by_key(|h| std::cmp::Reverse(h.old_start));
-        for (n, h) in order.iter().enumerate() {
-            let at = locate(&lines, h).ok_or_else(|| {
-                format!(
-                    "{target}: hunk {} (@@ -{}) does not match the file; nothing was changed. Re-read the file and rebuild the diff.",
-                    f.hunks.len() - n,
-                    h.old_start
-                )
-            })?;
-            lines.splice(at..at + h.old.len(), h.new.iter().cloned());
+        let mismatch = |n: usize, h: &Hunk| {
+            let at = h
+                .old_start
+                .map(|s| format!(" (@@ -{s})"))
+                .unwrap_or_default();
+            format!(
+                "{target}: hunk {n}{at} does not match the file, or matches it in more than one place; nothing was changed. Re-read the file and rebuild the diff."
+            )
+        };
+        if f.hunks.iter().all(|h| h.old_start.is_some()) {
+            // Apply hunks bottom-up so earlier offsets stay valid.
+            let mut order: Vec<(usize, &Hunk)> = f.hunks.iter().enumerate().collect();
+            order.sort_by_key(|(_, h)| std::cmp::Reverse(h.old_start));
+            for (n, h) in order {
+                let at = locate(&lines, h, 0).ok_or_else(|| mismatch(n + 1, h))?;
+                lines.splice(at..at + h.old.len(), h.new.iter().cloned());
+            }
+        } else {
+            // Without line numbers, hunks apply in order, each found after
+            // the one before it.
+            let mut from = 0;
+            for (n, h) in f.hunks.iter().enumerate() {
+                let at = locate(&lines, h, from).ok_or_else(|| mismatch(n + 1, h))?;
+                lines.splice(at..at + h.old.len(), h.new.iter().cloned());
+                from = at + h.new.len();
+            }
         }
         let mut text = lines.join("\n");
         if trailing_newline && !text.is_empty() {
@@ -273,19 +310,21 @@ pub fn apply(fs: &dyn Files, diff: &str) -> Result<Value, String> {
     Ok(json!({ "applied": summary }))
 }
 
-/// Where the hunk's old lines are: at the stated line if they match there,
-/// else the unique place they match.
-fn locate(lines: &[String], h: &Hunk) -> Option<usize> {
+/// Where the hunk's old lines are, at or after `from`: at the stated line
+/// if they match there, else the unique place they match.
+fn locate(lines: &[String], h: &Hunk, from: usize) -> Option<usize> {
     if h.old.is_empty() {
-        return Some(h.old_start.min(lines.len()));
+        return h.old_start.map(|s| s.min(lines.len()));
     }
     let fits =
         |at: usize| at + h.old.len() <= lines.len() && lines[at..at + h.old.len()] == h.old[..];
-    let stated = h.old_start.saturating_sub(1);
-    if fits(stated) {
+    if let Some(stated) = h.old_start.map(|s| s.saturating_sub(1))
+        && stated >= from
+        && fits(stated)
+    {
         return Some(stated);
     }
-    let found: Vec<usize> = (0..lines.len()).filter(|&i| fits(i)).collect();
+    let found: Vec<usize> = (from..lines.len()).filter(|&i| fits(i)).collect();
     (found.len() == 1).then(|| found[0])
 }
 
@@ -359,6 +398,47 @@ mod tests {
         );
         create(&fs, &json!({"path":"src/new.rs","content":"y"})).unwrap();
         assert_eq!(fs.read("src/new.rs").unwrap(), "y");
+    }
+
+    #[test]
+    fn hunks_without_line_numbers_are_placed_by_their_context() {
+        // The shape a model sent in a live eval: bare `@@`, then a blank
+        // line from the diff's trailing newline.
+        let fs = mem(&[(
+            "k.rs",
+            "struct S {\n    a: u8,\n}\n\nfn f() {\n    one();\n}\n\nfn g() {\n    one();\n}\n",
+        )]);
+        let diff = "--- a/k.rs\n+++ b/k.rs\n@@\n struct S {\n     a: u8,\n+    b: u8,\n }\n@@ fn g() @@\n fn g() {\n-    one();\n+    two();\n }\n\n";
+        apply(&fs, diff).unwrap();
+        assert_eq!(
+            fs.read("k.rs").unwrap(),
+            "struct S {\n    a: u8,\n    b: u8,\n}\n\nfn f() {\n    one();\n}\n\nfn g() {\n    two();\n}\n"
+        );
+        // Context that fits twice is refused, not guessed.
+        let err = apply(
+            &fs,
+            "--- a/k.rs\n+++ b/k.rs\n@@\n {\n-    one();\n+    x();\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("more than one place"), "{err}");
+        // Each hunk is searched after the previous one.
+        let fs = mem(&[("d.txt", "x\ny\nx\ny\n")]);
+        apply(
+            &fs,
+            "--- a/d.txt\n+++ b/d.txt\n@@\n-x\n+X\n y\n x\n@@\n-y\n+Y\n",
+        )
+        .unwrap();
+        assert_eq!(fs.read("d.txt").unwrap(), "X\ny\nx\nY\n");
+    }
+
+    #[test]
+    fn a_diff_with_no_hunks_is_an_error_not_a_success() {
+        let fs = mem(&[("a.txt", "one\n")]);
+        let err = apply(&fs, "--- a/a.txt\n+++ b/a.txt\n one\n+two\n").unwrap_err();
+        assert!(err.contains("a.txt: no hunks"), "{err}");
+        let err = apply(&fs, "--- a/a.txt\n+++ b/a.txt\n@@\n+two\n").unwrap_err();
+        assert!(err.contains("needs context lines"), "{err}");
+        assert_eq!(fs.read("a.txt").unwrap(), "one\n");
     }
 
     #[test]
