@@ -226,7 +226,7 @@ fn start_daemon(endpoint: &Endpoint) -> Result<(), ClientError> {
     let err = log
         .try_clone()
         .map_err(|e| ClientError::Start(e.to_string()))?;
-    std::process::Command::new(&bin)
+    let child = std::process::Command::new(&bin)
         .arg("daemon")
         .env("PDH_HOME", &endpoint.home)
         .stdin(std::process::Stdio::null())
@@ -237,6 +237,12 @@ fn start_daemon(endpoint: &Endpoint) -> Result<(), ClientError> {
         .process_group(0)
         .spawn()
         .map_err(|e| ClientError::Start(format!("{}: {e}", bin.display())))?;
+    // Reap it when it exits, so it does not linger as a zombie of this
+    // client (which `pdh daemon stop` would wait on).
+    std::thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
     Ok(())
 }
 

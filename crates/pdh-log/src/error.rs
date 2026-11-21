@@ -39,6 +39,16 @@ pub enum LogError {
     #[error("log file is empty")]
     Empty,
 
+    #[error("the log was closed")]
+    Closed,
+
+    /// Another sink (this process or another one) still writes this log.
+    #[error("{} is being written by another process (waited {waited:?})", path.display())]
+    Busy {
+        path: std::path::PathBuf,
+        waited: std::time::Duration,
+    },
+
     #[error("blob {hash}: {problem}")]
     Blob { hash: String, problem: String },
 }

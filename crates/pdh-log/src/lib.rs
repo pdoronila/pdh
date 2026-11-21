@@ -23,4 +23,4 @@ pub use chain::{canonical_json, event_hash};
 pub use error::LogError;
 pub use event::{ChainHash, Event, EventDraft, PluginRef, ScopeId, SessionId, SpanId};
 pub use reader::{Reader, VerifyReport, VerifyingReader, verify, verify_blobs, verify_with_head};
-pub use sink::{DEFAULT_BLOB_THRESHOLD, JsonlSink, SinkStats};
+pub use sink::{DEFAULT_BLOB_THRESHOLD, JsonlSink, LOCK_WAIT, SinkStats};

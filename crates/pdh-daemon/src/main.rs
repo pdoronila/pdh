@@ -598,6 +598,28 @@ async fn daemon(args: &[String]) -> Result<()> {
             if !status.success() {
                 bail!("could not signal pid {}", info.pid);
             }
+            // Wait for it to exit: it closes its sessions on the way out, and a
+            // daemon started before then would resume them while it still
+            // writes their logs.
+            // Alive unless gone or a zombie (exited, its parent client has
+            // not reaped it yet).
+            let alive = || {
+                std::process::Command::new("ps")
+                    .args(["-o", "stat=", "-p", &info.pid.to_string()])
+                    .output()
+                    .is_ok_and(|o| {
+                        let stat = String::from_utf8_lossy(&o.stdout);
+                        let stat = stat.trim();
+                        !stat.is_empty() && !stat.starts_with('Z')
+                    })
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while alive() {
+                if std::time::Instant::now() > deadline {
+                    bail!("pid {} is still shutting down after 30s", info.pid);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
             println!("stopped pid {}", info.pid);
             return Ok(());
         }

@@ -547,8 +547,11 @@ impl Actor {
                 _ => {}
             }
         }
-        if let Err(error) = self.shared.lock().bus.flush() {
-            tracing::error!(%error, "failed to flush log on shutdown");
+        // Closing releases the log's writer lock even while `Kernel`
+        // handles live on, so the session can be resumed (here or by the
+        // next daemon).
+        if let Err(error) = self.shared.lock().bus.close() {
+            tracing::error!(%error, "failed to close the log on shutdown");
         }
     }
 

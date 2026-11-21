@@ -148,6 +148,11 @@ impl Bus {
         Ok(self.sink.flush()?)
     }
 
+    /// Flushes and lets go of the log so another kernel can resume it.
+    pub(crate) fn close(&mut self) -> Result<(), KernelError> {
+        Ok(self.sink.close()?)
+    }
+
     fn write_and_dispatch(&mut self, draft: EventDraft) -> Result<u64, KernelError> {
         // The log gets the stored form (redacted, blobs referenced);
         // subscribers get it with blobs inlined.

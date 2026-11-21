@@ -7,6 +7,31 @@ use std::time::{Duration, Instant};
 use crate::blob::{BlobStore, offload};
 use crate::{ChainHash, Event, EventDraft, LogError, Redactor, SessionId, event_hash, verify};
 
+/// How long [`JsonlSink::open`] waits for another writer to let go of a log.
+pub const LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// Takes the exclusive lock that makes a sink the log's only writer, waiting
+/// up to `wait` for another holder (a daemon still shutting the session
+/// down) to close it. The lock goes with the file when the sink is dropped.
+fn lock(file: &File, path: &Path, wait: Duration) -> Result<(), LogError> {
+    let started = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(LogError::Busy {
+                    path: path.to_owned(),
+                    waited: wait,
+                });
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+
 /// Default size above which payload parts move to the blob store.
 pub const DEFAULT_BLOB_THRESHOLD: usize = 8 * 1024;
 
@@ -17,6 +42,9 @@ pub const DEFAULT_BLOB_THRESHOLD: usize = 8 * 1024;
 /// largest parts moved into the session's [`BlobStore`].
 ///
 /// Writes are buffered; nothing is durable until [`JsonlSink::flush`].
+///
+/// A sink holds an exclusive lock on its file, so two sinks (in one process
+/// or two) never interleave lines with clashing seqs.
 pub struct JsonlSink {
     writer: BufWriter<File>,
     session: SessionId,
@@ -25,6 +53,8 @@ pub struct JsonlSink {
     redactor: Option<Arc<Redactor>>,
     blobs: Option<(BlobStore, usize)>,
     stats: SinkStats,
+    /// Set by [`JsonlSink::close`]: the lock is released, appends fail.
+    closed: bool,
 }
 
 /// Counters for log overhead.
@@ -47,7 +77,8 @@ impl JsonlSink {
         let file = OpenOptions::new()
             .append(true)
             .create_new(true)
-            .open(path)?;
+            .open(path.as_ref())?;
+        lock(&file, path.as_ref(), Duration::ZERO)?;
         Ok(Self::new(
             BufWriter::new(file),
             session,
@@ -65,6 +96,7 @@ impl JsonlSink {
             redactor: None,
             blobs: None,
             stats: SinkStats::default(),
+            closed: false,
         }
     }
 
@@ -85,12 +117,20 @@ impl JsonlSink {
     }
 
     /// Verifies an existing, non-empty log and resumes appending after its
-    /// last event.
+    /// last event. Waits up to [`LOCK_WAIT`] for another writer to close it.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LogError> {
+        Self::open_waiting(path, LOCK_WAIT)
+    }
+
+    /// [`Self::open`], waiting up to `wait` for the lock. The lock is taken
+    /// before the log is read, so the last events of a writer that was still
+    /// closing are part of the chain this sink continues.
+    pub fn open_waiting(path: impl AsRef<Path>, wait: Duration) -> Result<Self, LogError> {
         let path = path.as_ref();
+        let file = OpenOptions::new().append(true).open(path)?;
+        lock(&file, path, wait)?;
         let report = verify(path)?;
         let session = report.session.ok_or(LogError::Empty)?;
-        let file = OpenOptions::new().append(true).open(path)?;
         Ok(Self::new(
             BufWriter::new(file),
             session,
@@ -108,6 +148,9 @@ impl JsonlSink {
     /// Like [`Self::append`], also returning the event with its blobs
     /// inlined (still redacted): what live subscribers should see.
     pub fn append_full(&mut self, mut draft: EventDraft) -> Result<(Event, Event), LogError> {
+        if self.closed {
+            return Err(LogError::Closed);
+        }
         let started = Instant::now();
         if let Some(redactor) = &self.redactor {
             self.stats.redactions += redactor.redact_value(&mut draft.payload) as u64;
@@ -157,6 +200,19 @@ impl JsonlSink {
     pub fn flush(&mut self) -> Result<(), LogError> {
         self.writer.flush()?;
         self.writer.get_ref().sync_data()?;
+        Ok(())
+    }
+
+    /// Flushes and releases the writer lock while the sink is still alive
+    /// (its owner may outlive the session); later appends fail with
+    /// [`LogError::Closed`]. Closing twice is a no-op.
+    pub fn close(&mut self) -> Result<(), LogError> {
+        if self.closed {
+            return Ok(());
+        }
+        self.flush()?;
+        self.closed = true;
+        self.writer.get_ref().unlock()?;
         Ok(())
     }
 

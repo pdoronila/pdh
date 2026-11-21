@@ -232,6 +232,47 @@ fn reopen_resumes_chain() {
 }
 
 #[test]
+fn a_second_writer_waits_for_the_first_and_continues_its_chain() {
+    let (_dir, path, _, _) = write_log(2);
+    let mut first = JsonlSink::open(&path).unwrap();
+    let busy = JsonlSink::open_waiting(&path, std::time::Duration::from_millis(100));
+    assert!(
+        matches!(busy, Err(LogError::Busy { .. })),
+        "{:?}",
+        busy.err()
+    );
+
+    // The first writer's last events (a daemon still shutting down) land
+    // before the second reads the head, so seqs never clash.
+    let waiter = {
+        let path = path.clone();
+        std::thread::spawn(move || JsonlSink::open(&path).unwrap())
+    };
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    first.append(draft(2)).unwrap();
+    first.append(draft(3)).unwrap();
+    drop(first);
+    let mut second = waiter.join().unwrap();
+    assert_eq!(second.next_seq(), 4);
+    assert_eq!(second.append(draft(4)).unwrap().seq, 4);
+    second.flush().unwrap();
+    assert_eq!(verify(&path).unwrap().count, 5);
+}
+
+#[test]
+fn a_closed_sink_lets_go_and_refuses_appends() {
+    let (_dir, path, _, _) = write_log(1);
+    let mut first = JsonlSink::open(&path).unwrap();
+    first.append(draft(1)).unwrap();
+    first.close().unwrap();
+    first.close().unwrap();
+    assert!(matches!(first.append(draft(9)), Err(LogError::Closed)));
+    // Still alive, yet another writer gets the log at once.
+    let second = JsonlSink::open_waiting(&path, std::time::Duration::ZERO).unwrap();
+    assert_eq!(second.next_seq(), 2);
+}
+
+#[test]
 fn create_refuses_existing_file() {
     let (_dir, path, _, _) = write_log(1);
     assert!(matches!(
