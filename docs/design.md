@@ -351,7 +351,7 @@ Because the skill is generated from the same WIT files and templates the build u
 
 ### Creator mode
 
-Creator mode is a profile: the normal plugin set plus `pdh.creator`, which provides these tools:
+Creator mode is a patch on the coding profile (`profiles/patches/creator.toml`): the normal plugin set plus `pdh.creator`, which provides these tools:
 
 | Tool | Does |
 | --- | --- |

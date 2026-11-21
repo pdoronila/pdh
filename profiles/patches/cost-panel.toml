@@ -1,6 +1,0 @@
-# The cost panel (TUI Panels tab, pdh-gui). Prices are USD per million
-# tokens, keyed by the model name in model.response.
-[[plugin]]
-slot = "cost"
-wasm = "../../plugins-dist/cost-panel"
-config = { prices = { "deepseek-chat" = { input_per_mtok = 0.27, output_per_mtok = 1.10, cached_per_mtok = 0.07 } } }

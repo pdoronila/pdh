@@ -1,28 +1,28 @@
 # Agent with the scripted model, for tests and demos without an API key.
 # Use with fixtures/sample-repo as the workspace:
-#   pdh run --profile profiles/mock.toml --workspace fixtures/sample-repo --yes "Fix the failing test"
+#   pdh run --profile profiles/test/mock.toml --workspace fixtures/sample-repo --yes "Fix the failing test"
 
 [[plugin]]
 slot = "model"
-wasm = "../plugins-dist/model-mock"
+wasm = "../../plugins-dist/model-mock"
 config = { fixture = ".pdh/mock-fix.json" }
 
 [[plugin]]
 slot = "policy"
-wasm = "../plugins-dist/policy-basic"
+wasm = "../../plugins-dist/policy-basic"
 config = { rules = [{ tool = "fs.*", action = "allow" }, { tool = "shell.*", action = "ask", reason = "runs a command without a sandbox" }], default = "deny" }
 
 [[plugin]]
 slot = "fs"
-wasm = "../plugins-dist/tool-fs"
+wasm = "../../plugins-dist/tool-fs"
 
 [[plugin]]
 slot = "shell"
-wasm = "../plugins-dist/tool-shell"
+wasm = "../../plugins-dist/tool-shell"
 
 [[plugin]]
 slot = "loop"
-wasm = "../plugins-dist/loop-react"
+wasm = "../../plugins-dist/loop-react"
 config = { max_steps = 12 }
 
 [[plugin]]
@@ -31,7 +31,7 @@ native = "tool-registry"
 
 [[plugin]]
 slot = "session"
-wasm = "../plugins-dist/session-store"
+wasm = "../../plugins-dist/session-store"
 
 [[plugin]]
 slot = "exec"
@@ -39,12 +39,12 @@ native = "host-exec"
 
 [[plugin]]
 slot = "prompt"
-wasm = "../plugins-dist/prompt-assembler"
+wasm = "../../plugins-dist/prompt-assembler"
 
 [[plugin]]
 slot = "prompt-base"
-wasm = "../plugins-dist/prompt-base"
+wasm = "../../plugins-dist/prompt-base"
 
 [[plugin]]
 slot = "rules"
-wasm = "../plugins-dist/prompt-project-rules"
+wasm = "../../plugins-dist/prompt-project-rules"

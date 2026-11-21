@@ -1,0 +1,12 @@
+# Creator mode on top of coding: plugin_scaffold, plugin_build, plugin_trial,
+# plugin_promote, plugin_rollback, mode_save, pdh_inspect and pdh_log_query.
+# plugin_promote and plugin_rollback always ask you, whatever the policy says.
+# Promoted plugins go to $PDH_HOME/plugins with a provenance.json; `pdh --safe`
+# boots without them.
+#   pdh run --profile coding --patch profiles/patches/creator.toml "Add a tool that counts TODO comments"
+
+[[plugin]]
+slot = "creator"
+native = "creator"
+# Every promote runs the eval suite first (ADR 0012); a regression blocks it.
+config = { evals = "../../evals", evals_required = true }

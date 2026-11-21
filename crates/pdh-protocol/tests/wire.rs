@@ -44,7 +44,7 @@ fn every_method_round_trips() {
     let calls: Vec<(Call, Value)> = vec![
         (
             SessionCreate {
-                profile: "profiles/mock.toml".into(),
+                profile: "profiles/test/mock.toml".into(),
                 workspace: "/ws".into(),
                 env: [("K".to_string(), "v".to_string())].into(),
                 title: None,
@@ -53,7 +53,7 @@ fn every_method_round_trips() {
                 agent: None,
             }
             .into(),
-            json!({"method":"session.create","params":{"profile":"profiles/mock.toml","workspace":"/ws","env":{"K":"v"}}}),
+            json!({"method":"session.create","params":{"profile":"profiles/test/mock.toml","workspace":"/ws","env":{"K":"v"}}}),
         ),
         (
             SessionList {}.into(),

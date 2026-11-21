@@ -44,10 +44,10 @@ async fn turn(name: &str, fixture: Value, prompt: &str) -> Value {
     let ws = tmp.join("ws");
     copy_dir(&repo().join("fixtures/sample-repo"), &ws);
     std::fs::write(ws.join(".pdh/run.json"), fixture.to_string()).unwrap();
-    let profile = std::fs::read_to_string(repo().join("profiles/mock.toml"))
+    let profile = std::fs::read_to_string(repo().join("profiles/test/mock.toml"))
         .unwrap()
         .replace(
-            "../plugins-dist",
+            "../../plugins-dist",
             &repo().join("plugins-dist").display().to_string(),
         )
         .replace(".pdh/mock-fix.json", ".pdh/run.json");

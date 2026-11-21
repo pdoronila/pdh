@@ -78,9 +78,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 /// A mock profile (test plugins) whose model reads `fixture`.
 fn mock_profile_text(fixture: &str) -> String {
-    std::fs::read_to_string(repo_root().join("profiles/mock.toml"))
+    std::fs::read_to_string(repo_root().join("profiles/test/mock.toml"))
         .unwrap()
-        .replace("../plugins-dist", &dist().display().to_string())
+        .replace("../../plugins-dist", &dist().display().to_string())
         .replace(".pdh/mock-fix.json", fixture)
 }
 
@@ -117,11 +117,11 @@ impl Rig {
             &r.join("fixtures/sample-repo"),
         );
         // The profiles the eval tasks run on (`mock_profile`).
-        std::fs::create_dir_all(r.join("profiles")).unwrap();
+        std::fs::create_dir_all(r.join("profiles/test")).unwrap();
         for p in ["mock.toml", "mock-coding.toml"] {
             std::fs::copy(
-                repo_root().join("profiles").join(p),
-                r.join("profiles").join(p),
+                repo_root().join("profiles/test").join(p),
+                r.join("profiles/test").join(p),
             )
             .unwrap();
         }

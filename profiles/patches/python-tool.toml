@@ -1,4 +1,0 @@
-# The example Python process plugin (py.wordcount).
-[[plugin]]
-slot = "pytool"
-process = "../../plugins-dist/example-tool-py"

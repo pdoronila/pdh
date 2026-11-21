@@ -34,7 +34,8 @@ Phase 10: self-hosting
 - cargo pdh new-plugin <name> --world <tool|model|policy|loop|ui|prompt|command|service>-plugin   # templates in crates/pdh-templates
 - cargo pdh gen-skill [--check]   # regenerate skills/pdh-plugin-authoring/SKILL.md (CI fails on drift)
 - pdh --safe <command>            # built-in plugins only (no self-created or user plugins)
-- profile `creator`: Creator mode (plugin_scaffold/build/trial/promote; promotes always need a human)
+- pdh run --profile coding --patch profiles/patches/creator.toml ...   # Creator mode (plugin_scaffold/build/trial/promote; promotes always need a human)
+- profiles: `coding` (daily driver), `minimal` (no Claude); the scripted-model `mock`/`mock-coding` live in profiles/test (hidden from the picker; `--profile mock` still works)
 - pdh run --profile mock --workspace fixtures/sample-repo --yes "Fix the failing test"   # agent without an API key (via the daemon; --in-process for no daemon)
 - pdh log tree|stats|search|export last ; pdh replay last --swap model=<profile.toml>
 - profile `coding`: Claude on your plan by default (claude-plan via `claude -p`; Command Code fallback), edit/search/cargo/git tools, web.search+fetch, agent.run subagents (worktrees), compaction

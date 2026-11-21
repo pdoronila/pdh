@@ -66,7 +66,7 @@ dev: plugins
     #!/usr/bin/env bash
     set -euo pipefail
     ws=$(mktemp -d) && cp -R fixtures/sample-repo/. "$ws"
-    cargo run -q -p pdh-daemon -- run --profile profiles/mock.toml --workspace "$ws" --yes "Fix the failing test"
+    cargo run -q -p pdh-daemon -- run --profile profiles/test/mock.toml --workspace "$ws" --yes "Fix the failing test"
 
 # ---- running PDH itself -----------------------------------------------------
 

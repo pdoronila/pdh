@@ -138,7 +138,7 @@ fn the_shipped_patches_compose_onto_the_shipped_profiles() {
         .collect();
     patches.sort();
     assert!(patches.len() >= 4);
-    for profile in ["minimal", "mock", "commandcode", "coding"] {
+    for profile in ["minimal", "test/mock", "test/mock-coding", "coding"] {
         let c = compose(
             &root.join(format!("profiles/{profile}.toml")),
             home.path(),
@@ -153,13 +153,6 @@ fn the_shipped_patches_compose_onto_the_shipped_profiles() {
             c.profile.entry("sandbox").unwrap().native.as_deref(),
             Some("sandbox-apple")
         );
-        let cost = c.profile.entry("cost").unwrap().wasm.clone().unwrap();
-        assert!(
-            cost.ends_with("plugins-dist/cost-panel"),
-            "{}",
-            cost.display()
-        );
-        assert!(c.profile.entry("pytool").is_some() && c.profile.entry("subagent").is_some());
         let hooks = c.profile.entry("hooks").unwrap().wasm.clone().unwrap();
         assert!(hooks.ends_with("plugins-dist/hooks"), "{}", hooks.display());
         let mcp = c.profile.entry("mcp").unwrap().process.clone().unwrap();
@@ -168,6 +161,12 @@ fn the_shipped_patches_compose_onto_the_shipped_profiles() {
             "{}",
             mcp.display()
         );
+        for native in ["creator", "selfhost"] {
+            assert_eq!(
+                c.profile.entry(native).unwrap().native.as_deref(),
+                Some(native)
+            );
+        }
     }
     // The coding profile keeps its native subagents beside the Claude one.
     let coding = compose(&root.join("profiles/coding.toml"), home.path(), &patches).unwrap();

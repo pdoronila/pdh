@@ -107,9 +107,9 @@ fn copy_dir(from: &Path, to: &Path) {
 
 /// The repo's mock profile with plugin paths pointed at the test build.
 pub fn mock_profile(dir: &Path) -> PathBuf {
-    let text = std::fs::read_to_string(repo_root().join("profiles/mock.toml"))
+    let text = std::fs::read_to_string(repo_root().join("profiles/test/mock.toml"))
         .unwrap()
-        .replace("../plugins-dist", &dist().display().to_string());
+        .replace("../../plugins-dist", &dist().display().to_string());
     let path = dir.join("profile.toml");
     std::fs::write(&path, text).unwrap();
     path
@@ -369,9 +369,9 @@ pub mod sse {
 
 /// A profile like the mock one, with the model slot replaced by `model`.
 pub fn profile_with_model(dir: &Path, name: &str, model: &str) -> PathBuf {
-    let text = std::fs::read_to_string(repo_root().join("profiles/mock.toml"))
+    let text = std::fs::read_to_string(repo_root().join("profiles/test/mock.toml"))
         .unwrap()
-        .replace("../plugins-dist", &dist().display().to_string());
+        .replace("../../plugins-dist", &dist().display().to_string());
     let start = text.find("[[plugin]]\nslot = \"model\"").unwrap();
     let end = start + text[start..].find("\n\n").unwrap();
     let text = format!(

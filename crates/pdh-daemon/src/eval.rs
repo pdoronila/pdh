@@ -44,7 +44,7 @@ pub struct Task {
     pub kind: String,
     /// The model-mock script (responses) for the deterministic suite.
     pub mock: Option<Value>,
-    /// The profile (`profiles/<name>.toml`) the deterministic suite runs
+    /// The profile (`profiles/test/<name>.toml`) the deterministic suite runs
     /// the task on; `mock` unless the task needs the coding tools. Live runs
     /// always use `coding`.
     pub mock_profile: String,
@@ -563,15 +563,16 @@ struct RunCtx<'a> {
 impl RunCtx<'_> {
     /// The task's composed profile, written into `dir`.
     fn profile(&self, task: &Task, dir: &Path) -> Result<PathBuf, DaemonError> {
-        let base = match self.agent {
-            Some(_) => "coding",
-            None => task.mock_profile.as_str(),
+        // Live runs use `coding`; mock runs the scripted profiles in
+        // profiles/test.
+        let path = match self.agent {
+            Some(_) => self.suite.repo.join("profiles/coding.toml"),
+            None => self
+                .suite
+                .repo
+                .join("profiles/test")
+                .join(format!("{}.toml", task.mock_profile)),
         };
-        let path = self
-            .suite
-            .repo
-            .join("profiles")
-            .join(format!("{base}.toml"));
         let mut composed = profile::compose_with(&path, self.home, self.patches, false)?;
         let p = &mut composed.profile;
         match self.agent {

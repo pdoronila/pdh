@@ -58,6 +58,12 @@ rules = [
   { tool = "git.log", action = "allow" },
   { tool = "web.*", action = "allow" },
   { tool = "load_skill", action = "allow" },
+  # Creator mode (patches/creator.toml): inspecting PDH and building and
+  # trying plugins are free; promote and rollback are guarded.
+  { tool = "pdh_*", action = "allow" },
+  { tool = "plugin_scaffold", action = "allow" },
+  { tool = "plugin_build", action = "allow" },
+  { tool = "plugin_trial", action = "allow" },
   # Changing the workspace and checking it.
   { tool = "edit.*", action = "allow" },
   { tool = "fs.write", action = "allow" },

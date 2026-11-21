@@ -265,8 +265,9 @@ impl Profile {
     }
 }
 
-/// `--profile` takes a path, or a name looked up in `$PDH_HOME/profiles`
-/// and then `./profiles`.
+/// `--profile` takes a path, or a name looked up in `$PDH_HOME/profiles`,
+/// `./profiles`, then `./profiles/test` (the scripted-model profiles, kept
+/// out of the New session list).
 pub fn locate(profile: &str, home: &Path) -> Result<PathBuf, DaemonError> {
     let as_path = PathBuf::from(profile);
     if as_path.extension().is_some() || as_path.components().count() > 1 {
@@ -276,6 +277,7 @@ pub fn locate(profile: &str, home: &Path) -> Result<PathBuf, DaemonError> {
     [
         home.join("profiles").join(&file),
         PathBuf::from("profiles").join(&file),
+        PathBuf::from("profiles/test").join(&file),
     ]
     .into_iter()
     .find(|p| p.is_file())

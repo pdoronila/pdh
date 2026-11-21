@@ -1,6 +1,6 @@
 # Run shell tools and process plugins in an Apple container (macOS 26+).
 # Needs `container system start` once.
-#   pdh run --profile commandcode --patch profiles/patches/sandbox-apple.toml ...
+#   pdh run --profile coding --patch profiles/patches/sandbox-apple.toml ...
 # Network stays off unless the policy allows the `sandbox.network` call.
 
 [[plugin]]
