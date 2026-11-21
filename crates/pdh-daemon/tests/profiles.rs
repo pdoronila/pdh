@@ -181,3 +181,64 @@ fn the_shipped_patches_compose_onto_the_shipped_profiles() {
         Some("subagent")
     );
 }
+
+/// A profile may extend another: the parent composes first and the child
+/// is a layer over it. codemaxing is coding with Opus for plan mode and
+/// Sonnet otherwise, starting in plan mode.
+#[test]
+fn codemaxing_extends_coding_and_plans_on_opus() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let home = TempDir::new().unwrap();
+    let coding = compose(&root.join("profiles/coding.toml"), home.path(), &[]).unwrap();
+    let max = compose(&root.join("profiles/codemaxing.toml"), home.path(), &[]).unwrap();
+    assert_eq!(max.default_mode.as_deref(), Some("plan"));
+    assert_eq!(coding.default_mode, None);
+    let slots = |c: &pdh_daemon::profile::Composed| -> Vec<String> {
+        c.profile.plugins.iter().map(|e| e.slot.clone()).collect()
+    };
+    assert_eq!(slots(&max), slots(&coding), "same plugins as coding");
+    let model = &max.profile.entry("model").unwrap();
+    assert!(
+        model
+            .wasm
+            .as_ref()
+            .unwrap()
+            .ends_with("plugins-dist/router")
+    );
+    assert_eq!(model.config["models"][0], "claude-plan/claude-sonnet-5-5");
+    assert_eq!(
+        model.config["agent"], "default",
+        "the parent's config stays"
+    );
+    assert!(max.layers.iter().any(|l| l.source.ends_with("coding.toml")));
+
+    // In plan mode the router gets the Opus list.
+    let mut plan = max.profile.clone();
+    pdh_daemon::mode::apply(&mut plan, "plan").unwrap();
+    assert_eq!(
+        plan.entry("model").unwrap().config["models"][0],
+        "claude-plan/claude-opus-5-5"
+    );
+    let mut ask = max.profile.clone();
+    pdh_daemon::mode::apply(&mut ask, "ask").unwrap();
+    assert_eq!(
+        ask.entry("model").unwrap().config["models"][0],
+        "claude-plan/claude-sonnet-5-5"
+    );
+
+    // Cycles and missing parents name the file.
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.toml"), "extends = \"b\"\n").unwrap();
+    std::fs::write(dir.path().join("b.toml"), "extends = \"a\"\n").unwrap();
+    std::fs::write(dir.path().join("c.toml"), "extends = \"nope\"\n").unwrap();
+    std::fs::write(dir.path().join("d.toml"), "default_mode = \"yolo\"\n").unwrap();
+    for (file, says) in [("a", "cycle"), ("c", "nope"), ("d", "default_mode")] {
+        let err = compose(&dir.path().join(format!("{file}.toml")), home.path(), &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(says), "{file}: {err}");
+    }
+}

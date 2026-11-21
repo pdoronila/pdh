@@ -1,0 +1,9 @@
+# Opus 5.5 plans, Sonnet 5.5 implements: sessions start in plan mode (read-only,
+# routed to Opus); approving the plan switches the mode, and routing to Sonnet.
+# Everything else is the coding profile.
+extends = "coding"
+default_mode = "plan"
+
+[[plugin]]
+slot = "model"
+config = { models = ["claude-plan/claude-sonnet-5-5", "commandcode/deepseek/deepseek-v4-flash"], mode_models = { plan = ["claude-plan/claude-opus-5-5", "claude-plan/claude-sonnet-5-5"] } }
