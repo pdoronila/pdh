@@ -1,0 +1,19 @@
+[plugin]
+id = "pdh.memory"
+version = "0.1.0"
+kind = "wasm"
+artifact = "memory.wasm"
+world = "service-plugin"
+
+# Memory across sessions (docs/adr/0018): the memory.* tools, a prompt
+# section with what is remembered, and memory@1 `list` for /memory. Kept in
+# its own folder (/data, by default $PDH_HOME/data/pdh.memory), never in the
+# workspace.
+[services]
+provide = ["memory@1", "prompt-section@1", "tool@1"]
+
+[capabilities]
+fs = ["data:rw"]
+
+[config]
+schema = "config.schema.json"

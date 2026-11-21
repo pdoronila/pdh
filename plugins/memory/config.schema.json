@@ -1,0 +1,8 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "max_section_chars": { "type": "integer", "minimum": 0, "description": "Most characters of memory indexes put in the prompt (default 8000)." }
+  },
+  "additionalProperties": false
+}

@@ -58,6 +58,7 @@ rules = [
   { tool = "git.log", action = "allow" },
   { tool = "web.*", action = "allow" },
   { tool = "load_skill", action = "allow" },
+  { tool = "memory.*", action = "allow" },
   # Creator mode (patches/creator.toml): inspecting PDH and building and
   # trying plugins are free; promote and rollback are guarded.
   { tool = "pdh_*", action = "allow" },
@@ -160,6 +161,13 @@ dirs = ["../skills"]
 [[plugin]]
 slot = "cost"
 wasm = "../plugins-dist/cost-panel"
+
+# Memory across sessions: memory.* tools and a prompt section with what is
+# remembered about you and this project (kept in $PDH_HOME/data/pdh.memory,
+# never in the workspace). /memory shows it (docs/adr/0018).
+[[plugin]]
+slot = "memory"
+wasm = "../plugins-dist/memory"
 
 # The session's trajectory: a timeline and one row per step, as a "Trajectory"
 # tab beside the chat (region main, docs/adr/0017).

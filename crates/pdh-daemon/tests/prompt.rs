@@ -235,3 +235,69 @@ async fn workspace_agent_skills_folders_are_read_too() {
         outputs[2].payload
     );
 }
+
+/// Memory lasts across sessions: what one session saves about the project
+/// is in the next session's prompt on the same workspace and not on another
+/// workspace; user memories are in both.
+#[tokio::test(flavor = "multi_thread")]
+async fn memories_reach_later_sessions_by_scope() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("memory-data");
+    let patch = format!(
+        "[[plugin]]\nslot = \"model\"\nconfig = {{ fixture = \".pdh/mem.json\" }}\n\n[[plugin]]\nslot = \"memory\"\nwasm = \"{}/memory\"\ndata = \"{}\"\n\n[[plugin]]\nslot = \"policy\"\nconfig = {{ rules = [{{ tool = \"memory.*\", action = \"allow\" }}] }}\n",
+        common::dist().display(),
+        data.display()
+    );
+    let profile = compose(dir.path(), &patch);
+    let script = |ws: &Path, responses: serde_json::Value| {
+        std::fs::write(
+            ws.join(".pdh/mem.json"),
+            serde_json::json!({ "responses": responses }).to_string(),
+        )
+        .unwrap();
+    };
+    let first = workspace("sample-repo");
+    script(
+        first.path(),
+        serde_json::json!([
+            { "tool_calls": [
+                { "name": "memory.save", "input": { "scope": "project", "name": "Test command", "description": "how tests run here", "text": "sh test.sh" } },
+                { "name": "memory.save", "input": { "scope": "user", "name": "style", "description": "likes terse answers", "text": "Keep it short." } }
+            ] },
+            { "text": "saved" }
+        ]),
+    );
+    run(
+        &profile,
+        first.path(),
+        &dir.path().join("a.jsonl"),
+        "Remember",
+    )
+    .await;
+    let saved: Vec<_> = events_hydrated(&dir.path().join("a.jsonl"))
+        .into_iter()
+        .filter(|e| e.topic == "memory.saved")
+        .collect();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].payload["name"], "test-command");
+
+    // Same workspace, a new session: both memories are in the prompt.
+    script(first.path(), serde_json::json!([{ "text": "hi" }]));
+    run(&profile, first.path(), &dir.path().join("b.jsonl"), "Hi").await;
+    let system = system_text(&events_hydrated(&dir.path().join("b.jsonl")));
+    assert!(
+        system.contains("- test-command: how tests run here"),
+        "{system}"
+    );
+    assert!(system.contains("- style: likes terse answers"), "{system}");
+
+    // Another workspace: only the user memory.
+    let other = workspace("sample-repo");
+    script(other.path(), serde_json::json!([{ "text": "hi" }]));
+    run(&profile, other.path(), &dir.path().join("c.jsonl"), "Hi").await;
+    let system = system_text(&events_hydrated(&dir.path().join("c.jsonl")));
+    assert!(!system.contains("test-command"), "{system}");
+    assert!(system.contains("- style: likes terse answers"), "{system}");
+    // Nothing was written into either workspace.
+    assert!(!first.path().join(".pdh/memory").exists());
+}

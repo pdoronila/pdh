@@ -7,7 +7,7 @@ world = "command-plugin"
 
 [services]
 provide = ["command@1"]
-optional = ["skill@1"]
+optional = ["skill@1", "memory@1"]
 
 # Reads the workspace to complete @file names; writes nothing.
 [capabilities]

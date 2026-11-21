@@ -2,7 +2,7 @@
 //! session commands (`/new`, `/title`, `/fork`, `/retry`, `/undo`,
 //! `/rewind`, `/agent`, `/model`, `/stop`, `/copy`, `/clear`, `/panels`),
 //! settings (`/mode`, `/patch`, `/refresh`, docs/adr/0018), plan mode
-//! (`/plan`), prompt shortcuts (`/review`, `/diff`, `/init`),
+//! (`/plan`), `/memory`, prompt shortcuts (`/review`, `/diff`, `/init`),
 //! every skill as `/<skill>`, `/help`, and `@file` completion over the
 //! workspace.
 //!
@@ -119,6 +119,13 @@ const BUILT_IN: &[(&str, &[&str], &str, &str, &str)] = &[
         "settings",
     ),
     (
+        "memory",
+        &[],
+        "",
+        "Show what PDH remembers about you and this project",
+        "settings",
+    ),
+    (
         "review",
         &[],
         "[focus]",
@@ -141,6 +148,17 @@ const BUILT_IN: &[(&str, &[&str], &str, &str, &str)] = &[
     ),
     ("help", &["?"], "", "List the commands", "help"),
 ];
+
+/// `/memory`: what the memory plugin holds, as a note.
+async fn memory() -> Value {
+    match host::call_service("memory@1".into(), "list".into(), "{}".into()).await {
+        Ok(out) => {
+            let v: Value = serde_json::from_str(&out).unwrap_or_default();
+            json!({ "note": v["markdown"].as_str().unwrap_or("Nothing remembered yet.") })
+        }
+        Err(_) => json!({ "note": "No memory plugin in this session's profile." }),
+    }
+}
 
 fn info(name: &str, aliases: &[&str], args: &str, summary: &str, category: &str) -> Value {
     json!({ "name": name, "aliases": aliases, "args": args, "summary": summary, "category": category })
@@ -360,6 +378,7 @@ impl Guest for Commands {
             .unwrap_or(name);
         let out = match name.as_str() {
             "help" => help(&skills().await),
+            "memory" => memory().await,
             n if BUILT_IN.iter().any(|(b, ..)| *b == n) => run_built_in(n, args, &context)?,
             skill => {
                 if !skills().await.iter().any(|(s, _)| s == skill) {
