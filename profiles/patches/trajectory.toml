@@ -1,0 +1,5 @@
+# The trajectory view (docs/adr/0017): a "Trajectory" tab beside the chat in
+# pdh-gui (region main), and in the TUI's Panels tab. Already in `coding`.
+[[plugin]]
+slot = "trajectory"
+wasm = "../../plugins-dist/trajectory"

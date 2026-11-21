@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use pdh_protocol::view::Node;
 use serde_json::{Map, Value};
 
-/// Something the user can trigger in a view.
+/// Something the user can trigger in a view (a button, a form submit or a
+/// toolbar chip).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Action {
     pub plugin: String,
@@ -49,6 +50,13 @@ pub fn actions(all: &BTreeMap<(String, String), Node>) -> Vec<Action> {
                 command: command.clone(),
                 args: args.clone(),
             }),
+            Node::Toolbar { items } => out.extend(items.iter().map(|i| Action {
+                plugin: plugin.clone(),
+                view: view.clone(),
+                label: i.label.clone(),
+                command: i.command.clone(),
+                args: i.args.clone(),
+            })),
             Node::Form {
                 fields,
                 submit,
@@ -92,4 +100,35 @@ pub fn blocks(children: &[Node]) -> Vec<Block<'_>> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn toolbar_chips_are_actions_in_draw_order() {
+        let tree = Node::parse(&json!({"type": "panel", "children": [
+            {"type": "toolbar", "items": [
+                {"label": "All", "command": "filter", "args": {"show": "all"}, "on": true},
+                {"label": "Calls", "command": "filter", "args": {"show": "calls"}}
+            ]},
+            {"type": "button", "label": "Reset", "command": "reset"}
+        ]}));
+        let mut all = BTreeMap::new();
+        all.insert(("p".to_owned(), "v".to_owned()), tree);
+        let labels: Vec<_> = actions(&all)
+            .into_iter()
+            .map(|a| (a.label, a.args))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("All".to_owned(), json!({"show": "all"})),
+                ("Calls".to_owned(), json!({"show": "calls"})),
+                ("Reset".to_owned(), Value::Null),
+            ]
+        );
+    }
 }

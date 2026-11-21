@@ -170,3 +170,88 @@ async fn cost_panel_counts_rebuilds_and_resets() {
     );
     session.shutdown().await.unwrap();
 }
+
+/// The trajectory plugin (ADR 0017) in the `main` region: a mock turn with
+/// tool calls becomes USER, ASSISTANT and TOOL rows above a timeline, and
+/// its toolbar filter runs in the plugin.
+#[tokio::test(flavor = "multi_thread")]
+async fn trajectory_folds_a_turn_into_rows_and_a_timeline() {
+    let ws = workspace("sample-repo");
+    let dir = TempDir::new().unwrap();
+    let base = mock_profile(dir.path());
+    let patch = dir.path().join("trajectory.patch.toml");
+    std::fs::write(
+        &patch,
+        format!(
+            "[[plugin]]\nslot = \"trajectory\"\nwasm = \"{}\"\n",
+            dist().join("trajectory").display()
+        ),
+    )
+    .unwrap();
+    let composed = pdh_daemon::profile::compose(&base, dir.path(), &[patch]).unwrap();
+    let profile = dir.path().join("effective.toml");
+    std::fs::write(&profile, toml::to_string(&composed.profile).unwrap()).unwrap();
+    let log = dir.path().join("session.jsonl");
+
+    let session = start(&profile, ws.path(), &log, false).await;
+    session.run_turn("Fix the failing test").await.unwrap();
+    settle().await;
+    session.kernel().flush_log().unwrap();
+    let last = |log: &Path| {
+        let events = events_hydrated(log);
+        let e = events
+            .iter()
+            .rev()
+            .find(|e| e.topic == "ui.view.updated" && e.payload["plugin"] == "pdh.ui.trajectory")
+            .cloned()
+            .expect("a trajectory view");
+        assert_eq!(e.payload["view"], "trajectory");
+        assert_eq!(e.payload["region"], "main");
+        assert_eq!(e.payload["title"], "Trajectory");
+        Node::parse(&e.payload["tree"])
+    };
+    let tags = |tree: &Node| {
+        let mut out = Vec::new();
+        tree.walk(&mut |n| {
+            if let Node::Entry { tag, .. } = n {
+                out.push(tag.clone());
+            }
+        });
+        out
+    };
+    let tree = last(&log);
+    let all = tags(&tree);
+    for tag in ["USER", "ASSISTANT", "TOOL"] {
+        assert!(all.iter().any(|t| t == tag), "no {tag} row in {all:?}");
+    }
+    let mut lanes = None;
+    tree.walk(&mut |n| {
+        if let Node::Timeline { lanes: l, total_ms } = n {
+            assert!(*total_ms > 0);
+            lanes = Some(l.clone());
+        }
+    });
+    let lanes = lanes.expect("a timeline");
+    let labels: Vec<_> = lanes.iter().map(|l| l.label.as_str()).collect();
+    assert_eq!(labels, ["Input", "Model", "Tools"]);
+    assert!(!lanes[1].spans.is_empty(), "model spans");
+    assert!(!lanes[2].spans.is_empty(), "tool spans");
+    assert!(
+        tree.buttons().iter().any(|b| b.1 == "filter"),
+        "toolbar chips are actions"
+    );
+
+    // A toolbar chip's command filters the rows.
+    session
+        .ui_command("pdh.ui.trajectory", "filter", json!({ "show": "calls" }))
+        .await
+        .unwrap();
+    settle().await;
+    session.kernel().flush_log().unwrap();
+    let calls = tags(&last(&log));
+    assert!(
+        !calls.is_empty() && calls.iter().all(|t| t == "TOOL"),
+        "{calls:?}"
+    );
+    session.shutdown().await.unwrap();
+}

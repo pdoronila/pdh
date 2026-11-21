@@ -344,8 +344,15 @@ export!(Plugin);
 
 View tree nodes: `panel {title, children}`, `text`, `markdown`, `stat {label,
 value}`, `list {items}`, `table {columns, rows}`, `diff`, `terminal {stream,
-text}`, `button {label, command, args}`, `form {fields, submit}`. Unknown
-types render as a placeholder.
+text}`, `button {label, command, args}`, `form {fields, submit}`,
+`timeline {lanes: [{label, spans: [{start_ms, end_ms, tone, label}]}],
+total_ms}`, `entry {tag, tone, text, detail, indent, marker, meta}` (one
+log row; `detail` shows when it is expanded) and `toolbar {items: [{label,
+command, args, on}]}` (toggle chips that run commands like buttons). Tones
+are `user`, `context`, `model`, `tool`, `subagent` and `error`. Unknown
+types render as a placeholder. Place a view with `[ui.views.<id>] region =
+"right" | "bottom" | "status" | "main"`; `main` views are tabs beside the
+chat that replace the transcript (`plugins/trajectory`).
 
 ### command-plugin: slash commands and completions for the composer
 

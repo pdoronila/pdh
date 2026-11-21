@@ -29,7 +29,7 @@ Phase 10: self-hosting
 - pdh daemon [stop|status]   # clients start it on demand; state in $PDH_HOME/run
 - pdh tui                    # the TUI (cargo build -p pdh-tui first)
 - pdh gui                    # native client (macOS; cargo build -p pdh-gui first)
-- composer commands and @file completion are command-plugin WASM plugins (plugins/commands-core, ADR 0014); UI views pick a region in [ui.views.<id>]
+- composer commands and @file completion are command-plugin WASM plugins (plugins/commands-core, ADR 0014); UI views pick a region in [ui.views.<id>] (right|bottom|status|main; main = a tab beside Chat, e.g. plugins/trajectory, ADR 0017)
 - pdh run --patch profiles/patches/sandbox-apple.toml ...   # layered profile patches (also $PDH_HOME/profile.patch.toml)
 - cargo pdh new-plugin <name> --world <tool|model|policy|loop|ui|prompt|command|service>-plugin   # templates in crates/pdh-templates
 - cargo pdh gen-skill [--check]   # regenerate skills/pdh-plugin-authoring/SKILL.md (CI fails on drift)

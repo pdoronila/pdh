@@ -161,6 +161,12 @@ dirs = ["../skills"]
 slot = "cost"
 wasm = "../plugins-dist/cost-panel"
 
+# The session's trajectory: a timeline and one row per step, as a "Trajectory"
+# tab beside the chat (region main, docs/adr/0017).
+[[plugin]]
+slot = "trajectory"
+wasm = "../plugins-dist/trajectory"
+
 # Composer commands (/new, /fork, /retry, /model, skills as /<skill>) and @file
 # completion (docs/adr/0014).
 [[plugin]]

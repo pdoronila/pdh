@@ -46,6 +46,8 @@ pub enum Region {
     Bottom,
     /// A compact item in the header.
     Status,
+    /// A full-size alternative to the transcript (a tab beside "Chat").
+    Main,
 }
 
 impl Region {
@@ -54,6 +56,7 @@ impl Region {
         match s {
             Some("bottom") => Self::Bottom,
             Some("status") => Self::Status,
+            Some("main") => Self::Main,
             _ => Self::Right,
         }
     }

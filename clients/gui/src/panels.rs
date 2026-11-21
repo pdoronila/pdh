@@ -1,7 +1,9 @@
 //! UI plugin views (the declarative view tree), drawn natively: the same
 //! trees the TUI's Panels tab draws.
 
-use gpui::{AnyElement, Context, Hsla, SharedString, div, prelude::*, px};
+use std::collections::BTreeSet;
+
+use gpui::{AnyElement, Context, Hsla, SharedString, div, prelude::*, px, relative};
 use pdh_client::Region;
 use pdh_client::pdh_protocol::view::Node;
 use pdh_client::view_model::{self, Action, Block};
@@ -36,11 +38,101 @@ impl Root {
         let t = self.transcript()?;
         let tree = t.views.get(&(plugin.to_owned(), view.to_owned()))?;
         let actions = view_model::actions(&t.views);
-        let mut index = actions
+        let index = actions
             .iter()
             .position(|a| a.plugin == plugin && a.view == view)
             .unwrap_or(actions.len());
-        Some(render_node(tree, &actions, &mut index, cx))
+        let mut draw = Draw {
+            actions: &actions,
+            index,
+            expanded: &self.expanded,
+            view: format!("{plugin}/{view}"),
+            entries: 0,
+        };
+        Some(render_node(tree, &mut draw, cx))
+    }
+
+    /// The `main` view shown instead of the transcript, if one is chosen
+    /// (and still exists); `None` is the Chat tab.
+    pub(crate) fn main_chosen(&self) -> Option<(String, String)> {
+        let chosen = self.main_tab.as_ref()?;
+        self.region_views(Region::Main)
+            .into_iter()
+            .find(|(p, v, _)| (p, v) == (&chosen.0, &chosen.1))
+            .map(|(p, v, _)| (p, v))
+    }
+
+    /// Chooses a tab of the centre column: 0 is Chat, then `main` views.
+    pub(crate) fn choose_main_tab(&mut self, tab: usize) {
+        self.main_tab = tab.checked_sub(1).and_then(|i| {
+            self.region_views(Region::Main)
+                .into_iter()
+                .nth(i)
+                .map(|(p, v, _)| (p, v))
+        });
+    }
+
+    /// Tabs over the centre column ("Chat", then each `main` view); none
+    /// when there are no `main` views.
+    pub(crate) fn main_tab_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let views = self.region_views(Region::Main);
+        if views.is_empty() {
+            return None;
+        }
+        let chosen = self.main_chosen();
+        let titles = std::iter::once(("Chat".to_owned(), chosen.is_none())).chain(
+            views.iter().map(|(p, v, title)| {
+                (
+                    title.clone(),
+                    chosen.as_ref() == Some(&(p.clone(), v.clone())),
+                )
+            }),
+        );
+        let bar = div()
+            .flex_none()
+            .flex()
+            .gap_1()
+            .px_6()
+            .pt_2()
+            .pb_1()
+            .border_b_1()
+            .border_color(theme::border())
+            .children(titles.enumerate().map(|(i, (title, on))| {
+                let id = format!("main-tab-{i}");
+                div()
+                    .id(SharedString::from(id.clone()))
+                    .debug_selector(move || id)
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .text_xs()
+                    .cursor_pointer()
+                    .bg(if on { theme::raised() } else { theme::bg() })
+                    .text_color(if on { theme::fg() } else { theme::dim() })
+                    .hover(|s| s.text_color(theme::fg()))
+                    .child(title)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.choose_main_tab(i);
+                        cx.notify();
+                    }))
+            }));
+        Some(bar.into_any_element())
+    }
+
+    /// A `main` view, full size in place of the transcript.
+    pub(crate) fn main_view(&self, plugin: &str, view: &str, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("main-view")
+            .debug_selector(|| "main-view".into())
+            .size_full()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_6()
+            .py_4()
+            .flex()
+            .flex_col()
+            .children(self.view_body(plugin, view, cx))
+            .into_any_element()
     }
 
     /// Tabs over `views`; the chosen one (or the first) is `Some`.
@@ -150,14 +242,28 @@ impl Root {
     }
 }
 
-/// A view tree as GPUI elements. `index` walks `actions` in the same order
-/// `view_model::actions` lists them, so each button runs its own command.
-pub fn render_node(
-    n: &Node,
-    actions: &[Action],
-    index: &mut usize,
-    cx: &mut Context<Root>,
-) -> AnyElement {
+/// What drawing a view needs besides its nodes.
+pub struct Draw<'a> {
+    /// Every view's actions; `index` walks them in the order
+    /// `view_model::actions` lists them, so each button runs its own command.
+    pub actions: &'a [Action],
+    pub index: usize,
+    /// Expanded rows (`entry:` keys in `Root::expanded`).
+    pub expanded: &'a BTreeSet<String>,
+    /// `plugin/view`, to key the view's rows.
+    pub view: String,
+    /// Entries drawn so far (unique element ids).
+    pub entries: usize,
+}
+
+/// The `Root::expanded` key of an entry row: the view and the row's tag and
+/// text, so it survives re-renders that add rows.
+pub fn entry_key(view: &str, tag: &str, text: &str) -> String {
+    format!("entry:{view}:{tag}:{text}")
+}
+
+/// A view tree as GPUI elements.
+pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement {
     match n {
         Node::Panel { title, children } => {
             let mut el = div()
@@ -190,14 +296,14 @@ pub fn render_node(
                                 .child(div().child(value.to_owned()))
                         }),
                     )),
-                    Block::Node(c) => el.child(render_node(c, actions, index, cx)),
+                    Block::Node(c) => el.child(render_node(c, d, cx)),
                 };
             }
             el.into_any_element()
         }
         Node::Text { text } => div().child(text.clone()).into_any_element(),
         Node::Markdown { text } => {
-            markdown::render(text, &format!("view-md-{}", *index)).into_any_element()
+            markdown::render(text, &format!("view-md-{}", d.index)).into_any_element()
         }
         Node::Stat { label, value } => div()
             .flex()
@@ -211,13 +317,7 @@ pub fn render_node(
             .children(
                 items
                     .iter()
-                    .map(|i| {
-                        div()
-                            .flex()
-                            .gap_1()
-                            .child("•")
-                            .child(render_node(i, actions, index, cx))
-                    })
+                    .map(|i| div().flex().gap_1().child("•").child(render_node(i, d, cx)))
                     .collect::<Vec<_>>(),
             )
             .into_any_element(),
@@ -267,9 +367,9 @@ pub fn render_node(
             submit_label: label,
             ..
         } => {
-            let i = *index;
-            *index += 1;
-            let action = actions.get(i).cloned();
+            let i = d.index;
+            d.index += 1;
+            let action = d.actions.get(i).cloned();
             let mut el = button(&format!("action-{i}"), label, theme::accent());
             if let Some(action) = action {
                 el = el.on_click(cx.listener(move |this, _e, _w, cx| {
@@ -279,10 +379,197 @@ pub fn render_node(
             }
             div().flex().child(el).into_any_element()
         }
+        Node::Timeline { lanes, total_ms } => {
+            let total = (*total_ms).max(1) as f32;
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .text_xs()
+                .children(lanes.iter().map(|lane| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(52.))
+                                .flex_none()
+                                .text_color(theme::dim())
+                                .truncate()
+                                .child(lane.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(12.))
+                                .relative()
+                                .rounded_sm()
+                                .bg(theme::bg())
+                                .children(lane.spans.iter().map(|s| {
+                                    let start = (s.start_ms as f32 / total).clamp(0., 1.);
+                                    let width = (s.end_ms.saturating_sub(s.start_ms) as f32
+                                        / total)
+                                        .clamp(0., 1. - start);
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(relative(start))
+                                        .w(relative(width))
+                                        .min_w(px(2.))
+                                        .rounded_sm()
+                                        .bg(theme::tone(&s.tone))
+                                })),
+                        )
+                }))
+                .child(
+                    div()
+                        .ml(px(60.))
+                        .flex()
+                        .justify_between()
+                        .text_color(theme::dim())
+                        .child("0")
+                        .child(duration(*total_ms)),
+                )
+                .into_any_element()
+        }
+        Node::Entry {
+            tag,
+            tone,
+            text,
+            detail,
+            indent,
+            marker,
+            meta,
+        } => {
+            let key = entry_key(&d.view, tag, text);
+            let open = !detail.is_empty() && d.expanded.contains(&key);
+            let color = theme::tone(tone);
+            d.entries += 1;
+            let mut row = div()
+                .id(SharedString::from(format!(
+                    "entry-{}-{}",
+                    d.view, d.entries
+                )))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_1()
+                .rounded_sm()
+                .text_xs()
+                .child(
+                    div()
+                        .w(px(52.))
+                        .flex_none()
+                        .text_color(theme::accent())
+                        .truncate()
+                        .child(marker.clone()),
+                )
+                .child(div().flex_none().w(px(f32::from((*indent).min(3)) * 14.)))
+                .child(
+                    div()
+                        .flex_none()
+                        .px_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(color)
+                        .text_color(color)
+                        .child(tag.clone()),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(text.clone()))
+                .when(!meta.is_empty(), |r| {
+                    r.child(
+                        div()
+                            .flex_none()
+                            .text_color(theme::dim())
+                            .child(meta.clone()),
+                    )
+                });
+            if !detail.is_empty() {
+                row = row
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::raised()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.expanded.remove(&key) {
+                            this.expanded.insert(key.clone());
+                        }
+                        cx.notify();
+                    }));
+            }
+            div()
+                .flex()
+                .flex_col()
+                .child(row)
+                .when(open, |el| {
+                    el.child(
+                        div()
+                            .ml(px(66.))
+                            .p_2()
+                            .rounded_md()
+                            .bg(theme::code_bg())
+                            .font_family("Menlo")
+                            .text_xs()
+                            .flex()
+                            .flex_col()
+                            .children(detail.lines().map(|l| div().child(l.to_owned()))),
+                    )
+                })
+                .into_any_element()
+        }
+        Node::Toolbar { items } => {
+            let mut chips = Vec::with_capacity(items.len());
+            for item in items {
+                let i = d.index;
+                d.index += 1;
+                let mut chip = div()
+                    .id(SharedString::from(format!("action-{i}")))
+                    .px_2()
+                    .py_px()
+                    .rounded_md()
+                    .text_xs()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if item.on {
+                        theme::accent()
+                    } else {
+                        theme::border()
+                    })
+                    .bg(if item.on {
+                        theme::raised()
+                    } else {
+                        theme::bg()
+                    })
+                    .text_color(if item.on { theme::fg() } else { theme::dim() })
+                    .hover(|s| s.text_color(theme::fg()))
+                    .child(item.label.clone());
+                if let Some(action) = d.actions.get(i).cloned() {
+                    chip = chip.on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.run_action(&action);
+                        cx.notify();
+                    }));
+                }
+                chips.push(chip);
+            }
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(chips)
+                .into_any_element()
+        }
         Node::Unsupported { kind } => div()
             .text_color(theme::dim())
             .child(format!("[unsupported view node: {kind}]"))
             .into_any_element(),
+    }
+}
+
+fn duration(ms: u64) -> String {
+    match ms {
+        0..1_000 => format!("{ms}ms"),
+        1_000..60_000 => format!("{:.1}s", ms as f64 / 1_000.0),
+        _ => format!("{}m {:02}s", ms / 60_000, (ms % 60_000) / 1_000),
     }
 }
 

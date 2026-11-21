@@ -41,6 +41,8 @@ actions!(
         FocusComposer,
         PrevSession,
         NextSession,
+        ShowChat,
+        ShowMainView,
     ]
 );
 
@@ -230,6 +232,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-l", FocusComposer, c),
         KeyBinding::new("cmd-[", PrevSession, c),
         KeyBinding::new("cmd-]", NextSession, c),
+        KeyBinding::new("cmd-1", ShowChat, c),
+        KeyBinding::new("cmd-2", ShowMainView, c),
     ]);
 }
 
@@ -288,6 +292,8 @@ pub struct Root {
     pub(crate) models: Vec<String>,
     /// The chosen tab of each panel region.
     pub(crate) panel_tabs: HashMap<pdh_client::Region, (String, String)>,
+    /// The `main` view shown instead of the transcript (`None`: Chat).
+    pub(crate) main_tab: Option<(String, String)>,
     /// The current session's commands (`commands_for` names the session
     /// they belong to).
     pub(crate) commands: Vec<proto::CommandInfo>,
@@ -430,6 +436,7 @@ impl Root {
             agents: Vec::new(),
             models: Vec::new(),
             panel_tabs: HashMap::new(),
+            main_tab: None,
             commands: Vec::new(),
             commands_for: None,
             completions: Vec::new(),
@@ -1029,6 +1036,16 @@ impl Root {
         cx.notify();
     }
 
+    fn on_show_chat(&mut self, _: &ShowChat, _: &mut Window, cx: &mut Context<Self>) {
+        self.choose_main_tab(0);
+        cx.notify();
+    }
+
+    fn on_show_main_view(&mut self, _: &ShowMainView, _: &mut Window, cx: &mut Context<Self>) {
+        self.choose_main_tab(1);
+        cx.notify();
+    }
+
     fn on_toggle_panels(&mut self, _: &TogglePanels, _: &mut Window, cx: &mut Context<Self>) {
         self.ui.panels_open = !self.ui.panels_open;
         self.save_ui();
@@ -1173,6 +1190,8 @@ impl Render for Root {
             .on_action(cx.listener(Self::on_focus_composer))
             .on_action(cx.listener(Self::on_prev))
             .on_action(cx.listener(Self::on_next))
+            .on_action(cx.listener(Self::on_show_chat))
+            .on_action(cx.listener(Self::on_show_main_view))
             .capture_key_down(cx.listener(Self::on_key_capture))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.on_drop(paths, cx)))
             .on_mouse_move(cx.listener(Self::on_drag_move))
@@ -1203,7 +1222,11 @@ impl Render for Root {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(self.transcript_view(cx))
+                            .children(self.main_tab_bar(cx))
+                            .child(match self.main_chosen() {
+                                Some((p, v)) => self.main_view(&p, &v, cx),
+                                None => self.transcript_view(cx).into_any_element(),
+                            })
                             .children(self.bottom_view(cx))
                             .children(self.approval_bar(cx))
                             .children(self.note_view(cx))
@@ -1649,7 +1672,7 @@ pub fn chip(id: &str, label: &str) -> gpui::Stateful<gpui::Div> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use pdh_client::pdh_protocol::Event;
     use serde_json::json;
 
@@ -2162,6 +2185,113 @@ mod tests {
             root.expanded.extend(ids);
         });
         paint(cx);
+    }
+
+    /// The trajectory golden tree (region `main`, ADR 0017): a tab bar
+    /// appears over the centre column; clicking "Trajectory" replaces the
+    /// transcript (the composer stays), a chip runs its command, a row
+    /// expands, and "Chat" (or cmd-1) brings the transcript back.
+    #[gpui::test]
+    fn the_trajectory_tab_replaces_the_transcript(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let mut view = fixture().remove(0);
+        view.seq = 1_000;
+        view.topic = "ui.view.updated".into();
+        view.payload = serde_json::from_str(
+            &std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../fixtures/views/trajectory.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            for e in fixture() {
+                root.apply(Update::Event("s".into(), Box::new(e)), cx);
+            }
+        });
+        paint(cx);
+        // (GPUI keeps stale debug bounds across frames, so absence is
+        // checked through state, presence through bounds.)
+        assert!(
+            cx.debug_bounds("main-tab-0").is_none(),
+            "no bar without main views"
+        );
+        let transcript = cx.debug_bounds("transcript").expect("the transcript");
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Event("s".into(), Box::new(view)), cx);
+            assert!(
+                root.region_views(pdh_client::Region::Right).is_empty(),
+                "a main view is not a side panel"
+            );
+        });
+        paint(cx);
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r.main_chosen()),
+            None,
+            "Chat is first"
+        );
+        assert!(cx.debug_bounds("main-view").is_none());
+        let chat = cx.debug_bounds("main-tab-0").expect("the Chat tab");
+        let tab = cx.debug_bounds("main-tab-1").expect("the Trajectory tab");
+        assert!(tab.origin.x > chat.origin.x);
+        let below_bar = cx.debug_bounds("transcript").unwrap();
+        assert!(
+            below_bar.origin.y > transcript.origin.y,
+            "the bar sits above the transcript"
+        );
+        cx.simulate_click(tab.center(), Modifiers::none());
+        paint(cx);
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r.main_chosen()),
+            Some(("pdh.ui.trajectory".into(), "trajectory".into()))
+        );
+        let main = cx.debug_bounds("main-view").expect("the trajectory");
+        assert_eq!(main.origin, below_bar.origin, "in the transcript's place");
+        assert!(
+            h.root
+                .read_with(cx, |r, cx| r.composer.read(cx).text().is_empty()),
+            "the composer is still there"
+        );
+        // A toolbar chip runs the plugin's command.
+        h.sent();
+        h.root.update(cx, |root, _| {
+            let t = root.transcript().unwrap();
+            let calls = pdh_client::view_model::actions(&t.views)
+                .into_iter()
+                .find(|a| a.label == "Calls")
+                .unwrap();
+            root.run_action(&calls);
+        });
+        assert!(h.sent().iter().any(|c| matches!(c,
+            Cmd::UiCommand { command, args, .. }
+                if command == "filter" && args["show"] == "calls")));
+        // Rows with detail expand (client-local); painting them works.
+        h.root.update(cx, |root, _| {
+            root.expanded.insert(crate::panels::entry_key(
+                "pdh.ui.trajectory/trajectory",
+                "TOOL",
+                r#"fs.read {"path":"a"} → line one"#,
+            ));
+        });
+        paint(cx);
+        cx.simulate_click(chat.center(), Modifiers::none());
+        paint(cx);
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r.main_chosen()),
+            None,
+            "Chat returns"
+        );
+        cx.simulate_keystrokes("cmd-2");
+        paint(cx);
+        assert!(
+            h.root.read_with(cx, |r, _| r.main_chosen()).is_some(),
+            "cmd-2"
+        );
+        cx.simulate_keystrokes("cmd-1");
+        paint(cx);
+        assert_eq!(h.root.read_with(cx, |r, _| r.main_chosen()), None, "cmd-1");
     }
 
     fn command(name: &str, args: &str) -> proto::CommandInfo {

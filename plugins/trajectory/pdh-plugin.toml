@@ -1,0 +1,13 @@
+[plugin]
+id = "pdh.ui.trajectory"
+version = "0.1.0"
+kind = "wasm"
+artifact = "trajectory.wasm"
+world = "ui-plugin"
+
+[services]
+provide = ["ui@1"]
+
+[ui.views.trajectory]
+region = "main"
+title = "Trajectory"

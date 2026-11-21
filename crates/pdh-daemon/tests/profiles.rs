@@ -153,6 +153,12 @@ fn the_shipped_patches_compose_onto_the_shipped_profiles() {
             c.profile.entry("sandbox").unwrap().native.as_deref(),
             Some("sandbox-apple")
         );
+        let trajectory = c.profile.entry("trajectory").unwrap().wasm.clone().unwrap();
+        assert!(
+            trajectory.ends_with("plugins-dist/trajectory"),
+            "{}",
+            trajectory.display()
+        );
         let hooks = c.profile.entry("hooks").unwrap().wasm.clone().unwrap();
         assert!(hooks.ends_with("plugins-dist/hooks"), "{}", hooks.display());
         let mcp = c.profile.entry("mcp").unwrap().process.clone().unwrap();

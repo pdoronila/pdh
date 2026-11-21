@@ -13,6 +13,7 @@ impl Root {
     pub(crate) fn transcript_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut col = div()
             .id("transcript")
+            .debug_selector(|| "transcript".into())
             .track_scroll(&self.scroll)
             .size_full()
             .overflow_y_scroll()

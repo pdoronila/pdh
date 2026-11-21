@@ -290,6 +290,61 @@ fn the_panels_tab_renders_a_view_tree_and_runs_its_button() {
     );
 }
 
+/// The trajectory golden tree (region `main`, ADR 0017) shows in the Panels
+/// tab: timeline lanes, tagged rows and toolbar chips that run commands.
+#[test]
+fn the_panels_tab_renders_the_trajectory_view() {
+    let golden: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/views/trajectory.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut events = fixture();
+    let mut view = events.last().unwrap().clone();
+    view.seq += 1;
+    view.topic = "ui.view.updated".into();
+    view.payload = golden;
+    events.push(view);
+    let mut app = app_with(&events);
+    app.tab = Tab::Panels;
+    app.focus = Focus::Main;
+    let s = screen(&app, 120, 40);
+    for want in [
+        "pdh.ui.trajectory · trajectory",
+        "Trajectory",
+        "[● All]",
+        "[○ Calls]",
+        "Input",
+        "Model",
+        "Tools",
+        "█",
+        "Turn 1",
+        "[USER] Fix the test",
+        "[SYSTEM] System prompt · 2 sections · 315 tokens",
+        "[TOOL] fs.read",
+        "100ms",
+        "[SUBAGENT] Do the thing",
+        "[ERROR] Turn failed: no key",
+    ] {
+        assert!(s.contains(want), "missing {want:?}:\n{s}");
+    }
+    // Chips are actions: Down, Down selects "Calls".
+    app.on_key(key(KeyCode::Down));
+    app.on_key(key(KeyCode::Down));
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        vec![Action::UiCommand {
+            session: ID.into(),
+            plugin: "pdh.ui.trajectory".into(),
+            command: "filter".into(),
+            args: serde_json::json!({ "show": "calls" }),
+        }]
+    );
+}
+
 #[test]
 fn subagent_sessions_nest_under_their_parent() {
     let info = |id: &str, parent: Option<&str>| proto::SessionInfo {

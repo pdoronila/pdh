@@ -44,3 +44,19 @@ pub fn selection() -> Hsla {
 pub fn scrim() -> Hsla {
     rgba(0x0000_0099).into()
 }
+pub fn blue() -> Hsla {
+    rgb(0x61afef).into()
+}
+
+/// The color a view `tone` names (ADR 0017); unknown tones are dim.
+pub fn tone(tone: &str) -> Hsla {
+    match tone {
+        "user" => blue(),
+        "context" => purple(),
+        "model" => green(),
+        "tool" => yellow(),
+        "subagent" => accent(),
+        "error" => red(),
+        _ => dim(),
+    }
+}

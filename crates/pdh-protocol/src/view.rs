@@ -59,6 +59,38 @@ pub enum Node {
         #[serde(default = "submit_label")]
         submit_label: String,
     },
+    /// Horizontal lanes of spans on one time axis (docs/adr/0017): spans
+    /// are placed proportionally to `total_ms`.
+    Timeline {
+        #[serde(default)]
+        lanes: Vec<TimelineLane>,
+        #[serde(default)]
+        total_ms: u64,
+    },
+    /// One row of a log-like list: a colored `tag` badge, one line of
+    /// `text`, an optional `detail` shown when the row is expanded, a
+    /// nesting `indent` (0..=3), a gutter `marker` and right-aligned `meta`.
+    Entry {
+        #[serde(default)]
+        tag: String,
+        #[serde(default)]
+        tone: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        detail: String,
+        #[serde(default)]
+        indent: u8,
+        #[serde(default)]
+        marker: String,
+        #[serde(default)]
+        meta: String,
+    },
+    /// A row of toggle chips; each runs a command like a button.
+    Toolbar {
+        #[serde(default)]
+        items: Vec<ToolbarItem>,
+    },
     /// A node type this client doesn't know.
     Unsupported {
         kind: String,
@@ -72,6 +104,42 @@ pub struct Field {
     pub label: String,
     #[serde(default)]
     pub value: String,
+}
+
+/// One lane of a [`Node::Timeline`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct TimelineLane {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub spans: Vec<TimelineSpan>,
+}
+
+/// A span on a lane, in ms from the timeline's start. `tone` names a color
+/// (user, context, model, tool, subagent, error; clients dim unknown ones).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct TimelineSpan {
+    #[serde(default)]
+    pub start_ms: u64,
+    #[serde(default)]
+    pub end_ms: u64,
+    #[serde(default)]
+    pub tone: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+/// A chip of a [`Node::Toolbar`]; `on` highlights it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ToolbarItem {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default)]
+    pub on: bool,
 }
 
 fn submit_label() -> String {
@@ -151,6 +219,56 @@ impl Node {
                     .as_str()
                     .map_or_else(submit_label, str::to_owned),
             },
+            "timeline" => Node::Timeline {
+                lanes: value["lanes"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|l| TimelineLane {
+                                label: cell(&l["label"]),
+                                spans: l["spans"]
+                                    .as_array()
+                                    .map(|s| {
+                                        s.iter()
+                                            .map(|s| TimelineSpan {
+                                                start_ms: ms(&s["start_ms"]),
+                                                end_ms: ms(&s["end_ms"]),
+                                                tone: cell(&s["tone"]),
+                                                label: cell(&s["label"]),
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                total_ms: ms(&value["total_ms"]),
+            },
+            "entry" => Node::Entry {
+                tag: str_of("tag"),
+                tone: str_of("tone"),
+                text: cell(&value["text"]),
+                detail: cell(&value["detail"]),
+                indent: ms(&value["indent"]).min(3) as u8,
+                marker: cell(&value["marker"]),
+                meta: cell(&value["meta"]),
+            },
+            "toolbar" => Node::Toolbar {
+                items: value["items"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|i| ToolbarItem {
+                                label: cell(&i["label"]),
+                                command: cell(&i["command"]),
+                                args: i.get("args").cloned().unwrap_or(Value::Null),
+                                on: i["on"].as_bool().unwrap_or(false),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
             other => Node::Unsupported {
                 kind: if other.is_empty() {
                     "?".into()
@@ -161,18 +279,21 @@ impl Node {
         }
     }
 
-    /// Buttons in render order (for keyboard selection).
+    /// Buttons (and toolbar chips) in render order (for keyboard selection).
     pub fn buttons(&self) -> Vec<(&str, &str, &Value)> {
         let mut out = Vec::new();
-        self.walk(&mut |n| {
-            if let Node::Button {
+        self.walk(&mut |n| match n {
+            Node::Button {
                 label,
                 command,
                 args,
-            } = n
-            {
-                out.push((label.as_str(), command.as_str(), args));
-            }
+            } => out.push((label.as_str(), command.as_str(), args)),
+            Node::Toolbar { items } => out.extend(
+                items
+                    .iter()
+                    .map(|i| (i.label.as_str(), i.command.as_str(), &i.args)),
+            ),
+            _ => {}
         });
         out
     }
@@ -187,10 +308,112 @@ impl Node {
     }
 }
 
+/// A non-negative integer (floats truncate, strings parse, else 0).
+fn ms(v: &Value) -> u64 {
+    match v {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().map(|f| f.max(0.0) as u64))
+            .unwrap_or(0),
+        Value::String(s) => s.trim().parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 fn cell(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn trajectory_nodes_round_trip() {
+        let tree = Node::Panel {
+            title: "Trajectory".into(),
+            children: vec![
+                Node::Toolbar {
+                    items: vec![ToolbarItem {
+                        label: "All".into(),
+                        command: "filter".into(),
+                        args: json!({"show": "all"}),
+                        on: true,
+                    }],
+                },
+                Node::Timeline {
+                    lanes: vec![TimelineLane {
+                        label: "Model".into(),
+                        spans: vec![TimelineSpan {
+                            start_ms: 10,
+                            end_ms: 2600,
+                            tone: "model".into(),
+                            label: "claude".into(),
+                        }],
+                    }],
+                    total_ms: 3000,
+                },
+                Node::Entry {
+                    tag: "TOOL".into(),
+                    tone: "tool".into(),
+                    text: "fs.read {}".into(),
+                    detail: "full".into(),
+                    indent: 1,
+                    marker: "Turn 1".into(),
+                    meta: "2.6s".into(),
+                },
+            ],
+        };
+        let json = serde_json::to_value(&tree).unwrap();
+        assert_eq!(Node::parse(&json), tree);
+        let back: Node = serde_json::from_value(json).unwrap();
+        assert_eq!(back, tree);
+        assert_eq!(tree.buttons().len(), 1);
+    }
+
+    #[test]
+    fn trajectory_nodes_parse_leniently() {
+        let n = Node::parse(&json!({"type": "entry", "text": 5, "indent": 9}));
+        assert_eq!(
+            n,
+            Node::Entry {
+                tag: String::new(),
+                tone: String::new(),
+                text: "5".into(),
+                detail: String::new(),
+                indent: 3,
+                marker: String::new(),
+                meta: String::new(),
+            }
+        );
+        let n = Node::parse(&json!({"type": "timeline", "total_ms": 12.7,
+            "lanes": [{"label": "Tools", "spans": [{"start_ms": "3", "end_ms": 4.5}]}]}));
+        let Node::Timeline { lanes, total_ms } = n else {
+            panic!("not a timeline");
+        };
+        assert_eq!(total_ms, 12);
+        assert_eq!(
+            (lanes[0].spans[0].start_ms, lanes[0].spans[0].end_ms),
+            (3, 4)
+        );
+        let n = Node::parse(&json!({"type": "toolbar", "items": [{"label": "x"}]}));
+        assert_eq!(
+            n,
+            Node::Toolbar {
+                items: vec![ToolbarItem {
+                    label: "x".into(),
+                    ..Default::default()
+                }]
+            }
+        );
+        assert_eq!(
+            Node::parse(&json!({"type": "toolbar"})),
+            Node::Toolbar { items: vec![] }
+        );
     }
 }

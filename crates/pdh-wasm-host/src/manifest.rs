@@ -51,7 +51,7 @@ pub struct UiSection {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewMeta {
-    /// `right` (default), `bottom` or `status`; clients put unknown regions
+    /// `right` (default), `bottom`, `status` or `main`; clients put unknown regions
     /// on the right.
     pub region: Option<String>,
     /// Tab title; defaults to the view id.
