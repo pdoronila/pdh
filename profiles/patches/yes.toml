@@ -1,0 +1,9 @@
+# Approve every tool call without asking (like `pdh run --yes`).
+# Guarded tools (git.push, self.merge, self.upgrade, plugin_promote, ...) still
+# ask a human: the registry overrides policy for them.
+#   pdh run --profile coding --patch profiles/patches/yes.toml ...
+#   GUI: tick "yes" under Patches in the New session dialog.
+
+[[plugin]]
+slot = "policy"
+config = { default = "allow", rules = [] }
