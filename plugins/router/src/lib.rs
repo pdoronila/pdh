@@ -140,8 +140,14 @@ fn totals(v: &Value) -> (u64, f64) {
     )
 }
 
+/// Tokens a call counts against budgets: input and output, with prompt
+/// cache reads at a tenth (their price ratio). `input_tokens` is the whole
+/// prompt, cache reads included (the usage convention), so counting it whole
+/// charged every step for the entire cached context again.
 pub fn tokens_of(usage: &Value) -> u64 {
-    usage["input_tokens"].as_u64().unwrap_or(0) + usage["output_tokens"].as_u64().unwrap_or(0)
+    let input = usage["input_tokens"].as_u64().unwrap_or(0);
+    let cached = usage["cached_tokens"].as_u64().unwrap_or(0).min(input);
+    input - cached + cached.div_ceil(10) + usage["output_tokens"].as_u64().unwrap_or(0)
 }
 
 /// `{provider, model}` from an event payload.
@@ -587,6 +593,22 @@ export!(Plugin);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_reads_count_a_tenth_against_budgets() {
+        let usage =
+            json!({ "input_tokens": 140_000, "cached_tokens": 130_000, "output_tokens": 500 });
+        assert_eq!(tokens_of(&usage), 10_000 + 13_000 + 500);
+        // No cache field: everything counts; a bad cached value never underflows.
+        assert_eq!(
+            tokens_of(&json!({ "input_tokens": 10, "output_tokens": 2 })),
+            12
+        );
+        assert_eq!(
+            tokens_of(&json!({ "input_tokens": 10, "cached_tokens": 99 })),
+            1
+        );
+    }
 
     #[test]
     fn errors_are_classified() {

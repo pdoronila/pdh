@@ -692,9 +692,13 @@ async fn run_with_budget(
     )
 }
 
+/// Budget tokens of a `model.response`: cache reads count a tenth, as in
+/// the router (plugins/router `tokens_of`).
 fn tokens_of(p: &Value) -> u64 {
-    p["usage"]["input_tokens"].as_u64().unwrap_or(0)
-        + p["usage"]["output_tokens"].as_u64().unwrap_or(0)
+    let usage = &p["usage"];
+    let input = usage["input_tokens"].as_u64().unwrap_or(0);
+    let cached = usage["cached_tokens"].as_u64().unwrap_or(0).min(input);
+    input - cached + cached.div_ceil(10) + usage["output_tokens"].as_u64().unwrap_or(0)
 }
 
 impl ServiceObj for Service {
