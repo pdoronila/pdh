@@ -7,6 +7,8 @@
 mod common;
 
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use common::{dist, events, mock_profile, workspace};
 use pdh_daemon::{Approvals, Session, SessionOptions};
@@ -221,6 +223,87 @@ async fn budgets_refuse_and_survive_a_resume() {
         (exceeded[0]["scope"].as_str(), exceeded[0]["agent"].as_str()),
         (Some("agent"), Some("worker"))
     );
+}
+
+/// Answers every pending approval like a person at a client would.
+fn approver(session: &Arc<Session>, answer: bool) -> tokio::task::JoinHandle<()> {
+    let s = Arc::clone(session);
+    tokio::spawn(async move {
+        loop {
+            for e in s.pending_approvals() {
+                let _ = s.respond(e.payload["call_id"].as_str().unwrap_or_default(), answer);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+}
+
+/// A spent budget asks a human; each yes allows one more budget's worth and
+/// the turn goes on, a no refuses it. (`--yes` never answers the ask: the
+/// test above.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spent_budget_asks_and_a_yes_extends_it() {
+    for answer in [true, false] {
+        let ws = workspace("sample-repo");
+        script(
+            ws.path(),
+            "a.json",
+            json!([{ "text": "one" }, { "text": "two" }]),
+        );
+        script(ws.path(), "b.json", json!([]));
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("s.jsonl");
+        let profile = profile(
+            dir.path(),
+            r#"{ models = ["a"], agent = "worker", session_budget = { tokens = 10 } }"#,
+        );
+        let mut opts = options(profile, ws.path(), &log, false);
+        opts.approvals = Approvals::External;
+        let session = Arc::new(Session::start(opts).await.unwrap());
+        let person = approver(&session, answer);
+        assert_eq!(session.run_turn("first").await.unwrap()["text"], "one");
+        let second = session.run_turn("second").await;
+        person.abort();
+        let _ = person.await;
+        let session = Arc::try_unwrap(session).ok().unwrap();
+        session.shutdown().await.unwrap();
+        let events = events(&log);
+        let asks: Vec<_> = topic(&events, "tool.call.approval.requested");
+        assert!(!asks.is_empty());
+        assert_eq!(asks[0]["name"], "budget.extend");
+        assert_eq!(asks[0]["guarded"], true);
+        assert!(
+            asks[0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("allow another 10"),
+            "{}",
+            asks[0]["reason"]
+        );
+        let extended = topic(&events, "budget.extended");
+        if answer {
+            assert_eq!(second.unwrap()["text"], "two");
+            assert!(!extended.is_empty());
+            assert!(
+                extended
+                    .iter()
+                    .all(|e| e["tokens"] == 10 && e["scope"] == "session")
+            );
+            assert!(topic(&events, "budget.exceeded").is_empty());
+            // The status after the second call shows the raised limit.
+            let status = topic(&events, "budget.status");
+            let last = status.last().unwrap();
+            assert_eq!(
+                last["limit"]["tokens"].as_u64().unwrap(),
+                10 + 10 * extended.len() as u64
+            );
+        } else {
+            let err = second.unwrap_err().to_string();
+            assert!(err.contains("budget exceeded (session worker)"), "{err}");
+            assert!(extended.is_empty());
+            assert_eq!(asks.len(), 1);
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

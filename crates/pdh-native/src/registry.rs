@@ -231,6 +231,11 @@ impl Registry {
             "call_id": call_id, "name": args["name"], "input": args["input"],
             "reason": args["reason"], "external": true,
         });
+        // A guarded ask (a budget extension) needs a human: `--yes` refuses it.
+        let mut request = request;
+        if args["guarded"] == true {
+            request["guarded"] = json!(true);
+        }
         self.emit(
             "tool.call.approval.requested",
             request,

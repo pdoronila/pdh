@@ -22,6 +22,7 @@
     "session_budget": { "$ref": "#/$defs/budget", "description": "The session's limit, including subagents." },
     "daily_budget": { "$ref": "#/$defs/budget", "description": "Per local day, across sessions, in the budget-ledger@1 ledger." },
     "ledger": { "type": "string", "description": "Ledger name (default self-improvement)." },
+    "ask_to_extend": { "type": "boolean", "description": "When an agent or session budget runs out, ask a human (a guarded approval) to allow one more of it instead of refusing (default true). daily_budget never asks." },
     "self_improvement": { "type": "boolean", "description": "Refuse every request without a session_budget, a daily_budget and the ledger." },
     "cooldown_s": { "type": "integer", "minimum": 0, "description": "How long a failed provider waits (default 60; a retry-after wins)." },
     "fallback_on": {

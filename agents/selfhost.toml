@@ -6,6 +6,8 @@
 # $0 per token, so the limits are in tokens. Prompt cache reads count a tenth
 # (their price ratio), so a long cached context is not paid for in full every
 # step. A task is one session, subagents included.
+# When the task budget runs out you are asked whether to allow another one
+# (a guarded approval: `--yes` never answers it); the daily budget is a hard stop.
 
 [agent]
 description = "Improves PDH itself under hard per-task and per-day limits"

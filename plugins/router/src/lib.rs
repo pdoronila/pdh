@@ -27,9 +27,14 @@
 //!   dollars}`, priced by `model-catalog@1` (null when unpriced).
 //! - **Budgets:** `budget` (this agent) and `session_budget` (the session,
 //!   including what subagents report in `subagent.finished`). Over budget,
-//!   the request is refused and `budget.exceeded` logged. Spend is folded
-//!   from the log (`model.cost`, `subagent.finished`) on every request, so it
-//!   survives reloads and resumes.
+//!   the router asks a human (`tool-registry@1` `ask`, a guarded approval
+//!   named `budget.extend`) whether to allow one more budget's worth; a yes
+//!   is logged as `budget.extended {scope, agent, tokens, dollars}` and
+//!   raises that limit. A no, no registry, `ask_to_extend = false` or a
+//!   `daily_budget` (always hard) refuses the request and logs
+//!   `budget.exceeded`. Spend and extensions are folded from the log
+//!   (`model.cost`, `subagent.finished`, `budget.extended`) on every
+//!   request, so they survive reloads and resumes.
 //! - **Per-day budgets** (`daily_budget`) count every session's spend in a
 //!   `budget-ledger@1` ledger (`ledger`, default `self-improvement`).
 //! - **Self-improvement runs** (`self_improvement = true`, set by an agent
@@ -63,6 +68,23 @@ impl Budget {
         self.tokens.is_some() || self.dollars.is_some()
     }
 
+    /// This budget raised by the `(tokens, dollars)` a human allowed.
+    pub fn extended(&self, by: (u64, f64)) -> Self {
+        Self {
+            tokens: self.tokens.map(|t| t + by.0),
+            dollars: self.dollars.map(|d| d + by.1),
+        }
+    }
+
+    /// How a spend goes over this budget, if it does.
+    pub fn over(&self, tokens: u64, dollars: f64) -> Option<Value> {
+        match (self.tokens, self.dollars) {
+            (Some(t), _) if tokens >= t => Some(json!({ "tokens": t, "spent_tokens": tokens })),
+            (_, Some(d)) if dollars >= d => Some(json!({ "dollars": d, "spent_dollars": dollars })),
+            _ => None,
+        }
+    }
+
     fn from(v: &Value) -> Self {
         Self {
             tokens: v["tokens"].as_u64(),
@@ -80,6 +102,9 @@ pub struct Settings {
     pub daily_budget: Budget,
     pub ledger: String,
     pub self_improvement: bool,
+    /// Ask a human to extend an exhausted agent or session budget instead
+    /// of refusing (default true). Daily budgets never ask.
+    pub ask_to_extend: bool,
     pub cooldown: Duration,
     pub fallback_on: Vec<String>,
 }
@@ -108,6 +133,7 @@ impl Settings {
                 .unwrap_or("self-improvement")
                 .to_owned(),
             self_improvement: config["self_improvement"].as_bool().unwrap_or(false),
+            ask_to_extend: config["ask_to_extend"].as_bool().unwrap_or(true),
             cooldown: Duration::from_secs(config["cooldown_s"].as_u64().unwrap_or(60)),
             fallback_on,
         }
@@ -120,6 +146,17 @@ pub struct Spend {
     pub tokens: u64,
     pub dollars: f64,
     pub by_agent: HashMap<String, (u64, f64)>,
+    /// What humans allowed on top of each budget, by [`extension_key`].
+    pub extended: HashMap<String, (u64, f64)>,
+}
+
+/// The key a `budget.extended` scope and agent are kept under: the session
+/// budget is shared, an agent budget is per agent.
+pub fn extension_key(scope: &str, agent: &str) -> String {
+    match scope {
+        "agent" => format!("agent:{agent}"),
+        other => other.to_owned(),
+    }
 }
 
 impl Spend {
@@ -129,6 +166,15 @@ impl Spend {
         let a = self.by_agent.entry(agent.to_owned()).or_default();
         a.0 += tokens;
         a.1 += dollars;
+    }
+}
+
+/// `12.3M`, `450k`, `999`: token counts for people.
+pub fn human(n: u64) -> String {
+    match n {
+        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        n if n >= 10_000 => format!("{}k", n / 1000),
+        n => n.to_string(),
     }
 }
 
@@ -187,6 +233,15 @@ impl State {
                 self.spend.dollars += p["dollars"].as_f64().unwrap_or(0.0);
             }
             "model.selected" => self.selected = model_ref(p),
+            "budget.extended" => {
+                let key = extension_key(
+                    p["scope"].as_str().unwrap_or_default(),
+                    p["agent"].as_str().unwrap_or("default"),
+                );
+                let e = self.spend.extended.entry(key).or_default();
+                e.0 += p["tokens"].as_u64().unwrap_or(0);
+                e.1 += p["dollars"].as_f64().unwrap_or(0.0);
+            }
             _ => {}
         }
     }
@@ -204,7 +259,13 @@ fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
 /// Folds what the log has gained since the last call.
 fn catch_up() -> Result<(), String> {
     let last = with_state(|s| s.last);
-    let topics = ["model.cost", "subagent.finished", "model.selected"].map(String::from);
+    let topics = [
+        "model.cost",
+        "subagent.finished",
+        "model.selected",
+        "budget.extended",
+    ]
+    .map(String::from);
     let read: Value =
         serde_json::from_str(&host::read_log(last, &topics)?).map_err(|e| e.to_string())?;
     with_state(|s| {
@@ -343,61 +404,140 @@ impl Router {
             }
         }
         let day = today.unwrap_or((0, 0.0));
-        catch_up()?;
+        loop {
+            catch_up()?;
+            let Some((scope, budget, limit)) = self.first_over(day) else {
+                return Ok(());
+            };
+            // Agent and session budgets may be extended by a human; the
+            // daily one is the hard backstop.
+            if scope != "day"
+                && self.settings.ask_to_extend
+                && self.ask_to_extend(scope, &budget, &limit, cause).await?
+            {
+                continue;
+            }
+            emit(
+                "budget.exceeded",
+                json!({ "scope": scope, "agent": self.settings.agent, "limit": limit }),
+                cause,
+            )?;
+            return Err(format!(
+                "budget exceeded ({scope} {}): {limit}",
+                self.settings.agent
+            ));
+        }
+    }
+
+    /// Each configured budget with what it allows now (extensions included)
+    /// and what has been spent against it: `(scope, budget, tokens, dollars)`.
+    fn budgets(&self, day: Option<(u64, f64)>) -> Vec<(&'static str, Budget, u64, f64)> {
         let (spend, agent) = self.spent();
-        let checks = [
-            ("agent", &self.settings.budget, agent.0, agent.1),
+        let ext = |scope: &str| {
+            spend
+                .extended
+                .get(&extension_key(scope, &self.settings.agent))
+                .copied()
+                .unwrap_or_default()
+        };
+        vec![
+            (
+                "agent",
+                self.settings.budget.extended(ext("agent")),
+                agent.0,
+                agent.1,
+            ),
             (
                 "session",
-                &self.settings.session_budget,
+                self.settings.session_budget.extended(ext("session")),
                 spend.tokens,
                 spend.dollars,
             ),
-            ("day", &self.settings.daily_budget, day.0, day.1),
-        ];
-        for (scope, b, tokens, dollars) in checks {
-            let over = match (b.tokens, b.dollars) {
-                (Some(t), _) if tokens >= t => Some(json!({ "tokens": t, "spent_tokens": tokens })),
-                (_, Some(d)) if dollars >= d => {
-                    Some(json!({ "dollars": d, "spent_dollars": dollars }))
-                }
-                _ => None,
-            };
-            if let Some(limit) = over {
-                emit(
-                    "budget.exceeded",
-                    json!({ "scope": scope, "agent": self.settings.agent, "limit": limit }),
-                    cause,
-                )?;
-                return Err(format!(
-                    "budget exceeded ({scope} {}): {limit}",
-                    self.settings.agent
-                ));
-            }
+            (
+                "day",
+                self.settings.daily_budget.clone(),
+                day.map_or(0, |d| d.0),
+                day.map_or(0.0, |d| d.1),
+            ),
+        ]
+    }
+
+    /// The first budget the spend has reached, with how.
+    fn first_over(&self, day: (u64, f64)) -> Option<(&'static str, Budget, Value)> {
+        self.budgets(Some(day))
+            .into_iter()
+            .find_map(|(scope, b, tokens, dollars)| b.over(tokens, dollars).map(|l| (scope, b, l)))
+    }
+
+    /// Asks a human whether to allow one more of the configured budget for
+    /// `scope`; logs `budget.extended` on a yes. `false` when nobody can be
+    /// asked (no registry) or the answer is no.
+    async fn ask_to_extend(
+        &self,
+        scope: &str,
+        now: &Budget,
+        limit: &Value,
+        cause: Option<u64>,
+    ) -> Result<bool, String> {
+        let base = match scope {
+            "agent" => &self.settings.budget,
+            _ => &self.settings.session_budget,
+        };
+        let more = (base.tokens.unwrap_or(0), base.dollars.unwrap_or(0.0));
+        let what = match scope {
+            "agent" => format!("agent {}", self.settings.agent),
+            _ => format!("this task ({})", self.settings.agent),
+        };
+        let mut amounts = Vec::new();
+        if let (Some(t), Some(_)) = (now.tokens, base.tokens) {
+            amounts.push(format!(
+                "{} of {} tokens; allow another {}",
+                human(limit["spent_tokens"].as_u64().unwrap_or(t)),
+                human(t),
+                human(more.0)
+            ));
         }
-        Ok(())
+        if let (Some(d), Some(_)) = (now.dollars, base.dollars) {
+            amounts.push(format!(
+                "${:.2} of ${d:.2}; allow another ${:.2}",
+                limit["spent_dollars"].as_f64().unwrap_or(d),
+                more.1
+            ));
+        }
+        let reason = format!("budget reached for {what}: {}?", amounts.join(", "));
+        // Unique per ask: the newest seq folded moves on with every event.
+        let call_id = format!("budget-{scope}-{}", with_state(|s| s.last).unwrap_or(0));
+        let input = json!({ "scope": scope, "agent": self.settings.agent, "limit": limit,
+                            "allow_tokens": base.tokens.map(|_| more.0),
+                            "allow_dollars": base.dollars.map(|_| more.1) });
+        let answer = call_async(
+            "tool-registry@1",
+            "ask",
+            json!({ "call_id": call_id, "name": "budget.extend", "input": input,
+                    "reason": reason, "guarded": true, "cause": cause }),
+        )
+        .await;
+        let approved = match answer {
+            Ok(v) => v["approved"] == true,
+            Err(e) if e.starts_with("no provider for") => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if approved {
+            emit(
+                "budget.extended",
+                json!({ "scope": scope, "agent": self.settings.agent,
+                        "tokens": base.tokens.map(|_| more.0), "dollars": base.dollars.map(|_| more.1) }),
+                cause,
+            )?;
+        }
+        Ok(approved)
     }
 
     /// `budget.status {agent, scope, limit, spent}` for each configured
     /// budget (the cost panel shows them).
     fn budget_status(&self, cause: u64, day: Option<(u64, f64)>) -> Result<(), String> {
         catch_up()?;
-        let (spend, agent) = self.spent();
-        for (scope, b, tokens, dollars) in [
-            ("agent", &self.settings.budget, agent.0, agent.1),
-            (
-                "session",
-                &self.settings.session_budget,
-                spend.tokens,
-                spend.dollars,
-            ),
-            (
-                "day",
-                &self.settings.daily_budget,
-                day.map_or(0, |d| d.0),
-                day.map_or(0.0, |d| d.1),
-            ),
-        ] {
+        for (scope, b, tokens, dollars) in self.budgets(day) {
             if !b.is_set() {
                 continue;
             }
@@ -608,6 +748,30 @@ mod tests {
             tokens_of(&json!({ "input_tokens": 10, "cached_tokens": 99 })),
             1
         );
+    }
+
+    #[test]
+    fn extensions_fold_per_scope_and_raise_only_set_limits() {
+        let mut st = State::default();
+        for e in [
+            json!({ "topic": "budget.extended", "payload": { "scope": "session", "agent": "a", "tokens": 10 } }),
+            json!({ "topic": "budget.extended", "payload": { "scope": "session", "agent": "b", "tokens": 5 } }),
+            json!({ "topic": "budget.extended", "payload": { "scope": "agent", "agent": "a", "dollars": 2.0 } }),
+        ] {
+            st.fold(&e);
+        }
+        assert_eq!(st.spend.extended["session"], (15, 0.0));
+        assert_eq!(st.spend.extended["agent:a"], (0, 2.0));
+        let b = Budget {
+            tokens: Some(10),
+            dollars: None,
+        }
+        .extended((15, 2.0));
+        assert_eq!((b.tokens, b.dollars), (Some(25), None));
+        assert!(b.over(24, 99.0).is_none());
+        assert_eq!(b.over(25, 0.0).unwrap()["tokens"], 25);
+        assert_eq!(human(10_000_000), "10.0M");
+        assert_eq!(human(450_123), "450k");
     }
 
     #[test]

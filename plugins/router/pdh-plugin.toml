@@ -9,7 +9,7 @@ world = "service-plugin"
 # fallback, prices and budgets. Spend is folded from the log (read-log).
 [services]
 provide = ["model@1"]
-optional = ["model-provider@1", "model-catalog@1", "budget-ledger@1"]
+optional = ["model-provider@1", "model-catalog@1", "budget-ledger@1", "tool-registry@1"]
 
 [capabilities]
 log = true
