@@ -1,0 +1,184 @@
+//! Session modes: a layer applied last when a session's profile is composed
+//! (after the agent), so a mode change never needs a new session.
+//!
+//! - `ask`: the profile's policy as it is.
+//! - `auto`: everything the policy would ask about runs; deny rules stand.
+//! - `plan`: read-only. Reading, searching, web lookups, skills, memory and
+//!   `plan.submit` are allowed; everything else is denied until the plan is
+//!   approved (which switches the mode).
+//!
+//! Guarded tools (`self.merge`, `plugin_promote`, budget extensions, ...)
+//! ask a human in every mode: the registry overrides policy for them.
+//!
+//! The router's `mode_models = { plan = [...] }` picks the model list for a
+//! mode (the `models` list otherwise), and the `plan` plugin's config gets
+//! `mode` so its prompt section knows when to speak.
+
+use serde_json::{Value, json};
+
+use crate::DaemonError;
+use crate::profile::Profile;
+
+pub const MODES: [&str; 3] = ["ask", "auto", "plan"];
+
+/// Tools plan mode allows: they read, or record the plan.
+pub const PLAN_ALLOWED: [&str; 14] = [
+    "fs.read",
+    "fs.list",
+    "fs.search",
+    "search.*",
+    "git.status",
+    "git.diff",
+    "git.log",
+    "web.*",
+    "load_skill",
+    "memory.*",
+    "pdh_inspect",
+    "pdh_log_query",
+    "plan.submit",
+    "ui.screenshot",
+];
+
+pub const PLAN_DENIED: &str =
+    "plan mode: read-only until the plan is approved (call plan.submit with your plan)";
+
+/// Applies `mode` to `profile` in place.
+pub fn apply(profile: &mut Profile, mode: &str) -> Result<(), DaemonError> {
+    if !MODES.contains(&mode) {
+        return Err(DaemonError::Profile(format!(
+            "unknown mode {mode:?} (one of {})",
+            MODES.join(", ")
+        )));
+    }
+    for e in &mut profile.plugins {
+        if !e.config.is_object() {
+            e.config = json!({});
+        }
+        match e.slot.as_str() {
+            "policy" => policy(&mut e.config, mode),
+            "plan" => e.config["mode"] = json!(mode),
+            "model" => {
+                if let Some(models) = e.config["mode_models"].get(mode).cloned() {
+                    e.config["models"] = models;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn policy(config: &mut Value, mode: &str) {
+    let rules: Vec<Value> = config["rules"].as_array().cloned().unwrap_or_default();
+    let is = |r: &Value, a: &str| r["action"].as_str() == Some(a);
+    match mode {
+        "auto" => {
+            config["rules"] = json!(
+                rules
+                    .into_iter()
+                    .filter(|r| !is(r, "ask"))
+                    .collect::<Vec<_>>()
+            );
+            config["default"] = json!("allow");
+        }
+        "plan" => {
+            let mut out: Vec<Value> = rules.into_iter().filter(|r| is(r, "deny")).collect();
+            out.extend(
+                PLAN_ALLOWED
+                    .iter()
+                    .map(|t| json!({ "tool": t, "action": "allow" })),
+            );
+            out.push(json!({ "tool": "*", "action": "deny", "reason": PLAN_DENIED }));
+            config["rules"] = json!(out);
+            config["default"] = json!("deny");
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn profile() -> Profile {
+        toml::from_str(
+            r#"
+[[plugin]]
+slot = "policy"
+wasm = "/d/policy-basic"
+config = { default = "ask", rules = [
+  { tool = "fs.read", action = "allow" },
+  { tool = "edit.*", action = "allow" },
+  { tool = "shell.*", action = "ask" },
+  { tool = "git.push", action = "deny" },
+] }
+
+[[plugin]]
+slot = "model"
+wasm = "/d/router"
+config = { models = ["p/sonnet"], mode_models = { plan = ["p/opus"] } }
+
+[[plugin]]
+slot = "plan"
+wasm = "/d/plan"
+"#,
+        )
+        .unwrap()
+    }
+
+    fn rules(p: &Profile) -> Vec<(String, String)> {
+        p.entry("policy").unwrap().config["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["tool"].as_str().unwrap().into(),
+                    r["action"].as_str().unwrap().into(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ask_changes_nothing_but_the_plan_slot() {
+        let mut p = profile();
+        let before = p.entry("policy").unwrap().config.clone();
+        apply(&mut p, "ask").unwrap();
+        assert_eq!(p.entry("policy").unwrap().config, before);
+        assert_eq!(p.entry("plan").unwrap().config["mode"], "ask");
+        assert_eq!(
+            p.entry("model").unwrap().config["models"],
+            json!(["p/sonnet"])
+        );
+    }
+
+    #[test]
+    fn auto_allows_what_would_ask_and_keeps_denies() {
+        let mut p = profile();
+        apply(&mut p, "auto").unwrap();
+        let c = &p.entry("policy").unwrap().config;
+        assert_eq!(c["default"], "allow");
+        assert!(!rules(&p).iter().any(|(_, a)| a == "ask"));
+        assert!(rules(&p).contains(&("git.push".into(), "deny".into())));
+    }
+
+    #[test]
+    fn plan_is_read_only_and_routes_to_the_plan_models() {
+        let mut p = profile();
+        apply(&mut p, "plan").unwrap();
+        let r = rules(&p);
+        assert_eq!(r[0], ("git.push".into(), "deny".into()));
+        assert!(r.contains(&("fs.read".into(), "allow".into())));
+        assert!(r.contains(&("plan.submit".into(), "allow".into())));
+        assert!(!r.contains(&("edit.*".into(), "allow".into())));
+        assert_eq!(r.last().unwrap(), &("*".into(), "deny".into()));
+        assert_eq!(
+            p.entry("model").unwrap().config["models"],
+            json!(["p/opus"])
+        );
+        assert_eq!(p.entry("plan").unwrap().config["mode"], "plan");
+        assert!(apply(&mut p, "yolo").is_err());
+    }
+}

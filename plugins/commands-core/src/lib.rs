@@ -1,8 +1,13 @@
 //! The built-in composer commands (world `command-plugin`, docs/adr/0014):
 //! session commands (`/new`, `/title`, `/fork`, `/retry`, `/undo`,
 //! `/rewind`, `/agent`, `/model`, `/stop`, `/copy`, `/clear`, `/panels`),
-//! prompt shortcuts (`/plan`, `/review`, `/diff`, `/init`), every skill as
-//! `/<skill>`, `/help`, and `@file` completion over the workspace.
+//! settings (`/mode`, `/patch`, `/refresh`, docs/adr/0018), plan mode
+//! (`/plan`), prompt shortcuts (`/review`, `/diff`, `/init`),
+//! every skill as `/<skill>`, `/help`, and `@file` completion over the
+//! workspace.
+//!
+//! A result may be a list, carried out in order (`/plan <task>` is
+//! "switch to plan mode, then send the task").
 //!
 //! Commands only describe what the client should do; they never act.
 
@@ -86,11 +91,32 @@ const BUILT_IN: &[(&str, &[&str], &str, &str, &str)] = &[
     ),
     ("panels", &[], "", "Show or hide the side panels", "view"),
     (
+        "mode",
+        &[],
+        "[ask|auto|plan]",
+        "Set the permission mode (no argument: the next one, like Shift-Tab)",
+        "settings",
+    ),
+    (
+        "patch",
+        &[],
+        "[name]",
+        "Turn a profile patch on or off for this session (no name: pick one)",
+        "settings",
+    ),
+    (
+        "refresh",
+        &[],
+        "",
+        "Re-read this session's profile and patches (picks up new plugins)",
+        "settings",
+    ),
+    (
         "plan",
         &[],
-        "<task>",
-        "Ask for a step-by-step plan without changing files",
-        "prompts",
+        "[task]",
+        "Plan mode: read-only until you approve a plan (with a task: plan it)",
+        "settings",
     ),
     (
         "review",
@@ -240,13 +266,23 @@ fn run_built_in(name: &str, args: &str, context: &Value) -> Result<Value, String
             action("copy", json!({ "text": text }))
         }
         "panels" => action("panel", json!({})),
+        "mode" => match args {
+            "" => action("mode", json!({})),
+            "ask" | "auto" | "plan" => action("mode", json!({ "mode": args })),
+            other => return Err(format!("unknown mode {other:?}: /mode ask|auto|plan")),
+        },
+        "patch" => match args {
+            "" => action("patch", json!({})),
+            name => action("patch", json!({ "name": name })),
+        },
+        "refresh" => action("refresh", json!({})),
         "plan" => {
+            let mode = action("mode", json!({ "mode": "plan" }));
             if args.is_empty() {
-                return Err("usage: /plan <task>".into());
+                mode
+            } else {
+                json!([mode, { "submit": args }])
             }
-            json!({ "submit": format!(
-                "Write a step-by-step implementation plan for the task below. Read the code you need, but don't change any files yet; list the files you would touch and how you would verify the result.\n\nTask: {args}"
-            ) })
         }
         "review" => {
             let focus = if args.is_empty() {
@@ -493,11 +529,32 @@ mod tests {
         );
         assert!(run_built_in("title", "", &c).is_err());
         assert!(run_built_in("retry", "", &json!({})).is_err());
+        // /plan <task>: plan mode, then the task; alone: just the mode.
+        assert_eq!(
+            run_built_in("plan", "add mul", &c).unwrap(),
+            json!([{ "action": { "kind": "mode", "mode": "plan" } }, { "submit": "add mul" }])
+        );
+        assert_eq!(
+            run_built_in("plan", "", &c).unwrap()["action"]["mode"],
+            "plan"
+        );
+        assert_eq!(
+            run_built_in("mode", "auto", &c).unwrap()["action"]["mode"],
+            "auto"
+        );
         assert!(
-            run_built_in("plan", "add mul", &c).unwrap()["submit"]
-                .as_str()
-                .unwrap()
-                .contains("Task: add mul")
+            run_built_in("mode", "", &c).unwrap()["action"]
+                .get("mode")
+                .is_none()
+        );
+        assert!(run_built_in("mode", "yolo", &c).is_err());
+        assert_eq!(
+            run_built_in("patch", "rust-hooks", &c).unwrap()["action"]["name"],
+            "rust-hooks"
+        );
+        assert_eq!(
+            run_built_in("refresh", "", &c).unwrap()["action"]["kind"],
+            "refresh"
         );
     }
 

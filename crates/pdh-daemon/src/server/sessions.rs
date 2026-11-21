@@ -145,16 +145,57 @@ impl Running {
         Ok(true)
     }
 
-    /// Switches the agent between turns.
+    /// Switches the agent between turns (a settings change).
     pub async fn switch_agent(&self, home: &Path, name: &str) -> Result<Value, DaemonError> {
-        if self.turn_running() {
-            return Err(DaemonError::NotReady(
-                "a turn is running; switch agents between turns".into(),
-            ));
-        }
+        let from =
+            crate::agent::active(&crate::profile::Profile::read(self.session.profile_path())?);
         let path = crate::agent::locate(name, home, self.session.workspace())?;
         let agent = crate::agent::load(&path)?;
-        self.session.switch_agent(&agent).await
+        self.configure(
+            home,
+            crate::settings::Change {
+                agent: Some(name.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let payload = json!({ "from": from, "to": agent.name, "models": agent.models });
+        self.session
+            .kernel()
+            .emit("agent.switched", payload.clone())?;
+        Ok(payload)
+    }
+
+    /// Changes the session's settings between turns (mode, patches, agent),
+    /// or with an empty change re-reads the source profile and patches.
+    /// The profile is rebuilt and only changed slots reload. Logs
+    /// `session.settings.changed`.
+    pub async fn configure(
+        &self,
+        home: &Path,
+        change: crate::settings::Change,
+    ) -> Result<crate::settings::Settings, DaemonError> {
+        if self.turn_running() {
+            return Err(DaemonError::NotReady(
+                "a turn is running; change settings between turns".into(),
+            ));
+        }
+        let mut settings = crate::settings::Settings::load_or_legacy(&self.dir)?;
+        settings.apply(change, home)?;
+        let built = crate::settings::compose(&settings, &self.dir, home, self.session.workspace())?;
+        crate::settings::write(&self.dir, &settings, &built)?;
+        settings.save(&self.dir)?;
+        self.session.reload_profile().await?;
+        let mut payload = settings.json();
+        payload["models"] = built
+            .effective
+            .entry("model")
+            .map(|e| e.config["models"].clone())
+            .unwrap_or(Value::Null);
+        self.session
+            .kernel()
+            .emit("session.settings.changed", payload)?;
+        Ok(settings)
     }
 
     pub async fn close(&self) -> Result<(), DaemonError> {
@@ -361,25 +402,37 @@ impl Sessions {
         std::fs::create_dir_all(&dir)
             .map_err(|e| DaemonError::Profile(format!("{}: {e}", dir.display())))?;
         let safe = req.safe || self.config.safe;
-        let mut composed =
-            crate::profile::compose_with(&req.profile, &self.config.home, &req.patches, safe)?;
-        // The pre-agent profile, for later `/agent` switches.
-        let base =
-            toml::to_string(&composed.profile).map_err(|e| DaemonError::Profile(e.to_string()))?;
-        std::fs::write(dir.join("profile.base.toml"), base)
-            .map_err(|e| DaemonError::Profile(format!("writing the base profile: {e}")))?;
-        if let Some(name) = &req.agent {
-            let path = crate::agent::locate(name, &self.config.home, Some(&req.workspace))?;
-            crate::agent::apply(&mut composed.profile, &crate::agent::load(&path)?)?;
+        let mut settings = crate::settings::Settings {
+            source: Some(
+                std::path::absolute(&req.profile)
+                    .map_err(|e| DaemonError::Profile(e.to_string()))?,
+            ),
+            patches: req.patches.clone(),
+            agent: req.agent.clone(),
+            mode: "ask".into(),
+            safe,
+        };
+        let mut built =
+            crate::settings::compose(&settings, &dir, &self.config.home, Some(&req.workspace))?;
+        // A profile may start its sessions in another mode (codemaxing: plan).
+        if let Some(mode) = built.default_mode.clone().filter(|m| m != "ask") {
+            settings.mode = mode;
+            built =
+                crate::settings::compose(&settings, &dir, &self.config.home, Some(&req.workspace))?;
         }
-        write_profile(&dir, &composed.profile)?;
+        crate::settings::write(&dir, &settings, &built)?;
+        settings.save(&dir)?;
         if let Some(title) = &req.title {
             let _ = std::fs::write(dir.join("title"), title);
         }
-        let layers = Some(composed.layers_json());
+        let layers = Some(serde_json::to_value(&built.layers).unwrap_or(Value::Null));
         let running = self
             .start(id, &dir, &req.workspace, false, req.env, layers)
             .await?;
+        running
+            .session
+            .kernel()
+            .emit("session.settings.changed", settings.json())?;
         Ok(proto::Created {
             session_id: running.id.clone(),
             log: running.log(),

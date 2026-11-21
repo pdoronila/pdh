@@ -288,6 +288,28 @@ impl Connection {
                     .await
                     .map_err(failed)?
             }
+            Call::SessionSettings(req) => {
+                let running = s.running(&req.session_id).await?;
+                crate::settings::Settings::load_or_legacy(&running.dir)
+                    .map_err(failed)?
+                    .json()
+            }
+            Call::SessionConfigure(req) => {
+                let running = s.running(&req.session_id).await?;
+                running
+                    .configure(
+                        &s.config.home,
+                        crate::settings::Change {
+                            mode: req.mode,
+                            patches: req.patches,
+                            agent: req.agent,
+                            toggle_patch: req.toggle_patch,
+                        },
+                    )
+                    .await
+                    .map_err(failed)?
+                    .json()
+            }
             Call::ModelList(req) => {
                 let running = s.running(&req.session_id).await?;
                 if req.refresh {

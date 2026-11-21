@@ -63,6 +63,13 @@ pub enum Cmd {
         session: String,
         name: String,
     },
+    /// `session.configure`: a mode, a patch to toggle, or a refresh.
+    Configure {
+        session: String,
+        mode: Option<String>,
+        toggle_patch: Option<String>,
+        refresh: bool,
+    },
     SetModel {
         session: String,
         provider: String,
@@ -175,6 +182,12 @@ async fn run(
                 },
                 cmd = cmds.recv() => {
                     let Some(cmd) = cmd else { return };
+                    // Settings changes finish before later commands start:
+                    // approving a plan is "mode, then send the plan".
+                    if matches!(cmd, Cmd::Configure { .. }) {
+                        perform(&client, cmd, &up).await;
+                        continue;
+                    }
                     let client = Arc::clone(&client);
                     let up = up.clone();
                     tokio::spawn(async move { perform(&client, cmd, &up).await });
@@ -260,7 +273,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
             command,
             args,
         } => {
-            if let Err(e) = client
+            match client
                 .call(proto::UiCommand {
                     session_id: session,
                     plugin,
@@ -269,7 +282,12 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 })
                 .await
             {
-                status(format!("command failed: {e}"));
+                // A button may ask for what a command can (ADR 0018).
+                Ok(result) if pdh_client::sessions::is_command_result(&result) => {
+                    let _ = up.send(Update::CommandResult(result));
+                }
+                Ok(_) => {}
+                Err(e) => status(format!("command failed: {e}")),
             }
         }
         Cmd::Create {
@@ -380,6 +398,28 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 Err(e) => status(format!("listing models failed: {e}")),
             }
         }
+        Cmd::Configure {
+            session,
+            mode,
+            toggle_patch,
+            refresh,
+        } => match client
+            .call(proto::SessionConfigure {
+                session_id: session,
+                mode,
+                toggle_patch,
+                refresh,
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(s) => status(format!(
+                "mode {} · {} patch(es)",
+                s["mode"].as_str().unwrap_or("?"),
+                s["patches"].as_array().map_or(0, Vec::len)
+            )),
+            Err(e) => status(format!("settings: {e}")),
+        },
         Cmd::SetAgent { session, name } => {
             if let Err(e) = client
                 .call(proto::SessionAgent {

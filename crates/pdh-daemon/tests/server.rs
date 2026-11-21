@@ -1078,3 +1078,152 @@ async fn the_session_list_answers_while_a_session_is_starting() {
     assert!(created.is_err(), "a bad artifact fails the start");
     h.stop().await;
 }
+
+/// Mid-session settings: plan mode denies changes and allows reading, auto
+/// runs what would ask, a patch adds a slot and removing it drops the slot,
+/// refresh picks up a slot added to the source profile, and the settings
+/// survive the session stopping and resuming.
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_change_mode_patches_and_refresh_mid_session() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    std::fs::write(
+        ws.path().join(".pdh/mock-fix.json"),
+        json!({ "responses": [
+            { "tool_calls": [{ "name": "fs.read", "input": { "path": "calc.sh" } }] },
+            { "tool_calls": [{ "name": "fs.write", "input": { "path": "new.txt", "content": "x" } }] },
+            { "text": "planned" },
+            { "tool_calls": [{ "name": "shell.exec", "input": { "cmd": "true" } }] },
+            { "text": "done" }
+        ] })
+        .to_string(),
+    )
+    .unwrap();
+    let (client, mut notices) = h.client().await;
+    let id = h.create(&client, ws.path()).await;
+    attach(&client, &id, None).await;
+    let settings = client
+        .call(proto::SessionSettings {
+            session_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(settings["mode"], "ask");
+    let configure = |c: proto::SessionConfigure| {
+        let client = &client;
+        async move { client.call(c).await.unwrap() }
+    };
+    let plan = configure(proto::SessionConfigure {
+        session_id: id.clone(),
+        mode: Some("plan".into()),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(plan["mode"], "plan");
+
+    // Plan mode: the read runs, the write is denied.
+    submit(&client, &id, "Plan it").await;
+    let events = until(&mut notices, |e| e.topic == "session.turn.finished").await;
+    let finished = |name: &str| {
+        events
+            .iter()
+            .find(|e| e.topic == "tool.call.finished" && e.payload["name"] == name)
+            .map(|e| e.payload.clone())
+            .unwrap()
+    };
+    assert_eq!(finished("fs.read")["status"], "ok");
+    let write = finished("fs.write");
+    assert_eq!(write["status"], "denied", "{write}");
+    assert!(write.to_string().contains("plan mode"), "{write}");
+    assert!(!ws.path().join("new.txt").exists());
+
+    // Auto: the shell call that would ask runs without anyone answering.
+    configure(proto::SessionConfigure {
+        session_id: id.clone(),
+        mode: Some("auto".into()),
+        ..Default::default()
+    })
+    .await;
+    submit(&client, &id, "Run it").await;
+    let events = until(&mut notices, |e| e.topic == "session.turn.finished").await;
+    let shell = events
+        .iter()
+        .find(|e| e.topic == "tool.call.finished" && e.payload["name"] == "shell.exec")
+        .unwrap();
+    assert_eq!(shell.payload["status"], "ok", "{}", shell.payload);
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.topic == "tool.call.approval.requested")
+    );
+
+    // A patch adds a slot; dropping it removes the slot again.
+    let slots = |plugins: Vec<proto::PluginInfo>| -> Vec<String> {
+        plugins.into_iter().filter_map(|p| p.slot).collect()
+    };
+    let list = || proto::PluginList {
+        session_id: id.clone(),
+    };
+    let patch = h.home.path().join("cost.toml");
+    std::fs::write(
+        &patch,
+        format!(
+            "[[plugin]]\nslot = \"cost\"\nwasm = \"{}/cost-panel\"\n",
+            dist().display()
+        ),
+    )
+    .unwrap();
+    let with = configure(proto::SessionConfigure {
+        session_id: id.clone(),
+        patches: Some(vec![patch.clone()]),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(with["patches"][0], patch.display().to_string());
+    assert_eq!(with["mode"], "auto", "other settings stay");
+    assert!(slots(client.call(list()).await.unwrap()).contains(&"cost".to_owned()));
+    configure(proto::SessionConfigure {
+        session_id: id.clone(),
+        patches: Some(Vec::new()),
+        ..Default::default()
+    })
+    .await;
+    assert!(!slots(client.call(list()).await.unwrap()).contains(&"cost".to_owned()));
+
+    // Refresh: a slot added to the source profile reaches the session.
+    let source = std::fs::read_to_string(&h.profile).unwrap();
+    std::fs::write(
+        &h.profile,
+        format!(
+            "{source}\n[[plugin]]\nslot = \"cost2\"\nwasm = \"{}/cost-panel\"\n",
+            dist().display()
+        ),
+    )
+    .unwrap();
+    configure(proto::SessionConfigure {
+        session_id: id.clone(),
+        refresh: true,
+        ..Default::default()
+    })
+    .await;
+    assert!(slots(client.call(list()).await.unwrap()).contains(&"cost2".to_owned()));
+
+    // Every change is logged, and the settings outlive the session.
+    let log = common::events(&h.log(&id));
+    let modes: Vec<String> = log
+        .iter()
+        .filter(|e| e.topic == "session.settings.changed")
+        .map(|e| e.payload["mode"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(modes, ["ask", "plan", "auto", "auto", "auto", "auto"]);
+    close(&client, &id).await;
+    attach(&client, &id, None).await;
+    let back = client
+        .call(proto::SessionSettings {
+            session_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(back["mode"], "auto");
+    h.stop().await;
+}

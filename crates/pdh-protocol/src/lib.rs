@@ -246,6 +246,10 @@ pub enum Call {
     CommandComplete(CommandComplete),
     #[serde(rename = "ui.state")]
     UiState(UiState),
+    #[serde(rename = "session.settings")]
+    SessionSettings(SessionSettings),
+    #[serde(rename = "session.configure")]
+    SessionConfigure(SessionConfigure),
 }
 
 impl Call {
@@ -281,6 +285,8 @@ impl Call {
             Call::CommandRun(_) => CommandRun::NAME,
             Call::CommandComplete(_) => CommandComplete::NAME,
             Call::UiState(_) => UiState::NAME,
+            Call::SessionSettings(_) => SessionSettings::NAME,
+            Call::SessionConfigure(_) => SessionConfigure::NAME,
         }
     }
 }
@@ -762,6 +768,39 @@ pub struct SessionAgent {
     pub name: String,
 }
 method!(SessionAgent, SessionAgent, "session.agent", Value);
+
+/// A session's settings: `{mode, patches, agent, source}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSettings {
+    pub session_id: SessionRef,
+}
+method!(SessionSettings, SessionSettings, "session.settings", Value);
+
+/// Changes a session's settings between turns: `mode` (`ask`, `auto`,
+/// `plan`), the full list of `patches` (paths), or the `agent`. With none
+/// of them (or `refresh`), re-reads the source profile and patches. Answers
+/// the new settings; `session.settings.changed` is logged.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionConfigure {
+    pub session_id: SessionRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patches: Option<Vec<PathBuf>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// A patch to turn on or off, by name (`rust-hooks`) or path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toggle_patch: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh: bool,
+}
+method!(
+    SessionConfigure,
+    SessionConfigure,
+    "session.configure",
+    Value
+);
 
 /// The session's models from the catalog (`/models`); `refresh` fetches
 /// live provider lists first.

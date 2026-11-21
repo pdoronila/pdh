@@ -12,6 +12,7 @@ pub mod eval;
 pub mod export;
 mod log_tail;
 pub mod logcli;
+pub mod mode;
 mod natives;
 pub mod printer;
 mod process;
@@ -20,6 +21,7 @@ pub mod replay;
 pub mod selfhost;
 pub mod server;
 mod session;
+pub mod settings;
 pub mod skills;
 pub mod subagent;
 

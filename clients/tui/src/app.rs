@@ -131,6 +131,13 @@ pub enum Action {
     PasteImage,
     /// `/agents`, or `/agent` without a name.
     ListAgents(String),
+    /// `/mode`, `/patch`, `/refresh`: `session.configure`.
+    Configure {
+        session: String,
+        mode: Option<String>,
+        toggle_patch: Option<String>,
+        refresh: bool,
+    },
     /// `/agent <name>`.
     SwitchAgent {
         session: String,
@@ -221,6 +228,8 @@ pub struct App {
     /// The current session's agent and last routed model (status bar).
     pub agent: BTreeMap<String, String>,
     pub model: BTreeMap<String, String>,
+    /// Each session's mode (`ask`, `auto`, `plan`), from its settings events.
+    pub mode: BTreeMap<String, String>,
     pub connected: bool,
     pub focused: bool,
     pub defaults: (String, String),
@@ -259,6 +268,7 @@ impl App {
             deferred: BTreeSet::new(),
             status: String::new(),
             agent: BTreeMap::new(),
+            mode: BTreeMap::new(),
             model: BTreeMap::new(),
             connected: false,
             focused: true,
@@ -294,6 +304,10 @@ impl App {
 
     /// Carries out a command's result (docs/adr/0014): the actions to run.
     pub fn command_result(&mut self, result: &serde_json::Value) -> Vec<Action> {
+        // A list of results is carried out in order.
+        if let Some(list) = result.as_array() {
+            return list.iter().flat_map(|r| self.command_result(r)).collect();
+        }
         let Some(session) = self.current.clone() else {
             return Vec::new();
         };
@@ -372,6 +386,36 @@ impl App {
                 self.tab = Tab::Panels;
                 Vec::new()
             }
+            "mode" => {
+                let current = self.mode.get(&session).map_or("ask", String::as_str);
+                let mode = text("mode").unwrap_or_else(|| sessions::next_mode(current).to_owned());
+                vec![Action::Configure {
+                    session,
+                    mode: Some(mode),
+                    toggle_patch: None,
+                    refresh: false,
+                }]
+            }
+            "patch" => text("name")
+                .map(|name| {
+                    vec![Action::Configure {
+                        session,
+                        mode: None,
+                        toggle_patch: Some(name),
+                        refresh: false,
+                    }]
+                })
+                .unwrap_or_default(),
+            "refresh" => vec![Action::Configure {
+                session,
+                mode: None,
+                toggle_patch: None,
+                refresh: true,
+            }],
+            "open" => {
+                self.status = format!("open {}", a["path"].as_str().unwrap_or("?"));
+                Vec::new()
+            }
             other => {
                 self.status = format!("unknown command action {other:?}");
                 Vec::new()
@@ -416,6 +460,10 @@ impl App {
             }
             Some(Label::Model(m)) => {
                 self.model.insert(session.to_owned(), m);
+            }
+            Some(Label::Settings(st)) => {
+                self.agent.insert(session.to_owned(), st.agent);
+                self.mode.insert(session.to_owned(), st.mode);
             }
             None => {}
         }

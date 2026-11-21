@@ -178,15 +178,58 @@ pub enum Label {
     Agent(String),
     /// `provider/model`.
     Model(String),
+    /// The session's settings changed (`session.settings.changed`).
+    Settings(SessionSettings),
 }
 
-/// Reads [`Label`]s from `agent.switched`, `session.started` and
-/// `model.routed`.
+/// What `session.settings.changed` says: mode (`ask`, `auto`, `plan`),
+/// patch files and agent.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionSettings {
+    pub mode: String,
+    pub patches: Vec<String>,
+    pub agent: String,
+}
+
+/// Whether a command or UI button result asks the client for something
+/// (`submit`, `insert`, `note`, `action`, or a list of those); other
+/// results (a button's `{}`) are ignored.
+pub fn is_command_result(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Array(list) => list.iter().any(is_command_result),
+        serde_json::Value::Object(o) => ["submit", "insert", "note", "action"]
+            .iter()
+            .any(|k| o.contains_key(*k)),
+        _ => false,
+    }
+}
+
+/// The mode after `mode` when cycling (Shift-Tab): ask → auto → plan → ask.
+pub fn next_mode(mode: &str) -> &'static str {
+    match mode {
+        "ask" => "auto",
+        "auto" => "plan",
+        _ => "ask",
+    }
+}
+
+/// Reads [`Label`]s from `agent.switched`, `session.started`,
+/// `model.routed` and `session.settings.changed`.
 pub fn label(event: &Event) -> Option<Label> {
     let p = &event.payload;
     match event.topic.as_str() {
         "agent.switched" => p["to"].as_str().map(|a| Label::Agent(a.to_owned())),
         "session.started" => p["agent"].as_str().map(|a| Label::Agent(a.to_owned())),
+        "session.settings.changed" => Some(Label::Settings(SessionSettings {
+            mode: p["mode"].as_str().unwrap_or("ask").to_owned(),
+            patches: p["patches"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+            agent: p["agent"].as_str().unwrap_or("default").to_owned(),
+        })),
         "model.routed" => Some(Label::Model(format!(
             "{}/{}",
             p["provider"].as_str().unwrap_or("?"),

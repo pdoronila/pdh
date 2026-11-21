@@ -654,12 +654,13 @@ fn status(f: &mut Frame, app: &App, area: Rect) {
     let mut spans = vec![conn];
     if let Some(cur) = app.current.as_deref() {
         let agent = app.agent.get(cur).map(String::as_str).unwrap_or("default");
+        let mode = app.mode.get(cur).map(String::as_str).unwrap_or("ask");
         let model = app
             .model
             .get(cur)
             .map_or(String::new(), |m| format!(" · {m}"));
         spans.push(Span::styled(
-            format!(" {agent}{model} "),
+            format!(" [{mode}] {agent}{model} "),
             Style::new().fg(Color::Cyan),
         ));
     }

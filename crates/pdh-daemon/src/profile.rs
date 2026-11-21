@@ -424,6 +424,9 @@ pub struct Layer {
 pub struct Composed {
     pub profile: Profile,
     pub layers: Vec<Layer>,
+    /// The mode a new session starts in (a profile's top-level
+    /// `default_mode`, the nearest file in its `extends` chain winning).
+    pub default_mode: Option<String>,
 }
 
 impl Composed {
@@ -470,20 +473,10 @@ pub fn compose_with(
     }];
     let mut out = parse_patch(BUILT_IN, "built-in", Path::new("/"))?.into_profile()?;
 
-    let text = read(profile)?;
-    layers.push(Layer {
-        source: profile.display().to_string(),
-        hash: hash(&text),
-    });
-    let base = absolute_dir(profile);
-    let main: Profile = toml::from_str(&text)
-        .map_err(|e| DaemonError::Profile(format!("{}: {e}", profile.display())))?;
-    let mut main = main.absolute(&base);
-    for entry in &mut main.plugins {
-        absolutize_config(&mut entry.config, &base);
+    let (main, default_mode) = profile_layers(profile, home, &mut layers, &mut Vec::new())?;
+    for patch in main {
+        apply(&mut out, patch);
     }
-    check_slots(&main, profile)?;
-    apply(&mut out, Patch::from_profile(main));
 
     let home_file = home_patch(home);
     let files = (home_file.is_file() && !safe)
@@ -539,7 +532,92 @@ pub fn compose_with(
     Ok(Composed {
         profile: out,
         layers,
+        default_mode,
     })
+}
+
+/// How deep `extends` may chain.
+const MAX_EXTENDS: usize = 4;
+
+/// A profile file as layers: its `extends` parent's first (a name looked up
+/// like `--profile`, next to the file first, or a path relative to it),
+/// then the file itself, which over a parent is a patch (same merge rules).
+/// Also returns the nearest `default_mode`.
+fn profile_layers(
+    path: &Path,
+    home: &Path,
+    layers: &mut Vec<Layer>,
+    seen: &mut Vec<PathBuf>,
+) -> Result<(Vec<Patch>, Option<String>), DaemonError> {
+    let err = |m: String| DaemonError::Profile(format!("{}: {m}", path.display()));
+    let me = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    if seen.contains(&me) {
+        return Err(err("extends itself (a cycle)".into()));
+    }
+    if seen.len() >= MAX_EXTENDS {
+        return Err(err(format!("extends more than {MAX_EXTENDS} levels deep")));
+    }
+    seen.push(me);
+    let text = read(path)?;
+    let mut table: toml::Table = toml::from_str(&text).map_err(|e| err(e.to_string()))?;
+    let take = |table: &mut toml::Table, key: &str| -> Result<Option<String>, DaemonError> {
+        match table.remove(key) {
+            None => Ok(None),
+            Some(toml::Value::String(s)) => Ok(Some(s)),
+            Some(_) => Err(err(format!("`{key}` must be a string"))),
+        }
+    };
+    let extends = take(&mut table, "extends")?;
+    let mode = take(&mut table, "default_mode")?;
+    if let Some(m) = &mode
+        && !crate::mode::MODES.contains(&m.as_str())
+    {
+        return Err(err(format!(
+            "default_mode {m:?} is not one of {}",
+            crate::mode::MODES.join(", ")
+        )));
+    }
+    let base = absolute_dir(path);
+    let rest = toml::to_string(&table).map_err(|e| err(e.to_string()))?;
+    let mut out = Vec::new();
+    let mut default_mode = None;
+    match extends {
+        Some(parent) => {
+            let sibling = base.join(format!("{parent}.toml"));
+            let parent_path = if sibling.is_file() {
+                sibling
+            } else if Path::new(&parent).extension().is_some() {
+                base.join(&parent)
+            } else {
+                locate(&parent, home)?
+            };
+            if !parent_path.is_file() {
+                return Err(err(format!("extends {parent:?}, which was not found")));
+            }
+            let (parents, m) = profile_layers(&parent_path, home, layers, seen)?;
+            out.extend(parents);
+            default_mode = m;
+            layers.push(Layer {
+                source: path.display().to_string(),
+                hash: hash(&text),
+            });
+            out.push(parse_patch(&rest, &path.display().to_string(), &base)?);
+        }
+        None => {
+            layers.push(Layer {
+                source: path.display().to_string(),
+                hash: hash(&text),
+            });
+            let main: Profile = toml::from_str(&rest).map_err(|e| err(e.to_string()))?;
+            let mut main = main.absolute(&base);
+            for entry in &mut main.plugins {
+                absolutize_config(&mut entry.config, &base);
+            }
+            check_slots(&main, path)?;
+            out.push(Patch::from_profile(main));
+        }
+    }
+    Ok((out, mode.or(default_mode)))
 }
 
 /// The catalog fetches each provider's model list with that provider's key

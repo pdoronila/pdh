@@ -231,6 +231,13 @@ impl Root {
 
     /// Carries out a command's result.
     pub(crate) fn command_result(&mut self, result: Value, cx: &mut Context<Self>) {
+        // A list of results is carried out in order.
+        if let Value::Array(list) = result {
+            for r in list {
+                self.command_result(r, cx);
+            }
+            return;
+        }
         if let Some(text) = result["submit"].as_str() {
             let text = text.to_owned();
             self.composer.update(cx, |c, cx| c.set_text(&text, cx));
@@ -310,6 +317,40 @@ impl Root {
             "panel" => {
                 self.ui.panels_open = !self.ui.panels_open;
                 self.save_ui();
+            }
+            "mode" => match text("mode") {
+                Some(mode) => self.send(Cmd::Configure {
+                    session,
+                    mode: Some(mode),
+                    toggle_patch: None,
+                    refresh: false,
+                }),
+                None => self.cycle_mode(),
+            },
+            "patch" => match text("name") {
+                Some(name) => self.send(Cmd::Configure {
+                    session,
+                    mode: None,
+                    toggle_patch: Some(name),
+                    refresh: false,
+                }),
+                None => {
+                    self.picker = Some(Picker::Patches);
+                    self.patches =
+                        crate::patches::discover(&crate::patches::dirs(&self.home, &self.profiles));
+                }
+            },
+            "refresh" => self.send(Cmd::Configure {
+                session,
+                mode: None,
+                toggle_patch: None,
+                refresh: true,
+            }),
+            "open" => {
+                if let Some(path) = text("path") {
+                    cx.open_with_system(std::path::Path::new(&path));
+                    self.status = format!("opened {path}");
+                }
             }
             other => self.status = format!("unknown command action {other:?}"),
         }

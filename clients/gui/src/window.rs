@@ -249,6 +249,7 @@ pub enum Edge {
 pub enum Picker {
     Agent,
     Model,
+    Patches,
 }
 
 pub struct Root {
@@ -265,6 +266,8 @@ pub struct Root {
     pub(crate) expanded: BTreeSet<String>,
     pub(crate) agent: HashMap<String, String>,
     pub(crate) model: HashMap<String, String>,
+    /// Each session's settings (mode, patches), from its events.
+    pub(crate) settings: HashMap<String, sessions::SessionSettings>,
     /// Sessions with news since you last looked: true if a turn failed.
     pub(crate) unread: HashMap<String, bool>,
     pub(crate) ui: GuiState,
@@ -415,6 +418,7 @@ impl Root {
             expanded: BTreeSet::new(),
             agent: HashMap::new(),
             model: HashMap::new(),
+            settings: HashMap::new(),
             unread: HashMap::new(),
             ui,
             composer,
@@ -717,6 +721,10 @@ impl Root {
             Some(Label::Model(m)) => {
                 self.model.insert(session.clone(), m);
             }
+            Some(Label::Settings(st)) => {
+                self.agent.insert(session.clone(), st.agent.clone());
+                self.settings.insert(session.clone(), st);
+            }
             None => {}
         }
         let current = self.current.as_deref() == Some(session.as_str());
@@ -977,6 +985,29 @@ impl Root {
         cx.notify();
     }
 
+    /// The current session's mode (`ask` until its settings say).
+    pub(crate) fn mode(&self) -> &str {
+        self.current
+            .as_deref()
+            .and_then(|c| self.settings.get(c))
+            .map_or("ask", |s| s.mode.as_str())
+    }
+
+    /// Switches the current session to the next mode (Shift-Tab, the chip).
+    pub(crate) fn cycle_mode(&mut self) {
+        let Some(session) = self.current.clone() else {
+            return;
+        };
+        let next = sessions::next_mode(self.mode()).to_owned();
+        self.status = format!("mode → {next}");
+        self.send(Cmd::Configure {
+            session,
+            mode: Some(next),
+            toggle_patch: None,
+            refresh: false,
+        });
+    }
+
     pub(crate) fn stop(&mut self) {
         if let Some(id) = self.current.clone()
             && self.running()
@@ -1092,6 +1123,20 @@ impl Root {
     fn on_key_capture(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         if self.dialog.is_none() && self.renaming.is_none() && self.popover_keys(k, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        // Shift-Tab cycles the session's mode: ask → auto → plan.
+        if self.dialog.is_none()
+            && self.renaming.is_none()
+            && k.key == "tab"
+            && k.modifiers.shift
+            && !k.modifiers.platform
+            && !k.modifiers.control
+            && !k.modifiers.alt
+        {
+            self.cycle_mode();
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1294,6 +1339,33 @@ impl Root {
                         cx.notify();
                     })),
                 )
+                .child(
+                    chip("mode-chip", &format!("mode: {} ⇧⇥", self.mode())).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.cycle_mode();
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    chip(
+                        "patches-chip",
+                        &format!(
+                            "patches: {}",
+                            current
+                                .as_deref()
+                                .and_then(|c| self.settings.get(c))
+                                .map_or(0, |s| s.patches.len())
+                        ),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.picker =
+                            (this.picker != Some(Picker::Patches)).then_some(Picker::Patches);
+                        this.patches =
+                            patches::discover(&patches::dirs(&this.home, &this.profiles));
+                        cx.notify();
+                    })),
+                )
             })
             .child(div().flex_1())
             .when_some(self.new_build.clone(), |d, (gui, daemon)| {
@@ -1353,6 +1425,32 @@ impl Root {
                     .map(|m| (m.clone(), String::new()))
                     .collect(),
             ),
+            Picker::Patches => {
+                let on: Vec<String> = self
+                    .settings
+                    .get(&session)
+                    .map(|s| s.patches.clone())
+                    .unwrap_or_default();
+                let is_on = |p: &patches::PatchInfo| {
+                    on.iter().any(|o| {
+                        std::path::Path::new(o).file_stem().and_then(|s| s.to_str())
+                            == Some(p.name.as_str())
+                    })
+                };
+                let mut items: Vec<(String, String)> = self
+                    .patches
+                    .iter()
+                    .map(|p| {
+                        let mark = if is_on(p) { "✓" } else { "○" };
+                        (format!("{mark} {}", p.name), p.summary.clone())
+                    })
+                    .collect();
+                items.push((
+                    "⟳ Refresh profile".into(),
+                    "Re-read the profile and patches into this session".into(),
+                ));
+                ("Patches (click to toggle)", items)
+            }
         };
         let mut list = div()
             .id("picker")
@@ -1399,6 +1497,16 @@ impl Root {
                                 session: s.clone(),
                                 name: n.clone(),
                             }),
+                            Picker::Patches => {
+                                let refresh = n.starts_with('⟳');
+                                let name = n.split_once(' ').map_or(n.as_str(), |(_, rest)| rest);
+                                this.send(Cmd::Configure {
+                                    session: s.clone(),
+                                    mode: None,
+                                    toggle_patch: (!refresh).then(|| name.to_owned()),
+                                    refresh,
+                                });
+                            }
                             Picker::Model => {
                                 let (provider, model) = match n.split_once('/') {
                                     Some((p, m)) => (p.to_owned(), Some(m.to_owned())),
@@ -2421,6 +2529,65 @@ mod tests {
             h.root
                 .read_with(cx, |r, cx| r.composer.read(cx).text().to_owned()),
             "go"
+        );
+        paint(cx);
+    }
+
+    #[gpui::test]
+    fn the_mode_follows_settings_events_cycles_and_plan_approval_is_ordered(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut h, cx) = open(cx);
+        running(&h.root, cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Event("s".into(), event(2, "session.turn.finished", json!({}))),
+                cx,
+            );
+            assert_eq!(root.mode(), "ask");
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    event(
+                        3,
+                        "session.settings.changed",
+                        json!({ "mode": "plan", "patches": ["/p/patches/rust-hooks.toml"], "agent": "default" }),
+                    ),
+                ),
+                cx,
+            );
+            assert_eq!(root.mode(), "plan");
+            assert_eq!(root.settings["s"].patches.len(), 1);
+            // Shift-Tab / the chip: plan → ask.
+            root.cycle_mode();
+        });
+        let configure = |mode: &str| Cmd::Configure {
+            session: "s".into(),
+            mode: Some(mode.into()),
+            toggle_patch: None,
+            refresh: false,
+        };
+        assert!(h.sent().contains(&configure("ask")));
+        // A plan's Approve: the mode first, then the plan.
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::CommandResult(json!([
+                    { "action": { "kind": "mode", "mode": "auto" } },
+                    { "submit": "The plan is approved." }
+                ])),
+                cx,
+            );
+        });
+        let sent = h.sent();
+        let at = |c: &Cmd| sent.iter().position(|s| s == c);
+        let submit = Cmd::Submit {
+            session: "s".into(),
+            text: "The plan is approved.".into(),
+            images: Vec::new(),
+        };
+        assert!(
+            at(&configure("auto")).unwrap() < at(&submit).unwrap(),
+            "{sent:?}"
         );
         paint(cx);
     }

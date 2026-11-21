@@ -292,6 +292,32 @@ async fn perform(
                 }));
             });
         }
+        Action::Configure {
+            session,
+            mode,
+            toggle_patch,
+            refresh,
+        } => {
+            // Awaited, not spawned: a following Submit (plan approval: mode,
+            // then the plan) must reach the daemon after the change.
+            let r = client
+                .call(proto::SessionConfigure {
+                    session_id: session,
+                    mode,
+                    toggle_patch,
+                    refresh,
+                    ..Default::default()
+                })
+                .await;
+            let _ = tx.send(Outcome::Status(match r {
+                Ok(s) => format!(
+                    "mode {} · patches {}",
+                    s["mode"].as_str().unwrap_or("?"),
+                    s["patches"].as_array().map_or(0, Vec::len)
+                ),
+                Err(e) => format!("settings: {e}"),
+            }));
+        }
         Action::SwitchAgent { session, name } => {
             tokio::spawn(async move {
                 let r = client
@@ -585,8 +611,15 @@ async fn perform(
                         args,
                     })
                     .await;
-                if let Err(e) = r {
-                    let _ = tx.send(Outcome::Status(format!("command failed: {e}")));
+                match r {
+                    // A button may ask for what a command can (ADR 0018).
+                    Ok(result) if pdh_client::sessions::is_command_result(&result) => {
+                        let _ = tx.send(Outcome::CommandResult(result));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = tx.send(Outcome::Status(format!("command failed: {e}")));
+                    }
                 }
             });
         }
