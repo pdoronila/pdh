@@ -18,8 +18,16 @@
 //! - `skill@1`: `list` → `[{name, description}]`, `get {name}` →
 //!   `{name, description, body}`;
 //! - `prompt-section@1`: `sections` → an index of names and descriptions;
-//! - `tool@1`: `specs`, and `invoke` of `load_skill {name}`, which returns
-//!   the body and logs `context.injected {kind: "skill", name, bytes}`.
+//! - `tool@1`: `specs`, and `invoke` of `load_skill {name, file?}`. Without
+//!   `file` it returns the body, the skill's other files and where it lives
+//!   on the host (so its scripts can be run); with `file` (relative, inside
+//!   the skill) that file. Logs `context.injected {kind: "skill", name, bytes}`.
+//!
+//! The daemon adds the Agent Skills standard folders after the profile's
+//! (`~/.claude/skills`, `~/.agents/skills`, the workspace's `.claude/skills`
+//! and `.agents/skills`) and passes each mount's host path as
+//! `config.locations`. A mount holding a `SKILL.md` itself is one skill (a
+//! linked skill folder the daemon mounted on its own).
 
 wit_bindgen::generate!({
     path: "../../crates/pdh-wit/wit",
@@ -41,6 +49,8 @@ pub struct Skill {
     pub name: String,
     pub description: String,
     pub dir: PathBuf,
+    /// Where `dir` is on the host, when the daemon said.
+    pub location: Option<PathBuf>,
 }
 
 impl Skill {
@@ -53,34 +63,99 @@ impl Skill {
 /// Most folders a profile can grant that the plugin will look at.
 const MAX_DIRS: usize = 32;
 
-/// The granted folders in profile order (`/dirs/0`, `/dirs/1`, ...). Each
-/// is its own preopen, so `/dirs` itself cannot be listed; a missing host
-/// folder leaves a gap.
-fn mounted() -> Vec<PathBuf> {
+/// The granted folders are `/dirs/0`, `/dirs/1`, ... in profile order. Each
+/// is its own preopen, so `/dirs` itself cannot be listed.
+/// Every mount index, present or not, so `/dirs/<i>` lines up with
+/// `config.locations[i]` (a missing folder reads as empty).
+fn mounted_all() -> Vec<PathBuf> {
     (0..MAX_DIRS)
         .map(|i| PathBuf::from(format!("{MOUNTS}/{i}")))
-        .filter(|p| p.is_dir())
         .collect()
+}
+
+fn host_config() -> Value {
+    serde_json::from_str(&host::config()).unwrap_or_default()
 }
 
 /// Skills under `dirs` (each a directory containing skill directories).
 /// Later directories override earlier ones by name.
 pub fn discover(dirs: &[PathBuf]) -> Vec<Skill> {
+    discover_at(dirs, &[])
+}
+
+/// [`discover`], with each folder's host path (`locations[i]` for
+/// `dirs[i]`) recorded on its skills.
+pub fn discover_at(dirs: &[PathBuf], locations: &[Option<PathBuf>]) -> Vec<Skill> {
     let mut out: Vec<Skill> = Vec::new();
-    for dir in dirs {
+    let mut add = |skill: Skill| {
+        out.retain(|s| s.name != skill.name);
+        out.push(skill);
+    };
+    for (i, dir) in dirs.iter().enumerate() {
+        let host = locations.get(i).cloned().flatten();
+        // A mount that is itself a skill (a linked skill folder).
+        if let Some(mut skill) = read_skill(dir) {
+            skill.location = host;
+            add(skill);
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
         let mut found: Vec<_> = entries.flatten().map(|e| e.path()).collect();
         found.sort();
         for path in found {
-            if let Some(skill) = read_skill(&path) {
-                out.retain(|s| s.name != skill.name);
-                out.push(skill);
+            if let Some(mut skill) = read_skill(&path) {
+                skill.location = host
+                    .as_ref()
+                    .and_then(|h| path.file_name().map(|n| h.join(n)));
+                add(skill);
             }
         }
     }
     out
+}
+
+/// Files under a skill folder other than `SKILL.md`, relative, sorted,
+/// at most 200 (hidden files and folders skipped).
+pub fn files(dir: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) {
+        if depth > 4 || out.len() >= 200 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+            {
+                continue;
+            }
+            if p.is_dir() {
+                walk(root, &p, out, depth + 1);
+            } else if let Ok(rel) = p.strip_prefix(root) {
+                let rel = rel.to_string_lossy().into_owned();
+                if rel != "SKILL.md" && out.len() < 200 {
+                    out.push(rel);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out, 0);
+    out
+}
+
+/// A file inside a skill folder; `None` for paths that leave it.
+pub fn file_in(dir: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = Path::new(rel);
+    let safe = rel
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)));
+    (safe && !rel.as_os_str().is_empty()).then(|| dir.join(rel))
 }
 
 fn read_skill(path: &Path) -> Option<Skill> {
@@ -96,6 +171,7 @@ fn read_skill(path: &Path) -> Option<Skill> {
         name: field("name")?,
         description: field("description").unwrap_or_default(),
         dir: path.to_owned(),
+        location: None,
     })
 }
 
@@ -133,22 +209,54 @@ fn load_skill(skills: &[Skill], args: &Value) -> Value {
         let known: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
         return json!({ "result": { "status": "error", "message": format!("no skill {name:?}; known: {}", known.join(", ")) } });
     };
-    match skill.body() {
-        Ok(body) => {
+    let text = match args["input"]["file"].as_str().filter(|f| !f.is_empty()) {
+        Some(rel) => match file_in(&skill.dir, rel) {
+            None => {
+                return json!({ "result": { "status": "error", "message": format!("{rel:?} is not a path inside the skill") } });
+            }
+            Some(path) => std::fs::read_to_string(path).map_err(|e| format!("{rel}: {e}")),
+        },
+        None => skill.body().map_err(|e| e.to_string()).map(|body| {
+            let mut text = body;
+            let others = files(&skill.dir);
+            if !others.is_empty() || skill.location.is_some() {
+                text.push_str("\n\n---\n");
+            }
+            if let Some(at) = &skill.location {
+                text.push_str(&format!(
+                    "This skill lives at {} (run its scripts from there).\n",
+                    at.display()
+                ));
+            }
+            if !others.is_empty() {
+                text.push_str("Its other files (read one with load_skill {name, file}):\n");
+                for f in others {
+                    text.push_str(&format!("- {f}\n"));
+                }
+            }
+            text
+        }),
+    };
+    match text {
+        Ok(text) => {
             // The host links this to the tool call (the registry's `cause`).
             host::emit(
                 "context.injected",
-                &json!({ "kind": "skill", "name": skill.name, "bytes": body.len(), "call_id": args["call_id"] })
+                &json!({ "kind": "skill", "name": skill.name, "file": args["input"]["file"], "bytes": text.len(), "call_id": args["call_id"] })
                     .to_string(),
             );
-            json!({ "result": { "status": "ok", "output": body } })
+            json!({ "result": { "status": "ok", "output": text } })
         }
-        Err(e) => json!({ "result": { "status": "error", "message": e.to_string() } }),
+        Err(e) => json!({ "result": { "status": "error", "message": e } }),
     }
 }
 
 fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
-    let skills = discover(&mounted());
+    let locations: Vec<Option<PathBuf>> = host_config()["locations"]
+        .as_array()
+        .map(|a| a.iter().map(|v| v.as_str().map(PathBuf::from)).collect())
+        .unwrap_or_default();
+    let skills = discover_at(&mounted_all(), &locations);
     Ok(match method {
         // skill@1
         "list" => json!(
@@ -171,10 +279,13 @@ fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         // tool@1
         "specs" => json!([{
             "name": "load_skill",
-            "description": "Read a skill's full instructions (names are listed in the system prompt).",
+            "description": "Read a skill's full instructions (names are listed in the system prompt). The result lists the skill's other files; pass `file` (a path inside the skill, e.g. references/api.md) to read one.",
             "input_schema": {
                 "type": "object",
-                "properties": { "name": { "type": "string" } },
+                "properties": {
+                    "name": { "type": "string" },
+                    "file": { "type": "string", "description": "A file inside the skill folder" }
+                },
                 "required": ["name"],
             },
         }]),
@@ -205,6 +316,34 @@ mod tests {
             format!("---\nname: {name}\ndescription: \"{description}\"\n---\nBody of {name}.\n"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_skill_mount_its_files_and_paths_that_stay_inside() {
+        let tmp = std::env::temp_dir().join(format!("pdh-skills-files-{}", std::process::id()));
+        let linked = tmp.join("linked");
+        skill(&tmp, "linked", "linked", "a linked skill folder");
+        std::fs::create_dir_all(linked.join("references")).unwrap();
+        std::fs::write(linked.join("references/api.md"), "API").unwrap();
+        std::fs::write(linked.join(".hidden"), "x").unwrap();
+        let found = discover_at(
+            &[linked.clone()],
+            &[Some(PathBuf::from("/host/elsewhere/linked"))],
+        );
+        assert_eq!(found[0].name, "linked");
+        assert_eq!(
+            found[0].location.as_deref(),
+            Some(Path::new("/host/elsewhere/linked"))
+        );
+        assert_eq!(files(&linked), ["references/api.md"]);
+        assert_eq!(
+            file_in(&linked, "references/api.md"),
+            Some(linked.join("references/api.md"))
+        );
+        for bad in ["../x", "/etc/passwd", "a/../../b", ""] {
+            assert_eq!(file_in(&linked, bad), None, "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

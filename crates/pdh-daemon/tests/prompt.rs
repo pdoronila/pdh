@@ -170,3 +170,68 @@ async fn skills_are_indexed_in_the_prompt_and_loaded_on_demand() {
         .unwrap();
     assert!(done.payload["output"].as_str().unwrap().contains("Saluton"));
 }
+
+/// The Agent Skills standard folders in the workspace are read after the
+/// profile's: `.agents/skills` overrides `.claude/skills` by name, and
+/// `load_skill` lists a skill's files, says where it lives and reads one.
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_agent_skills_folders_are_read_too() {
+    let ws = workspace("sample-repo");
+    let dir = TempDir::new().unwrap();
+    let write = |rel: &str, text: &str| {
+        let path = ws.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        ".claude/skills/deploy/SKILL.md",
+        "---\nname: deploy\ndescription: old way\n---\nOld.\n",
+    );
+    write(
+        ".agents/skills/deploy/SKILL.md",
+        "---\nname: deploy\ndescription: How we deploy.\n---\nRun the script.\n",
+    );
+    write(".agents/skills/deploy/scripts/go.sh", "echo go\n");
+    write(
+        ".agents/skills/deploy/references/env.md",
+        "Staging is blue.\n",
+    );
+    std::fs::write(
+        ws.path().join(".pdh/skill.json"),
+        r#"{"responses":[{"tool_calls":[{"name":"load_skill","input":{"name":"deploy"}}]},{"tool_calls":[{"name":"load_skill","input":{"name":"deploy","file":"references/env.md"}}]},{"tool_calls":[{"name":"load_skill","input":{"name":"deploy","file":"../../../x"}}]},{"text":"ok"}]}"#,
+    )
+    .unwrap();
+    let profile = compose(
+        dir.path(),
+        "[[plugin]]\nslot = \"model\"\nconfig = { fixture = \".pdh/skill.json\" }\n\n[[plugin]]\nslot = \"skills\"\nnative = \"skills\"\nconfig = { dirs = [] }\n\n[[plugin]]\nslot = \"policy\"\nconfig = { rules = [{ tool = \"load_skill\", action = \"allow\" }] }\n",
+    );
+    let log = dir.path().join("s.jsonl");
+    run(&profile, ws.path(), &log, "Deploy").await;
+    let events = events_hydrated(&log);
+    let system = system_text(&events);
+    assert!(system.contains("- deploy: How we deploy."), "{system}");
+    assert!(!system.contains("old way"), "{system}");
+    let outputs: Vec<&pdh_kernel::Event> = events
+        .iter()
+        .filter(|e| e.topic == "tool.call.finished" && e.payload["name"] == "load_skill")
+        .collect();
+    let first = outputs[0].payload["output"].as_str().unwrap();
+    assert!(first.contains("Run the script."), "{first}");
+    assert!(
+        first.contains("- references/env.md") && first.contains("- scripts/go.sh"),
+        "{first}"
+    );
+    let at = ws.path().join(".agents/skills/deploy");
+    assert!(first.contains(&at.display().to_string()), "{first}");
+    assert!(
+        outputs[1].payload["output"]
+            .as_str()
+            .unwrap()
+            .contains("Staging is blue.")
+    );
+    assert_eq!(
+        outputs[2].payload["status"], "error",
+        "{}",
+        outputs[2].payload
+    );
+}

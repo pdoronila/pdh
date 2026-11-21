@@ -20,6 +20,7 @@ pub mod replay;
 pub mod selfhost;
 pub mod server;
 mod session;
+pub mod skills;
 pub mod subagent;
 
 use std::path::PathBuf;

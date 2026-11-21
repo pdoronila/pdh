@@ -750,8 +750,25 @@ impl Inner {
             Source::Wasm(dir) => {
                 let host = self.host.clone();
                 let manifest = pdh_wasm_host::PluginManifest::read(&dir).ok();
+                // The skills plugin also reads the Agent Skills standard
+                // folders (crate::skills), told where each mount lives.
+                let (config, dirs) = if manifest
+                    .as_ref()
+                    .is_some_and(|m| m.plugin.id == "pdh.skills")
+                {
+                    let home = std::env::var_os("HOME").map(PathBuf::from);
+                    let dirs = crate::skills::dirs(
+                        &entry.dirs,
+                        &entry.config,
+                        home.as_deref(),
+                        &self.native.workspace,
+                    );
+                    (crate::skills::config(&entry.config, &dirs), dirs)
+                } else {
+                    (entry.config.clone(), entry.dirs.clone())
+                };
                 let options = LoadOptions {
-                    config: entry.config.clone(),
+                    config,
                     env: entry.env.clone(),
                     env_values: self.granted(&entry.env),
                     provide_as: entry
@@ -764,7 +781,7 @@ impl Inner {
                         })?,
                     label: entry.provide_as.as_ref().map(|_| entry.slot.clone()),
                     history: Some(self.history()),
-                    dirs: entry.dirs.clone(),
+                    dirs,
                     data: self.data_dir(entry, manifest.as_ref()),
                     // Only plugins that may read it get one: the tail is
                     // drained by reads.

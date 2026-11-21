@@ -1,6 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "properties": {},
+  "properties": {
+    "standard_dirs": { "type": "boolean", "description": "Also read ~/.claude/skills, ~/.agents/skills and the workspace's .claude/skills and .agents/skills (default true)." },
+    "locations": { "type": "array", "items": { "type": "string" }, "description": "Set by the daemon: each mounted folder's host path, by index." }
+  },
   "additionalProperties": false
 }
