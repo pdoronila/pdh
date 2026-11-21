@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use pdh_kernel::{Manifest, Plugin};
 use serde_json::Value;
-use wasmtime::component::Component;
 
 use crate::caps::Grants;
 use crate::manifest::{Kind, PluginManifest, World};
@@ -192,8 +191,7 @@ impl WasmHost {
         let artifact = dir.join(&file.plugin.artifact);
         let bytes = std::fs::read(&artifact).map_err(LoadError::io(&artifact))?;
         let hash = *blake3::hash(&bytes).as_bytes();
-        let component = Component::new(&self.engine, &bytes)
-            .map_err(|e| LoadError::Compile(format!("{e:#}")))?;
+        let component = crate::cache::component(&self.engine, hash, &bytes)?;
         let world = file.plugin.world;
         let exports_err = |e: wasmtime::Error| LoadError::Exports {
             world: world.to_string(),

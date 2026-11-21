@@ -311,6 +311,10 @@ impl crate::selfhost::Upgrader for DaemonUpgrader {
 pub struct Sessions {
     pub config: DaemonConfig,
     pub(super) running: AsyncMutex<HashMap<String, Arc<Running>>>,
+    /// One guard per session id being started, so two starts (or resumes)
+    /// of the same id never both open its log. Held across the start
+    /// instead of `running`, which every RPC needs.
+    starting: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     /// Self-upgrade state (ADR 0013).
     pub upgrade: super::upgrade::UpgradeCtl,
     /// A handle to itself: sessions start their subagents here.
@@ -322,6 +326,7 @@ impl Sessions {
         Arc::new_cyclic(|me| Self {
             config,
             running: AsyncMutex::new(HashMap::new()),
+            starting: AsyncMutex::new(HashMap::new()),
             upgrade: Default::default(),
             me: me.clone(),
         })
@@ -436,10 +441,47 @@ impl Sessions {
         layers: Option<Value>,
         parent: Option<Value>,
     ) -> Result<Arc<Running>, DaemonError> {
-        let mut running = self.running.lock().await;
         let key = id.0.to_string();
-        if let Some(existing) = running.get(&key) {
-            return Ok(Arc::clone(existing));
+        let guard = Arc::clone(
+            self.starting
+                .lock()
+                .await
+                .entry(key.clone())
+                .or_insert_with(Arc::default),
+        );
+        let started = {
+            let _starting = guard.lock().await;
+            self.start_unguarded(id, key.clone(), dir, workspace, resume, env, layers, parent)
+                .await
+        };
+        // The last one out removes the guard (the map holds one reference
+        // and this call another).
+        let mut starting = self.starting.lock().await;
+        if starting
+            .get(&key)
+            .is_some_and(|g| Arc::ptr_eq(g, &guard) && Arc::strong_count(g) == 2)
+        {
+            starting.remove(&key);
+        }
+        started
+    }
+
+    /// [`Self::start_linked`] once the id's start guard is held: the map of
+    /// running sessions is only locked briefly, not while plugins mount.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_unguarded(
+        &self,
+        id: SessionId,
+        key: String,
+        dir: &Path,
+        workspace: &Path,
+        resume: bool,
+        env: BTreeMap<String, String>,
+        layers: Option<Value>,
+        parent: Option<Value>,
+    ) -> Result<Arc<Running>, DaemonError> {
+        if let Some(existing) = self.get(&key).await {
+            return Ok(existing);
         }
         let log = dir.join("session.jsonl");
         let turns = if resume { count_turns(&log) } else { 0 };
@@ -474,7 +516,7 @@ impl Sessions {
             turn: Mutex::new(None),
             turns: AtomicU64::new(turns),
         });
-        running.insert(key, Arc::clone(&r));
+        self.running.lock().await.insert(key, Arc::clone(&r));
         Ok(r)
     }
 

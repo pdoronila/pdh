@@ -13,6 +13,7 @@
 //! See docs/adr/0002-wasm-host.md.
 
 mod agent_loop;
+mod cache;
 mod caps;
 mod commands;
 mod engine;
@@ -30,6 +31,7 @@ mod state;
 mod tool;
 mod ui;
 
+pub use cache::{cached_components, compile_count};
 pub use caps::{EnvVar, Grants, NetRule};
 pub use engine::{HostConfig, WasmHost};
 pub use error::{HostError, LoadError};

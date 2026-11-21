@@ -292,6 +292,10 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 .await
             {
                 Ok(c) => {
+                    // Show it in the sidebar now, not on the next poll.
+                    if let Ok(list) = client.call(proto::SessionList {}).await {
+                        let _ = up.send(Update::Sessions(list));
+                    }
                     let _ = up.send(Update::Created(c.session_id));
                 }
                 Err(e) => status(format!("could not start the session: {e}")),
@@ -400,6 +404,10 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 .await
             {
                 Ok(c) => {
+                    // Show it in the sidebar now, not on the next poll.
+                    if let Ok(list) = client.call(proto::SessionList {}).await {
+                        let _ = up.send(Update::Sessions(list));
+                    }
                     let _ = up.send(Update::Forked(c.session_id));
                 }
                 Err(e) => status(format!("fork failed: {e}")),

@@ -238,13 +238,18 @@ fn limits_are_clamped_to_host_maximums() {
 async fn probe_fs(fs: &str, op: &str) -> Value {
     let ws = TempDir::new().unwrap();
     std::fs::write(ws.path().join("hello.txt"), "hi").unwrap();
+    probe_fs_in(ws.path(), fs, op).await
+}
+
+/// [`probe_fs`] in a given workspace.
+async fn probe_fs_in(ws: &Path, fs: &str, op: &str) -> Value {
     let manifest = format!("{MANIFEST}\n[capabilities]\nfs = [{fs}]\n");
     let dir = write_plugin(&manifest, &artifact("cap_probe"), None);
     let session = TempDir::new().unwrap();
     let kernel = KernelBuilder::new(session.path().join("log.jsonl"))
         .start()
         .unwrap();
-    let loaded = host(ws.path()).load(dir.path(), json!({})).unwrap();
+    let loaded = host(ws).load(dir.path(), json!({})).unwrap();
     kernel.mount(loaded.into_plugin()).await.unwrap();
 
     struct Caller(Manifest, Arc<Mutex<Option<Context>>>);
@@ -340,4 +345,45 @@ fn a_data_folder_needs_the_manifest_to_allow_it() {
     assert!(grants.log);
     assert_eq!(grants.workspace, None, "data:rw grants no workspace");
     assert!(!none.log, "no log without the capability");
+}
+
+#[test]
+fn the_same_artifact_is_compiled_once_across_hosts() {
+    let bytes = artifact("echo_tool");
+    let hash = *blake3::hash(&bytes).as_bytes();
+    let a = write_plugin(MANIFEST, &bytes, None);
+    let b = write_plugin(MANIFEST, &bytes, None);
+    let (ws1, ws2) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let first = host(ws1.path()).load(a.path(), json!({})).unwrap();
+    let second = host(ws2.path()).load(b.path(), json!({})).unwrap();
+    assert_eq!(first.artifact_hash(), second.artifact_hash());
+    assert_eq!(pdh_wasm_host::compile_count(&hash), 1, "compiled once");
+    assert!(pdh_wasm_host::cached_components() >= 1);
+
+    // A changed artifact (a hot reload) has a new hash and is compiled.
+    let mut changed = bytes.clone();
+    // A custom section appended to a component keeps it valid.
+    changed.extend_from_slice(&[0x00, 0x04, 0x01, b'x', b'y', b'z']);
+    let new_hash = *blake3::hash(&changed).as_bytes();
+    let c = write_plugin(MANIFEST, &changed, None);
+    let third = host(ws1.path()).load(c.path(), json!({})).unwrap();
+    assert_eq!(third.artifact_hash(), new_hash);
+    assert_eq!(pdh_wasm_host::compile_count(&new_hash), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_sharing_a_compiled_plugin_each_see_their_own_workspace() {
+    let (ws1, ws2) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    std::fs::write(ws1.path().join("one.txt"), "1").unwrap();
+    std::fs::write(ws2.path().join("two.txt"), "2").unwrap();
+    let first = probe_fs_in(ws1.path(), "\"workspace:ro\"", "list").await;
+    let second = probe_fs_in(ws2.path(), "\"workspace:ro\"", "list").await;
+    assert_eq!(first, json!({ "status": "ok", "output": ["one.txt"] }));
+    assert_eq!(second, json!({ "status": "ok", "output": ["two.txt"] }));
+    let hash = *blake3::hash(&artifact("cap_probe")).as_bytes();
+    assert_eq!(
+        pdh_wasm_host::compile_count(&hash),
+        1,
+        "shared, not recompiled"
+    );
 }

@@ -220,6 +220,9 @@ impl Session {
         }
 
         let mut host_config = HostConfig::new(&options.workspace);
+        // Compiled plugins persist across daemon restarts (the engine is
+        // process-wide, so the first session's home wins).
+        host_config.cache_dir = Some(crate::pdh_home().join("cache/wasmtime"));
         // Measurement knob (see examples/log_overhead.rs); 0 disables batching.
         if let Some(ms) = std::env::var("PDH_CHUNK_BATCH_MS")
             .ok()

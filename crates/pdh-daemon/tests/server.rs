@@ -931,3 +931,92 @@ async fn commands_list_run_and_complete_through_a_wasm_plugin() {
     assert!(none.is_empty());
     h.stop().await;
 }
+
+/// Starting a session (mounting its plugins) does not block the daemon:
+/// `session.list` answers while another session is still starting. The
+/// start is held open by a plugin whose artifact is a FIFO no one writes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_list_answers_while_a_session_is_starting() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    let blocker = h.home.path().join("blocker");
+    std::fs::create_dir_all(&blocker).unwrap();
+    std::fs::write(
+        blocker.join("pdh-plugin.toml"),
+        "[plugin]\nid = \"t.blocker\"\nversion = \"1.0.0\"\nkind = \"wasm\"\nartifact = \"plugin.wasm\"\nworld = \"tool-plugin\"\n\n[services]\nprovide = [\"tool@1\"]\n",
+    )
+    .unwrap();
+    let fifo = blocker.join("plugin.wasm");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let profile = h.home.path().join("blocking.toml");
+    std::fs::write(
+        &profile,
+        format!(
+            "{}\n[[plugin]]\nslot = \"blocker\"\nwasm = \"{}\"\n",
+            std::fs::read_to_string(&h.profile).unwrap(),
+            blocker.display()
+        ),
+    )
+    .unwrap();
+
+    let (creator, _n1) = h.client().await;
+    let workspace = ws.path().to_owned();
+    let create = tokio::spawn(async move {
+        creator
+            .call(proto::SessionCreate {
+                profile,
+                workspace,
+                env: Default::default(),
+                title: None,
+                patches: Vec::new(),
+                safe: false,
+                agent: None,
+            })
+            .await
+    });
+    // Wait until the start is stuck reading the FIFO (its session dir and
+    // log exist), then ask for the list from another client.
+    let sessions = h.home.path().join("sessions");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let started = std::fs::read_dir(&sessions)
+            .map(|d| {
+                d.flatten()
+                    .any(|e| e.path().join("session.jsonl").is_file())
+            })
+            .unwrap_or(false);
+        if started {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the start never began"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!create.is_finished(), "the start is blocked on the FIFO");
+    let (client, _n2) = h.client().await;
+    let list =
+        tokio::time::timeout(Duration::from_secs(5), client.call(proto::SessionList {})).await;
+
+    // Unblock it with a bad artifact (before asserting, so a regression
+    // fails instead of hanging): the start fails.
+    let writer = tokio::task::spawn_blocking(move || std::fs::write(&fifo, b"not wasm"));
+    let created = tokio::time::timeout(Duration::from_secs(30), create)
+        .await
+        .unwrap()
+        .unwrap();
+    writer.await.unwrap().unwrap();
+    let list = list
+        .expect("session.list must not wait for a starting session")
+        .unwrap();
+    assert!(list.len() <= 1, "{list:?}");
+    assert!(created.is_err(), "a bad artifact fails the start");
+    h.stop().await;
+}
