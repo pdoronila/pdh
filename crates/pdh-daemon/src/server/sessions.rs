@@ -556,6 +556,59 @@ impl Sessions {
         }
     }
 
+    /// Stops a session if it runs and removes `sessions/<id>/` from disk,
+    /// together with its subagent sessions (and theirs). False if there is
+    /// no such session; an error if `id` is not a session id.
+    pub async fn delete(&self, id: &str) -> Result<bool, DaemonError> {
+        let dir = self.dir(id).map_err(|e| DaemonError::Profile(e.message))?;
+        if !dir.join("session.jsonl").is_file() {
+            return Ok(false);
+        }
+        let mut doomed = vec![id.to_owned()];
+        doomed.extend(self.descendants(id));
+        for victim in &doomed {
+            self.close(victim).await?;
+            let dir = self
+                .dir(victim)
+                .map_err(|e| DaemonError::Profile(e.message))?;
+            match std::fs::remove_dir_all(&dir) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(DaemonError::Profile(format!("{}: {e}", dir.display())));
+                }
+                _ => {}
+            }
+        }
+        tracing::info!(%id, removed = doomed.len(), "deleted session");
+        Ok(true)
+    }
+
+    /// Ids of the subagent sessions under `id`, at any depth.
+    fn descendants(&self, id: &str) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(self.sessions_dir()) else {
+            return Vec::new();
+        };
+        let parents: Vec<(String, String)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let child = entry.file_name().to_string_lossy().into_owned();
+                uuid_of(&child).ok()?;
+                let parent = read_meta(&entry.path().join("session.jsonl"))?.parent?;
+                Some((child, parent))
+            })
+            .collect();
+        let mut out: Vec<String> = Vec::new();
+        let mut queue = vec![id.to_owned()];
+        while let Some(next) = queue.pop() {
+            for (child, parent) in &parents {
+                if *parent == next && child != id && !out.contains(child) {
+                    out.push(child.clone());
+                    queue.push(child.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// Flushes every running session's log to disk.
     pub async fn flush_all(&self) {
         let running: Vec<_> = self.running.lock().await.values().cloned().collect();

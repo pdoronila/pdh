@@ -282,6 +282,7 @@ The kernel never renders anything. `pdh-daemon` serves JSON-RPC 2.0 over a Unix 
 | Method / notification | Direction | Purpose |
 | --- | --- | --- |
 | `session.create`, `session.list`, `session.attach` | client → daemon | Manage sessions |
+| `session.delete` | client → daemon | Stop a session and remove it (and its subagents) from disk |
 | `turn.submit`, `turn.cancel` | client → daemon | Send user input, interrupt |
 | `approval.respond` | client → daemon | Answer an `ask` from policy |
 | `plugin.list`, `plugin.load`, `plugin.unload`, `plugin.config.set` | client → daemon | Plugin manager |

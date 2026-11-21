@@ -44,7 +44,8 @@ pub enum Cmd {
         /// Profile patches, applied in this order.
         patches: Vec<PathBuf>,
     },
-    Close(String),
+    /// Stop the session and remove it (and its subagents) from disk.
+    Delete(String),
     Rename {
         session: String,
         title: String,
@@ -301,14 +302,20 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 Err(e) => status(format!("could not start the session: {e}")),
             }
         }
-        Cmd::Close(session) => {
-            if let Err(e) = client
-                .call(proto::SessionClose {
+        Cmd::Delete(session) => {
+            match client
+                .call(proto::SessionDelete {
                     session_id: session,
                 })
                 .await
             {
-                status(format!("close failed: {e}"));
+                Ok(true) => {
+                    if let Ok(list) = client.call(proto::SessionList {}).await {
+                        let _ = up.send(Update::Sessions(list));
+                    }
+                }
+                Ok(false) => status("delete failed: no such session".into()),
+                Err(e) => status(format!("delete failed: {e}")),
             }
         }
         Cmd::Rename { session, title } => {

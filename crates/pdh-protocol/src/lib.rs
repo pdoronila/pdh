@@ -198,6 +198,8 @@ pub enum Call {
     SessionDetach(SessionDetach),
     #[serde(rename = "session.close")]
     SessionClose(SessionClose),
+    #[serde(rename = "session.delete")]
+    SessionDelete(SessionDelete),
     #[serde(rename = "session.fork")]
     SessionFork(SessionFork),
     #[serde(rename = "session.search")]
@@ -255,6 +257,7 @@ impl Call {
             Call::SessionAttach(_) => SessionAttach::NAME,
             Call::SessionDetach(_) => SessionDetach::NAME,
             Call::SessionClose(_) => SessionClose::NAME,
+            Call::SessionDelete(_) => SessionDelete::NAME,
             Call::SessionFork(_) => SessionFork::NAME,
             Call::SessionSearch(_) => SessionSearch::NAME,
             Call::TurnSubmit(_) => TurnSubmit::NAME,
@@ -438,6 +441,14 @@ pub struct SessionClose {
     pub session_id: SessionRef,
 }
 method!(SessionClose, SessionClose, "session.close", Value);
+
+/// Stops a session if it runs and removes it (and its subagent sessions)
+/// from disk. `false` when there was no such session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionDelete {
+    pub session_id: SessionRef,
+}
+method!(SessionDelete, SessionDelete, "session.delete", bool);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionFork {

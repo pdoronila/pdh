@@ -78,6 +78,10 @@ fn every_method_round_trips() {
             json!({"method":"session.close","params":{"session_id":"0190-abc"}}),
         ),
         (
+            SessionDelete { session_id: s() }.into(),
+            json!({"method":"session.delete","params":{"session_id":"0190-abc"}}),
+        ),
+        (
             SessionRename {
                 session_id: s(),
                 title: "Refactor calc".into(),

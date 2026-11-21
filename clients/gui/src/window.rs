@@ -275,6 +275,8 @@ pub struct Root {
     pub(crate) picker: Option<Picker>,
     pub(crate) renaming: Option<(String, Entity<TextInput>, Subscription)>,
     pub(crate) hovered_row: Option<String>,
+    /// The session whose ✕ was clicked once: a second click deletes it.
+    pub(crate) confirm_delete: Option<String>,
     pub(crate) scroll: ScrollHandle,
     /// Keep the transcript scrolled to the newest output.
     pub(crate) follow: bool,
@@ -419,6 +421,7 @@ impl Root {
             picker: None,
             renaming: None,
             hovered_row: None,
+            confirm_delete: None,
             scroll: ScrollHandle::new(),
             follow: true,
             drag: None,

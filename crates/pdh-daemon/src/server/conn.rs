@@ -189,6 +189,9 @@ impl Connection {
                 Value::Bool(task.is_some())
             }
             Call::SessionClose(req) => Value::Bool(s.close(&req.session_id).await.map_err(failed)?),
+            Call::SessionDelete(req) => {
+                Value::Bool(s.delete(&req.session_id).await.map_err(failed)?)
+            }
             Call::SessionFork(req) => to_value(s.fork(req).await.map_err(failed)?),
             Call::SessionSearch(req) => {
                 // Running sessions buffer their last events; index what

@@ -842,6 +842,64 @@ async fn profiles_are_listed_and_sessions_renamed() {
     h.stop().await;
 }
 
+/// `session.delete` stops a session and removes it and its subagents from
+/// disk; unknown ids are false, non-ids never touch anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_removes_a_session_and_its_subagents() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    let (client, _notices) = h.client().await;
+    let id = h.create(&client, ws.path()).await;
+    let keep = h.create(&client, ws.path()).await;
+    let listed = |list: &[proto::SessionInfo], id: &str| list.iter().any(|s| s.session_id == id);
+    // Listing flushes the logs; then fake a subagent of `id` (and one of it).
+    let list = client.call(proto::SessionList {}).await.unwrap();
+    assert!(listed(&list, &id));
+    let first = std::fs::read_to_string(h.log(&id)).unwrap();
+    let first = first
+        .lines()
+        .find(|l| l.contains("\"session.started\""))
+        .unwrap();
+    let mut children = Vec::new();
+    let mut parent = id.clone();
+    for _ in 0..2 {
+        let child = uuid::Uuid::now_v7().to_string();
+        let mut event: serde_json::Value = serde_json::from_str(first).unwrap();
+        event["payload"]["parent"] = json!({ "session": parent });
+        let dir = h.home.path().join("sessions").join(&child);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("session.jsonl"), format!("{event}\n")).unwrap();
+        parent = child.clone();
+        children.push(child);
+    }
+    let list = client.call(proto::SessionList {}).await.unwrap();
+    assert!(children.iter().all(|c| listed(&list, c)), "{list:?}");
+    let sentinel = h.home.path().join("sentinel");
+    std::fs::write(&sentinel, "keep").unwrap();
+
+    let delete = |id: &str| proto::SessionDelete {
+        session_id: id.into(),
+    };
+    assert!(client.call(delete(&id)).await.unwrap());
+    let list = client.call(proto::SessionList {}).await.unwrap();
+    assert!(!listed(&list, &id), "{list:?}");
+    assert!(children.iter().all(|c| !listed(&list, c)), "{list:?}");
+    assert!(listed(&list, &keep));
+    assert!(!h.home.path().join("sessions").join(&id).exists());
+    // Gone already, or never there.
+    assert!(!client.call(delete(&id)).await.unwrap());
+    let unknown = uuid::Uuid::now_v7().to_string();
+    assert!(!client.call(delete(&unknown)).await.unwrap());
+    // Not session ids: refused, nothing outside the sessions dir touched.
+    for bad in ["nope", "..", "../sentinel", "../../etc", ""] {
+        assert!(!client.call(delete(bad)).await.unwrap_or(false), "{bad:?}");
+    }
+    assert!(sentinel.is_file());
+    assert!(h.home.path().join("sessions").is_dir());
+    assert!(h.log(&keep).is_file());
+    h.stop().await;
+}
+
 /// Composer commands come from `command@1` plugins: the built-in set lists,
 /// runs with the client's context (aliases too), and completes `@file`
 /// names from the workspace (docs/adr/0014).

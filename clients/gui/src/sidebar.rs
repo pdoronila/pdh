@@ -1,7 +1,9 @@
 //! The session list: subagents nested under their parents, activity, unread
-//! marks, workspace and age; hover for rename and close.
+//! marks, workspace and age; hover to rename and delete
+//! (✕ asks "Delete?" first; a second click removes the session and its log).
 
 use gpui::{Context, Focusable, SharedString, div, prelude::*, px};
+use pdh_client::pdh_protocol::SessionInfo;
 use pdh_client::sessions::{self, Activity};
 
 use crate::bridge::Cmd;
@@ -111,8 +113,13 @@ impl Root {
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered {
                     this.hovered_row = Some(hover_id.clone());
-                } else if this.hovered_row.as_deref() == Some(hover_id.as_str()) {
-                    this.hovered_row = None;
+                } else {
+                    if this.hovered_row.as_deref() == Some(hover_id.as_str()) {
+                        this.hovered_row = None;
+                    }
+                    if this.confirm_delete.as_deref() == Some(hover_id.as_str()) {
+                        this.confirm_delete = None;
+                    }
                 }
                 cx.notify();
             }))
@@ -153,7 +160,8 @@ impl Root {
                     .child("•")
             }))
             .when(hovered && self.renaming.is_none(), |d| {
-                let (rename_id, close_id) = (id.clone(), id.clone());
+                let (rename_id, delete_id) = (id.clone(), id.clone());
+                let confirming = self.confirm_delete.as_deref() == Some(id.as_str());
                 d.child(
                     div()
                         .id(SharedString::from(format!("rename-{id}")))
@@ -167,18 +175,66 @@ impl Root {
                 )
                 .child(
                     div()
-                        .id(SharedString::from(format!("close-{id}")))
-                        .text_color(theme::dim())
-                        .hover(|s| s.text_color(theme::red()))
-                        .child("✕")
+                        .id(SharedString::from(format!("delete-{id}")))
+                        .when(confirming, |d| d.text_color(theme::red()).child("Delete?"))
+                        .when(!confirming, |d| {
+                            d.text_color(theme::dim())
+                                .hover(|s| s.text_color(theme::red()))
+                                .child("✕")
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.send(Cmd::Close(close_id.clone()));
-                            this.status = "session closed (its log stays; click to resume)".into();
-                            cx.notify();
+                            this.delete_clicked(&delete_id, cx);
                         })),
                 )
             })
+    }
+
+    /// ✕ asks first; clicking "Delete?" deletes.
+    pub(crate) fn delete_clicked(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.confirm_delete.as_deref() == Some(id) {
+            self.confirm_delete = None;
+            self.delete_session(id, cx);
+        } else {
+            self.confirm_delete = Some(id.to_owned());
+            cx.notify();
+        }
+    }
+
+    /// Deletes a session on the daemon and drops it (and its subagents)
+    /// from the list right away, without waiting for the refresh.
+    pub(crate) fn delete_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.send(Cmd::Delete(id.to_owned()));
+        let removed = remove_with_subagents(&mut self.sessions, id);
+        for gone in &removed {
+            self.transcripts.remove(gone);
+            self.unread.remove(gone);
+            self.agent.remove(gone);
+            self.model.remove(gone);
+            self.drafts.remove(gone);
+            if self.ui.last_session.as_deref() == Some(gone.as_str()) {
+                self.ui.last_session = None;
+            }
+        }
+        if self.hovered_row.as_deref() == Some(id) {
+            self.hovered_row = None;
+        }
+        let was_current = self.current.as_ref().is_some_and(|c| removed.contains(c));
+        if was_current {
+            self.current = None;
+            let next = self
+                .sessions
+                .iter()
+                .find(|s| s.parent.is_none())
+                .map(|s| s.session_id.clone());
+            match next {
+                Some(next) => self.switch_to(&next, cx),
+                None => self.composer.update(cx, |c, cx| c.set_text("", cx)),
+            }
+        }
+        self.save_ui();
+        self.status = "session deleted".into();
+        cx.notify();
     }
 
     fn start_rename(&mut self, id: &str, window: &mut gpui::Window, cx: &mut Context<Self>) {
@@ -211,6 +267,18 @@ impl Root {
     }
 }
 
+/// Removes `id` and its subagent sessions (any depth) from `list`; the ids
+/// removed, `id` first if it was there.
+pub(crate) fn remove_with_subagents(list: &mut Vec<SessionInfo>, id: &str) -> Vec<String> {
+    let doomed: Vec<String> = list
+        .iter()
+        .filter(|s| s.session_id == id || sessions::descends_from(list, &s.session_id, id))
+        .map(|s| s.session_id.clone())
+        .collect();
+    list.retain(|s| !doomed.contains(&s.session_id));
+    doomed
+}
+
 /// "3m", "2h", "5d" since an RFC 3339 time.
 fn ago(ts: &str) -> Option<String> {
     let then = chrono::DateTime::parse_from_rfc3339(ts).ok()?;
@@ -227,7 +295,42 @@ fn ago(ts: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::ago;
+    use super::{ago, remove_with_subagents};
+    use pdh_client::pdh_protocol::{SessionInfo, SessionState};
+
+    fn info(id: &str, parent: Option<&str>) -> SessionInfo {
+        SessionInfo {
+            session_id: id.into(),
+            title: None,
+            profile: None,
+            workspace: None,
+            state: SessionState::Stopped,
+            head: None,
+            updated: None,
+            turns: 0,
+            forked_from: None,
+            parent: parent.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn deleting_a_session_drops_its_subagents_too() {
+        let mut list = vec![
+            info("a", None),
+            info("a1", Some("a")),
+            info("a11", Some("a1")),
+            info("b", None),
+            info("b1", Some("b")),
+        ];
+        let removed = remove_with_subagents(&mut list, "a");
+        assert_eq!(removed, ["a", "a1", "a11"]);
+        let left: Vec<_> = list.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(left, ["b", "b1"]);
+        // A subagent alone leaves its parent; an unknown id changes nothing.
+        assert_eq!(remove_with_subagents(&mut list, "b1"), ["b1"]);
+        assert!(remove_with_subagents(&mut list, "zz").is_empty());
+        assert_eq!(list.len(), 1);
+    }
 
     #[test]
     fn ages_are_short() {
