@@ -1,0 +1,24 @@
+[plugin]
+id = "pdh.plan"
+version = "0.1.0"
+kind = "wasm"
+artifact = "plan.wasm"
+world = "service-plugin"
+
+# Plan mode (docs/adr/0018): the plan.submit tool and a prompt section while
+# the session is in plan mode, and a "Plan" view beside the chat (ui@1: it
+# emits ui.view.updated itself, region main) whose buttons approve, edit or
+# send the plan back. Plans are Markdown files in its folder
+# (/data/<session>/plan-<n>.md, by default $PDH_HOME/data/pdh.plan).
+[services]
+provide = ["tool@1", "prompt-section@1", "ui@1"]
+
+[capabilities]
+fs = ["data:rw"]
+
+# A mode change reloads the plugin; this redraws the view right away.
+[events]
+subscribe = ["session.settings.changed", "session.started"]
+
+[config]
+schema = "config.schema.json"

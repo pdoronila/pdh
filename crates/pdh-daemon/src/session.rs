@@ -767,6 +767,21 @@ impl Inner {
                 } else {
                     (entry.config.clone(), entry.dirs.clone())
                 };
+                let data = self.data_dir(entry, manifest.as_ref());
+                // The plan plugin opens its files in the person's editor, so
+                // it needs to know where its folder is on the host.
+                let config = match (&manifest, &data) {
+                    (Some(m), Some(d)) if m.plugin.id == "pdh.plan" => {
+                        let mut c = if config.is_object() {
+                            config
+                        } else {
+                            json!({})
+                        };
+                        c["data_path"] = json!(d.display().to_string());
+                        c
+                    }
+                    _ => config,
+                };
                 let options = LoadOptions {
                     config,
                     env: entry.env.clone(),
@@ -782,7 +797,7 @@ impl Inner {
                     label: entry.provide_as.as_ref().map(|_| entry.slot.clone()),
                     history: Some(self.history()),
                     dirs,
-                    data: self.data_dir(entry, manifest.as_ref()),
+                    data,
                     // Only plugins that may read it get one: the tail is
                     // drained by reads.
                     log: manifest

@@ -1227,3 +1227,124 @@ async fn settings_change_mode_patches_and_refresh_mid_session() {
     assert_eq!(back["mode"], "auto");
     h.stop().await;
 }
+
+/// Plan mode end to end: the agent reads, its edit is denied, it submits a
+/// plan that lands in a file and a "Plan" view; approving through the
+/// view's button asks the client to switch mode and send the plan (as
+/// edited), and after that the edit runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_mode_plans_then_an_approved_plan_runs() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    std::fs::write(
+        ws.path().join(".pdh/mock-fix.json"),
+        json!({ "responses": [
+            { "tool_calls": [{ "name": "fs.read", "input": { "path": "calc.sh" } }] },
+            { "tool_calls": [{ "name": "fs.write", "input": { "path": "new.txt", "content": "x" } }] },
+            { "tool_calls": [{ "name": "plan.submit", "input": { "title": "Make new.txt", "markdown": "## Steps\n1. write new.txt" } }] },
+            { "text": "Plan submitted." },
+            { "tool_calls": [{ "name": "fs.write", "input": { "path": "new.txt", "content": "x" } }] },
+            { "text": "done" }
+        ] })
+        .to_string(),
+    )
+    .unwrap();
+    let data = h.home.path().join("plans");
+    let patch = h.home.path().join("plan.toml");
+    std::fs::write(
+        &patch,
+        format!(
+            "[[plugin]]\nslot = \"plan\"\nwasm = \"{}/plan\"\ndata = \"{}\"\n",
+            dist().display(),
+            data.display()
+        ),
+    )
+    .unwrap();
+    let (client, mut notices) = h.client().await;
+    let id = client
+        .call(proto::SessionCreate {
+            profile: h.profile.clone(),
+            workspace: ws.path().to_owned(),
+            env: Default::default(),
+            title: None,
+            patches: vec![patch],
+            safe: false,
+            agent: None,
+        })
+        .await
+        .unwrap()
+        .session_id;
+    attach(&client, &id, None).await;
+    client
+        .call(proto::SessionConfigure {
+            session_id: id.clone(),
+            mode: Some("plan".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    submit(&client, &id, "Make new.txt").await;
+    let events = until(&mut notices, |e| e.topic == "session.turn.finished").await;
+    let status = |events: &[Event], name: &str| {
+        events
+            .iter()
+            .filter(|e| e.topic == "tool.call.finished" && e.payload["name"] == name)
+            .map(|e| e.payload["status"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(status(&events, "fs.read"), ["ok"]);
+    assert_eq!(status(&events, "fs.write"), ["denied"]);
+    assert_eq!(status(&events, "plan.submit"), ["ok"]);
+    assert!(!ws.path().join("new.txt").exists());
+    let proposed = events.iter().find(|e| e.topic == "plan.proposed").unwrap();
+    let file = std::path::PathBuf::from(proposed.payload["path"].as_str().unwrap());
+    assert!(file.starts_with(&data), "{}", file.display());
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .starts_with("# Make new.txt")
+    );
+    // The prompt said plan mode; the view is in the main region.
+    let request = events.iter().find(|e| e.topic == "model.request").unwrap();
+    assert!(request.payload.to_string().contains("PLAN MODE"));
+    let view = events
+        .iter()
+        .rev()
+        .find(|e| e.topic == "ui.view.updated" && e.payload["plugin"] == "pdh.plan")
+        .unwrap();
+    assert_eq!(view.payload["region"], "main");
+    assert!(view.payload["tree"].to_string().contains("Approve & run"));
+
+    // An edit in the person's editor, then Approve: the button asks for
+    // mode ask and the edited plan.
+    std::fs::write(&file, "# Make new.txt\n\n1. write new.txt (edited)\n").unwrap();
+    let result = client
+        .call(proto::UiCommand {
+            session_id: id.clone(),
+            plugin: "pdh.plan".into(),
+            command: "approve".into(),
+            args: json!({ "n": 1, "mode": "ask" }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(result[0]["action"]["kind"], "mode");
+    assert_eq!(result[0]["action"]["mode"], "ask");
+    let text = result[1]["submit"].as_str().unwrap();
+    assert!(text.contains("(edited)"), "{text}");
+    // What a client does with it: the mode, then the plan.
+    client
+        .call(proto::SessionConfigure {
+            session_id: id.clone(),
+            mode: Some("ask".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    submit(&client, &id, text).await;
+    let events = until(&mut notices, |e| e.topic == "session.turn.finished").await;
+    assert_eq!(status(&events, "fs.write"), ["ok"]);
+    assert!(ws.path().join("new.txt").exists());
+    let request = events.iter().find(|e| e.topic == "model.request").unwrap();
+    assert!(!request.payload.to_string().contains("PLAN MODE"));
+    h.stop().await;
+}

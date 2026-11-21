@@ -169,6 +169,13 @@ wasm = "../plugins-dist/cost-panel"
 slot = "memory"
 wasm = "../plugins-dist/memory"
 
+# Plan mode: while the session's mode is plan (Shift-Tab, /plan), the agent
+# can only read and ends with plan.submit; the plan shows in a "Plan" tab
+# beside the chat to approve, edit or send back (docs/adr/0018).
+[[plugin]]
+slot = "plan"
+wasm = "../plugins-dist/plan"
+
 # The session's trajectory: a timeline and one row per step, as a "Trajectory"
 # tab beside the chat (region main, docs/adr/0017).
 [[plugin]]
