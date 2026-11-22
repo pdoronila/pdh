@@ -974,7 +974,13 @@ fn driver(slot: Arc<Mutex<Option<Context>>>) -> Arc<dyn Plugin> {
         .optionally(svc("ui@1"))
         .optionally(svc("command@1"))
         .optionally(svc("model-catalog@1"))
-        .optionally(svc("model@1"));
+        .optionally(svc("model@1"))
+        // The daemon answers `terminal.*` over the protocol by calling the
+        // session's `terminal@1` through this context, so the driver has to
+        // name it. Optional, not required: a session whose profile has no
+        // `terminal` slot must still mount its driver, and then answer "no
+        // terminal@1 provider" rather than refusing to start.
+        .optionally(svc("terminal@1"));
     Arc::new(Driver(manifest, slot))
 }
 

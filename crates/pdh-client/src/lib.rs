@@ -10,6 +10,7 @@
 
 pub mod attach;
 pub mod sessions;
+pub mod terminal;
 mod transcript;
 pub mod view_model;
 

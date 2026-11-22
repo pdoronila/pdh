@@ -428,6 +428,88 @@ impl Connection {
                     .await
                     .map_err(failed)?
             }
+            // The session's shells, through the `terminal` plugin. A ▶ over
+            // the protocol is the user's own click: no policy, no approval
+            // (docs/adr/0020-terminal.md).
+            Call::TerminalOpen(req) => {
+                let running = s.running(&req.session_id).await?;
+                let mut args = serde_json::json!({});
+                if let Some(title) = req.title {
+                    args["title"] = serde_json::json!(title);
+                }
+                if let Some(cols) = req.cols {
+                    args["cols"] = serde_json::json!(cols);
+                }
+                if let Some(rows) = req.rows {
+                    args["rows"] = serde_json::json!(rows);
+                }
+                running
+                    .session
+                    .call_service("terminal@1", "open", args)
+                    .await
+                    .map_err(failed)?
+            }
+            Call::TerminalInput(req) => {
+                let running = s.running(&req.session_id).await?;
+                let mut args = serde_json::json!({ "tab": req.tab, "data": req.data });
+                if let Some(source) = req.source {
+                    args["source"] = serde_json::json!(source);
+                }
+                running
+                    .session
+                    .call_service("terminal@1", "input", args)
+                    .await
+                    .map_err(failed)?
+            }
+            Call::TerminalRun(req) => {
+                let running = s.running(&req.session_id).await?;
+                let mut args = serde_json::json!({ "cmd": req.cmd });
+                if let Some(tab) = req.tab {
+                    args["tab"] = serde_json::json!(tab);
+                }
+                // `idle_ms`/`timeout_s` are omitted, not null: the plugin
+                // reads their presence as "wait for the output", and a ▶
+                // should stream into the tab rather than block the caller.
+                if let Some(idle_ms) = req.idle_ms {
+                    args["idle_ms"] = serde_json::json!(idle_ms);
+                }
+                if let Some(timeout_s) = req.timeout_s {
+                    args["timeout_s"] = serde_json::json!(timeout_s);
+                }
+                running
+                    .session
+                    .call_service("terminal@1", "run", args)
+                    .await
+                    .map_err(failed)?
+            }
+            Call::TerminalResize(req) => {
+                let running = s.running(&req.session_id).await?;
+                running
+                    .session
+                    .call_service(
+                        "terminal@1",
+                        "resize",
+                        serde_json::json!({ "tab": req.tab, "cols": req.cols, "rows": req.rows }),
+                    )
+                    .await
+                    .map_err(failed)?
+            }
+            Call::TerminalClose(req) => {
+                let running = s.running(&req.session_id).await?;
+                running
+                    .session
+                    .call_service("terminal@1", "close", serde_json::json!({ "tab": req.tab }))
+                    .await
+                    .map_err(failed)?
+            }
+            Call::TerminalList(req) => {
+                let running = s.running(&req.session_id).await?;
+                running
+                    .session
+                    .call_service("terminal@1", "list", serde_json::json!({}))
+                    .await
+                    .map_err(failed)?
+            }
         })
     }
 

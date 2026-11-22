@@ -263,6 +263,18 @@ pub enum Call {
     SessionConfigure(SessionConfigure),
     #[serde(rename = "session.mode_submit")]
     SessionModeSubmit(SessionModeSubmit),
+    #[serde(rename = "terminal.open")]
+    TerminalOpen(TerminalOpen),
+    #[serde(rename = "terminal.input")]
+    TerminalInput(TerminalInput),
+    #[serde(rename = "terminal.run")]
+    TerminalRun(TerminalRun),
+    #[serde(rename = "terminal.resize")]
+    TerminalResize(TerminalResize),
+    #[serde(rename = "terminal.close")]
+    TerminalClose(TerminalClose),
+    #[serde(rename = "terminal.list")]
+    TerminalList(TerminalList),
 }
 
 impl Call {
@@ -301,6 +313,12 @@ impl Call {
             Call::SessionSettings(_) => SessionSettings::NAME,
             Call::SessionConfigure(_) => SessionConfigure::NAME,
             Call::SessionModeSubmit(_) => SessionModeSubmit::NAME,
+            Call::TerminalOpen(_) => TerminalOpen::NAME,
+            Call::TerminalInput(_) => TerminalInput::NAME,
+            Call::TerminalRun(_) => TerminalRun::NAME,
+            Call::TerminalResize(_) => TerminalResize::NAME,
+            Call::TerminalClose(_) => TerminalClose::NAME,
+            Call::TerminalList(_) => TerminalList::NAME,
         }
     }
 }
@@ -909,6 +927,81 @@ pub struct Upgraded {
     pub sessions: Vec<SessionRef>,
 }
 method!(DaemonUpgrade, DaemonUpgrade, "daemon.upgrade", Upgraded);
+
+// ---- terminal ------------------------------------------------------------
+
+// A session's shells live in the daemon (native plugin `terminal`), so every
+// client of a session sees the same tabs, and they outlive any one client
+// (docs/adr/0020-terminal.md). These calls are the client side of
+// `terminal@1`; the agent reaches the same tabs through its `tool@1`.
+
+/// Opens a tab. All fields are optional: the plugin picks the title, and a
+/// client sends its viewport size.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalOpen {
+    pub session_id: SessionRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+}
+method!(TerminalOpen, TerminalOpen, "terminal.open", Value);
+
+/// Bytes into a tab, as if typed. `source` is `user` for keystrokes; the log
+/// keeps the text only for the other sources.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalInput {
+    pub session_id: SessionRef,
+    pub tab: String,
+    pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+method!(TerminalInput, TerminalInput, "terminal.input", Value);
+
+/// Types `cmd` into a tab and presses enter. This is what a ▶ button on a
+/// suggested command calls: it runs in the tab the user is watching, and
+/// needs no approval, because the user asked for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalRun {
+    pub session_id: SessionRef,
+    /// The tab; the plugin opens one when it is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
+    pub cmd: String,
+    /// How long the output must be quiet to count as finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<u64>,
+}
+method!(TerminalRun, TerminalRun, "terminal.run", Value);
+
+/// Tells the shell its window changed size, so what it draws fits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalResize {
+    pub session_id: SessionRef,
+    pub tab: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+method!(TerminalResize, TerminalResize, "terminal.resize", Value);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalClose {
+    pub session_id: SessionRef,
+    pub tab: String,
+}
+method!(TerminalClose, TerminalClose, "terminal.close", Value);
+
+/// The session's tabs, as `terminal@1` describes them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalList {
+    pub session_id: SessionRef,
+}
+method!(TerminalList, TerminalList, "terminal.list", Value);
 
 // ---- notifications -------------------------------------------------------
 
