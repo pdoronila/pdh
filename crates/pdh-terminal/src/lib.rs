@@ -3,8 +3,9 @@
 //!
 //! Each tab runs `$SHELL -l` (config `shell`; fallback `/bin/zsh`, then
 //! `/bin/sh`) in the session's workspace. Everything it prints goes on the
-//! bus as `terminal.output {tab, seq, data}`, batched every
-//! `output_batch_ms` and split so one event's `data` is at most
+//! bus as `terminal.output {tab, seq, data}`: at once (up to 8 sends per
+//! `output_batch_ms` window, so a keystroke's echo never waits); a flood
+//! past that goes out once per window, split so one event's `data` is at most
 //! `max_event_bytes` (never inside a UTF-8 character), and into a
 //! [`pdh_vt::ScreenHandle`] so `read` can answer with the screen. Input is
 //! logged as `terminal.input {tab, source, bytes, text?}`; `text` only for

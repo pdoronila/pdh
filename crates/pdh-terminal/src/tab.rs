@@ -204,6 +204,10 @@ fn read_loop(mut reader: Box<dyn Read + Send>, tx: mpsc::UnboundedSender<Vec<u8>
     }
 }
 
+/// Sends per `output_batch_ms` window that go out at once, before the rest
+/// of the window's output is held and batched.
+const BURST: u32 = 8;
+
 /// Feeds the screen and `run` waiters as output arrives, puts it on the bus
 /// every `output_batch_ms` as `terminal.output`, and emits
 /// `terminal.closed` when the shell is gone (or the plugin unloads).
@@ -216,6 +220,11 @@ pub(crate) async fn pump(shared: Arc<Shared>, tab: Arc<Tab>, pipes: Pipes) {
     let batch = Duration::from_millis(shared.config.output_batch_ms.max(1));
     let mut batcher = Batcher::new(shared.config.max_event_bytes);
     let mut deadline: Option<Instant> = None;
+    // Output goes out at once (a keystroke's echo must not wait) up to
+    // `BURST` sends per `batch` window; a flood past that waits for the
+    // window to end and goes out as one batch.
+    let mut window = Instant::now();
+    let mut sent: u32 = 0;
     let unloaded = loop {
         let flush_at = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
         tokio::select! {
@@ -225,12 +234,26 @@ pub(crate) async fn pump(shared: Arc<Shared>, tab: Arc<Tab>, pipes: Pipes) {
                     let _ = tab.screen.feed(bytes.clone());
                     let _ = tab.output.send(Arc::from(bytes.as_slice()));
                     batcher.push(&bytes);
-                    deadline.get_or_insert_with(|| Instant::now() + batch);
+                    if deadline.is_none() {
+                        let now = Instant::now();
+                        if now >= window + batch {
+                            window = now;
+                            sent = 0;
+                        }
+                        if sent < BURST {
+                            sent += 1;
+                            emit_output(&shared, &tab, batcher.take(false));
+                        } else {
+                            deadline = Some(window + batch);
+                        }
+                    }
                 }
                 None => break false,
             },
             () = tokio::time::sleep_until(flush_at), if deadline.is_some() => {
                 deadline = None;
+                window = Instant::now();
+                sent = 1;
                 emit_output(&shared, &tab, batcher.take(false));
             }
         }

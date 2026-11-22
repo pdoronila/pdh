@@ -379,3 +379,26 @@ async fn resize_and_errors() {
         .unwrap();
     assert_eq!(bad_key["result"]["status"], "error");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_echo_is_sent_at_once_not_after_the_batch_window() {
+    // A window far longer than the wait below: only the burst budget can
+    // get the echo out in time.
+    let mut rig = rig(json!({ "output_batch_ms": 5_000 })).await;
+    let tab = rig.open().await;
+    for key in ["q", "z"] {
+        rig.term("input", json!({ "tab": tab, "data": key })).await;
+        let seen = tokio::time::timeout(
+            Duration::from_millis(1_500),
+            rig.event(|e| {
+                e.topic == "terminal.output"
+                    && e.payload["data"].as_str().is_some_and(|d| d.contains(key))
+            }),
+        )
+        .await;
+        assert!(
+            seen.is_ok(),
+            "the echo of {key} waited for the batch window"
+        );
+    }
+}
