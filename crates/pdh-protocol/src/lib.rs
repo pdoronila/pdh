@@ -101,6 +101,17 @@ pub struct RpcError {
 }
 
 impl RpcError {
+    /// Whether this answers a request for `method` with "no such method":
+    /// [`code::METHOD_NOT_FOUND`], or, from daemons before it was used for
+    /// that, [`code::INVALID_PARAMS`] naming `method` as an unknown variant.
+    pub fn is_unknown_method(&self, method: &str) -> bool {
+        self.code == code::METHOD_NOT_FOUND
+            || (self.code == code::INVALID_PARAMS
+                && self
+                    .message
+                    .starts_with(&format!("unknown variant `{method}`")))
+    }
+
     pub fn new(code: i64, message: impl Into<String>) -> Self {
         Self {
             code,

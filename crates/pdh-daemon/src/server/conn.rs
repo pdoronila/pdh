@@ -54,13 +54,22 @@ impl Connection {
             let request: proto::Request = match serde_json::from_str(&message) {
                 Ok(request) => request,
                 Err(error) => {
-                    let id = serde_json::from_str::<Value>(&message)
-                        .ok()
+                    let raw = serde_json::from_str::<Value>(&message).ok();
+                    let id = raw
+                        .as_ref()
                         .and_then(|v| serde_json::from_value::<Id>(v["id"].clone()).ok());
-                    let code = if id.is_some() {
-                        code::INVALID_PARAMS
-                    } else {
-                        code::PARSE_ERROR
+                    let method = raw
+                        .as_ref()
+                        .and_then(|v| v["method"].as_str().map(str::to_owned));
+                    let unknown = method.is_some_and(|m| {
+                        error
+                            .to_string()
+                            .starts_with(&format!("unknown variant `{m}`"))
+                    });
+                    let code = match id {
+                        Some(_) if unknown => code::METHOD_NOT_FOUND,
+                        Some(_) => code::INVALID_PARAMS,
+                        None => code::PARSE_ERROR,
                     };
                     self.reply(Response::err(id, RpcError::new(code, error.to_string())))
                         .await;

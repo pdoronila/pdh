@@ -244,6 +244,34 @@ async fn the_token_and_the_handshake_are_enforced() {
     h.stop().await;
 }
 
+/// An unknown method is METHOD_NOT_FOUND (so clients can fall back);
+/// known methods with bad params stay INVALID_PARAMS.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_method_is_method_not_found() {
+    let h = Harness::start().await;
+    let stream = tokio::net::UnixStream::connect(&h.socket).await.unwrap();
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":1,"token":TOKEN,"client":{"name":"x","version":"0"}}});
+    let unknown = json!({"jsonrpc":"2.0","id":2,"method":"session.nope","params":{}});
+    let bad = json!({"jsonrpc":"2.0","id":3,"method":"turn.submit","params":{"session_id":1}});
+    for req in [init, unknown, bad] {
+        write
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    let mut codes = std::collections::BTreeMap::new();
+    for _ in 0..3 {
+        let reply: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        codes.insert(reply["id"].as_u64().unwrap(), reply["error"]["code"].clone());
+    }
+    assert_eq!(codes[&2], proto::code::METHOD_NOT_FOUND);
+    assert_eq!(codes[&3], proto::code::INVALID_PARAMS);
+    h.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_websocket_speaks_the_same_protocol() {
     use futures_util::{SinkExt, StreamExt};

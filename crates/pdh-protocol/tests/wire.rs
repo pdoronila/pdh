@@ -314,3 +314,21 @@ fn topic_globs() {
     assert!(topic_matches(&g(&["*.finished"]), "tool.call.finished"));
     assert!(!topic_matches(&g(&["plugin.mounted"]), "plugin.unmounted"));
 }
+
+#[test]
+fn unknown_methods_are_recognised_old_and_new() {
+    let new = RpcError::new(code::METHOD_NOT_FOUND, "unknown variant `session.mode_submit`");
+    assert!(new.is_unknown_method("session.mode_submit"));
+    // Daemons before METHOD_NOT_FOUND answered with serde's message.
+    let old = RpcError::new(
+        code::INVALID_PARAMS,
+        "unknown variant `session.mode_submit`, expected one of `initialize`",
+    );
+    assert!(old.is_unknown_method("session.mode_submit"));
+    let other = RpcError::new(
+        code::INVALID_PARAMS,
+        "unknown variant `x`, expected one of `session.mode_submit`",
+    );
+    assert!(!other.is_unknown_method("session.mode_submit"));
+    assert!(!RpcError::new(code::BUSY, "busy").is_unknown_method("session.mode_submit"));
+}
