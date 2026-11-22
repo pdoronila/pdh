@@ -31,6 +31,7 @@ pdh-native.workspace = true
 pdh-otel.workspace = true
 pdh-proc-host.workspace = true
 pdh-sandbox.workspace = true
+pdh-terminal.workspace = true
 pdh-protocol.workspace = true
 pdh-wasm-host.workspace = true
 serde.workspace = true

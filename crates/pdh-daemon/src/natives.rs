@@ -19,6 +19,7 @@ pub fn natives() -> Natives {
     Natives::default()
         .with(pdh_native::factories())
         .with(pdh_sandbox::factories())
+        .with(pdh_terminal::factories())
         .with(factories())
 }
 
@@ -130,6 +131,7 @@ mod tests {
             "selfhost",
             "subagent",
             "creator",
+            "terminal",
         ] {
             assert_eq!(names.iter().filter(|n| **n == name).count(), 1, "{name}");
         }

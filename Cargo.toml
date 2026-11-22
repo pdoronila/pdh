@@ -26,6 +26,7 @@ opentelemetry = "0.33"
 opentelemetry_sdk = { version = "0.33", features = ["trace", "testing"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-client"] }
 opentelemetry-proto = { version = "0.33", features = ["gen-tonic-messages", "trace"] }
+portable-pty = "0.9"
 prost = "0.14"
 proptest = "1"
 regex = "1"
@@ -61,6 +62,7 @@ pdh-protocol = { path = "crates/pdh-protocol" }
 pdh-templates = { path = "crates/pdh-templates" }
 pdh-sandbox = { path = "crates/pdh-sandbox" }
 pdh-proc-host = { path = "crates/pdh-proc-host" }
+pdh-terminal = { path = "crates/pdh-terminal" }
 pdh-vt = { path = "crates/pdh-vt", default-features = false }
 pdh-wasm-host = { path = "crates/pdh-wasm-host" }
 pdh-wit = { path = "crates/pdh-wit" }

@@ -1,0 +1,30 @@
+[package]
+name = "pdh-terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "terminal@1: daemon-owned PTY shells for a session, with agent tools (native plugin `terminal`)"
+
+[features]
+default = ["ghostty"]
+# Emulate the daemon-side screens with libghostty-vt on macOS (needs Zig).
+ghostty = ["pdh-vt/ghostty"]
+
+[dependencies]
+pdh-kernel.workspace = true
+pdh-native.workspace = true
+pdh-vt.workspace = true
+portable-pty.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+pdh-log.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true
