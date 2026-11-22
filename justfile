@@ -130,15 +130,16 @@ alias stop := daemon-stop
 
 # `just build` builds everything: wasm and process plugins, the daemon, the GUI
 # and the TUI. `just build gui|tui|daemon|plugins` builds one of them (gui and
-# tui also build the `pdh` binary that launches them).
+# tui also build the `pdh` binary that launches them). `--bin` applies to every
+# `-p`, so each binary is named.
 [doc("Build all, or one of: gui, tui, daemon, plugins")]
 build what="all":
     #!/usr/bin/env bash
     set -euo pipefail
     case "{{what}}" in
-      all) just plugins >/dev/null; cargo build -p pdh-daemon --bin pdh -p pdh-gui -p pdh-tui ;;
-      gui) cargo build -p pdh-daemon --bin pdh -p pdh-gui ;;
-      tui) cargo build -p pdh-daemon --bin pdh -p pdh-tui ;;
+      all) just plugins >/dev/null; cargo build -p pdh-daemon -p pdh-gui -p pdh-tui --bin pdh --bin pdh-gui --bin pdh-tui ;;
+      gui) cargo build -p pdh-daemon -p pdh-gui --bin pdh --bin pdh-gui ;;
+      tui) cargo build -p pdh-daemon -p pdh-tui --bin pdh --bin pdh-tui ;;
       daemon) cargo build -p pdh-daemon --bin pdh ;;
       plugins) just plugins ;;
       *) echo "just build [all|gui|tui|daemon|plugins] (got '{{what}}')"; exit 1 ;;
