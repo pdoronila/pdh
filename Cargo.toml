@@ -61,6 +61,7 @@ pdh-protocol = { path = "crates/pdh-protocol" }
 pdh-templates = { path = "crates/pdh-templates" }
 pdh-sandbox = { path = "crates/pdh-sandbox" }
 pdh-proc-host = { path = "crates/pdh-proc-host" }
+pdh-vt = { path = "crates/pdh-vt", default-features = false }
 pdh-wasm-host = { path = "crates/pdh-wasm-host" }
 pdh-wit = { path = "crates/pdh-wit" }
 

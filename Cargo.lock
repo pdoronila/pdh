@@ -5657,13 +5657,24 @@ dependencies = [
  "chrono",
  "crossterm",
  "futures-util",
- "libghostty-vt",
  "notify-rust",
  "pdh-client",
+ "pdh-vt",
  "ratatui",
  "serde_json",
  "tokio",
  "toml 1.1.8+spec-1.1.0",
+]
+
+[[package]]
+name = "pdh-vt"
+version = "0.1.0"
+dependencies = [
+ "libghostty-vt",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
  "vt100",
 ]
 

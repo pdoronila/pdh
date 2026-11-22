@@ -21,6 +21,12 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ""
+      # pdh-vt builds libghostty-vt (Ghostty's emulator) on macOS with Zig;
+      # Linux uses vt100 and needs nothing.
+      - if: runner.os == 'macOS'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest,just

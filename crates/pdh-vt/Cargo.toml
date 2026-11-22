@@ -1,0 +1,29 @@
+[package]
+name = "pdh-vt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Terminal emulation for PDH (Ghostty on macOS, vt100 elsewhere), UI-toolkit agnostic"
+
+[features]
+default = ["ghostty"]
+# libghostty-vt on macOS (needs Zig 0.15 at build time). Off, or on other
+# platforms, every screen is vt100.
+ghostty = ["dep:libghostty-vt"]
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+vt100 = "0.18"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libghostty-vt = { version = "=0.2.2", optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -11,24 +11,23 @@ name = "pdh-tui"
 path = "src/main.rs"
 
 [features]
-default = []
-# Render shell output with libghostty-vt instead of vt100 (needs Zig).
-ghostty = ["dep:libghostty-vt"]
+default = ["ghostty"]
+# Render shell output with libghostty-vt on macOS (needs Zig); off = vt100.
+ghostty = ["pdh-vt/ghostty"]
 
 [dependencies]
 anyhow.workspace = true
 arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 chrono.workspace = true
-libghostty-vt = { version = "=0.2.2", optional = true }
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util.workspace = true
 notify-rust = "4.18"
 pdh-client.workspace = true
+pdh-vt.workspace = true
 ratatui = "0.30"
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time", "process"] }
 toml.workspace = true
-vt100 = "0.18"
 
 [lints]
 workspace = true
