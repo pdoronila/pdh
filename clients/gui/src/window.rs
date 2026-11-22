@@ -645,13 +645,22 @@ impl Root {
 
     // ---- daemon updates --------------------------------------------------
 
-    /// Applies an update from the bridge and repaints. Terminal output only
-    /// repaints the terminal (through `tick`), not the chat.
+    /// Applies an update from the bridge and repaints. Only what can change
+    /// the open chat notifies `Root` (which lays the chat out again, ~0.4 s
+    /// for a long chat in a debug build); the rest repaints through `tick`:
+    /// terminal output, events of other sessions, and the session-list poll
+    /// (every 1.5 s) while the open session stays the same.
     pub(crate) fn receive(&mut self, update: Update, cx: &mut Context<Self>) {
-        let terminal_only =
-            matches!(&update, Update::Event(_, e) if e.topic.starts_with("terminal."));
+        let current = self.current.clone();
+        let chat_unchanged = match &update {
+            Update::Event(session, e) => {
+                e.topic.starts_with("terminal.") || current.as_deref() != Some(session.as_str())
+            }
+            Update::Sessions(_) => true,
+            _ => false,
+        };
         self.apply(update, cx);
-        if terminal_only {
+        if chat_unchanged && self.current == current {
             self.tick.update(cx, |_, cx| cx.notify());
         } else {
             cx.notify();
@@ -3562,6 +3571,27 @@ mod tests {
             renders(cx),
             before,
             "terminal output laid the chat out again"
+        );
+        // Nor do the session-list poll (every 1.5 s) or another session's
+        // events, while the open session stays the same.
+        for _ in 0..3 {
+            h.root.update(cx, |root, cx| {
+                root.receive(Update::Sessions(vec![session("s"), session("o")]), cx);
+                seq += 1;
+                root.receive(
+                    Update::Event(
+                        "o".into(),
+                        event(seq, "model.chunk", json!({ "text": "elsewhere" })),
+                    ),
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            renders(cx),
+            before,
+            "the session poll laid the chat out again"
         );
         // The cached box still gives the chat its height, beside the panel.
         paint(cx);

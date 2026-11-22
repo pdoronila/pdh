@@ -238,15 +238,32 @@ async fn run(
         {
             let _ = up.send(Update::DaemonBinary(binary));
         }
-        let mut tick = tokio::time::interval(Duration::from_millis(1500));
+        // The session list is polled in its own task: this loop carries
+        // keystrokes and their echoes, which must never wait for it.
+        let (lost_tx, mut lost) = tokio::sync::oneshot::channel::<()>();
+        let poller = {
+            let client = Arc::clone(&client);
+            let up = up.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(1500));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    match client.call(proto::SessionList {}).await {
+                        Ok(list) => {
+                            let _ = up.send(Update::Sessions(list));
+                        }
+                        Err(_) => {
+                            let _ = lost_tx.send(());
+                            return;
+                        }
+                    }
+                }
+            })
+        };
         loop {
             tokio::select! {
-                _ = tick.tick() => match client.call(proto::SessionList {}).await {
-                    Ok(list) => {
-                        let _ = up.send(Update::Sessions(list));
-                    }
-                    Err(_) => break,
-                },
+                _ = &mut lost => break,
                 notice = notices.recv() => match notice {
                     Some(Notice::Event { session_id, event }) => {
                         let _ = up.send(Update::Event(session_id, event));
@@ -272,6 +289,7 @@ async fn run(
                 }
             }
         }
+        poller.abort();
         let _ = up.send(Update::Disconnected("connection lost; reconnecting".into()));
         tokio::time::sleep(Duration::from_secs(1)).await;
     }

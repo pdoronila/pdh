@@ -603,6 +603,7 @@ impl Plugin for TasksPlugin {
         let keep = Mutex::new(Some(watcher));
         ctx.on_dispose(move || drop(keep.lock().unwrap_or_else(PoisonError::into_inner).take()))?;
         let s = Arc::clone(&shared);
+        let cancel = ctx.cancel_token();
         ctx.spawn(async move {
             let first = Arc::clone(&s);
             let _ = tokio::task::spawn_blocking(move || {
@@ -612,7 +613,12 @@ impl Plugin for TasksPlugin {
                 first.publish();
             })
             .await;
-            while rx.recv().await.is_some() {
+            // Ends when the plugin unloads (not after the 2 s grace period).
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    got = rx.recv() => if got.is_none() { break },
+                }
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 while rx.try_recv().is_ok() {}
                 let s = Arc::clone(&s);

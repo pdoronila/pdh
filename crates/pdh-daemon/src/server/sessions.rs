@@ -1041,6 +1041,7 @@ fn write_profile(dir: &Path, profile: &Profile) -> Result<(), DaemonError> {
 }
 
 /// Facts about a session read from its log without loading it.
+#[derive(Clone)]
 struct Meta {
     session: SessionId,
     profile: Option<PathBuf>,
@@ -1053,15 +1054,61 @@ struct Meta {
     parent: Option<String>,
 }
 
+/// What each log said so far, and how many bytes of it that covers.
+/// `session.list` runs every 1.5 s per client; reading every log whole each
+/// time meant parsing tens of MB of JSON per poll.
+static METAS: Mutex<Option<HashMap<PathBuf, MetaSoFar>>> = Mutex::new(None);
+
+/// Bytes of a log read so far, and its [`Meta`] up to there.
+type MetaSoFar = (u64, Option<Meta>);
+
+/// The log's [`Meta`], reading only what was appended since the last call.
+/// A log that got shorter (replaced, rewritten) is read again from the start.
 fn read_meta(log: &Path) -> Option<Meta> {
-    let file = std::fs::File::open(log).ok()?;
-    let mut meta: Option<Meta> = None;
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else { break };
-        // A partial last line (being written) or a damaged one: stop there.
-        let Ok(event) = serde_json::from_str::<Event>(&line) else {
+    let len = std::fs::metadata(log).ok()?.len();
+    let cached = METAS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .get(log)
+        .cloned()
+        .filter(|(read, _)| *read <= len);
+    let (offset, meta) = cached.unwrap_or((0, None));
+    if offset == len {
+        return meta;
+    }
+    let (read, meta) = read_meta_from(log, offset, meta)?;
+    METAS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(log.to_owned(), (read, meta.clone()));
+    meta
+}
+
+/// Folds the complete lines of `log` after byte `offset` into `meta`;
+/// returns the byte offset after the last complete line read.
+fn read_meta_from(log: &Path, offset: u64, mut meta: Option<Meta>) -> Option<(u64, Option<Meta>)> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(log).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut read = offset;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
             break;
         };
+        // The end, or a partial last line (being written): stop before it.
+        if n == 0 || !line.ends_with('\n') {
+            break;
+        }
+        // A damaged line: stop there, and read it again next time.
+        let Ok(event) = serde_json::from_str::<Event>(line.trim_end()) else {
+            break;
+        };
+        read += n as u64;
         let m = meta.get_or_insert(Meta {
             session: event.session,
             profile: None,
@@ -1108,7 +1155,7 @@ fn read_meta(log: &Path) -> Option<Meta> {
         m.head = Some(event.seq);
         m.updated = Some(event.ts.to_rfc3339());
     }
-    meta
+    Some((read, meta))
 }
 
 fn count_turns(log: &Path) -> u64 {
@@ -1278,5 +1325,53 @@ mod panic_tests {
             panicked.err().as_deref(),
             Some("internal error (panic): no crypto provider")
         );
+    }
+}
+
+#[cfg(test)]
+mod meta_tests {
+    #![allow(clippy::unwrap_used)]
+    use std::io::Write;
+
+    use super::{read_meta, read_meta_from};
+
+    fn summary(m: &super::Meta) -> (u64, Option<u64>, Option<String>, Option<String>) {
+        (m.turns, m.head, m.title.clone(), m.updated.clone())
+    }
+
+    #[test]
+    fn appended_lines_are_read_incrementally_and_match_a_full_read() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/sessions/phase3-mock/session.jsonl");
+        let text = std::fs::read_to_string(&fixture).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("session.jsonl");
+        let half = lines.len() / 2;
+        std::fs::write(&log, format!("{}\n", lines[..half].join("\n"))).unwrap();
+        let first = read_meta(&log).unwrap();
+        assert_eq!(first.head, Some(half as u64 - 1));
+        // The rest arrives, the last line still being written.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        write!(
+            f,
+            "{}\n{}",
+            lines[half..lines.len() - 1].join("\n"),
+            &lines[lines.len() - 1][..10]
+        )
+        .unwrap();
+        let partial = read_meta(&log).unwrap();
+        assert_eq!(
+            partial.head,
+            Some(lines.len() as u64 - 2),
+            "a partial line waits"
+        );
+        writeln!(f, "{}", &lines[lines.len() - 1][10..]).unwrap();
+        let whole = read_meta(&log).unwrap();
+        let (_, full) = read_meta_from(&fixture, 0, None).unwrap();
+        assert_eq!(summary(&whole), summary(&full.unwrap()));
+        // Replaced by a shorter log: read again from the start.
+        std::fs::write(&log, format!("{}\n", lines[..2].join("\n"))).unwrap();
+        assert_eq!(read_meta(&log).unwrap().head, Some(1));
     }
 }
