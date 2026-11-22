@@ -105,6 +105,7 @@ async fn submit(client: &Client, id: &str, text: &str) -> u64 {
             session_id: id.into(),
             text: text.into(),
             images: Vec::new(),
+            when: None,
         })
         .await
         .unwrap()
@@ -154,6 +155,7 @@ fn shape(t: &Transcript) -> Vec<String> {
                     c.output
                 ),
                 pdh_client::Item::Note(n) => format!("note {n}"),
+                pdh_client::Item::Steer(n) => format!("steer {n}"),
             });
         }
     }
@@ -369,6 +371,7 @@ async fn cancel_closes_open_calls_and_the_session_continues() {
             session_id: id.clone(),
             text: "again".into(),
             images: Vec::new(),
+            when: None,
         })
         .await;
     assert!(matches!(busy, Err(pdh_client::ClientError::Rpc(e)) if e.code == proto::code::BUSY));
@@ -699,6 +702,7 @@ async fn images_go_to_the_blob_store_and_the_model() {
                 media_type: "image/png".into(),
                 data: data.clone(),
             }],
+            when: None,
         })
         .await
         .unwrap();
@@ -1555,5 +1559,172 @@ async fn plan_mode_plans_then_an_approved_plan_runs() {
     assert!(ws.path().join("new.txt").exists());
     let request = events.iter().find(|e| e.topic == "model.request").unwrap();
     assert!(!request.payload.to_string().contains("PLAN MODE"));
+    h.stop().await;
+}
+
+/// Sends `text` while a turn runs (ADR 0021).
+async fn send_while(client: &Client, id: &str, text: &str, when: proto::When) -> proto::Submitted {
+    client
+        .call(proto::TurnSubmit {
+            session_id: id.into(),
+            text: text.into(),
+            images: Vec::new(),
+            when: Some(when),
+        })
+        .await
+        .unwrap()
+}
+
+/// A short script: one tool call that asks (so the turn waits), then plain
+/// answers for the turns after it.
+fn steer_script(ws: &Path) {
+    std::fs::write(
+        ws.join(".pdh/mock-fix.json"),
+        json!({ "responses": [
+            { "text": "Running it.", "tool_calls": [{ "name": "shell.exec", "input": { "cmd": "true" } }] },
+            { "text": "Done, and checked mul too." },
+            { "text": "Summary: all good." },
+            { "text": "Carried on." },
+        ] })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn steered_and_queued_messages_reach_the_agent() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    steer_script(ws.path());
+    let (client, mut notices) = h.client().await;
+    let id = h.create(&client, ws.path()).await;
+    attach(&client, &id, Some(0)).await;
+    submit(&client, &id, "Run the tests").await;
+    let ask = until(&mut notices, topic("tool.call.approval.requested")).await;
+    let call_id = ask.last().unwrap().payload["call_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // While the turn waits: one steer, two queued, one taken back.
+    let steered = send_while(&client, &id, "also check mul", proto::When::Steer).await;
+    assert!(steered.steered);
+    assert_eq!(steered.turn, 1);
+    let q1 = send_while(&client, &id, "then summarize", proto::When::Queue).await;
+    assert_eq!(q1.queued.as_deref(), Some("q1"));
+    let q2 = send_while(&client, &id, "never mind", proto::When::Queue).await;
+    let removed = client
+        .call(proto::TurnUnqueue {
+            session_id: id.clone(),
+            id: q2.queued.clone().unwrap(),
+            send: false,
+        })
+        .await
+        .unwrap();
+    assert!(removed.found);
+
+    client
+        .call(proto::ApprovalRespond {
+            session_id: id.clone(),
+            call_id,
+            approved: true,
+        })
+        .await
+        .unwrap();
+    // The steer is in the next request, after the tool's result; then the
+    // queued message runs as turn 2 on its own.
+    let events = until(&mut notices, |e| {
+        e.topic == "session.user" && e.payload["text"] == "then summarize"
+    })
+    .await;
+    let request = events.iter().rfind(|e| e.topic == "model.request").unwrap();
+    let messages = request.payload["messages"].as_array().unwrap();
+    let last = messages.last().unwrap();
+    assert_eq!(last["role"], "user", "{messages:?}");
+    assert!(last.to_string().contains("also check mul"), "{last}");
+    assert_eq!(
+        messages[messages.len() - 2]["role"],
+        "tool",
+        "the steer follows the tool's result"
+    );
+    let unqueued: Vec<(String, String)> = events
+        .iter()
+        .filter(|e| e.topic == "session.unqueued")
+        .map(|e| {
+            (
+                e.payload["id"].as_str().unwrap().to_owned(),
+                e.payload["reason"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        unqueued,
+        [
+            ("q2".into(), "removed".into()),
+            ("q1".into(), "sent".into())
+        ]
+    );
+    let finished = until(&mut notices, |e| {
+        e.topic == "session.turn.finished" || e.topic == "session.turn.failed"
+    })
+    .await;
+    assert_eq!(finished.last().unwrap().topic, "session.turn.finished");
+
+    // Without a running turn, steer and queue just submit.
+    let direct = send_while(&client, &id, "carry on", proto::When::Queue).await;
+    assert_eq!(
+        (direct.turn, direct.queued, direct.steered),
+        (3, None, false)
+    );
+    until(&mut notices, topic("session.turn.finished")).await;
+
+    // The client fold: the steer sits inside turn 1, the queue is empty.
+    close(&client, &id).await;
+    let t = Transcript::from_events(&common::events_hydrated(&h.log(&id)));
+    assert_eq!(t.turns.len(), 3, "a steer starts no turn");
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_keeps_the_queue_and_a_queued_message_can_be_sent() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    steer_script(ws.path());
+    let (client, mut notices) = h.client().await;
+    let id = h.create(&client, ws.path()).await;
+    attach(&client, &id, Some(0)).await;
+    submit(&client, &id, "Run the tests").await;
+    until(&mut notices, topic("tool.call.approval.requested")).await;
+    let q = send_while(&client, &id, "afterwards", proto::When::Queue).await;
+    client
+        .call(proto::TurnCancel {
+            session_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    until(&mut notices, topic("session.turn.cancelled")).await;
+    // Nothing starts on its own after a cancel.
+    let quiet = tokio::time::timeout(Duration::from_millis(500), async {
+        until(&mut notices, topic("session.user")).await
+    })
+    .await;
+    assert!(quiet.is_err(), "a queued message started after a cancel");
+    // Send it now: no turn runs, so it is a new turn.
+    let sent = client
+        .call(proto::TurnUnqueue {
+            session_id: id.clone(),
+            id: q.queued.unwrap(),
+            send: true,
+        })
+        .await
+        .unwrap();
+    assert!(sent.found);
+    let events = until(&mut notices, topic("session.user")).await;
+    let unqueued = events
+        .iter()
+        .find(|e| e.topic == "session.unqueued")
+        .expect("logged before the turn");
+    assert_eq!(unqueued.payload["reason"], "sent");
+    assert_eq!(events.last().unwrap().payload["text"], "afterwards");
     h.stop().await;
 }

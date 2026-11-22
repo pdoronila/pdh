@@ -12,10 +12,18 @@
 //!
 //! Methods:
 //! - `messages` → the messages, as the loop sends them to the model;
-//! - `view` → `{messages, seqs, last_response}`: each message with the seq
-//!   of the event that started it (compactors cut by seq), and
-//!   `{input_tokens, provider, model}` of the last `model.response` since the
-//!   last compaction.
+//! - `view` → `{messages, seqs, last_response, head, last_steer}`: each
+//!   message with the seq of the event that started it (compactors cut by
+//!   seq), `{input_tokens, provider, model}` of the last `model.response`
+//!   since the last compaction, the newest seq folded, and the seq of the
+//!   newest steer in the messages.
+//!
+//! Steers (`session.steer`, ADR 0021: a message sent while a turn runs)
+//! become user messages at the next safe point: after the model's reply
+//! when it calls no tools, or once every tool call it made has a result,
+//! never between a call and its result or right before a reply. A turn
+//! started for steers it never read (`session.user` with `steer_seqs`)
+//! drops their earlier copies, so the model sees them once.
 
 wit_bindgen::generate!({
     path: "../../crates/pdh-wit/wit",
@@ -31,6 +39,9 @@ use serde_json::{Value, json};
 /// The topics the fold reads.
 pub const TOPICS: &[&str] = &[
     "session.user",
+    "session.steer",
+    "session.turn.finished",
+    "session.turn.failed",
     "session.note",
     "session.assistant",
     "session.tool_result",
@@ -45,6 +56,13 @@ pub struct View {
     pub messages: Vec<Value>,
     pub seqs: Vec<u64>,
     pub last_response: Option<Value>,
+    /// The seq of the newest steer placed in `messages`.
+    pub last_steer: Option<u64>,
+    /// Steers waiting for a safe point: `(seq, payload)`.
+    held: Vec<(u64, Value)>,
+    /// A reply or tool results are on their way (a steer would land in the
+    /// middle of a step).
+    busy: bool,
 }
 
 impl View {
@@ -66,12 +84,92 @@ impl View {
                 }));
                 return;
             }
+            "session.steer" => {
+                if self.busy {
+                    self.held.push((seq, p.clone()));
+                } else {
+                    self.place(vec![(seq, p.clone())]);
+                }
+                return;
+            }
+            "session.user" => {
+                self.drop_steers(p["steer_seqs"].as_array());
+                // Leftovers of a turn that ended without saying so.
+                let held = std::mem::take(&mut self.held);
+                self.place(held);
+                fold(&mut self.messages, "session.user", p);
+            }
             topic => fold(&mut self.messages, topic, p),
         }
         // New messages get this event's seq; merged ones keep theirs.
         self.seqs.truncate(self.messages.len().min(self.seqs.len()));
         while self.seqs.len() < self.messages.len() {
             self.seqs.push(seq);
+        }
+        match event["topic"].as_str().unwrap_or_default() {
+            "session.user" => self.busy = true,
+            "session.assistant" => {
+                let calls = p["tool_calls"].as_array().is_some_and(|c| !c.is_empty());
+                self.busy = calls;
+                if !calls {
+                    self.flush();
+                }
+            }
+            "session.tool_result" if open_calls(&self.messages).is_empty() => self.flush(),
+            "session.turn.cancelled" | "session.turn.finished" | "session.turn.failed" => {
+                self.busy = false;
+                self.flush();
+            }
+            _ => {}
+        }
+    }
+
+    fn flush(&mut self) {
+        let held = std::mem::take(&mut self.held);
+        self.place(held);
+    }
+
+    /// Steers as user messages, each with its own seq.
+    fn place(&mut self, steers: Vec<(u64, Value)>) {
+        for (seq, p) in steers {
+            let mut content = Vec::new();
+            for image in p["images"].as_array().into_iter().flatten() {
+                content.push(json!({
+                    "type": "image",
+                    "media_type": image["media_type"],
+                    "data": image["data"],
+                }));
+            }
+            let text = format!(
+                "[The user sent this while you were working]\n{}",
+                p["text"].as_str().unwrap_or_default()
+            );
+            content.push(json!({ "type": "text", "text": text }));
+            self.messages
+                .push(json!({ "role": "user", "steer": true, "content": content }));
+            self.seqs.push(seq);
+            self.last_steer = Some(self.last_steer.map_or(seq, |l| l.max(seq)));
+        }
+    }
+
+    /// Removes steers a new turn carries again (by the seqs they were
+    /// logged at).
+    fn drop_steers(&mut self, seqs: Option<&Vec<Value>>) {
+        let Some(seqs) = seqs else {
+            return;
+        };
+        let seqs: Vec<u64> = seqs.iter().filter_map(Value::as_u64).collect();
+        self.held.retain(|(s, _)| !seqs.contains(s));
+        let mut i = 0;
+        while i < self.messages.len() {
+            if self.messages[i]["steer"] == true
+                && self.seqs.get(i).is_some_and(|s| seqs.contains(s))
+            {
+                self.messages.remove(i);
+                self.seqs.remove(i);
+            } else {
+                i += 1;
+            }
         }
     }
 
@@ -209,6 +307,24 @@ fn fold(messages: &mut Vec<Value>, topic: &str, p: &Value) {
     }
 }
 
+/// Tool calls in the newest assistant message without a result yet.
+fn open_calls(messages: &[Value]) -> Vec<Value> {
+    let Some(start) = messages.iter().rposition(|m| m["role"] == "assistant") else {
+        return Vec::new();
+    };
+    let mut open: Vec<Value> = Vec::new();
+    for m in &messages[start..] {
+        for block in m["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("tool_call") => open.push(block["call_id"].clone()),
+                Some("tool_result") => open.retain(|id| *id != block["call_id"]),
+                _ => {}
+            }
+        }
+    }
+    open
+}
+
 /// A tool output `{..., "images": [{media_type, data}, ...]}` (a screenshot,
 /// say) as the output without them and one image part each, which follow
 /// the tool result in its message so models see them as part of it.
@@ -234,8 +350,8 @@ fn split_images(output: &Value) -> (Value, Vec<Value>) {
 /// The fold so far and the newest seq it covers.
 static CACHE: Mutex<Option<(View, Option<u64>)>> = Mutex::new(None);
 
-/// The view, caught up with the log.
-fn current() -> Result<View, String> {
+/// The view, caught up with the log, and the newest seq it covers.
+fn current() -> Result<(View, Option<u64>), String> {
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -249,7 +365,7 @@ fn current() -> Result<View, String> {
     if let Some(seq) = read["last"].as_u64() {
         *last = Some(seq);
     }
-    Ok(view.clone())
+    Ok((view.clone(), *last))
 }
 
 struct Store;
@@ -257,10 +373,11 @@ struct Store;
 impl Guest for Store {
     async fn call(method: String, _args: String) -> Result<String, String> {
         let out = match method.as_str() {
-            "messages" => Value::Array(current()?.messages),
+            "messages" => Value::Array(current()?.0.messages),
             "view" => {
-                let view = current()?;
-                json!({ "messages": view.messages, "seqs": view.seqs, "last_response": view.last_response })
+                let (view, head) = current()?;
+                json!({ "messages": view.messages, "seqs": view.seqs, "last_response": view.last_response,
+                        "head": head, "last_steer": view.last_steer })
             }
             other => return Err(format!("unknown method {other}")),
         };
@@ -404,5 +521,76 @@ mod tests {
         );
         assert_eq!(view.messages[0]["content"][1]["text"], "two");
         assert!(view.last_response.is_none());
+    }
+    #[test]
+    fn steers_wait_for_a_safe_point_and_a_new_turn_drops_unread_copies() {
+        let call = json!({ "call_id": "c1", "name": "fs.read", "input": {} });
+        let roles = |v: &View| -> Vec<String> {
+            v.messages
+                .iter()
+                .map(|m| {
+                    let steer = if m["steer"] == true { "*" } else { "" };
+                    format!("{}{steer}", m["role"].as_str().unwrap())
+                })
+                .collect()
+        };
+        // Sent while a tool runs: after its result, never between.
+        let v = folded(&[
+            ev(1, "session.user", json!({ "text": "fix it" })),
+            ev(
+                2,
+                "session.assistant",
+                json!({ "text": "", "tool_calls": [call] }),
+            ),
+            ev(3, "session.steer", json!({ "text": "use b.rs" })),
+            ev(
+                4,
+                "session.tool_result",
+                json!({ "call_id": "c1", "output": "x" }),
+            ),
+        ]);
+        assert_eq!(roles(&v), ["user", "assistant", "tool", "user*"]);
+        assert_eq!(v.seqs, [1, 2, 4, 3]);
+        assert_eq!(v.last_steer, Some(3));
+        assert!(
+            v.messages[3]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("use b.rs")
+        );
+        // Sent while the model answers: after the reply, never before it.
+        let v = folded(&[
+            ev(1, "session.user", json!({ "text": "fix it" })),
+            ev(2, "session.steer", json!({ "text": "and c" })),
+            ev(3, "session.assistant", json!({ "text": "done" })),
+        ]);
+        assert_eq!(roles(&v), ["user", "assistant", "user*"]);
+        // After the turn: at once. The next turn carries it again
+        // (`steer_seqs`), so the first copy goes.
+        let v = folded(&[
+            ev(1, "session.user", json!({ "text": "fix it" })),
+            ev(2, "session.assistant", json!({ "text": "done" })),
+            ev(3, "session.turn.finished", json!({})),
+            ev(4, "session.steer", json!({ "text": "late" })),
+            ev(
+                5,
+                "session.user",
+                json!({ "text": "late", "steer_seqs": [4] }),
+            ),
+        ]);
+        assert_eq!(roles(&v), ["user", "assistant", "user"]);
+        assert_eq!(v.seqs, [1, 2, 5]);
+        // A cancelled turn keeps a held steer as history.
+        let v = folded(&[
+            ev(1, "session.user", json!({ "text": "fix it" })),
+            ev(
+                2,
+                "session.assistant",
+                json!({ "text": "", "tool_calls": [call] }),
+            ),
+            ev(3, "session.steer", json!({ "text": "stop that" })),
+            ev(4, "session.turn.cancelled", json!({})),
+        ]);
+        assert_eq!(roles(&v), ["user", "assistant", "tool", "user*"]);
     }
 }

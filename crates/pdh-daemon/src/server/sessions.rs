@@ -42,6 +42,10 @@ pub struct Running {
     pub session: Session,
     turn: Mutex<Option<JoinHandle<()>>>,
     turns: AtomicU64,
+    /// Messages waiting for the next turn (ADR 0021).
+    queue: Mutex<super::queue::Queue>,
+    /// Steers sent during the running turn.
+    steers: Mutex<Vec<super::queue::Steer>>,
 }
 
 impl Running {
@@ -82,19 +86,15 @@ impl Running {
             .collect()
     }
 
-    /// Starts a turn in the background; progress is on the bus.
+    /// Starts a turn in the background; progress is on the bus. While a
+    /// turn runs, `when` decides: steer into it, queue for the next, or
+    /// (absent) answer BUSY.
     pub fn submit(
         self: &Arc<Self>,
         text: String,
         images: Vec<proto::Image>,
-    ) -> Result<u64, proto::RpcError> {
-        let mut slot = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        if slot.as_ref().is_some_and(|t| !t.is_finished()) {
-            return Err(proto::RpcError::new(
-                proto::code::BUSY,
-                "a turn is already running in this session",
-            ));
-        }
+        when: Option<proto::When>,
+    ) -> Result<proto::Submitted, proto::RpcError> {
         for image in &images {
             if image.data.len() > MAX_IMAGE_BASE64 {
                 return Err(proto::RpcError::new(
@@ -103,24 +103,164 @@ impl Running {
                 ));
             }
         }
-        let turn = self.turns.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut input = json!({ "text": text });
-        if !images.is_empty() {
-            input["images"] = serde_json::to_value(&images).unwrap_or_default();
+        let mut slot = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|t| !t.is_finished()) {
+            let turn = self.turns.load(Ordering::SeqCst);
+            let emit_failed = |e: pdh_kernel::KernelError| {
+                proto::RpcError::new(proto::code::INTERNAL, e.to_string())
+            };
+            return match when {
+                None => Err(proto::RpcError::new(
+                    proto::code::BUSY,
+                    "a turn is already running in this session",
+                )),
+                Some(proto::When::Steer) => {
+                    let mut payload = json!({ "turn": turn, "text": text });
+                    if !images.is_empty() {
+                        payload["images"] = serde_json::to_value(&images).unwrap_or_default();
+                    }
+                    // Logged and recorded under the turn lock, so the turn's
+                    // end (which takes it too) either sees this steer or has
+                    // already let go of the slot.
+                    let seq = self
+                        .session
+                        .kernel()
+                        .emit("session.steer", payload)
+                        .map_err(emit_failed)?;
+                    self.steers
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(super::queue::Steer { seq, text, images });
+                    Ok(proto::Submitted {
+                        turn,
+                        queued: None,
+                        steered: true,
+                    })
+                }
+                Some(proto::When::Queue) => {
+                    let item = self
+                        .queue
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(text, images);
+                    self.session
+                        .kernel()
+                        .emit("session.queued", super::queue::queued_payload(&item))
+                        .map_err(emit_failed)?;
+                    Ok(proto::Submitted {
+                        turn,
+                        queued: Some(item.id),
+                        steered: false,
+                    })
+                }
+            };
         }
+        let input = super::queue::turn_input(&text, &images, &[]);
+        Ok(proto::Submitted {
+            turn: self.start(&mut slot, input),
+            queued: None,
+            steered: false,
+        })
+    }
+
+    /// Starts a turn in `slot` (held by the caller).
+    fn start(self: &Arc<Self>, slot: &mut Option<JoinHandle<()>>, input: Value) -> u64 {
+        let turn = self.turns.fetch_add(1, Ordering::SeqCst) + 1;
+        self.steers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let running = Arc::clone(self);
         *slot = Some(tokio::spawn(async move {
             // A panic anywhere in the turn still ends it with
             // `session.turn.failed`, so clients don't wait forever.
-            let Some(error) = turn_error(running.session.run_turn_input(input)).await else {
-                return;
+            let result = match turn_result(running.session.run_turn_input(input)).await {
+                Ok(result) => Some(result),
+                Err(error) => {
+                    let _ = running.session.kernel().emit(
+                        "session.turn.failed",
+                        json!({ "turn": turn, "error": error }),
+                    );
+                    None
+                }
             };
-            let _ = running.session.kernel().emit(
-                "session.turn.failed",
-                json!({ "turn": turn, "error": error }),
-            );
+            running.after_turn(result);
         }));
-        Ok(turn)
+        turn
+    }
+
+    /// The end of a turn: steers it never read run next (so a correction is
+    /// never lost), else the next queued message. After a failed turn
+    /// nothing starts on its own. (A cancelled turn never gets here.)
+    fn after_turn(self: &Arc<Self>, result: Option<Value>) {
+        let mut slot = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let steers =
+            std::mem::take(&mut *self.steers.lock().unwrap_or_else(PoisonError::into_inner));
+        let next = result.and_then(|result| {
+            let unread = super::queue::unread(steers, &result);
+            if !unread.is_empty() {
+                return Some(super::queue::steers_input(&unread));
+            }
+            let item = self
+                .queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .items
+                .pop_front()?;
+            let _ = self.session.kernel().emit(
+                "session.unqueued",
+                json!({ "id": item.id, "reason": "sent" }),
+            );
+            Some(super::queue::turn_input(&item.text, &item.images, &[]))
+        });
+        match next {
+            Some(input) => {
+                self.start(&mut slot, input);
+            }
+            // Let go of this (finishing) task, so a submit from now on
+            // starts a turn instead of steering into this one.
+            None => *slot = None,
+        }
+    }
+
+    /// Takes a queued message off the queue; with `send`, it goes to the
+    /// agent now (into the running turn, or as a new turn). Logs
+    /// `session.unqueued {id, reason: removed | steered | sent}`.
+    pub fn unqueue(self: &Arc<Self>, id: &str, send: bool) -> Result<bool, proto::RpcError> {
+        let Some(item) = self
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(id)
+        else {
+            return Ok(false);
+        };
+        // Logged first, so a client drops the queued message before the
+        // turn it becomes shows up.
+        let reason = match (send, self.turn_running()) {
+            (false, _) => "removed",
+            (true, true) => "steered",
+            (true, false) => "sent",
+        };
+        self.session
+            .kernel()
+            .emit("session.unqueued", json!({ "id": id, "reason": reason }))
+            .map_err(|e| proto::RpcError::new(proto::code::INTERNAL, e.to_string()))?;
+        if send {
+            self.submit(item.text, item.images, Some(proto::When::Steer))?;
+        }
+        Ok(true)
+    }
+
+    /// The messages waiting for the next turn.
+    pub fn queued(&self) -> Vec<super::queue::Queued> {
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .items
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Aborts the running turn. Everything it was doing is dropped: open tool
@@ -562,12 +702,27 @@ impl Sessions {
             },
         )
         .await?;
+        // Messages queued before a restart wait again (nothing starts on
+        // its own: the client shows them with Send and ✕).
+        let queue = if resume {
+            read_events(&dir.join("session.jsonl"), 0)
+                .map(|events| {
+                    super::queue::Queue::restore(
+                        events.iter().map(|e| (e.topic.as_str(), &e.payload)),
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            super::queue::Queue::default()
+        };
         let r = Arc::new(Running {
             id: key.clone(),
             dir: dir.to_owned(),
             session,
             turn: Mutex::new(None),
             turns: AtomicU64::new(turns),
+            queue: Mutex::new(queue),
+            steers: Mutex::new(Vec::new()),
         });
         self.running.lock().await.insert(key, Arc::clone(&r));
         Ok(r)
@@ -1079,16 +1234,16 @@ impl crate::subagent::Children for DaemonChildren {
 }
 
 /// Runs a turn; its error, or the message of a panic inside it.
-async fn turn_error<T, E: std::fmt::Display>(
+async fn turn_result<T, E: std::fmt::Display>(
     turn: impl Future<Output = Result<T, E>>,
-) -> Option<String> {
+) -> Result<T, String> {
     match AssertUnwindSafe(turn).catch_unwind().await {
-        Ok(Ok(_)) => None,
-        Ok(Err(error)) => Some(error.to_string()),
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(error.to_string()),
         Err(panic) => {
             let msg = panic_message(panic.as_ref());
             tracing::error!(%msg, "turn panicked");
-            Some(format!("internal error (panic): {msg}"))
+            Err(format!("internal error (panic): {msg}"))
         }
     }
 }
@@ -1108,11 +1263,11 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 mod panic_tests {
     #[tokio::test]
     async fn a_panicking_turn_reports_an_error() {
-        let ok = super::turn_error(async { Ok::<_, String>(()) }).await;
-        assert_eq!(ok, None);
-        let err = super::turn_error(async { Err::<(), _>("boom".to_owned()) }).await;
-        assert_eq!(err.as_deref(), Some("boom"));
-        let panicked = super::turn_error(async {
+        let ok = super::turn_result(async { Ok::<_, String>(()) }).await;
+        assert_eq!(ok, Ok(()));
+        let err = super::turn_result(async { Err::<(), _>("boom".to_owned()) }).await;
+        assert_eq!(err.err().as_deref(), Some("boom"));
+        let panicked = super::turn_result(async {
             if true {
                 panic!("no crypto provider");
             }
@@ -1120,7 +1275,7 @@ mod panic_tests {
         })
         .await;
         assert_eq!(
-            panicked.as_deref(),
+            panicked.err().as_deref(),
             Some("internal error (panic): no crypto provider")
         );
     }

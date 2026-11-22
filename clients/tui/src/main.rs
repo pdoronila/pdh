@@ -389,6 +389,7 @@ async fn perform(
             session,
             text,
             images,
+            when,
         } => {
             tokio::spawn(async move {
                 let r = client
@@ -396,10 +397,25 @@ async fn perform(
                         session_id: session,
                         text,
                         images,
+                        when,
                     })
                     .await;
                 if let Err(e) = r {
                     let _ = tx.send(Outcome::Status(format!("submit failed: {e}")));
+                }
+            });
+        }
+        Action::Unqueue { session, id, send } => {
+            tokio::spawn(async move {
+                let r = client
+                    .call(proto::TurnUnqueue {
+                        session_id: session,
+                        id,
+                        send,
+                    })
+                    .await;
+                if let Err(e) = r {
+                    let _ = tx.send(Outcome::Status(format!("unqueue failed: {e}")));
                 }
             });
         }

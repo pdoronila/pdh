@@ -261,7 +261,8 @@ impl Root {
         if let Some(text) = result["submit"].as_str() {
             let text = text.to_owned();
             self.composer.update(cx, |c, cx| c.set_text(&text, cx));
-            self.submit(cx);
+            // While a turn runs, a command's message waits its turn.
+            self.submit_as(proto::When::Queue, cx);
         } else if let Some(text) = result["insert"].as_str() {
             let text = text.to_owned();
             self.composer.update(cx, |c, cx| c.set_text(&text, cx));

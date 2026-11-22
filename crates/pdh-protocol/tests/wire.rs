@@ -160,13 +160,33 @@ fn every_method_round_trips() {
                     media_type: "image/png".into(),
                     data: "iVBO".into(),
                 }],
+                when: None,
             }
             .into(),
             json!({"method":"turn.submit","params":{"session_id":"0190-abc","text":"hi","images":[{"media_type":"image/png","data":"iVBO"}]}}),
         ),
         (
+            TurnSubmit {
+                session_id: s(),
+                text: "also".into(),
+                images: Vec::new(),
+                when: Some(When::Steer),
+            }
+            .into(),
+            json!({"method":"turn.submit","params":{"session_id":"0190-abc","text":"also","when":"steer"}}),
+        ),
+        (
             TurnCancel { session_id: s() }.into(),
             json!({"method":"turn.cancel","params":{"session_id":"0190-abc"}}),
+        ),
+        (
+            TurnUnqueue {
+                session_id: s(),
+                id: "q1".into(),
+                send: true,
+            }
+            .into(),
+            json!({"method":"turn.unqueue","params":{"session_id":"0190-abc","id":"q1","send":true}}),
         ),
         (
             ApprovalRespond {

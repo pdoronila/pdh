@@ -26,6 +26,8 @@ pub struct Transcript {
     pub views: BTreeMap<(String, String), pdh_protocol::view::Node>,
     /// Where each view goes and its title, by (plugin, view).
     pub view_meta: BTreeMap<(String, String), ViewMeta>,
+    /// Messages waiting for the next turn: (queue id, text), oldest first.
+    pub queued: Vec<(String, String)>,
     /// Where each call sits: (turn index, item index).
     calls: HashMap<String, (usize, usize)>,
 }
@@ -96,6 +98,8 @@ pub enum Item {
     },
     Tool(Box<ToolCall>),
     Note(String),
+    /// A message you sent while the turn ran (ADR 0021).
+    Steer(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -375,6 +379,19 @@ impl Transcript {
                     turn.status = TurnStatus::Failed(error);
                     turn.finished = Some(event.ts);
                 }
+            }
+            "session.steer" => {
+                let text = str_of(&p["text"]).unwrap_or_default();
+                self.items().push(Item::Steer(text));
+            }
+            "session.queued" => {
+                if let (Some(id), Some(text)) = (str_of(&p["id"]), str_of(&p["text"])) {
+                    self.queued.push((id, text));
+                }
+            }
+            "session.unqueued" => {
+                let id = p["id"].as_str().unwrap_or_default();
+                self.queued.retain(|(q, _)| q != id);
             }
             "session.turn.cancelled" => {
                 self.pending.clear();

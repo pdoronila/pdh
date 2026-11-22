@@ -173,6 +173,7 @@ impl Connection {
             Call::SessionCreate(_)
             | Call::SessionFork(_)
             | Call::TurnSubmit(_)
+            | Call::TurnUnqueue(_)
             | Call::SessionModeSubmit(_)
                 if s.upgrading() =>
             {
@@ -218,7 +219,13 @@ impl Connection {
             }
             Call::TurnSubmit(req) => {
                 let running = s.running(&req.session_id).await?;
-                to_value(submit_turn(&running, req.text, req.images)?)
+                to_value(running.submit(req.text, req.images, req.when)?)
+            }
+            Call::TurnUnqueue(req) => {
+                let running = s.running(&req.session_id).await?;
+                to_value(proto::Unqueued {
+                    found: running.unqueue(&req.id, req.send)?,
+                })
             }
             Call::TurnCancel(req) => {
                 let running = s.running(&req.session_id).await?;
@@ -340,7 +347,7 @@ impl Connection {
                     .await
                     .map_err(failed)?
                     .json();
-                let submitted = submit_turn(&running, req.text, Vec::new())?;
+                let submitted = running.submit(req.text, Vec::new(), None)?;
                 to_value(proto::ModeSubmitted {
                     settings,
                     turn: submitted.turn,
@@ -704,17 +711,6 @@ impl Connection {
         }
         self.closed.cancel();
     }
-}
-
-/// Starts a turn: `turn.submit`, and the submit half of `session.mode_submit`.
-fn submit_turn(
-    running: &Arc<Running>,
-    text: String,
-    images: Vec<proto::Image>,
-) -> Result<proto::Submitted, RpcError> {
-    Ok(proto::Submitted {
-        turn: running.submit(text, images)?,
-    })
 }
 
 fn to_value(value: impl serde::Serialize) -> Value {

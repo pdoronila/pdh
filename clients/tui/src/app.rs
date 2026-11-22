@@ -85,6 +85,14 @@ pub enum Action {
         session: String,
         text: String,
         images: Vec<proto::Image>,
+        /// While a turn runs: steer into it or queue (ADR 0021).
+        when: Option<proto::When>,
+    },
+    /// Takes a queued message back, or (`send`) sends it now.
+    Unqueue {
+        session: String,
+        id: String,
+        send: bool,
     },
     Approve {
         session: String,
@@ -161,6 +169,10 @@ pub enum Slash {
     Agent(String),
     Models,
     Model(String, Option<String>),
+    /// `/queue`: the messages waiting for the next turn.
+    Queue,
+    /// `/unqueue <n>` takes the n-th back; `/send <n>` sends it now.
+    Unqueue(usize, bool),
 }
 
 /// `/agent planner`, `/model openrouter/deepseek/deepseek-v4-flash`, ...;
@@ -188,6 +200,9 @@ pub fn parse_slash(text: &str) -> Option<Slash> {
             Some((p, m)) => Slash::Model(p.to_owned(), Some(m.to_owned())),
             None => Slash::Model(spec.to_owned(), None),
         }),
+        ("/queue", "") => Some(Slash::Queue),
+        ("/unqueue", n) => n.parse().ok().map(|n| Slash::Unqueue(n, false)),
+        ("/send", n) => n.parse().ok().map(|n| Slash::Unqueue(n, true)),
         _ => None,
     }
 }
@@ -312,15 +327,16 @@ impl App {
             return Vec::new();
         };
         if let Some(text) = result["submit"].as_str() {
-            if self.transcript().is_some_and(Transcript::running) {
-                self.composer = TextInput::new(text);
-                self.status = "a turn is running; the command's message is in the composer".into();
-                return Vec::new();
-            }
+            // While a turn runs, a command's message waits its turn.
+            let when = self
+                .transcript()
+                .is_some_and(Transcript::running)
+                .then_some(proto::When::Queue);
             return vec![Action::Submit {
                 session,
                 text: text.to_owned(),
                 images: Vec::new(),
+                when,
             }];
         }
         if let Some(text) = result["insert"].as_str() {
@@ -430,6 +446,7 @@ impl App {
                 session: id.to_owned(),
                 text,
                 images: Vec::new(),
+                when: None,
             }],
             Some((None, Some(text))) => {
                 self.composer = TextInput::new(&text);
@@ -727,7 +744,39 @@ impl App {
                 };
                 if let Some(slash) = parse_slash(self.composer.text()) {
                     self.composer.take();
+                    let queued = self
+                        .transcript()
+                        .map(|t| t.queued.clone())
+                        .unwrap_or_default();
+                    match slash {
+                        Slash::Queue => {
+                            self.status = if queued.is_empty() {
+                                "nothing queued".into()
+                            } else {
+                                queued
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, (_, t))| format!("{}: {t}", i + 1))
+                                    .collect::<Vec<_>>()
+                                    .join(" · ")
+                            };
+                            return Vec::new();
+                        }
+                        Slash::Unqueue(n, send) => {
+                            let Some((id, _)) = n.checked_sub(1).and_then(|i| queued.get(i)) else {
+                                self.status = format!("no queued message {n} (/queue lists them)");
+                                return Vec::new();
+                            };
+                            return vec![Action::Unqueue {
+                                session,
+                                id: id.clone(),
+                                send,
+                            }];
+                        }
+                        _ => {}
+                    }
                     return vec![match slash {
+                        Slash::Queue | Slash::Unqueue(..) => unreachable!("handled above"),
                         Slash::Agents => Action::ListAgents(session),
                         Slash::Agent(name) => Action::SwitchAgent { session, name },
                         Slash::Models => Action::ListModels(session),
@@ -753,15 +802,37 @@ impl App {
                     // `//text` sends `/text` as a message.
                     self.composer = TextInput::new(&format!("/{rest}"));
                 }
-                if self.transcript().is_some_and(Transcript::running) {
-                    self.status = "a turn is running (Ctrl-C cancels it)".into();
-                    return Vec::new();
-                }
+                // While a turn runs, Enter steers into it (Ctrl-L queues).
+                let when = self
+                    .transcript()
+                    .is_some_and(Transcript::running)
+                    .then_some(proto::When::Steer);
                 self.scroll = 0;
                 vec![Action::Submit {
                     session,
                     text: self.composer.take(),
                     images: std::mem::take(&mut self.images),
+                    when,
+                }]
+            }
+            // Ctrl-L ("later"): queue for the next turn (a plain send when
+            // idle).
+            KeyCode::Char('l')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !self.composer.text().trim().is_empty() =>
+            {
+                let Some(session) = self.current.clone() else {
+                    return Vec::new();
+                };
+                let when = self
+                    .transcript()
+                    .is_some_and(Transcript::running)
+                    .then_some(proto::When::Queue);
+                vec![Action::Submit {
+                    session,
+                    text: self.composer.take(),
+                    images: std::mem::take(&mut self.images),
+                    when,
                 }]
             }
             KeyCode::Esc => {

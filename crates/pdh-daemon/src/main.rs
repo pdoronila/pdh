@@ -286,6 +286,7 @@ async fn run_client(args: RunArgs) -> Result<()> {
             session_id: session_id.clone(),
             text: args.prompt.clone(),
             images: Vec::new(),
+            when: None,
         })
         .await?;
     tracing::debug!(turn = submitted.turn, head = ?attached.head, "turn submitted");

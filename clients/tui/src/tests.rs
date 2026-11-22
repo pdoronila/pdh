@@ -178,7 +178,8 @@ fn keys_drive_the_composer_focus_and_turns() {
         vec![Action::Submit {
             session: ID.into(),
             text: "hello".into(),
-            images: vec![]
+            images: vec![],
+            when: None,
         }]
     );
     assert!(app.composer.is_empty());
@@ -511,7 +512,8 @@ fn plugin_commands_run_and_their_results_become_actions() {
         vec![Action::Submit {
             session: "fork-id".into(),
             text: "Fix the failing test".into(),
-            images: vec![]
+            images: vec![],
+            when: None,
         }]
     );
     // Insert fills the composer; a note shows in the status line.
@@ -529,7 +531,8 @@ fn plugin_commands_run_and_their_results_become_actions() {
         vec![Action::Submit {
             session: ID.into(),
             text: "/etc/hosts".into(),
-            images: vec![]
+            images: vec![],
+            when: None,
         }]
     );
     assert_eq!(
@@ -537,4 +540,59 @@ fn plugin_commands_run_and_their_results_become_actions() {
         Some(("title".into(), "Calc fix".into()))
     );
     assert_eq!(crate::app::parse_command("//x"), None);
+}
+
+#[test]
+fn while_a_turn_runs_enter_steers_ctrl_l_queues_and_slash_unqueue_works() {
+    let events = fixture();
+    let user = events
+        .iter()
+        .position(|e| e.topic == "session.user")
+        .unwrap();
+    let mut app = app_with(&events[..user + 3]);
+    assert!(app.transcript().unwrap().running());
+    let typed = |app: &mut App, text: &str| {
+        for c in text.chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+    };
+    typed(&mut app, "use b.rs");
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        vec![Action::Submit {
+            session: ID.into(),
+            text: "use b.rs".into(),
+            images: vec![],
+            when: Some(proto::When::Steer),
+        }]
+    );
+    typed(&mut app, "then docs");
+    assert_eq!(
+        app.on_key(ctrl('l')),
+        vec![Action::Submit {
+            session: ID.into(),
+            text: "then docs".into(),
+            images: vec![],
+            when: Some(proto::When::Queue),
+        }]
+    );
+    // The daemon's events: the queue shows in the status bar.
+    let mut queued = events[user].clone();
+    queued.seq = 10_000;
+    queued.topic = "session.queued".into();
+    queued.payload = serde_json::json!({ "id": "q1", "text": "then docs" });
+    app.apply(ID, &queued);
+    assert!(screen(&app, 120, 30).contains("[1 queued]"));
+    typed(&mut app, "/send 1");
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        vec![Action::Unqueue {
+            session: ID.into(),
+            id: "q1".into(),
+            send: true
+        }]
+    );
+    typed(&mut app, "/unqueue 2");
+    assert_eq!(app.on_key(key(KeyCode::Enter)), vec![]);
+    assert!(app.status.contains("no queued message 2"), "{}", app.status);
 }

@@ -6,6 +6,7 @@
 //! connection must present. See docs/adr/0005-daemon-protocol.md.
 
 mod conn;
+pub(crate) mod queue;
 pub(crate) mod sessions;
 pub mod upgrade;
 

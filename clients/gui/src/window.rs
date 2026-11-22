@@ -702,7 +702,7 @@ impl Root {
                 self.status = "session started".into();
                 self.switch_to(&id, cx);
                 if let Some((text, images)) = self.held.take() {
-                    self.submit_now(id, text, images, cx);
+                    self.submit_now(id, text, images, None, cx);
                 }
             }
             Update::Status(s) => self.status = s,
@@ -752,7 +752,7 @@ impl Root {
                 self.status = "forked".into();
                 self.switch_to(&id, cx);
                 match self.after_fork.take() {
-                    Some((Some(text), _)) => self.submit_now(id, text, Vec::new(), cx),
+                    Some((Some(text), _)) => self.submit_now(id, text, Vec::new(), None, cx),
                     Some((None, Some(text))) => {
                         self.composer.update(cx, |c, cx| c.set_text(&text, cx));
                     }
@@ -952,6 +952,7 @@ impl Root {
                     self.submit(cx);
                 }
             }
+            InputEvent::SubmitQueue => self.submit_as(proto::When::Queue, cx),
             InputEvent::Changed => {
                 self.last_edit = Some(Instant::now());
                 // Editing a recalled prompt makes it a new draft.
@@ -1020,7 +1021,14 @@ impl Root {
         self.composer.update(cx, |c, cx| c.set_text(&text, cx));
     }
 
+    /// Enter: sends the composer's text; while a turn runs, into it.
     pub(crate) fn submit(&mut self, cx: &mut Context<Self>) {
+        self.submit_as(proto::When::Steer, cx);
+    }
+
+    /// Sends the composer's text: a new turn, or while a turn runs, `when`
+    /// (steer into it, or queue for the next).
+    pub(crate) fn submit_as(&mut self, when: proto::When, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).text().trim().to_owned();
         if text.is_empty() && self.images.is_empty() {
             return;
@@ -1043,12 +1051,9 @@ impl Root {
             Some(rest) => format!("/{rest}"),
             None => text,
         };
-        if self.running() {
-            self.status = "a turn is running: Stop it first (Esc)".into();
-            return;
-        }
+        let when = self.running().then_some(when);
         let images = std::mem::take(&mut self.images);
-        self.submit_now(session, text, images, cx);
+        self.submit_now(session, text, images, when, cx);
         self.composer.update(cx, |c, cx| c.set_text("", cx));
         self.history_pos = None;
     }
@@ -1058,6 +1063,7 @@ impl Root {
         session: String,
         text: String,
         images: Vec<proto::Image>,
+        when: Option<proto::When>,
         cx: &mut Context<Self>,
     ) {
         if !text.is_empty() && self.history.last() != Some(&text) {
@@ -1069,6 +1075,7 @@ impl Root {
             session,
             text,
             images,
+            when,
         });
         cx.notify();
     }
@@ -1386,6 +1393,7 @@ impl Render for Root {
                             })
                             .children(self.bottom_view(cx))
                             .children(self.approval_bar(cx))
+                            .children(self.queue_view(cx))
                             .children(self.note_view(cx))
                             .children(self.popover_view(cx))
                             .child(self.composer_view(cx)),
@@ -2173,7 +2181,8 @@ mod tests {
             sent.contains(&Cmd::Submit {
                 session: "new".into(),
                 text: "hello there".into(),
-                images: Vec::new()
+                images: Vec::new(),
+                when: None,
             }),
             "{sent:?}"
         );
@@ -2284,20 +2293,104 @@ mod tests {
     }
 
     #[gpui::test]
-    fn escape_stops_a_running_turn_and_enter_waits_for_it(cx: &mut TestAppContext) {
+    fn enter_steers_cmd_enter_queues_and_escape_stops(cx: &mut TestAppContext) {
         let (mut h, cx) = open(cx);
         running(&h.root, cx);
         assert!(h.root.read_with(cx, |r, _| r.running()));
+        paint(cx);
+        assert!(cx.debug_bounds("queue-hint").is_some(), "the hint shows");
         h.sent();
-        cx.simulate_input("next");
+        cx.simulate_input("use b.rs");
         cx.simulate_keystrokes("enter");
-        assert!(!h.sent().iter().any(|c| matches!(c, Cmd::Submit { .. })));
+        assert_eq!(
+            h.sent(),
+            [Cmd::Submit {
+                session: "s".into(),
+                text: "use b.rs".into(),
+                images: Vec::new(),
+                when: Some(proto::When::Steer),
+            }]
+        );
         assert_eq!(
             h.root
                 .read_with(cx, |r, cx| r.composer.read(cx).text().to_owned()),
-            "next",
-            "the text is kept"
+            "",
+            "sent, so the composer empties"
         );
+        cx.simulate_input("then the docs");
+        cx.simulate_keystrokes("cmd-enter");
+        assert_eq!(
+            h.sent(),
+            [Cmd::Submit {
+                session: "s".into(),
+                text: "then the docs".into(),
+                images: Vec::new(),
+                when: Some(proto::When::Queue),
+            }]
+        );
+        // The daemon's events: the steer sits in the turn, the queued
+        // message above the composer with Steer now and ✕.
+        h.root.update(cx, |root, cx| {
+            for (seq, topic, payload) in [
+                (5, "session.steer", json!({ "text": "use b.rs" })),
+                (
+                    6,
+                    "session.queued",
+                    json!({ "id": "q1", "text": "then the docs" }),
+                ),
+            ] {
+                root.apply(Update::Event("s".into(), event(seq, topic, payload)), cx);
+            }
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("queued-0").is_some());
+        let steer = cx.update(|_, cx| {
+            h.root
+                .read(cx)
+                .transcript()
+                .unwrap()
+                .turns
+                .last()
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| matches!(i, pdh_client::Item::Steer(t) if t == "use b.rs"))
+        });
+        assert!(steer, "the steer is in the running turn");
+        let now = cx.debug_bounds("queued-send-0").unwrap();
+        cx.simulate_click(now.center(), Modifiers::none());
+        let drop = cx.debug_bounds("queued-drop-0").unwrap();
+        cx.simulate_click(drop.center(), Modifiers::none());
+        assert_eq!(
+            h.sent(),
+            [
+                Cmd::Unqueue {
+                    session: "s".into(),
+                    id: "q1".into(),
+                    send: true
+                },
+                Cmd::Unqueue {
+                    session: "s".into(),
+                    id: "q1".into(),
+                    send: false
+                }
+            ]
+        );
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    event(
+                        7,
+                        "session.unqueued",
+                        json!({ "id": "q1", "reason": "steered" }),
+                    ),
+                ),
+                cx,
+            );
+        });
+        let left = cx.update(|_, cx| h.root.read(cx).transcript().unwrap().queued.len());
+        assert_eq!(left, 0, "unqueued goes");
         cx.simulate_keystrokes("escape");
         assert_eq!(h.sent(), [Cmd::Cancel("s".into())]);
         paint(cx);
@@ -2599,7 +2692,8 @@ mod tests {
             [Cmd::Submit {
                 session: "s".into(),
                 text: "/nope".into(),
-                images: Vec::new()
+                images: Vec::new(),
+                when: None,
             }]
         );
     }
@@ -2625,7 +2719,8 @@ mod tests {
             sent.contains(&Cmd::Submit {
                 session: "s".into(),
                 text: "Run git diff".into(),
-                images: Vec::new()
+                images: Vec::new(),
+                when: None,
             }),
             "{sent:?}"
         );

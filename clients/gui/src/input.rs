@@ -51,6 +51,7 @@ actions!(
         Redo,
         Newline,
         Submit,
+        SubmitQueue,
         CharacterPalette,
     ]
 );
@@ -93,6 +94,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-z", Undo, c),
         KeyBinding::new("cmd-shift-z", Redo, c),
         KeyBinding::new("enter", Submit, c),
+        KeyBinding::new("cmd-enter", SubmitQueue, c),
         KeyBinding::new("shift-enter", Newline, c),
         KeyBinding::new("alt-enter", Newline, c),
         KeyBinding::new("ctrl-cmd-space", CharacterPalette, c),
@@ -103,6 +105,8 @@ pub fn bind_keys(cx: &mut App) {
 pub enum InputEvent {
     /// Enter.
     Submit,
+    /// Cmd-Enter: queue instead of steering while a turn runs.
+    SubmitQueue,
     Changed,
     /// Up with the cursor on the first row.
     HistoryPrev,
@@ -403,6 +407,9 @@ impl TextInput {
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(InputEvent::Submit);
     }
+    fn submit_queue(&mut self, _: &SubmitQueue, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(InputEvent::SubmitQueue);
+    }
     fn character_palette(
         &mut self,
         _: &CharacterPalette,
@@ -610,6 +617,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::submit_queue))
             .on_action(cx.listener(Self::character_palette))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))

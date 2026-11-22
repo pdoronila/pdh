@@ -23,6 +23,14 @@ pub enum Cmd {
         session: String,
         text: String,
         images: Vec<proto::Image>,
+        /// While a turn runs: steer into it or queue (ADR 0021).
+        when: Option<proto::When>,
+    },
+    /// Takes a queued message back, or (`send`) sends it now.
+    Unqueue {
+        session: String,
+        id: String,
+        send: bool,
     },
     Approve {
         session: String,
@@ -346,16 +354,30 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
             session,
             text,
             images,
+            when,
         } => {
             if let Err(e) = client
                 .call(proto::TurnSubmit {
                     session_id: session,
                     text,
                     images,
+                    when,
                 })
                 .await
             {
                 note(format!("Your message was not sent: {}", reason(&e)));
+            }
+        }
+        Cmd::Unqueue { session, id, send } => {
+            if let Err(e) = client
+                .call(proto::TurnUnqueue {
+                    session_id: session,
+                    id,
+                    send,
+                })
+                .await
+            {
+                note(format!("The queued message was not sent: {}", reason(&e)));
             }
         }
         Cmd::Approve {
@@ -570,6 +592,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                         session_id: session.clone(),
                         text: text.clone(),
                         images: Vec::new(),
+                        when: None,
                     };
                     match client.call(submit).await {
                         Ok(_) => {

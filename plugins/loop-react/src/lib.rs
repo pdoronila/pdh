@@ -8,6 +8,12 @@
 //! `session-store@1` and records what happened as `session.*` events, so the
 //! model or the loop itself can be swapped between steps without losing
 //! history.
+//!
+//! Steers (ADR 0021) reach the model through the store at the next step. If
+//! one lands after the model's final reply, the loop runs another step
+//! instead of finishing. The turn reports `seen`, the newest seq its last
+//! look at the store covered, so the daemon can run any steer that came
+//! later as the next turn.
 
 wit_bindgen::generate!({
     path: "../../crates/pdh-wit/wit",
@@ -43,10 +49,13 @@ impl Guest for Loop {
             .ok_or("run_turn needs text input")?;
 
         let mut user = json!({ "session": session_id, "text": text });
-        if let Some(images) = input.get("images").filter(|i| i.is_array()) {
-            user["images"] = images.clone();
+        for key in ["images", "steer_seqs"] {
+            if let Some(v) = input.get(key).filter(|v| v.is_array()) {
+                user[key] = v.clone();
+            }
         }
         emit("session.user", user);
+        let mut seen: Option<u64> = None;
         for step in 0..max_steps {
             // Shrink the model's view first if it nears the context window
             // (optional; the log keeps everything either way).
@@ -55,7 +64,10 @@ impl Guest for Loop {
             {
                 host::log("warn", &format!("compaction failed: {error}"));
             }
-            let history = call("session-store@1", "messages", json!({})).await?;
+            let view = call("session-store@1", "view", json!({})).await?;
+            let asked_at = view["head"].as_u64();
+            seen = asked_at.or(seen);
+            let history = view["messages"].clone();
             // The system prompt is assembled from prompt-section plugins; the
             // loop owns no prompt text. Without an assembler there is none.
             let system = call("prompt@1", "assemble", json!({}))
@@ -85,11 +97,20 @@ impl Guest for Loop {
                 json!({ "session": session_id, "step": step, "text": response["text"], "tool_calls": tool_calls }),
             );
             if tool_calls.is_empty() {
+                // A steer that came while the model answered: answer it too.
+                let after = call("session-store@1", "view", json!({})).await?;
+                seen = after["head"].as_u64().or(seen);
+                if after["last_steer"].as_u64() > asked_at {
+                    continue;
+                }
                 emit(
                     "session.turn.finished",
-                    json!({ "session": session_id, "steps": step + 1 }),
+                    json!({ "session": session_id, "steps": step + 1, "seen": seen }),
                 );
-                return Ok(json!({ "text": response["text"], "steps": step + 1 }).to_string());
+                return Ok(
+                    json!({ "text": response["text"], "steps": step + 1, "seen": seen })
+                        .to_string(),
+                );
             }
             for tool_call in tool_calls {
                 let result = call(
@@ -112,7 +133,7 @@ impl Guest for Loop {
         }
         emit(
             "session.turn.finished",
-            json!({ "session": session_id, "steps": max_steps, "error": "max_steps" }),
+            json!({ "session": session_id, "steps": max_steps, "error": "max_steps", "seen": seen }),
         );
         Err(format!(
             "stopped after max_steps ({max_steps}) without a final answer"

@@ -3,7 +3,7 @@
 use pdh_client::{Item, ToolCall, Transcript, TurnStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
     Block, BorderType, Borders, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table,
@@ -238,6 +238,10 @@ pub fn transcript_lines(app: &App, t: &Transcript, width: u16) -> (Vec<Line<'sta
                     );
                 }
                 Item::Note(n) => lines.push(Line::from(Span::styled(n.clone(), DIM))),
+                Item::Steer(n) => lines.push(Line::from(vec![
+                    Span::styled("↪ you: ", Style::new().add_modifier(Modifier::BOLD)),
+                    Span::raw(n.clone()),
+                ])),
             }
         }
         if turn.number > 0 {
@@ -601,7 +605,9 @@ fn composer(f: &mut Frame, app: &App, area: Rect) {
     };
     let title = match app.current.as_deref().map(|c| app.activity(c)) {
         Some(Activity::Waiting) => format!("{name}: waiting for approval{waiting_on}"),
-        Some(Activity::Running) => format!("{name}: turn running{waiting_on} · Ctrl-C cancels"),
+        Some(Activity::Running) => format!(
+            "{name}: turn running{waiting_on} · Enter steers · Ctrl-L queues · Ctrl-C cancels"
+        ),
         Some(Activity::Failed) => {
             format!("{name}: last turn failed{waiting_on} · Enter send · Ctrl-J newline")
         }
@@ -663,6 +669,13 @@ fn status(f: &mut Frame, app: &App, area: Rect) {
             format!(" [{mode}] {agent}{model} "),
             Style::new().fg(Color::Cyan),
         ));
+        let queued = app.transcripts.get(cur).map_or(0, |t| t.queued.len());
+        if queued > 0 {
+            spans.push(Span::styled(
+                format!("[{queued} queued] "),
+                Style::new().fg(Color::Magenta),
+            ));
+        }
     }
     spans.push(msg);
     spans.push(help);
@@ -730,7 +743,7 @@ fn approval_modal(f: &mut Frame, a: &pdh_client::Approval, from: Option<&str>, a
 fn draw_modal(f: &mut Frame, app: &App, modal: &Modal, area: Rect) {
     match modal {
         Modal::Help => {
-            let r = centered(area, 72, 26);
+            let r = centered(area, 72, 27);
             f.render_widget(Clear, r);
             let keys = [
                 ("Tab / Shift-Tab", "move focus: sessions · view · composer"),
@@ -745,6 +758,10 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                     "Enter send · Ctrl-J newline · Ctrl-V paste image",
                 ),
                 ("", "paste an image file path to attach it"),
+                (
+                    "mid-turn",
+                    "Enter steers · Ctrl-L queues · /queue · /send n · /unqueue n",
+                ),
                 ("transcript", "j/k select · Enter expand · f fork at turn"),
                 ("sessions", "j/k · Enter attach/resume · n new · x stop"),
                 ("plugins", "r reload · u unload · e edit config · l load"),

@@ -219,6 +219,8 @@ pub enum Call {
     TurnSubmit(TurnSubmit),
     #[serde(rename = "turn.cancel")]
     TurnCancel(TurnCancel),
+    #[serde(rename = "turn.unqueue")]
+    TurnUnqueue(TurnUnqueue),
     #[serde(rename = "approval.respond")]
     ApprovalRespond(ApprovalRespond),
     #[serde(rename = "plugin.list")]
@@ -291,6 +293,7 @@ impl Call {
             Call::SessionSearch(_) => SessionSearch::NAME,
             Call::TurnSubmit(_) => TurnSubmit::NAME,
             Call::TurnCancel(_) => TurnCancel::NAME,
+            Call::TurnUnqueue(_) => TurnUnqueue::NAME,
             Call::ApprovalRespond(_) => ApprovalRespond::NAME,
             Call::PluginList(_) => PluginList::NAME,
             Call::PluginLoad(_) => PluginLoad::NAME,
@@ -532,6 +535,21 @@ pub struct TurnSubmit {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<Image>,
+    /// What to do while a turn is running (ADR 0021). Absent: answer BUSY.
+    /// With no turn running, every value submits a new turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<When>,
+}
+
+/// How a message sent while a turn runs reaches the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum When {
+    /// Into the running turn: the model reads it at its next step (and if
+    /// the turn ends first, it runs as the next turn).
+    Steer,
+    /// Waits, and runs as the next turn when this one ends.
+    Queue,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -544,8 +562,14 @@ pub struct Image {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Submitted {
-    /// 1-based turn number.
+    /// 1-based turn number (of the running turn when steered or queued).
     pub turn: u64,
+    /// The queue id, when the message was queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<String>,
+    /// True when the message went into the running turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steered: bool,
 }
 method!(TurnSubmit, TurnSubmit, "turn.submit", Submitted);
 
@@ -560,6 +584,23 @@ pub struct Cancelled {
     pub cancelled: bool,
 }
 method!(TurnCancel, TurnCancel, "turn.cancel", Cancelled);
+
+/// Takes a queued message off the queue (ADR 0021); with `send`, it goes
+/// to the agent now: into the running turn, or as a new turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnUnqueue {
+    pub session_id: SessionRef,
+    pub id: String,
+    #[serde(default)]
+    pub send: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Unqueued {
+    /// False if no queued message had that id.
+    pub found: bool,
+}
+method!(TurnUnqueue, TurnUnqueue, "turn.unqueue", Unqueued);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalRespond {

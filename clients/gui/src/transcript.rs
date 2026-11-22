@@ -5,11 +5,98 @@
 use gpui::{AnyElement, ClipboardItem, Context, SharedString, div, prelude::*, px};
 use pdh_client::{Item, ToolCall, Turn, TurnStatus};
 
+use crate::bridge::Cmd;
 use crate::markdown;
 use crate::theme;
 use crate::window::{Root, button};
 
 impl Root {
+    /// Above the composer while a turn runs or messages wait: how Enter
+    /// and Cmd-Enter send, and each queued message with Steer now / Send
+    /// and ✕ (ADR 0021).
+    pub(crate) fn queue_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let session = self.current.clone()?;
+        let queued = self
+            .transcript()
+            .map(|t| t.queued.clone())
+            .unwrap_or_default();
+        let running = self.running();
+        if !running && queued.is_empty() {
+            return None;
+        }
+        let mut col = div().mx_3().mb_1().flex().flex_col().gap_1();
+        if running {
+            col = col.child(
+                div()
+                    .id("queue-hint")
+                    .debug_selector(|| "queue-hint".into())
+                    .text_xs()
+                    .text_color(theme::dim())
+                    .child("Enter steers this turn · Cmd-Enter queues for the next · Esc stops"),
+            );
+        }
+        for (i, (id, text)) in queued.into_iter().enumerate() {
+            let one_line: String = text
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(120)
+                .collect();
+            let (send_id, drop_id) = (id.clone(), id.clone());
+            let (s1, s2) = (session.clone(), session.clone());
+            col = col.child(
+                div()
+                    .id(SharedString::from(format!("queued-{i}")))
+                    .debug_selector(move || format!("queued-{i}"))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::border())
+                    .child(div().text_xs().text_color(theme::dim()).child("queued"))
+                    .child(div().flex_1().min_w_0().truncate().child(one_line))
+                    .child(
+                        button(
+                            &format!("queued-send-{i}"),
+                            if running { "Steer now" } else { "Send" },
+                            theme::accent(),
+                        )
+                        .debug_selector(move || format!("queued-send-{i}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send(Cmd::Unqueue {
+                                session: s1.clone(),
+                                id: send_id.clone(),
+                                send: true,
+                            });
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("queued-drop-{i}")))
+                            .debug_selector(move || format!("queued-drop-{i}"))
+                            .text_color(theme::dim())
+                            .cursor_pointer()
+                            .child("✕")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.send(Cmd::Unqueue {
+                                    session: s2.clone(),
+                                    id: drop_id.clone(),
+                                    send: false,
+                                });
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        Some(col.into_any_element())
+    }
+
     pub(crate) fn transcript_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut col = div()
             .id("transcript")
@@ -138,6 +225,32 @@ impl Root {
                 Item::Note(n) => {
                     col.child(div().text_xs().text_color(theme::dim()).child(n.clone()))
                 }
+                // Sent while the turn ran: your message, marked as a steer.
+                Item::Steer(text) => col.child(
+                    div().flex().justify_end().child(
+                        div()
+                            .id(SharedString::from(format!("steer-{item_key}")))
+                            .debug_selector({
+                                let k = item_key.clone();
+                                move || format!("steer-{k}")
+                            })
+                            .max_w(px(720.))
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(theme::raised())
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::dim())
+                                    .child("↪ sent while it worked"),
+                            )
+                            .child(text.clone()),
+                    ),
+                ),
             };
         }
         let took = turn

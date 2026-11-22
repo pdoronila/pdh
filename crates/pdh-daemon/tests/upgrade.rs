@@ -125,6 +125,7 @@ async fn turn(client: &Client, notices: &mut Notices, id: &str, text: &str) -> V
             session_id: id.into(),
             text: text.into(),
             images: Vec::new(),
+            when: None,
         })
         .await
         .unwrap();
