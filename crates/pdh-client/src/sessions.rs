@@ -191,6 +191,23 @@ pub struct SessionSettings {
     pub agent: String,
 }
 
+impl SessionSettings {
+    /// From settings JSON: a `session.settings.changed` payload, or what
+    /// `session.configure` / `session.mode_submit` answer.
+    pub fn from_json(p: &serde_json::Value) -> Self {
+        Self {
+            mode: p["mode"].as_str().unwrap_or("ask").to_owned(),
+            patches: p["patches"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+            agent: p["agent"].as_str().unwrap_or("default").to_owned(),
+        }
+    }
+}
+
 /// Whether a command or UI button result asks the client for something
 /// (`submit`, `insert`, `note`, `action`, or a list of those); other
 /// results (a button's `{}`) are ignored.
@@ -220,16 +237,7 @@ pub fn label(event: &Event) -> Option<Label> {
     match event.topic.as_str() {
         "agent.switched" => p["to"].as_str().map(|a| Label::Agent(a.to_owned())),
         "session.started" => p["agent"].as_str().map(|a| Label::Agent(a.to_owned())),
-        "session.settings.changed" => Some(Label::Settings(SessionSettings {
-            mode: p["mode"].as_str().unwrap_or("ask").to_owned(),
-            patches: p["patches"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect(),
-            agent: p["agent"].as_str().unwrap_or("default").to_owned(),
-        })),
+        "session.settings.changed" => Some(Label::Settings(SessionSettings::from_json(p))),
         "model.routed" => Some(Label::Model(format!(
             "{}/{}",
             p["provider"].as_str().unwrap_or("?"),

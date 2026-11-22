@@ -317,7 +317,10 @@ fn topic_globs() {
 
 #[test]
 fn unknown_methods_are_recognised_old_and_new() {
-    let new = RpcError::new(code::METHOD_NOT_FOUND, "unknown variant `session.mode_submit`");
+    let new = RpcError::new(
+        code::METHOD_NOT_FOUND,
+        "unknown variant `session.mode_submit`",
+    );
     assert!(new.is_unknown_method("session.mode_submit"));
     // Daemons before METHOD_NOT_FOUND answered with serde's message.
     let old = RpcError::new(

@@ -1,14 +1,16 @@
 //! Composer commands and completions from the session's `command@1`
 //! plugins (docs/adr/0014): `/` lists commands, `@` asks for completions,
 //! and a command's result is carried out here (send, insert, note, or an
-//! action a person could take).
+//! action a person could take). A mode action followed by a submit (a
+//! plan's Approve, `/plan task`) goes out as one `session.mode_submit`, so
+//! the text is never sent when the mode didn't change.
 
 use gpui::{AnyElement, ClipboardItem, Context, SharedString, div, prelude::*, px};
 use pdh_client::Item;
 use pdh_client::pdh_protocol as proto;
 use serde_json::{Value, json};
 
-use crate::bridge::Cmd;
+use crate::bridge::{Cmd, STALE_GUI};
 use crate::markdown;
 use crate::theme;
 use crate::window::{Picker, Root};
@@ -47,6 +49,14 @@ pub enum Accept {
     Fill(String),
     /// Replace the last word with this.
     ReplaceWord(String),
+}
+
+/// The mode a `{action: {kind: "mode", mode}}` result asks for.
+fn mode_action(result: &Value) -> Option<&str> {
+    let action = result.get("action")?;
+    (action["kind"] == "mode")
+        .then(|| action["mode"].as_str())
+        .flatten()
 }
 
 /// The trigger in `text`, if any.
@@ -231,11 +241,21 @@ impl Root {
 
     /// Carries out a command's result.
     pub(crate) fn command_result(&mut self, result: Value, cx: &mut Context<Self>) {
-        // A list of results is carried out in order.
+        // A list of results is carried out in order; "this mode, then
+        // send this" is one step.
         if let Value::Array(list) = result {
-            for r in list {
+            let mut items = list.into_iter().peekable();
+            while let Some(r) = items.next() {
+                let text = items.peek().and_then(|n| n["submit"].as_str());
+                if let (Some(mode), Some(text)) = (mode_action(&r), text) {
+                    let (mode, text) = (mode.to_owned(), text.to_owned());
+                    items.next();
+                    self.mode_submit(mode, text, cx);
+                    continue;
+                }
                 self.command_result(r, cx);
             }
+            cx.notify();
             return;
         }
         if let Some(text) = result["submit"].as_str() {
@@ -251,6 +271,22 @@ impl Root {
             self.command_action(action, cx);
         }
         cx.notify();
+    }
+
+    /// Sets the mode, then sends `text`. The text waits in the composer
+    /// until the daemon took it (`Update::Submitted`), so a failure loses
+    /// nothing.
+    fn mode_submit(&mut self, mode: String, text: String, cx: &mut Context<Self>) {
+        let Some(session) = self.current.clone() else {
+            return;
+        };
+        self.composer.update(cx, |c, cx| c.set_text(&text, cx));
+        self.status = format!("mode → {mode}, sending…");
+        self.send(Cmd::ModeSubmit {
+            session,
+            mode,
+            text,
+        });
     }
 
     fn command_action(&mut self, a: &Value, cx: &mut Context<Self>) {
@@ -352,7 +388,12 @@ impl Root {
                     self.status = format!("opened {path}");
                 }
             }
-            other => self.status = format!("unknown command action {other:?}"),
+            other => {
+                self.status = format!("unknown command action {other:?}");
+                self.note = Some(format!(
+                    "This window doesn't understand the `{other}` action. {STALE_GUI}"
+                ));
+            }
         }
     }
 

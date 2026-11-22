@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pdh_client::pdh_protocol::{self as proto, Event, Notice};
-use pdh_client::{Client, Endpoint};
+use pdh_client::{Client, ClientError, Endpoint};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +70,14 @@ pub enum Cmd {
         toggle_patch: Option<String>,
         refresh: bool,
     },
+    /// `session.mode_submit`: set the mode, then send `text`, as one step
+    /// (approving a plan). Falls back to Configure then Submit on daemons
+    /// without it; the text is sent only once the mode is set.
+    ModeSubmit {
+        session: String,
+        mode: String,
+        text: String,
+    },
     SetModel {
         session: String,
         provider: String,
@@ -105,6 +113,21 @@ pub enum Update {
     Event(String, Box<Event>),
     Created(String),
     Status(String),
+    /// Something went wrong that a person must see: the note banner above
+    /// the composer (like a command's `{note}`), not just the status line.
+    Note(String),
+    /// A session's settings as `session.configure` answered them (the mode
+    /// chip updates before `session.settings.changed` arrives).
+    Settings {
+        session: String,
+        settings: serde_json::Value,
+    },
+    /// `text` was sent as a turn by a [`Cmd::ModeSubmit`]: the composer
+    /// can let go of it.
+    Submitted {
+        session: String,
+        text: String,
+    },
     Profiles(Vec<proto::ProfileInfo>),
     Agents(Vec<proto::AgentInfo>),
     /// `provider/model` ids.
@@ -184,7 +207,7 @@ async fn run(
                     let Some(cmd) = cmd else { return };
                     // Settings changes finish before later commands start:
                     // approving a plan is "mode, then send the plan".
-                    if matches!(cmd, Cmd::Configure { .. }) {
+                    if matches!(cmd, Cmd::Configure { .. } | Cmd::ModeSubmit { .. }) {
                         perform(&client, cmd, &up).await;
                         continue;
                     }
@@ -202,6 +225,11 @@ async fn run(
 async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) {
     let status = |s: String| {
         let _ = up.send(Update::Status(s));
+    };
+    // A failure a person must see: the banner, and the status line too.
+    let note = |s: String| {
+        let _ = up.send(Update::Status(first_line(&s)));
+        let _ = up.send(Update::Note(s));
     };
     match cmd {
         Cmd::Attach {
@@ -238,7 +266,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 })
                 .await
             {
-                status(format!("submit failed: {e}"));
+                note(format!("Your message was not sent: {}", reason(&e)));
             }
         }
         Cmd::Approve {
@@ -277,7 +305,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 .call(proto::UiCommand {
                     session_id: session,
                     plugin,
-                    command,
+                    command: command.clone(),
                     args,
                 })
                 .await
@@ -286,8 +314,13 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 Ok(result) if pdh_client::sessions::is_command_result(&result) => {
                     let _ = up.send(Update::CommandResult(result));
                 }
-                Ok(_) => {}
-                Err(e) => status(format!("command failed: {e}")),
+                Ok(result) if asks_for_nothing(&result) => {}
+                Ok(result) => note(format!(
+                    "This window doesn't understand what the `{command}` button answered \
+                     (`{}`). {STALE_GUI}",
+                    short(&result)
+                )),
+                Err(e) => note(format!("`{command}` failed: {}", reason(&e))),
             }
         }
         Cmd::Create {
@@ -405,7 +438,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
             refresh,
         } => match client
             .call(proto::SessionConfigure {
-                session_id: session,
+                session_id: session.clone(),
                 mode,
                 toggle_patch,
                 refresh,
@@ -413,13 +446,52 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
             })
             .await
         {
-            Ok(s) => status(format!(
-                "mode {} · {} patch(es)",
-                s["mode"].as_str().unwrap_or("?"),
-                s["patches"].as_array().map_or(0, Vec::len)
-            )),
-            Err(e) => status(format!("settings: {e}")),
+            Ok(settings) => settings_changed(up, session, settings),
+            Err(e) => note(settings_failed(&e)),
         },
+        Cmd::ModeSubmit {
+            session,
+            mode,
+            text,
+        } => {
+            let call = proto::SessionModeSubmit {
+                session_id: session.clone(),
+                mode: mode.clone(),
+                text: text.clone(),
+            };
+            match client.call(call).await {
+                Ok(done) => {
+                    settings_changed(up, session.clone(), done.settings);
+                    let _ = up.send(Update::Submitted { session, text });
+                }
+                Err(ClientError::Rpc(e))
+                    if e.is_unknown_method(<proto::SessionModeSubmit as proto::Method>::NAME) =>
+                {
+                    // An older daemon: the mode, and only then the text.
+                    let configure = proto::SessionConfigure {
+                        session_id: session.clone(),
+                        mode: Some(mode),
+                        ..Default::default()
+                    };
+                    match client.call(configure).await {
+                        Ok(settings) => settings_changed(up, session.clone(), settings),
+                        Err(e) => return note(mode_submit_failed(&e)),
+                    }
+                    let submit = proto::TurnSubmit {
+                        session_id: session.clone(),
+                        text: text.clone(),
+                        images: Vec::new(),
+                    };
+                    match client.call(submit).await {
+                        Ok(_) => {
+                            let _ = up.send(Update::Submitted { session, text });
+                        }
+                        Err(e) => note(mode_submit_failed(&e)),
+                    }
+                }
+                Err(e) => note(mode_submit_failed(&e)),
+            }
+        }
         Cmd::SetAgent { session, name } => {
             if let Err(e) = client
                 .call(proto::SessionAgent {
@@ -497,7 +569,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 Ok(result) => {
                     let _ = up.send(Update::CommandResult(result));
                 }
-                Err(e) => status(format!("/{name}: {e}")),
+                Err(e) => note(format!("/{name} failed: {}", reason(&e))),
             }
         }
         Cmd::Complete {
@@ -532,5 +604,107 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 status(format!("switching model failed: {e}"));
             }
         }
+    }
+}
+
+/// Said when this window gets something it can't carry out.
+pub const STALE_GUI: &str = "pdh-gui may be older than the daemon: rebuild it \
+    (`cargo build -p pdh-gui`) and restart.";
+
+/// The daemon's message without the `daemon: ` prefix.
+fn reason(e: &ClientError) -> String {
+    match e {
+        ClientError::Rpc(r) => r.message.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn busy(e: &ClientError) -> bool {
+    matches!(e, ClientError::Rpc(r) if r.code == proto::code::BUSY)
+}
+
+fn settings_failed(e: &ClientError) -> String {
+    if busy(e) {
+        "A turn is running, and settings change between turns: press Stop (or wait for it \
+         to finish), then try again."
+            .into()
+    } else {
+        format!("The settings didn't change: {}", reason(e))
+    }
+}
+
+/// Why approving (mode, then send) failed; the text stays in the composer.
+fn mode_submit_failed(e: &ClientError) -> String {
+    if busy(e) {
+        "A turn is running: press Stop, then approve again. Nothing was sent.".into()
+    } else {
+        format!(
+            "Nothing was sent: {}. The text is still in the composer.",
+            reason(e)
+        )
+    }
+}
+
+/// Raises the new settings (the mode chip) and says so in the status line.
+fn settings_changed(up: &mpsc::UnboundedSender<Update>, session: String, s: serde_json::Value) {
+    let _ = up.send(Update::Status(format!(
+        "mode {} · {} patch(es)",
+        s["mode"].as_str().unwrap_or("?"),
+        s["patches"].as_array().map_or(0, Vec::len)
+    )));
+    let _ = up.send(Update::Settings {
+        session,
+        settings: s,
+    });
+}
+
+/// A UI command answer that asks for nothing (`null`, `{}`, `[]`, a flag).
+pub fn asks_for_nothing(v: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match v {
+        Value::Object(o) => o.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::String(_) => false,
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
+fn first_line(s: &str) -> String {
+    s.lines().next().unwrap_or_default().to_owned()
+}
+
+/// A JSON value cut short for a message.
+fn short(v: &serde_json::Value) -> String {
+    let s = v.to_string();
+    match s.char_indices().nth(80) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn empty_answers_ask_for_nothing() {
+        for v in [json!(null), json!({}), json!([]), json!(true), json!(1)] {
+            assert!(asks_for_nothing(&v), "{v}");
+        }
+        for v in [json!({ "open_url": "x" }), json!([{ "x": 1 }]), json!("hi")] {
+            assert!(!asks_for_nothing(&v), "{v}");
+        }
+    }
+
+    #[test]
+    fn failures_say_what_to_do() {
+        let busy = ClientError::Rpc(proto::RpcError::new(proto::code::BUSY, "a turn is running"));
+        assert!(mode_submit_failed(&busy).contains("press Stop, then approve again"));
+        assert!(settings_failed(&busy).contains("press Stop"));
+        let bad = ClientError::Rpc(proto::RpcError::new(proto::code::FAILED, "unknown mode"));
+        let text = mode_submit_failed(&bad);
+        assert!(text.contains("unknown mode") && text.contains("still in the composer"));
+        assert_eq!(short(&json!("x".repeat(200))).chars().count(), 81);
     }
 }

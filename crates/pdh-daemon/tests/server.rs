@@ -265,7 +265,10 @@ async fn an_unknown_method_is_method_not_found() {
     for _ in 0..3 {
         let reply: serde_json::Value =
             serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-        codes.insert(reply["id"].as_u64().unwrap(), reply["error"]["code"].clone());
+        codes.insert(
+            reply["id"].as_u64().unwrap(),
+            reply["error"]["code"].clone(),
+        );
     }
     assert_eq!(codes[&2], proto::code::METHOD_NOT_FOUND);
     assert_eq!(codes[&3], proto::code::INVALID_PARAMS);
@@ -1393,9 +1396,7 @@ async fn settings_changes_are_busy_while_a_turn_runs() {
     let events = until(&mut notices, topic("tool.call.approval.requested")).await;
     let ask = events.last().unwrap().payload.clone();
 
-    let busy = |e: &pdh_client::ClientError| {
-        matches!(e, pdh_client::ClientError::Rpc(r) if r.code == proto::code::BUSY)
-    };
+    let busy = |e: &pdh_client::ClientError| matches!(e, pdh_client::ClientError::Rpc(r) if r.code == proto::code::BUSY);
     let configure = client
         .call(proto::SessionConfigure {
             session_id: id.clone(),

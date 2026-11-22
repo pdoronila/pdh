@@ -95,6 +95,25 @@ pub fn detect(daemon: Option<&Path>, me: &Path, at_start: &ExeStamp) -> Option<(
     rebuilt(me, at_start).then(|| (me.to_owned(), daemon.to_owned()))
 }
 
+/// How much later than this GUI the daemon may have been built before the
+/// GUI counts as older (a workspace build writes them seconds apart).
+const BUILD_SKEW: Duration = Duration::from_secs(60);
+
+/// Whether the daemon's executable was modified more than [`BUILD_SKEW`]
+/// after this GUI's (`me`, as it was at startup): the GUI may not know what
+/// the daemon's plugins ask for. Unknown times are not older.
+pub fn older_than_daemon(daemon: &Path, me: &ExeStamp) -> bool {
+    match (ExeStamp::of(daemon).mtime, me.mtime) {
+        (Some(daemon), Some(me)) => daemon.duration_since(me).is_ok_and(|d| d > BUILD_SKEW),
+        _ => false,
+    }
+}
+
+/// The note for a GUI built before its daemon.
+pub const OLDER_THAN_DAEMON: &str = "This pdh-gui was built before the daemon it's connected \
+    to, so some buttons and commands may do nothing. Rebuild it (`cargo build -p pdh-gui`) \
+    and restart; once it's rebuilt, **New build · Restart** appears.";
+
 /// How often the GUI looks for a new build.
 const BUILD_POLL: Duration = Duration::from_secs(3);
 /// How long the composer must sit untouched before an auto restart.
@@ -614,6 +633,16 @@ impl Root {
                     .me
                     .as_ref()
                     .and_then(|(me, stamp)| detect(Some(&daemon), me, stamp));
+                // No newer GUI to restart into, but this one predates the
+                // daemon: say so, or its buttons fail without a word.
+                if self.new_build.is_none()
+                    && self
+                        .me
+                        .as_ref()
+                        .is_some_and(|(_, stamp)| older_than_daemon(&daemon, stamp))
+                {
+                    self.note = Some(OLDER_THAN_DAEMON.into());
+                }
                 self.daemon = Some(daemon);
             }
             Update::Disconnected(why) => {
@@ -643,6 +672,26 @@ impl Root {
                 }
             }
             Update::Status(s) => self.status = s,
+            Update::Note(note) => self.note = Some(note),
+            Update::Settings { session, settings } => {
+                let st = sessions::SessionSettings::from_json(&settings);
+                self.agent.insert(session.clone(), st.agent.clone());
+                self.settings.insert(session, st);
+            }
+            Update::Submitted { session, text } => {
+                // A mode-then-send went through: let go of its text.
+                if self.current.as_deref() == Some(session.as_str()) {
+                    if self.composer.read(cx).text().trim() == text.trim() {
+                        self.composer.update(cx, |c, cx| c.set_text("", cx));
+                        self.history_pos = None;
+                    }
+                    if self.history.last() != Some(&text) {
+                        self.history.push(text);
+                    }
+                    self.follow = true;
+                    self.scroll.scroll_to_bottom();
+                }
+            }
             Update::Profiles(list) => {
                 self.patches = patches::discover(&patches::dirs(&self.home, &list));
                 if let Some(d) = self.dialog.as_mut() {
@@ -2568,7 +2617,7 @@ mod tests {
             refresh: false,
         };
         assert!(h.sent().contains(&configure("ask")));
-        // A plan's Approve: the mode first, then the plan.
+        // A plan's Approve: the mode and the plan as one step, nothing else.
         h.root.update(cx, |root, cx| {
             root.apply(
                 Update::CommandResult(json!([
@@ -2578,17 +2627,141 @@ mod tests {
                 cx,
             );
         });
-        let sent = h.sent();
-        let at = |c: &Cmd| sent.iter().position(|s| s == c);
-        let submit = Cmd::Submit {
-            session: "s".into(),
-            text: "The plan is approved.".into(),
-            images: Vec::new(),
+        assert_eq!(
+            h.sent(),
+            [Cmd::ModeSubmit {
+                session: "s".into(),
+                mode: "auto".into(),
+                text: "The plan is approved.".into(),
+            }]
+        );
+        // The text waits in the composer until the daemon took it.
+        let composer = |h: &Harness, cx: &mut VisualTestContext| {
+            h.root
+                .read_with(cx, |r, cx| r.composer.read(cx).text().to_owned())
         };
+        assert_eq!(composer(&h, cx), "The plan is approved.");
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Settings {
+                    session: "s".into(),
+                    settings: json!({ "mode": "auto", "patches": [], "agent": "default" }),
+                },
+                cx,
+            );
+            root.apply(
+                Update::Submitted {
+                    session: "s".into(),
+                    text: "The plan is approved.".into(),
+                },
+                cx,
+            );
+            assert_eq!(root.mode(), "auto");
+        });
+        assert_eq!(composer(&h, cx), "");
+        paint(cx);
+    }
+
+    #[gpui::test]
+    fn a_failed_approval_shows_a_note_and_keeps_the_text(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        running(&h.root, cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Event("s".into(), event(2, "session.turn.finished", json!({}))),
+                cx,
+            );
+            root.apply(
+                Update::CommandResult(json!([
+                    { "action": { "kind": "mode", "mode": "auto" } },
+                    { "submit": "go" }
+                ])),
+                cx,
+            );
+        });
+        let sent = h.sent();
+        let mode_submits = sent
+            .iter()
+            .filter(|c| matches!(c, Cmd::ModeSubmit { .. }))
+            .count();
+        assert_eq!(mode_submits, 1, "{sent:?}");
+        assert!(!sent.iter().any(|c| matches!(c, Cmd::Submit { .. })));
+        // What the bridge sends when session.mode_submit fails.
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Status("A turn is running: press Stop, then approve again.".into()),
+                cx,
+            );
+            root.apply(
+                Update::Note(
+                    "A turn is running: press Stop, then approve again. Nothing was sent.".into(),
+                ),
+                cx,
+            );
+        });
+        h.root.read_with(cx, |r, cx| {
+            assert!(r.note.as_deref().unwrap().contains("press Stop"));
+            assert!(r.status.contains("press Stop"));
+            assert_eq!(r.composer.read(cx).text(), "go", "nothing is lost");
+            assert_eq!(r.mode(), "ask", "the mode didn't change");
+        });
+        paint(cx);
+    }
+
+    #[gpui::test]
+    fn slash_mode_configures_and_the_reply_sets_the_chip(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        running(&h.root, cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Event("s".into(), event(2, "session.turn.finished", json!({}))),
+                cx,
+            );
+            // `/mode auto`: what command.run answers.
+            root.apply(
+                Update::CommandResult(json!({ "action": { "kind": "mode", "mode": "auto" } })),
+                cx,
+            );
+        });
+        let sent = h.sent();
         assert!(
-            at(&configure("auto")).unwrap() < at(&submit).unwrap(),
+            sent.contains(&Cmd::Configure {
+                session: "s".into(),
+                mode: Some("auto".into()),
+                toggle_patch: None,
+                refresh: false,
+            }),
             "{sent:?}"
         );
+        assert!(!sent.iter().any(|c| matches!(c, Cmd::ModeSubmit { .. })));
+        // The reply, before any session.settings.changed arrives.
+        h.root.update(cx, |root, cx| {
+            assert_eq!(root.mode(), "ask");
+            root.apply(
+                Update::Settings {
+                    session: "s".into(),
+                    settings: json!({ "mode": "auto", "patches": [], "agent": "default", "source": null }),
+                },
+                cx,
+            );
+            assert_eq!(root.mode(), "auto");
+        });
+        paint(cx);
+    }
+
+    #[gpui::test]
+    fn an_unknown_action_shows_a_note(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        running(&h.root, cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::CommandResult(json!({ "action": { "kind": "teleport" } })),
+                cx,
+            );
+            let note = root.note.clone().unwrap();
+            assert!(note.contains("`teleport`"), "{note}");
+            assert!(note.contains("cargo build -p pdh-gui"), "{note}");
+        });
         paint(cx);
     }
 
@@ -2733,6 +2906,57 @@ mod tests {
             !rebuilt(&dir.join("missing"), &stamp),
             "gone is not rebuilt"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn set_mtime(path: &Path, at: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_gui_older_than_its_daemon_is_noticed() {
+        let dir = scratch("older");
+        let (gui, pdh) = (dir.join("pdh-gui"), dir.join("pdh"));
+        std::fs::write(&gui, "gui").unwrap();
+        std::fs::write(&pdh, "pdh").unwrap();
+        let built = SystemTime::now() - Duration::from_secs(3600);
+        set_mtime(&gui, built);
+        let me = ExeStamp::of(&gui);
+        // Built together (seconds apart, either order): not older.
+        set_mtime(&pdh, built + Duration::from_secs(20));
+        assert!(!older_than_daemon(&pdh, &me));
+        set_mtime(&pdh, built - Duration::from_secs(600));
+        assert!(!older_than_daemon(&pdh, &me), "an older daemon is fine");
+        // Only the daemon was rebuilt, later.
+        set_mtime(&pdh, built + Duration::from_secs(600));
+        assert!(older_than_daemon(&pdh, &me));
+        assert!(!older_than_daemon(&dir.join("missing"), &me));
+        assert!(!older_than_daemon(&pdh, &ExeStamp::default()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn a_gui_older_than_its_daemon_says_so(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let dir = scratch("older-note");
+        let (gui, pdh) = (dir.join("pdh-gui"), dir.join("pdh"));
+        std::fs::write(&gui, "gui").unwrap();
+        std::fs::write(&pdh, "pdh").unwrap();
+        let built = SystemTime::now() - Duration::from_secs(3600);
+        set_mtime(&gui, built);
+        set_mtime(&pdh, built + Duration::from_secs(600));
+        h.root.update(cx, |r, cx| {
+            r.me = Some((gui.clone(), ExeStamp::of(&gui)));
+            r.apply(Update::DaemonBinary(pdh.clone()), cx);
+            assert_eq!(r.new_build, None);
+            assert_eq!(r.note.as_deref(), Some(OLDER_THAN_DAEMON));
+        });
+        paint(cx);
         let _ = std::fs::remove_dir_all(dir);
     }
 
