@@ -284,6 +284,7 @@ The kernel never renders anything. `pdh-daemon` serves JSON-RPC 2.0 over a Unix 
 | `session.create`, `session.list`, `session.attach` | client → daemon | Manage sessions |
 | `session.delete` | client → daemon | Stop a session and remove it (and its subagents) from disk |
 | `turn.submit`, `turn.cancel` | client → daemon | Send user input, interrupt |
+| `session.settings`, `session.configure`, `session.mode_submit` | client → daemon | Read or change mode, patches, agent between turns; set the mode then submit as one step (ADR 0018, 0019) |
 | `approval.respond` | client → daemon | Answer an `ask` from policy |
 | `plugin.list`, `plugin.load`, `plugin.unload`, `plugin.config.set` | client → daemon | Plugin manager |
 | `log.read` (from seq, filter by topic) | client → daemon | Backfill and history |

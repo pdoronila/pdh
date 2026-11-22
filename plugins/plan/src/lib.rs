@@ -10,7 +10,9 @@
 //! "Plan" view in the `main` region (a tab beside the chat) shows the latest
 //! one, read fresh on every render, with buttons:
 //! - **Approve & run** / **Approve & run (auto)**: `[{action: mode ask|auto},
-//!   {submit: the plan as it is now}]`, and `plan.approved` is logged;
+//!   {submit: the plan as it is now}]`, and `plan.approved` is logged. The
+//!   GUI carries the pair out as one `session.mode_submit` (ADR 0019), so
+//!   the plan is never sent while the mode change failed;
 //! - **Edit**: `{action: {kind: "open", path}}` opens the file;
 //! - **Send back**: `{insert: "Revise the plan: "}`.
 //!

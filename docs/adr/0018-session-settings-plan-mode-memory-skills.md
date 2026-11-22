@@ -1,6 +1,6 @@
 # 0018: Session settings, plan mode, memory and standard skill folders
 
-Status: accepted (2026-11-21)
+Status: accepted (2026-11-21). Decision 6's ordering is amended by 0019 (`session.mode_submit`).
 
 ## Context
 Comparing PDH with Claude Code, Hermes, Orca and DeepSeek Harness showed four gaps in daily use:
