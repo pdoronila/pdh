@@ -10,6 +10,11 @@ description = "Native PDH client on GPUI: transcript, approvals, UI plugin panel
 name = "pdh-gui"
 path = "src/main.rs"
 
+[features]
+default = ["ghostty"]
+# Draw terminal tabs with libghostty-vt on macOS (needs Zig); off = vt100.
+ghostty = ["pdh-vt/ghostty"]
+
 [dependencies]
 anyhow.workspace = true
 futures-util.workspace = true
@@ -21,6 +26,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "ti
 chrono.workspace = true
 gpui = "=0.2.2"
 notify-rust = "4.18"
+pdh-vt.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }
 serde.workspace = true
 unicode-segmentation = "1.12"

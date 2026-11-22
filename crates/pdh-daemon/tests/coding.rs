@@ -760,6 +760,10 @@ async fn the_coding_profile_boots_with_every_tool() {
         "web.search",
         "agent.run",
         "load_skill",
+        // terminal@1's tools: the profile mounts the terminal plugin.
+        "terminal.open",
+        "terminal.run",
+        "terminal.read",
     ] {
         assert!(tools.contains(&want), "{want} missing from {tools:?}");
     }

@@ -200,6 +200,13 @@ fn codemaxing_extends_coding_and_plans_on_opus() {
         c.profile.plugins.iter().map(|e| e.slot.clone()).collect()
     };
     assert_eq!(slots(&max), slots(&coding), "same plugins as coding");
+    // Both mount the daemon-owned terminal tabs (terminal@1, ADR 0020).
+    for c in [&coding, &max] {
+        assert_eq!(
+            c.profile.entry("terminal").unwrap().native.as_deref(),
+            Some("terminal")
+        );
+    }
     let model = &max.profile.entry("model").unwrap();
     assert!(
         model

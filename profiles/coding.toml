@@ -59,6 +59,9 @@ rules = [
   { tool = "web.*", action = "allow" },
   { tool = "load_skill", action = "allow" },
   { tool = "memory.*", action = "allow" },
+  # Looking at the terminal tabs is free; typing into them asks (below).
+  { tool = "terminal.list", action = "allow" },
+  { tool = "terminal.read", action = "allow" },
   # Creator mode (patches/creator.toml): inspecting PDH and building and
   # trying plugins are free; promote and rollback are guarded.
   { tool = "pdh_*", action = "allow" },
@@ -75,6 +78,7 @@ rules = [
   # asks a human: it is a guarded tool.)
   { tool = "shell.*", action = "ask", reason = "runs a command (no sandbox unless patched in)" },
   { tool = "agent.run", action = "ask", reason = "starts subagent sessions" },
+  { tool = "terminal.*", action = "ask", reason = "types into a shell (no sandbox)" },
 ]
 
 [[plugin]]
@@ -140,6 +144,13 @@ wasm = "../plugins-dist/session-store"
 [[plugin]]
 slot = "exec"
 native = "host-exec"
+
+# Shells that outlive a call: PTY tabs owned by the daemon, one set per
+# session, shown in the GUI's terminal panel (Cmd-J) and reachable by the
+# agent as terminal.* tools (docs/adr/0020). No sandbox: they run as you.
+[[plugin]]
+slot = "terminal"
+native = "terminal"
 
 [[plugin]]
 slot = "prompt"

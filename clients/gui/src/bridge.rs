@@ -101,6 +101,33 @@ pub enum Cmd {
         prefix: String,
         query: String,
     },
+    /// `terminal.open`: a new shell tab in the session, sized for the panel.
+    TerminalOpen {
+        session: String,
+        cols: Option<u16>,
+        rows: Option<u16>,
+    },
+    /// Keystrokes (or a paste) for a tab, typed by the person (`user`).
+    /// Sent in order: the bridge does not reorder input.
+    TerminalInput {
+        session: String,
+        tab: String,
+        data: String,
+    },
+    TerminalResize {
+        session: String,
+        tab: String,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalClose {
+        session: String,
+        tab: String,
+    },
+    /// `terminal.list`: the session's live tabs (also sent after attaching).
+    TerminalList {
+        session: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +171,22 @@ pub enum Update {
     Completions {
         query: String,
         list: Vec<proto::Completion>,
+    },
+    /// `terminal.list` answered: the session's tabs as the daemon has them.
+    TerminalTabs {
+        session: String,
+        tabs: Vec<serde_json::Value>,
+    },
+    /// `terminal.open` answered with the new tab's id.
+    TerminalOpened {
+        session: String,
+        tab: String,
+    },
+    /// A `terminal.*` call failed (e.g. no `terminal` slot in the profile):
+    /// shown in the terminal panel.
+    TerminalError {
+        session: String,
+        message: String,
     },
 }
 
@@ -207,7 +250,11 @@ async fn run(
                     let Some(cmd) = cmd else { return };
                     // Settings changes finish before later commands start:
                     // approving a plan is "mode, then send the plan".
-                    if matches!(cmd, Cmd::Configure { .. } | Cmd::ModeSubmit { .. }) {
+                    // Keystrokes must reach the shell in the order typed.
+                    if matches!(
+                        cmd,
+                        Cmd::Configure { .. } | Cmd::ModeSubmit { .. } | Cmd::TerminalInput { .. }
+                    ) {
                         perform(&client, cmd, &up).await;
                         continue;
                     }
@@ -243,7 +290,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 .unwrap_or_default();
             if let Err(e) = client
                 .call(proto::SessionAttach {
-                    session_id: session,
+                    session_id: session.clone(),
                     topics: Vec::new(),
                     from_seq: Some(from_seq),
                     env,
@@ -251,6 +298,48 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 .await
             {
                 status(format!("attach failed: {e}"));
+                return;
+            }
+            // Which tabs are still alive: the replay may hold tabs of a
+            // daemon that has since restarted.
+            terminal_list(client, session, up).await;
+        }
+        Cmd::TerminalList { session } => terminal_list(client, session, up).await,
+        Cmd::TerminalOpen {
+            session,
+            cols,
+            rows,
+        } => match pdh_client::terminal::open(client, &session, None, cols, rows).await {
+            Ok(v) => {
+                if let Some(tab) = v["tab"].as_str() {
+                    let _ = up.send(Update::TerminalOpened {
+                        session,
+                        tab: tab.to_owned(),
+                    });
+                }
+            }
+            Err(e) => terminal_failed(up, session, "opening a terminal", &e),
+        },
+        Cmd::TerminalInput { session, tab, data } => {
+            if let Err(e) =
+                pdh_client::terminal::input(client, &session, &tab, &data, Some("user")).await
+            {
+                terminal_failed(up, session, "typing into the terminal", &e);
+            }
+        }
+        Cmd::TerminalResize {
+            session,
+            tab,
+            cols,
+            rows,
+        } => {
+            if let Err(e) = pdh_client::terminal::resize(client, &session, &tab, cols, rows).await {
+                terminal_failed(up, session, "resizing the terminal", &e);
+            }
+        }
+        Cmd::TerminalClose { session, tab } => {
+            if let Err(e) = pdh_client::terminal::close(client, &session, &tab).await {
+                terminal_failed(up, session, "closing the terminal", &e);
             }
         }
         Cmd::Submit {
@@ -607,6 +696,42 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
     }
 }
 
+async fn terminal_list(client: &Client, session: String, up: &mpsc::UnboundedSender<Update>) {
+    match pdh_client::terminal::list(client, &session).await {
+        Ok(v) => {
+            let tabs = v.as_array().cloned().unwrap_or_default();
+            let _ = up.send(Update::TerminalTabs { session, tabs });
+        }
+        Err(e) => terminal_failed(up, session, "listing terminals", &e),
+    }
+}
+
+fn terminal_failed(
+    up: &mpsc::UnboundedSender<Update>,
+    session: String,
+    doing: &str,
+    e: &ClientError,
+) {
+    let _ = up.send(Update::TerminalError {
+        session,
+        message: terminal_message(doing, e),
+    });
+}
+
+/// What the terminal panel says when a call fails; a session without the
+/// plugin gets a hint at the fix.
+pub fn terminal_message(doing: &str, e: &ClientError) -> String {
+    let why = reason(e);
+    if why.contains("no terminal@1 provider") {
+        format!(
+            "No terminal in this session: its profile has no `terminal` slot \
+             (add [[plugin]] slot = \"terminal\", native = \"terminal\"). ({why})"
+        )
+    } else {
+        format!("{doing} failed: {why}")
+    }
+}
+
 /// Said when this window gets something it can't carry out.
 pub const STALE_GUI: &str = "pdh-gui may be older than the daemon: rebuild it \
     (`cargo build -p pdh-gui`) and restart.";
@@ -706,5 +831,20 @@ mod tests {
         let text = mode_submit_failed(&bad);
         assert!(text.contains("unknown mode") && text.contains("still in the composer"));
         assert_eq!(short(&json!("x".repeat(200))).chars().count(), 81);
+    }
+
+    #[test]
+    fn a_session_without_the_terminal_plugin_says_how_to_add_it() {
+        let e = ClientError::Rpc(proto::RpcError::new(
+            proto::code::FAILED,
+            "not ready: no terminal@1 provider",
+        ));
+        let text = terminal_message("opening a terminal", &e);
+        assert!(text.contains("slot = \"terminal\""), "{text}");
+        let e = ClientError::Rpc(proto::RpcError::new(proto::code::FAILED, "too many tabs"));
+        assert_eq!(
+            terminal_message("opening a terminal", &e),
+            "opening a terminal failed: too many tabs"
+        );
     }
 }
