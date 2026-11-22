@@ -69,6 +69,12 @@ impl Tab {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("BASH_SILENCE_DEPRECATION_WARNING", "1");
+        if !utf8_locale(|k| std::env::var(k).ok()) {
+            // A daemon started from a GUI app has no locale; without one the
+            // shell's line editor mangles non-ASCII input (as Terminal.app
+            // does, default to UTF-8).
+            cmd.env("LANG", "en_US.UTF-8");
+        }
         let mut child = pair
             .slave
             .spawn_command(cmd)
@@ -330,5 +336,43 @@ mod tests {
         assert_eq!(out, [(1, "éé".to_owned()), (2, "é".to_owned())]);
         b.push(&e[..1]);
         assert_eq!(b.take(true), [(3, "\u{FFFD}".to_owned())]);
+    }
+}
+
+/// Whether the locale the shell would inherit is UTF-8: the first of
+/// `LC_ALL`, `LC_CTYPE`, `LANG` that is set decides, as in POSIX.
+fn utf8_locale(var: impl Fn(&str) -> Option<String>) -> bool {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .find_map(|k| var(k).filter(|v| !v.is_empty()))
+        .is_some_and(|v| {
+            let v = v.to_ascii_lowercase();
+            v.contains("utf-8") || v.contains("utf8")
+        })
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::utf8_locale;
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn the_first_set_locale_variable_decides() {
+        assert!(!utf8_locale(env(&[])));
+        assert!(utf8_locale(env(&[("LANG", "en_AU.UTF-8")])));
+        assert!(utf8_locale(env(&[("LC_CTYPE", "C.utf8"), ("LANG", "C")])));
+        assert!(!utf8_locale(env(&[
+            ("LC_ALL", "C"),
+            ("LANG", "en_US.UTF-8")
+        ])));
+        assert!(utf8_locale(env(&[("LC_ALL", ""), ("LANG", "en_US.UTF-8")])));
     }
 }
