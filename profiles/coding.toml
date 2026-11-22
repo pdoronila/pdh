@@ -59,6 +59,11 @@ rules = [
   { tool = "web.*", action = "allow" },
   { tool = "load_skill", action = "allow" },
   { tool = "memory.*", action = "allow" },
+  # The task list (ADR 0022): tracking work is free; task.merge and
+  # task.discard are guarded (a human always approves).
+  { tool = "task.add", action = "allow" },
+  { tool = "task.done", action = "allow" },
+  { tool = "task.list", action = "allow" },
   # Looking at the terminal tabs is free; typing into them asks (below).
   { tool = "terminal.list", action = "allow" },
   { tool = "terminal.read", action = "allow" },
@@ -151,6 +156,12 @@ native = "host-exec"
 [[plugin]]
 slot = "terminal"
 native = "terminal"
+
+# The task list (docs/adr/0022): subagent work from pending to merged, in
+# $PDH_HOME/tasks (shared by every session), shown by the GUI's Tasks button.
+[[plugin]]
+slot = "tasks"
+native = "tasks"
 
 [[plugin]]
 slot = "prompt"

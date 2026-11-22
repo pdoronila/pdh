@@ -417,20 +417,7 @@ async fn forward_lines(
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, Refusal> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .map_err(|e| refuse(format!("git: {e}")))?;
-    if !out.status.success() {
-        return Err(refuse(format!(
-            "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    crate::git::git(dir, args).map_err(Refusal)
 }
 
 impl Service {
@@ -622,11 +609,7 @@ fn merge_blocker(repo: &Path, into: &str, commit: &str) -> Result<(), Refusal> {
             .lines()
             .map(str::to_owned)
             .collect();
-    // Tracked files changed (staged or not) and untracked ones.
-    let mut local = git(repo, &["diff", "--name-only", "HEAD"])?;
-    local.push('\n');
-    local.push_str(&git(repo, &["ls-files", "--others", "--exclude-standard"])?);
-    let overlap: Vec<&str> = local.lines().filter(|p| changed.contains(*p)).collect();
+    let overlap = crate::git::local_overlap(repo, &changed).map_err(Refusal)?;
     if !overlap.is_empty() {
         return Err(refuse(format!(
             "the main checkout has uncommitted changes to files this merge changes: {}. \
@@ -651,39 +634,7 @@ pub fn expand_path(path: &str, base: &Path) -> PathBuf {
     }
 }
 
-/// `wt` must be a worktree of `repo` (not the main checkout) with a clean
-/// tree; returns its top directory and HEAD commit.
-pub fn worktree_head(repo: &Path, wt: &Path) -> Result<(PathBuf, String), String> {
-    let git = |dir: &Path, args: &[&str]| git(dir, args).map_err(|Refusal(m)| m);
-    let top = PathBuf::from(git(wt, &["rev-parse", "--show-toplevel"])?);
-    let common = PathBuf::from(git(
-        wt,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?);
-    let repo_common = PathBuf::from(git(
-        repo,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?);
-    if common.canonicalize().ok() != repo_common.canonicalize().ok() {
-        return Err(format!(
-            "{} is not a worktree of {}",
-            wt.display(),
-            repo.display()
-        ));
-    }
-    if top.canonicalize().ok() == repo.canonicalize().ok() {
-        return Err(String::from(
-            "work in a worktree (agent.run with worktree=true), not the main checkout",
-        ));
-    }
-    if !git(&top, &["status", "--porcelain"])?.is_empty() {
-        return Err(String::from(
-            "the worktree has uncommitted changes; commit them first",
-        ));
-    }
-    let commit = git(&top, &["rev-parse", "HEAD"])?;
-    Ok((top, commit))
-}
+pub use crate::git::worktree_head;
 
 /// The outcome of building and gating one commit.
 pub struct Judged {

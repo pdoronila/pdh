@@ -173,6 +173,8 @@ pub enum Slash {
     Queue,
     /// `/unqueue <n>` takes the n-th back; `/send <n>` sends it now.
     Unqueue(usize, bool),
+    /// `/tasks`: the Panels tab, where the task list is (ADR 0022).
+    Tasks,
 }
 
 /// `/agent planner`, `/model openrouter/deepseek/deepseek-v4-flash`, ...;
@@ -201,6 +203,7 @@ pub fn parse_slash(text: &str) -> Option<Slash> {
             None => Slash::Model(spec.to_owned(), None),
         }),
         ("/queue", "") => Some(Slash::Queue),
+        ("/tasks", "") => Some(Slash::Tasks),
         ("/unqueue", n) => n.parse().ok().map(|n| Slash::Unqueue(n, false)),
         ("/send", n) => n.parse().ok().map(|n| Slash::Unqueue(n, true)),
         _ => None,
@@ -402,6 +405,15 @@ impl App {
                 self.tab = Tab::Panels;
                 Vec::new()
             }
+            // A task's session (ADR 0022).
+            "open-session" => match text("session") {
+                Some(id) => {
+                    self.switch_to(&id);
+                    self.tab = Tab::Transcript;
+                    vec![Action::Attach(id)]
+                }
+                None => Vec::new(),
+            },
             "mode" => {
                 let current = self.mode.get(&session).map_or("ask", String::as_str);
                 let mode = text("mode").unwrap_or_else(|| sessions::next_mode(current).to_owned());
@@ -773,10 +785,17 @@ impl App {
                                 send,
                             }];
                         }
+                        Slash::Tasks => {
+                            self.tab = Tab::Panels;
+                            self.focus = Focus::Main;
+                            return Vec::new();
+                        }
                         _ => {}
                     }
                     return vec![match slash {
-                        Slash::Queue | Slash::Unqueue(..) => unreachable!("handled above"),
+                        Slash::Queue | Slash::Unqueue(..) | Slash::Tasks => {
+                            unreachable!("handled above")
+                        }
                         Slash::Agents => Action::ListAgents(session),
                         Slash::Agent(name) => Action::SwitchAgent { session, name },
                         Slash::Models => Action::ListModels(session),

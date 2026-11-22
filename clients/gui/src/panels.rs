@@ -174,6 +174,52 @@ impl Root {
         (bar.into_any_element(), chosen)
     }
 
+    /// Header buttons for `global` views (the task list, ADR 0022): the
+    /// view's title, which carries its count ("Tasks 3").
+    pub(crate) fn global_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.region_views(Region::Global)
+            .into_iter()
+            .take(1)
+            .map(|(_, _, title)| {
+                let busy = title.chars().any(|c| c.is_ascii_digit());
+                button("toggle-global", &format!("☑ {title}"), theme::accent())
+                    .debug_selector(|| "toggle-global".into())
+                    .when(!self.global_open && !busy, |b| b.text_color(theme::dim()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.global_open = !this.global_open;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    /// The `global` view beside the chat, when its button is on.
+    pub(crate) fn global_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.global_open {
+            return None;
+        }
+        let (plugin, view, _) = self.region_views(Region::Global).into_iter().next()?;
+        Some(
+            div()
+                .id("global-panel")
+                .debug_selector(|| "global-panel".into())
+                .w(px(420.))
+                .flex_none()
+                .h_full()
+                .overflow_y_scroll()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .bg(theme::bg())
+                .border_l_1()
+                .border_color(theme::border())
+                .children(self.view_body(&plugin, &view, cx))
+                .into_any_element(),
+        )
+    }
+
     /// The side panel: `right` views as tabs.
     pub(crate) fn panels_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let views = self.region_views(Region::Right);
@@ -370,7 +416,8 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
             let i = d.index;
             d.index += 1;
             let action = d.actions.get(i).cloned();
-            let mut el = button(&format!("action-{i}"), label, theme::accent());
+            let mut el = button(&format!("action-{i}"), label, theme::accent())
+                .debug_selector(move || format!("action-{i}"));
             if let Some(action) = action {
                 el = el.on_click(cx.listener(move |this, _e, _w, cx| {
                     this.run_action(&action);

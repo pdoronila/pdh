@@ -362,6 +362,8 @@ pub struct Root {
     pub(crate) terminal_focus: FocusHandle,
     /// The `(cols, rows)` the terminal panel fits, from its last render.
     pub(crate) terminal_grid: Option<(u16, u16)>,
+    /// The `global` views' panel (the task list) is open.
+    pub(crate) global_open: bool,
     focus: FocusHandle,
     /// The chat, drawn as a cached view (see `chat.rs`).
     pub(crate) chat: Entity<ChatPane>,
@@ -498,6 +500,7 @@ impl Root {
             terminals: HashMap::new(),
             terminal_focus: cx.focus_handle(),
             terminal_grid: None,
+            global_open: false,
             focus,
             _subscriptions: subscriptions,
         }
@@ -1333,6 +1336,7 @@ impl Render for Root {
             self.ui.panels_open && !self.region_views(pdh_client::Region::Right).is_empty();
         let terminal = (self.ui.terminal_open && self.current.is_some())
             .then(|| self.terminal_view(window, cx));
+        let global = self.global_panel(cx);
         div()
             .id("root")
             .key_context(ROOT)
@@ -1402,6 +1406,7 @@ impl Render for Root {
                         d.child(drag_handle("drag-panels", Edge::Panels, cx))
                             .child(self.panels_view(cx))
                     })
+                    .children(global)
                     .children(terminal),
             )
             .children(self.picker_view(cx))
@@ -1515,6 +1520,7 @@ impl Root {
                 button("new-session", "+ New", theme::accent())
                     .on_click(cx.listener(|this, _, window, cx| this.open_new_session(window, cx))),
             )
+            .children(self.global_buttons(cx))
             .when(self.current.is_some(), |d| {
                 d.child(
                     icon_button("toggle-terminal", ">_", "Terminal (Cmd-J)")
@@ -3586,5 +3592,52 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(renders(cx) > before, "a chat event repaints the chat");
+    }
+    #[gpui::test]
+    fn the_tasks_button_opens_the_global_view_and_its_buttons_act(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s"), session("child")]), cx);
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    event(
+                        1,
+                        "ui.view.updated",
+                        json!({ "plugin": "pdh.tasks", "view": "tasks", "region": "global", "title": "Tasks 1",
+                                "tree": { "type": "panel", "title": "Tasks", "children": [
+                                    { "type": "panel", "title": "Ready to merge · 1", "children": [
+                                        { "type": "button", "label": "Merge", "command": "merge", "args": { "id": "sub-1" } } ] } ] } }),
+                    ),
+                ),
+                cx,
+            );
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("global-panel").is_none(), "closed at first");
+        assert!(
+            cx.debug_bounds("panels").is_none(),
+            "not a right-panel view"
+        );
+        let toggle = cx.debug_bounds("toggle-global").expect("the Tasks button");
+        cx.simulate_click(toggle.center(), Modifiers::none());
+        paint(cx);
+        assert!(cx.debug_bounds("global-panel").is_some());
+        h.sent();
+        let merge = cx.debug_bounds("action-0").expect("the Merge button");
+        cx.simulate_click(merge.center(), Modifiers::none());
+        assert!(h.sent().iter().any(|c| matches!(c,
+            Cmd::UiCommand { plugin, command, args, .. }
+                if plugin == "pdh.tasks" && command == "merge" && args["id"] == "sub-1")));
+        // Open session: the task's (sub)session.
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::CommandResult(
+                    json!({ "action": { "kind": "open-session", "session": "child" } }),
+                ),
+                cx,
+            );
+            assert_eq!(root.current.as_deref(), Some("child"));
+        });
     }
 }

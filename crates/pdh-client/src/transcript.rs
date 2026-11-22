@@ -50,6 +50,9 @@ pub enum Region {
     Status,
     /// A full-size alternative to the transcript (a tab beside "Chat").
     Main,
+    /// Not about this session: a header button opens it beside the chat
+    /// (the task list, ADR 0022).
+    Global,
 }
 
 impl Region {
@@ -59,6 +62,7 @@ impl Region {
             Some("bottom") => Self::Bottom,
             Some("status") => Self::Status,
             Some("main") => Self::Main,
+            Some("global") => Self::Global,
             _ => Self::Right,
         }
     }

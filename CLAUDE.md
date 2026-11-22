@@ -37,6 +37,7 @@ Phase 10: self-hosting
 - pdh run --profile coding --patch profiles/patches/creator.toml ...   # Creator mode (plugin_scaffold/build/trial/promote; promotes always need a human)
 - session settings mid-session (ADR 0018): mode ask|auto|plan (GUI Shift-Tab, /mode), /patch <name>, /refresh; /plan [task] = plan mode (read-only, plan.submit → Plan tab → Approve/Edit/Send back); /memory; skills also from ~/.agents/skills, ~/.claude/skills and the workspace's .agents/skills, .claude/skills
 - while a turn runs (ADR 0021): Enter steers into it, Cmd-Enter (TUI Ctrl-L) queues for the next; turn.submit `when: steer|queue`, turn.unqueue
+- task list (ADR 0022, native `tasks` in coding): subagent work pending → done → merged in $PDH_HOME/tasks; GUI header "Tasks n" → Merge / Discard / Ask agent to rebase; task.add/done/list (task.merge/discard guarded); eval-gated repos run the gate before merging
 - profile `codemaxing` (extends coding): starts in plan mode on Opus 5.5, implements on Sonnet 5.5 after approval (router mode_models)
 - profiles: `coding` (daily driver), `codemaxing`, `minimal` (no Claude); the scripted-model `mock`/`mock-coding` live in profiles/test (hidden from the picker; `--profile mock` still works)
 - pdh run --profile mock --workspace fixtures/sample-repo --yes "Fix the failing test"   # agent without an API key (via the daemon; --in-process for no daemon)

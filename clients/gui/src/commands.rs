@@ -319,6 +319,12 @@ impl Root {
                 self.send(Cmd::Fork { session, turn });
                 self.status = format!("forking at turn {turn}…");
             }
+            // A task's session (ADR 0022).
+            "open-session" => {
+                if let Some(id) = text("session") {
+                    self.switch_to(&id, cx);
+                }
+            }
             "rename" => {
                 if let Some(title) = text("title") {
                     self.send(Cmd::Rename { session, title });

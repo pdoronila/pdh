@@ -596,3 +596,20 @@ fn while_a_turn_runs_enter_steers_ctrl_l_queues_and_slash_unqueue_works() {
     assert_eq!(app.on_key(key(KeyCode::Enter)), vec![]);
     assert!(app.status.contains("no queued message 2"), "{}", app.status);
 }
+
+#[test]
+fn slash_tasks_shows_the_panels_and_open_session_attaches() {
+    let events = fixture();
+    let mut app = app_with(&events);
+    for c in "/tasks".chars() {
+        app.on_key(key(KeyCode::Char(c)));
+    }
+    assert_eq!(app.on_key(key(KeyCode::Enter)), vec![]);
+    assert_eq!(app.tab, Tab::Panels);
+    let actions = app.command_result(
+        &serde_json::json!({ "action": { "kind": "open-session", "session": "child-1" } }),
+    );
+    assert_eq!(actions, vec![Action::Attach("child-1".into())]);
+    assert_eq!(app.current.as_deref(), Some("child-1"));
+    assert_eq!(app.tab, Tab::Transcript);
+}

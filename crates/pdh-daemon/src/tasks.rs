@@ -1,0 +1,1265 @@
+//! `pdh.tasks` (native, ADR 0022): every piece of work handed to an agent,
+//! from pending to done to merged, so no branch is left behind in a
+//! worktree.
+//!
+//! - **Subagents:** `subagent.started` makes a pending task. Its branch
+//!   (`pdh/sub-<id>`) and worktree come with it. `subagent.finished` makes it
+//!   done (or failed) with its commit, files and summary.
+//! - **The agent's own work:** `task.add {title}` and `task.done {id}`.
+//! - **Merging:**
+//!   - **Merge** (a button, or `task.merge`, which is guarded) fast-forwards
+//!     the main checkout's branch. If that branch has moved on, it makes a
+//!     merge commit when git finds no conflicts. On conflicts the task offers
+//!     **Ask agent to rebase**.
+//!   - **A repo with an eval gate** (`evals/baseline.json`, PDH itself) first
+//!     builds and gates the branch (`selfhost::judge`, ADR 0012). A
+//!     regression blocks the merge.
+//!   - **After a merge,** the worktree and the branch are removed.
+//!   - **Discard** asks once, then force-removes both.
+//! - **Store:** tasks are global, one file each in `$PDH_HOME/tasks/`.
+//!   - **Writes:** every write also logs `task.changed {id, status, title}`
+//!     in the session that made it.
+//!   - **Each session's instance:** draws the list as a `ui@1` view in
+//!     region `global` (the GUI's Tasks button) and redraws when the folder
+//!     changes, so work finished in one session shows in all of them.
+//!   - **On mount:** `pdh/sub-*` worktrees under `$PDH_HOME/worktrees` that
+//!     no task knows about are imported, so old work shows up too.
+//!
+//! ```toml
+//! [[plugin]]
+//! slot = "tasks"
+//! native = "tasks"
+//! ```
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use notify::{RecursiveMode, Watcher};
+use pdh_kernel::{
+    BoxError, BoxFuture, Context, Manifest, Plugin, ServiceError, ServiceName, ServiceObj,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::git::{git, git_ok, local_overlap};
+
+/// The plugin id buttons are routed by.
+pub const ID: &str = "pdh.tasks";
+const VIEW: &str = "tasks";
+
+fn svc(name: &str) -> ServiceName {
+    ServiceName::new(name).unwrap_or_else(|e| unreachable!("{e}"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    #[default]
+    Pending,
+    Done,
+    Failed,
+    /// A merge (or its eval gate) is running.
+    Merging,
+    Merged,
+    Discarded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    #[default]
+    Subagent,
+    Agent,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Task {
+    pub id: String,
+    pub title: String,
+    pub kind: Kind,
+    pub status: Status,
+    /// The session that started it.
+    pub session: String,
+    pub child_session: Option<String>,
+    /// The main checkout the branch merges into, and its branch.
+    pub repo: Option<PathBuf>,
+    pub base: Option<String>,
+    pub branch: Option<String>,
+    pub worktree: Option<PathBuf>,
+    pub commit: Option<String>,
+    pub summary: String,
+    pub files: Vec<String>,
+    /// Why the last merge did not happen (shown on the task).
+    pub note: Option<String>,
+    /// Conflicting files from the last merge attempt.
+    pub conflicts: Vec<String>,
+    /// Discard was clicked once; the next click deletes.
+    pub confirm_discard: bool,
+    pub created: Option<DateTime<Utc>>,
+    pub updated: Option<DateTime<Utc>>,
+}
+
+impl Task {
+    /// Done with a branch that still has work on it: what Merge is for.
+    pub fn mergeable(&self) -> bool {
+        self.status == Status::Done && self.branch.is_some() && !self.files.is_empty()
+    }
+
+    fn worktree_exists(&self) -> bool {
+        self.worktree.as_deref().is_some_and(Path::is_dir)
+    }
+}
+
+/// `$PDH_HOME/tasks/<id>.json`.
+#[derive(Debug, Clone)]
+pub struct Store {
+    pub dir: PathBuf,
+}
+
+impl Store {
+    pub fn new(home: &Path) -> Self {
+        Self {
+            dir: home.join("tasks"),
+        }
+    }
+
+    /// Every task, oldest first.
+    pub fn all(&self) -> Vec<Task> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut out: Vec<Task> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .filter_map(|t| serde_json::from_str(&t).ok())
+            .collect();
+        out.sort_by(|a: &Task, b: &Task| a.created.cmp(&b.created).then(a.id.cmp(&b.id)));
+        out
+    }
+
+    pub fn get(&self, id: &str) -> Option<Task> {
+        let text = std::fs::read_to_string(self.path(id)?).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    /// Writes `task` (atomically: a reader never sees half a file).
+    pub fn put(&self, task: &mut Task) -> Result<(), String> {
+        let path = self.path(&task.id).ok_or("bad task id")?;
+        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
+        let now = Utc::now();
+        task.created.get_or_insert(now);
+        task.updated = Some(now);
+        let tmp = self.dir.join(format!(".{}.tmp", task.id));
+        let text = serde_json::to_string_pretty(task).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    }
+
+    fn path(&self, id: &str) -> Option<PathBuf> {
+        let ok = !id.is_empty()
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        ok.then(|| self.dir.join(format!("{id}.json")))
+    }
+}
+
+/// The task id for a subagent branch (`pdh/sub-ab12cd34` → `sub-ab12cd34`),
+/// so a task and an imported worktree agree.
+fn branch_id(branch: &str) -> Option<String> {
+    branch
+        .strip_prefix("pdh/")
+        .filter(|b| b.starts_with("sub-"))
+        .map(str::to_owned)
+}
+
+/// The main checkout `dir` belongs to, and the branch it is on.
+fn checkout_of(dir: &Path) -> Option<(PathBuf, String)> {
+    let common = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()?;
+    let repo = Path::new(&common).parent()?.to_path_buf();
+    let branch = git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
+    Some((repo, branch))
+}
+
+/// Files `branch` changes against `base` (since they forked).
+fn changed_files(repo: &Path, base: &str, branch: &str) -> Vec<String> {
+    git(
+        repo,
+        &["diff", "--name-only", &format!("{base}...{branch}")],
+    )
+    .map(|out| out.lines().map(str::to_owned).collect())
+    .unwrap_or_default()
+}
+
+/// Whether `branch` is already in `base` (merged by any means).
+fn merged(repo: &Path, base: &str, branch: &str) -> bool {
+    git_ok(repo, &["merge-base", "--is-ancestor", branch, base]).unwrap_or(false)
+}
+
+/// A repo whose merges must pass the eval gate first (PDH itself).
+pub fn gated(repo: &Path) -> bool {
+    repo.join("evals/baseline.json").is_file()
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Merged {
+    /// `into` now has the branch's work.
+    Merged {
+        commit: String,
+        into: String,
+        fast_forward: bool,
+    },
+    /// It was already there (merged by hand, or by `self.merge`).
+    Already,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum MergeError {
+    Refused(String),
+    Conflicts(Vec<String>),
+}
+
+/// Merges a done task's branch into the main checkout's branch: a
+/// fast-forward when it can, else a merge commit when git finds no
+/// conflicts. Uncommitted work in the checkout stays unless the merge
+/// changes the same files.
+pub fn merge(task: &Task) -> Result<Merged, MergeError> {
+    let refused = MergeError::Refused;
+    let (Some(repo), Some(base), Some(branch)) = (&task.repo, &task.base, &task.branch) else {
+        return Err(refused("this task has no branch to merge".into()));
+    };
+    if task.worktree_exists()
+        && let Some(wt) = &task.worktree
+        && !git(wt, &["status", "--porcelain"])
+            .map_err(refused)?
+            .is_empty()
+    {
+        return Err(refused(
+            "the worktree has uncommitted changes: ask the agent to commit them (or Discard)"
+                .into(),
+        ));
+    }
+    let commit = git(
+        repo,
+        &["rev-parse", "--verify", &format!("{branch}^{{commit}}")],
+    )
+    .map_err(refused)?;
+    let into = git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).map_err(refused)?;
+    if &into != base {
+        return Err(refused(format!(
+            "the main checkout is on {into}, not {base}: switch it back to {base} to merge"
+        )));
+    }
+    if git_ok(repo, &["merge-base", "--is-ancestor", &commit, "HEAD"]).map_err(refused)? {
+        return Ok(Merged::Already);
+    }
+    let fast_forward =
+        git_ok(repo, &["merge-base", "--is-ancestor", "HEAD", &commit]).map_err(refused)?;
+    let result = if fast_forward {
+        commit.clone()
+    } else {
+        // The merge as git would make it, without touching the checkout.
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["merge-tree", "--write-tree", "--name-only", "HEAD", &commit])
+            .output()
+            .map_err(|e| refused(format!("git: {e}")))?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let mut lines = text.lines();
+        let tree = lines.next().unwrap_or_default().to_owned();
+        match out.status.code() {
+            Some(0) => tree,
+            Some(1) => {
+                let files = lines
+                    .take_while(|l| !l.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                return Err(MergeError::Conflicts(files));
+            }
+            _ => {
+                return Err(refused(format!(
+                    "git merge-tree: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+        }
+    };
+    let changed: BTreeSet<String> = git(repo, &["diff", "--name-only", "HEAD", &result])
+        .map_err(refused)?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let overlap = local_overlap(repo, &changed).map_err(refused)?;
+    if !overlap.is_empty() {
+        return Err(refused(format!(
+            "the main checkout has uncommitted changes to files this merge changes: {}. \
+             Commit or stash them, then merge again",
+            overlap.join(", ")
+        )));
+    }
+    if fast_forward {
+        git(repo, &["merge", "--ff-only", "-q", &commit]).map_err(refused)?;
+    } else {
+        let message = format!("Merge task: {} ({branch})", task.title);
+        git(repo, &["merge", "--no-ff", "-q", "-m", &message, &commit]).map_err(refused)?;
+    }
+    Ok(Merged::Merged {
+        commit,
+        into,
+        fast_forward,
+    })
+}
+
+/// Removes a task's worktree (its folder under `$PDH_HOME/worktrees/<id>/`
+/// too) and its branch. `force` also drops uncommitted and unmerged work.
+pub fn remove(task: &Task, home: &Path, force: bool) -> Result<(), String> {
+    let Some(repo) = &task.repo else {
+        return Ok(());
+    };
+    if let Some(wt) = task.worktree.as_ref().filter(|w| w.is_dir()) {
+        if !force && !git(wt, &["status", "--porcelain"])?.is_empty() {
+            return Err("the worktree has uncommitted changes; Discard drops them".into());
+        }
+        // The `<id>` folder around it, when it is one of `agent.run`'s.
+        let root = home.join("worktrees");
+        let root = root.canonicalize().unwrap_or(root);
+        let parent = wt
+            .canonicalize()
+            .ok()
+            .and_then(|w| w.parent().map(Path::to_path_buf))
+            .filter(|p| p.parent() == Some(root.as_path()));
+        // Clean by `git status`; ignored build output may remain.
+        git(
+            repo,
+            &["worktree", "remove", "--force", &wt.display().to_string()],
+        )?;
+        if let Some(parent) = parent {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+    let _ = git(repo, &["worktree", "prune"]);
+    if let Some(branch) = &task.branch
+        && git_ok(repo, &["rev-parse", "--verify", "--quiet", branch])?
+    {
+        git(repo, &["branch", if force { "-D" } else { "-d" }, branch])?;
+    }
+    Ok(())
+}
+
+/// Tasks for `pdh/sub-*` worktrees under `$PDH_HOME/worktrees` of the repo
+/// `dir` is in that `store` has none for (work from before the task list).
+pub fn import(dir: &Path, home: &Path, store: &Store, session: &str) -> Vec<Task> {
+    let Some((repo, base)) = checkout_of(dir) else {
+        return Vec::new();
+    };
+    let Ok(list) = git(&repo, &["worktree", "list", "--porcelain"]) else {
+        return Vec::new();
+    };
+    // Git prints real paths (macOS: `/private/var/…` for `/var/…`).
+    let root = home.join("worktrees");
+    let root = root.canonicalize().unwrap_or(root);
+    let mut out = Vec::new();
+    for block in list.split("\n\n") {
+        let field = |k: &str| {
+            block
+                .lines()
+                .find_map(|l| l.strip_prefix(k).map(str::to_owned))
+        };
+        let (Some(path), Some(branch)) = (
+            field("worktree "),
+            field("branch ").and_then(|b| b.strip_prefix("refs/heads/").map(str::to_owned)),
+        ) else {
+            continue;
+        };
+        let path = PathBuf::from(path);
+        let path = path.canonicalize().unwrap_or(path);
+        let Some(id) = branch_id(&branch) else {
+            continue;
+        };
+        if !path.starts_with(&root) || store.get(&id).is_some() {
+            continue;
+        }
+        let subject = git(&repo, &["log", "-1", "--format=%s", &branch]).unwrap_or_default();
+        let files = changed_files(&repo, &base, &branch);
+        let status = if merged(&repo, &base, &branch) && !files.is_empty() {
+            Status::Merged
+        } else {
+            Status::Done
+        };
+        let mut task = Task {
+            title: subject
+                .strip_prefix("pdh subagent: ")
+                .unwrap_or(&subject)
+                .to_owned(),
+            id,
+            kind: Kind::Subagent,
+            status,
+            session: session.to_owned(),
+            repo: Some(repo.clone()),
+            base: Some(base.clone()),
+            branch: Some(branch.clone()),
+            worktree: Some(path),
+            commit: git(&repo, &["rev-parse", &branch]).ok(),
+            summary: "imported: work from before the task list".into(),
+            files,
+            ..Task::default()
+        };
+        if store.put(&mut task).is_ok() {
+            out.push(task);
+        }
+    }
+    out
+}
+
+/// The view: what runs, what waits for a merge, what failed, what merged.
+pub fn tree(tasks: &[Task]) -> Value {
+    let short = |s: &str| s.chars().take(8).collect::<String>();
+    let by = |s: Status| tasks.iter().filter(move |t| t.status == s);
+    let mut children = Vec::new();
+    if tasks.is_empty() {
+        children.push(json!({ "type": "markdown", "text":
+            "No tasks yet. Work you hand to subagents (`agent.run`) shows up here, and so does work the agent tracks with `task.add`. When a branch is done, **Merge** puts it on your branch." }));
+    }
+    let running: Vec<&Task> = by(Status::Pending).chain(by(Status::Merging)).collect();
+    if !running.is_empty() {
+        let items: Vec<Value> = running
+            .iter()
+            .map(|t| {
+                let what = if t.status == Status::Merging {
+                    t.note.clone().unwrap_or_else(|| "merging…".into())
+                } else {
+                    format!("running · session {}", short(&t.session))
+                };
+                json!({ "type": "text", "text": format!("⏳ {} — {what}", t.title) })
+            })
+            .collect();
+        children.push(json!({ "type": "panel", "title": format!("Running · {}", running.len()), "children": items }));
+    }
+    let ready: Vec<&Task> = tasks.iter().filter(|t| t.mergeable()).collect();
+    if !ready.is_empty() {
+        let items: Vec<Value> = ready.iter().map(|t| task_card(t)).collect();
+        children.push(json!({ "type": "panel", "title": format!("Ready to merge · {}", ready.len()), "children": items }));
+    }
+    let failed: Vec<&Task> = by(Status::Failed).collect();
+    if !failed.is_empty() {
+        let items: Vec<Value> = failed.iter().map(|t| task_card(t)).collect();
+        children.push(json!({ "type": "panel", "title": format!("Failed · {}", failed.len()), "children": items }));
+    }
+    let done: Vec<&Task> = by(Status::Done).filter(|t| !t.mergeable()).collect();
+    if !done.is_empty() {
+        let items: Vec<Value> = done.iter().map(|t| task_card(t)).collect();
+        children.push(json!({ "type": "panel", "title": format!("Done · {}", done.len()), "children": items }));
+    }
+    let merged: Vec<&Task> = by(Status::Merged).collect();
+    if !merged.is_empty() {
+        let recent: Vec<Value> = merged
+            .iter()
+            .rev()
+            .take(5)
+            .map(|t| json!({ "type": "text", "text": format!("✓ {}", t.title) }))
+            .collect();
+        children.push(json!({ "type": "panel", "title": format!("Merged · {}", merged.len()), "children": [{ "type": "list", "items": recent }] }));
+    }
+    json!({ "type": "panel", "title": "Tasks", "children": children })
+}
+
+/// One task with its buttons.
+fn task_card(t: &Task) -> Value {
+    let id = json!({ "id": t.id });
+    let button = |label: &str, command: &str| json!({ "type": "button", "label": label, "command": command, "args": id });
+    let mut lines = Vec::new();
+    let mut meta = Vec::new();
+    if let Some(b) = &t.branch {
+        meta.push(format!("`{b}`"));
+    }
+    if !t.files.is_empty() {
+        meta.push(format!("{} file(s)", t.files.len()));
+    }
+    if let Some(s) = t.summary.lines().find(|l| !l.trim().is_empty()) {
+        meta.push(s.chars().take(160).collect());
+    }
+    if !meta.is_empty() {
+        lines.push(json!({ "type": "markdown", "text": meta.join(" · ") }));
+    }
+    if let Some(note) = &t.note {
+        lines.push(json!({ "type": "markdown", "text": format!("**Not merged:** {note}") }));
+    }
+    if t.confirm_discard {
+        lines.push(json!({ "type": "markdown", "text": "**Discard?** This deletes the worktree and the branch, with any work not merged." }));
+        lines.push(button("Yes, discard", "discard"));
+        lines.push(button("Keep", "keep"));
+    } else if !t.conflicts.is_empty() {
+        lines.push(json!({ "type": "markdown", "text": format!("**Conflicts** with your branch in: {}", t.conflicts.join(", ")) }));
+        lines.push(button("Ask agent to rebase", "rebase"));
+        lines.push(button("Discard", "discard"));
+    } else if t.mergeable() {
+        let gated = t.repo.as_deref().is_some_and(gated);
+        lines.push(button(
+            if gated { "Run eval & merge" } else { "Merge" },
+            "merge",
+        ));
+        lines.push(button("Discard", "discard"));
+    } else if t.worktree_exists() {
+        lines.push(button(
+            if t.status == Status::Failed {
+                "Discard"
+            } else {
+                "Clean up"
+            },
+            "discard",
+        ));
+    } else {
+        lines.push(button("Dismiss", "dismiss"));
+    }
+    if t.kind == Kind::Subagent {
+        lines.push(json!({ "type": "button", "label": "Open session", "command": "open", "args": { "session": t.child_session.clone().unwrap_or_else(|| t.session.clone()) } }));
+    }
+    json!({ "type": "panel", "title": t.title, "children": lines })
+}
+
+/// How many tasks want attention: running, or done and waiting to merge.
+pub fn attention(tasks: &[Task]) -> usize {
+    tasks
+        .iter()
+        .filter(|t| matches!(t.status, Status::Pending | Status::Merging) || t.mergeable())
+        .count()
+}
+
+pub struct TasksPlugin {
+    manifest: Manifest,
+    session: String,
+    workspace: PathBuf,
+    home: PathBuf,
+}
+
+impl TasksPlugin {
+    pub fn new(session: String, workspace: PathBuf, home: PathBuf) -> Self {
+        Self {
+            manifest: Manifest::new(ID, env!("CARGO_PKG_VERSION"))
+                .provides(svc("tool@1"))
+                .provides(svc("ui@1")),
+            session,
+            workspace,
+            home,
+        }
+    }
+}
+
+struct Shared {
+    ctx: Context,
+    store: Store,
+    session: String,
+    workspace: PathBuf,
+    home: PathBuf,
+    /// The last tree emitted, so an unchanged view is not logged again.
+    last: Mutex<String>,
+}
+
+impl Plugin for TasksPlugin {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    fn apply(&self, ctx: &Context) -> Result<(), BoxError> {
+        let shared = Arc::new(Shared {
+            ctx: ctx.clone(),
+            store: Store::new(&self.home),
+            session: self.session.clone(),
+            workspace: self.workspace.clone(),
+            home: self.home.clone(),
+            last: Mutex::new(String::new()),
+        });
+        let s = Arc::clone(&shared);
+        ctx.on("subagent.started", move |e| {
+            let s = Arc::clone(&s);
+            async move { s.started(&e.payload) }
+        })?;
+        let s = Arc::clone(&shared);
+        ctx.on("subagent.finished", move |e| {
+            let s = Arc::clone(&s);
+            async move { s.finished(&e.payload) }
+        })?;
+        ctx.provide(svc("tool@1"), Arc::new(Tools(Arc::clone(&shared))))?;
+        ctx.provide(svc("ui@1"), Arc::new(Ui(Arc::clone(&shared))))?;
+        // Redraw when any session changes a task (a short debounce: one
+        // write is a temp file and a rename).
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let _ = std::fs::create_dir_all(&shared.store.dir);
+        let mut watcher = notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
+            let _ = tx.send(());
+        })?;
+        watcher.watch(&shared.store.dir, RecursiveMode::NonRecursive)?;
+        let keep = Mutex::new(Some(watcher));
+        ctx.on_dispose(move || drop(keep.lock().unwrap_or_else(PoisonError::into_inner).take()))?;
+        let s = Arc::clone(&shared);
+        ctx.spawn(async move {
+            let first = Arc::clone(&s);
+            let _ = tokio::task::spawn_blocking(move || {
+                for task in import(&first.workspace, &first.home, &first.store, &first.session) {
+                    first.changed(&task);
+                }
+                first.publish();
+            })
+            .await;
+            while rx.recv().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                while rx.try_recv().is_ok() {}
+                let s = Arc::clone(&s);
+                let _ = tokio::task::spawn_blocking(move || s.publish()).await;
+            }
+        })?;
+        Ok(())
+    }
+}
+
+impl Shared {
+    fn emit(&self, topic: &str, payload: Value) {
+        if let Err(error) = self.ctx.emit(topic, payload) {
+            tracing::warn!(%error, topic, "tasks: could not log");
+        }
+    }
+
+    fn changed(&self, task: &Task) {
+        self.emit(
+            "task.changed",
+            json!({ "id": task.id, "status": task.status, "title": task.title }),
+        );
+    }
+
+    /// Writes a task, logs it, redraws.
+    fn put(&self, task: &mut Task) -> Result<(), String> {
+        self.store.put(task)?;
+        self.changed(task);
+        self.publish();
+        Ok(())
+    }
+
+    /// Emits the view if it changed. Tasks merged by other means (by hand,
+    /// `self.merge`) are marked merged on the way.
+    fn publish(&self) {
+        let mut tasks = self.store.all();
+        for t in tasks.iter_mut().filter(|t| t.mergeable()) {
+            if let (Some(repo), Some(base), Some(branch)) = (&t.repo, &t.base, &t.branch)
+                && merged(repo, base, branch)
+            {
+                t.status = Status::Merged;
+                let mut copy = t.clone();
+                if self.store.put(&mut copy).is_ok() {
+                    self.changed(&copy);
+                }
+            }
+        }
+        let tree = tree(&tasks);
+        let n = attention(&tasks);
+        let title = if n > 0 {
+            format!("Tasks {n}")
+        } else {
+            "Tasks".into()
+        };
+        let key = format!("{title}{tree}");
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if *last == key {
+            return;
+        }
+        *last = key;
+        drop(last);
+        self.emit(
+            "ui.view.updated",
+            json!({ "plugin": ID, "view": VIEW, "tree": tree, "region": "global", "title": title }),
+        );
+    }
+
+    fn started(&self, p: &Value) {
+        let branch = p["branch"].as_str().map(str::to_owned);
+        let child = p["child"].as_str().map(str::to_owned);
+        let Some(id) = branch.as_deref().and_then(branch_id).or_else(|| {
+            child
+                .as_deref()
+                .map(|c| format!("child-{}", c.chars().take(12).collect::<String>()))
+        }) else {
+            return;
+        };
+        let checkout = checkout_of(&self.workspace);
+        let mut task = Task {
+            id,
+            title: p["task"]
+                .as_str()
+                .and_then(|t| t.lines().find(|l| !l.trim().is_empty()))
+                .unwrap_or("subagent task")
+                .chars()
+                .take(120)
+                .collect(),
+            kind: Kind::Subagent,
+            status: Status::Pending,
+            session: self.session.clone(),
+            child_session: child,
+            repo: checkout.as_ref().map(|c| c.0.clone()),
+            base: checkout.map(|c| c.1),
+            worktree: branch
+                .as_ref()
+                .and(p["workspace"].as_str().map(PathBuf::from)),
+            branch,
+            ..Task::default()
+        };
+        if let Err(error) = self.put(&mut task) {
+            tracing::warn!(%error, "tasks: could not record a subagent");
+        }
+    }
+
+    fn finished(&self, p: &Value) {
+        let id = p["branch"].as_str().and_then(branch_id).or_else(|| {
+            p["child"]
+                .as_str()
+                .map(|c| format!("child-{}", c.chars().take(12).collect::<String>()))
+        });
+        let Some(mut task) = id.and_then(|id| self.store.get(&id)) else {
+            return;
+        };
+        task.status = if p["status"] == "ok" {
+            Status::Done
+        } else {
+            Status::Failed
+        };
+        task.summary = p["summary"].as_str().unwrap_or_default().to_owned();
+        task.commit = p["commit"].as_str().map(str::to_owned).or(task.commit);
+        task.files = match (&task.repo, &task.base, &task.branch) {
+            (Some(repo), Some(base), Some(branch)) => changed_files(repo, base, branch),
+            _ => Vec::new(),
+        };
+        if let Err(error) = self.put(&mut task) {
+            tracing::warn!(%error, "tasks: could not record a finished subagent");
+        }
+    }
+
+    fn task(&self, input: &Value) -> Result<Task, String> {
+        let id = input["id"]
+            .as_str()
+            .ok_or("needs `id` (task.list shows them)")?;
+        self.store.get(id).ok_or_else(|| format!("no task {id}"))
+    }
+
+    /// Merges a task, after the eval gate when its repo has one. Returns
+    /// what to tell the person or model.
+    async fn merge(self: &Arc<Self>, id: &str) -> Result<String, String> {
+        let mut task = self.store.get(id).ok_or_else(|| format!("no task {id}"))?;
+        if !task.mergeable() {
+            return Err(format!(
+                "task {id} has nothing to merge ({:?})",
+                task.status
+            ));
+        }
+        if let (Some(repo), Some(wt), Some(branch)) = (
+            task.repo.clone(),
+            task.worktree.clone(),
+            task.branch.clone(),
+        ) && gated(&repo)
+        {
+            task.status = Status::Merging;
+            task.note = Some("running the eval gate (build and evals)…".into());
+            self.put(&mut task)?;
+            let commit = git(&repo, &["rev-parse", &branch])?;
+            let config =
+                crate::selfhost::Config::from_json(&json!({ "repo": repo }), self.home.clone());
+            let judged =
+                crate::selfhost::judge(&config, &wt, &commit, &crate::selfhost::quiet).await;
+            let passed = judged.as_ref().map(|j| j.pass.is_some()).unwrap_or(false);
+            self.emit(
+                "task.gate",
+                json!({ "id": id, "commit": commit, "passed": passed }),
+            );
+            if !passed {
+                let why = match judged {
+                    Ok(j) => j.gate.map_or_else(
+                        || "the build failed".to_owned(),
+                        |g| {
+                            let why: Vec<String> = g
+                                .regressions
+                                .iter()
+                                .map(|r| format!("{} {}", r.subject, r.rule))
+                                .collect();
+                            format!("the eval gate blocked it: {}", why.join("; "))
+                        },
+                    ),
+                    Err(e) => e,
+                };
+                task.status = Status::Done;
+                task.note = Some(why.clone());
+                self.put(&mut task)?;
+                return Err(why);
+            }
+            task.status = Status::Done;
+        }
+        let outcome = {
+            let t = task.clone();
+            tokio::task::spawn_blocking(move || merge(&t))
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        match outcome {
+            Ok(result) => {
+                let said = match &result {
+                    Merged::Merged {
+                        commit,
+                        into,
+                        fast_forward,
+                    } => {
+                        self.emit("task.merged", json!({ "id": id, "commit": commit, "into": into, "fast_forward": fast_forward }));
+                        format!(
+                            "merged {} into {into}",
+                            task.branch.clone().unwrap_or_default()
+                        )
+                    }
+                    Merged::Already => "already merged".to_owned(),
+                };
+                task.status = Status::Merged;
+                task.note = None;
+                task.conflicts.clear();
+                if let Err(error) = remove(&task, &self.home, false) {
+                    task.note = Some(format!("merged; cleaning up failed: {error}"));
+                }
+                self.put(&mut task)?;
+                Ok(said)
+            }
+            Err(MergeError::Conflicts(files)) => {
+                task.status = Status::Done;
+                task.conflicts = files.clone();
+                task.note = None;
+                self.put(&mut task)?;
+                Err(format!(
+                    "conflicts with your branch in {}",
+                    files.join(", ")
+                ))
+            }
+            Err(MergeError::Refused(why)) => {
+                task.status = Status::Done;
+                task.note = Some(why.clone());
+                self.put(&mut task)?;
+                Err(why)
+            }
+        }
+    }
+
+    fn discard(&self, task: &mut Task) -> Result<(), String> {
+        let force = task.status != Status::Merged;
+        remove(task, &self.home, force)?;
+        task.status = if task.status == Status::Merged {
+            Status::Merged
+        } else {
+            Status::Discarded
+        };
+        task.confirm_discard = false;
+        self.emit("task.discarded", json!({ "id": task.id }));
+        self.put(task)
+    }
+
+    /// What Ask agent to rebase sends.
+    fn rebase_message(task: &Task) -> String {
+        format!(
+            "The task \"{}\" conflicts with {}: rebase it. Use agent.run with worktree=\"{}\" and the task: \
+             run `git rebase {}` on branch {}, resolve the conflicts in {}, run the tests, and commit. \
+             When it is done I will merge it from the Tasks panel.",
+            task.title,
+            task.base.clone().unwrap_or_default(),
+            task.worktree.clone().unwrap_or_default().display(),
+            task.base.clone().unwrap_or_default(),
+            task.branch.clone().unwrap_or_default(),
+            task.conflicts.join(", ")
+        )
+    }
+}
+
+struct Tools(Arc<Shared>);
+
+fn specs() -> Value {
+    let id = json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] });
+    json!([
+        { "name": "task.add", "description": "Track a piece of your own work in the user's task list (pending until task.done). Subagent runs are tracked on their own.",
+          "input_schema": { "type": "object", "properties": { "title": { "type": "string" } }, "required": ["title"] } },
+        { "name": "task.done", "description": "Mark a task you added as done (or failed), with a one-line summary.",
+          "input_schema": { "type": "object", "properties": { "id": { "type": "string" }, "summary": { "type": "string" }, "failed": { "type": "boolean" } }, "required": ["id"] } },
+        { "name": "task.list", "description": "The task list: every task with its status, branch and files. Done subagent branches wait for a merge.",
+          "input_schema": { "type": "object", "properties": {} } },
+        { "name": "task.merge", "description": "Merge a done task's branch into the main checkout's branch (fast-forward, or a merge commit when there are no conflicts), then remove its worktree and branch. In a repo with an eval gate the gate runs first. A human must approve.",
+          "input_schema": id, "requires_approval": true },
+        { "name": "task.discard", "description": "Delete a task's worktree and branch, dropping work that was not merged. A human must approve.",
+          "input_schema": id, "requires_approval": true },
+    ])
+}
+
+impl Tools {
+    async fn invoke(&self, name: &str, input: &Value) -> Result<Value, String> {
+        let s = &self.0;
+        match name {
+            "task.add" => {
+                let title = input["title"].as_str().filter(|t| !t.trim().is_empty()).ok_or("needs `title`")?;
+                let mut task = Task {
+                    id: format!("t-{}", &uuid::Uuid::now_v7().simple().to_string()[20..]),
+                    title: title.trim().chars().take(120).collect(),
+                    kind: Kind::Agent,
+                    session: s.session.clone(),
+                    ..Task::default()
+                };
+                s.put(&mut task)?;
+                Ok(json!({ "id": task.id }))
+            }
+            "task.done" => {
+                let mut task = s.task(input)?;
+                task.status = if input["failed"] == true { Status::Failed } else { Status::Done };
+                if let Some(summary) = input["summary"].as_str() {
+                    task.summary = summary.to_owned();
+                }
+                s.put(&mut task)?;
+                Ok(json!({ "id": task.id, "status": task.status }))
+            }
+            "task.list" => Ok(json!(s.store.all().iter().map(|t| json!({
+                "id": t.id, "title": t.title, "status": t.status, "kind": t.kind, "branch": t.branch,
+                "worktree": t.worktree, "files": t.files.len(), "ready_to_merge": t.mergeable(), "note": t.note,
+            })).collect::<Vec<_>>())),
+            "task.merge" => {
+                let id = input["id"].as_str().ok_or("needs `id`")?;
+                s.merge(id).await.map(|said| json!({ "id": id, "result": said }))
+            }
+            "task.discard" => {
+                let mut task = s.task(input)?;
+                s.discard(&mut task)?;
+                Ok(json!({ "id": task.id, "status": task.status }))
+            }
+            other => Err(format!("unknown tool {other}")),
+        }
+    }
+}
+
+impl ServiceObj for Tools {
+    fn call<'a>(
+        &'a self,
+        method: &'a str,
+        args: Value,
+    ) -> BoxFuture<'a, Result<Value, ServiceError>> {
+        Box::pin(async move {
+            match method {
+                "specs" => Ok(specs()),
+                "invoke" => {
+                    let name = args["name"].as_str().unwrap_or_default();
+                    Ok(
+                        json!({ "result": match self.invoke(name, &args["input"]).await {
+                        Ok(output) => json!({ "status": "ok", "output": output }),
+                        Err(message) => json!({ "status": "error", "message": message }),
+                    } }),
+                    )
+                }
+                other => Err(ServiceError::UnknownMethod(other.to_owned())),
+            }
+        })
+    }
+}
+
+struct Ui(Arc<Shared>);
+
+impl Ui {
+    /// A button: what the client should do (`{note}`, `{submit}`,
+    /// `{action}`), or null to just redraw.
+    async fn command(&self, name: &str, args: &Value) -> Result<Value, String> {
+        let s = &self.0;
+        if name == "open" {
+            let session = args["session"].as_str().ok_or("needs `session`")?;
+            return Ok(json!({ "action": { "kind": "open-session", "session": session } }));
+        }
+        let mut task = s.task(args)?;
+        match name {
+            "merge" => {
+                // The gate can take minutes: run it in the background; the
+                // view shows the task as merging, then merged or why not.
+                let shared = Arc::clone(s);
+                let id = task.id.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = shared.merge(&id).await {
+                        tracing::info!(%error, id, "tasks: not merged");
+                    }
+                });
+                Ok(Value::Null)
+            }
+            // Unmerged work asks once; a clean-up of nothing to lose does not.
+            "discard"
+                if task.confirm_discard || (!task.mergeable() && task.status != Status::Failed) =>
+            {
+                s.discard(&mut task)?;
+                Ok(Value::Null)
+            }
+            "discard" => {
+                task.confirm_discard = true;
+                s.put(&mut task)?;
+                Ok(Value::Null)
+            }
+            "keep" => {
+                task.confirm_discard = false;
+                s.put(&mut task)?;
+                Ok(Value::Null)
+            }
+            "dismiss" => {
+                task.status = Status::Discarded;
+                s.put(&mut task)?;
+                Ok(Value::Null)
+            }
+            "rebase" => Ok(json!({ "submit": Shared::rebase_message(&task) })),
+            other => Err(format!("unknown command {other}")),
+        }
+    }
+}
+
+impl ServiceObj for Ui {
+    fn call<'a>(
+        &'a self,
+        method: &'a str,
+        args: Value,
+    ) -> BoxFuture<'a, Result<Value, ServiceError>> {
+        Box::pin(async move {
+            match method {
+                "views" => Ok(json!([VIEW])),
+                "render" => Ok(tree(&self.0.store.all())),
+                "state" => Ok(Value::Null),
+                "command" => {
+                    if args["plugin"] != ID {
+                        return Ok(Value::Null);
+                    }
+                    let name = args["name"].as_str().unwrap_or_default();
+                    let result = match self.command(name, &args["args"]).await {
+                        Ok(v) => v,
+                        Err(note) => json!({ "note": note }),
+                    };
+                    Ok(json!({ "result": result }))
+                }
+                other => Err(ServiceError::UnknownMethod(other.to_owned())),
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn sh(dir: &Path, script: &str) {
+        let ok = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "{script}");
+    }
+
+    /// A repo on `main` with files a, b and a home whose
+    /// `worktrees/<id>/repo` is a subagent worktree on `pdh/sub-<id>`.
+    struct Rig {
+        _dir: tempfile::TempDir,
+        repo: PathBuf,
+        home: PathBuf,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().join("repo");
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&repo).unwrap();
+            std::fs::create_dir_all(home.join("worktrees")).unwrap();
+            sh(
+                &repo,
+                "git init -q -b main && echo a>a && echo b>b && git add . && git commit -qm init",
+            );
+            Self {
+                _dir: dir,
+                repo,
+                home,
+            }
+        }
+
+        /// A subagent worktree whose branch runs `script` and commits.
+        fn sub(&self, id: &str, script: &str) -> Task {
+            let wt = self.home.join("worktrees").join(id).join("repo");
+            let branch = format!("pdh/sub-{id}");
+            sh(
+                &self.repo,
+                &format!("git worktree add -q -b {branch} {}", wt.display()),
+            );
+            std::fs::create_dir_all(wt.parent().unwrap().join(".cargo")).unwrap();
+            sh(
+                &wt,
+                &format!("{script} && git commit -qam 'pdh subagent: {id}'"),
+            );
+            Task {
+                id: format!("sub-{id}"),
+                title: id.into(),
+                status: Status::Done,
+                repo: Some(self.repo.clone()),
+                base: Some("main".into()),
+                files: changed_files(&self.repo, "main", &branch),
+                branch: Some(branch),
+                worktree: Some(wt),
+                ..Task::default()
+            }
+        }
+
+        fn file(&self, name: &str) -> String {
+            std::fs::read_to_string(self.repo.join(name)).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_branch_fast_forwards_and_its_worktree_and_branch_go() {
+        let r = Rig::new();
+        let t = r.sub("aa11", "echo a2>a");
+        assert!(t.mergeable());
+        let out = merge(&t).unwrap();
+        assert!(
+            matches!(
+                out,
+                Merged::Merged {
+                    fast_forward: true,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        assert_eq!(r.file("a"), "a2\n");
+        remove(&t, &r.home, false).unwrap();
+        assert!(
+            !r.home.join("worktrees/aa11").exists(),
+            "the <id> folder goes too"
+        );
+        assert!(
+            !git_ok(
+                &r.repo,
+                &["rev-parse", "--verify", "--quiet", "pdh/sub-aa11"]
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            merge(&t),
+            Err(MergeError::Refused(
+                "git rev-parse --verify pdh/sub-aa11^{commit}: fatal: Needed a single revision"
+                    .into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_moved_main_gets_a_merge_commit_and_conflicts_are_named() {
+        let r = Rig::new();
+        let t = r.sub("bb22", "echo b2>b");
+        sh(&r.repo, "echo a3>a && git commit -qam 'main moves'");
+        let out = merge(&t).unwrap();
+        assert!(
+            matches!(
+                out,
+                Merged::Merged {
+                    fast_forward: false,
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        assert_eq!((r.file("a"), r.file("b")), ("a3\n".into(), "b2\n".into()));
+        let subject = git(&r.repo, &["log", "-1", "--format=%s"]).unwrap();
+        assert_eq!(subject, "Merge task: bb22 (pdh/sub-bb22)");
+        // Merging again: already there.
+        assert_eq!(merge(&t), Ok(Merged::Already));
+        // Both change a: conflicts, and main is untouched.
+        let c = r.sub("cc33", "echo mine>a");
+        sh(&r.repo, "echo theirs>a && git commit -qam 'main changes a'");
+        assert_eq!(merge(&c), Err(MergeError::Conflicts(vec!["a".into()])));
+        assert_eq!(r.file("a"), "theirs\n");
+        assert!(git(&r.repo, &["status", "--porcelain"]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn uncommitted_work_stops_a_merge_only_where_it_overlaps() {
+        let r = Rig::new();
+        let t = r.sub("dd44", "echo a2>a");
+        // Dirty worktree: refused.
+        std::fs::write(t.worktree.as_ref().unwrap().join("a"), "half done").unwrap();
+        assert!(matches!(merge(&t), Err(MergeError::Refused(m)) if m.contains("uncommitted")));
+        sh(t.worktree.as_ref().unwrap(), "git checkout -q -- a");
+        // Main checkout edits b (unrelated): fine. Edits a: refused.
+        std::fs::write(r.repo.join("a"), "local").unwrap();
+        assert!(matches!(merge(&t), Err(MergeError::Refused(m)) if m.contains("a")));
+        sh(&r.repo, "git checkout -q -- a && echo local>b");
+        assert!(matches!(merge(&t), Ok(Merged::Merged { .. })));
+        assert_eq!(r.file("b"), "local\n", "unrelated local work is kept");
+        // On another branch: refused.
+        let u = r.sub("ee55", "echo b3>b");
+        sh(&r.repo, "git checkout -q -- b && git switch -q -c other");
+        assert!(matches!(merge(&u), Err(MergeError::Refused(m)) if m.contains("on other")));
+    }
+
+    #[test]
+    fn old_worktrees_are_imported_once_and_the_view_offers_merge() {
+        let r = Rig::new();
+        r.sub("ff66", "echo a2>a");
+        let store = Store::new(&r.home);
+        let got = import(&r.repo, &r.home, &store, "s1");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, "sub-ff66");
+        assert_eq!(
+            got[0].title, "ff66",
+            "the commit subject, without the prefix"
+        );
+        assert!(got[0].mergeable());
+        assert!(import(&r.repo, &r.home, &store, "s1").is_empty(), "once");
+        let tasks = store.all();
+        assert_eq!(attention(&tasks), 1);
+        let view = tree(&tasks).to_string();
+        assert!(view.contains("Ready to merge · 1"), "{view}");
+        assert!(view.contains(r#""command":"merge""#), "{view}");
+        // A gated repo says so on the button.
+        std::fs::create_dir_all(r.repo.join("evals")).unwrap();
+        std::fs::write(r.repo.join("evals/baseline.json"), "{}").unwrap();
+        assert!(tree(&tasks).to_string().contains("Run eval & merge"));
+        // Conflicts swap the buttons; confirming a discard asks first.
+        let mut t = tasks[0].clone();
+        t.conflicts = vec!["a".into()];
+        assert!(
+            tree(&[t.clone()])
+                .to_string()
+                .contains("Ask agent to rebase")
+        );
+        t.confirm_discard = true;
+        assert!(tree(&[t]).to_string().contains("Yes, discard"));
+    }
+
+    #[test]
+    fn the_store_round_trips_and_refuses_odd_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let mut t = Task {
+            id: "t-1".into(),
+            title: "x".into(),
+            ..Task::default()
+        };
+        store.put(&mut t).unwrap();
+        assert_eq!(store.get("t-1").unwrap().title, "x");
+        assert!(store.get("../etc").is_none());
+        let mut bad = Task {
+            id: "../x".into(),
+            ..Task::default()
+        };
+        assert!(store.put(&mut bad).is_err());
+        assert_eq!(branch_id("pdh/sub-ab12"), Some("sub-ab12".into()));
+        assert_eq!(branch_id("feature/x"), None);
+    }
+}

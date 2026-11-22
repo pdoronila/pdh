@@ -42,8 +42,18 @@ fn parts(host: &NativeHost) -> Result<Arc<SessionParts>, String> {
         .ok_or_else(|| "this plugin needs a daemon session".to_owned())
 }
 
-fn factories() -> [Factory; 4] {
+fn factories() -> [Factory; 5] {
     [
+        Factory {
+            name: "tasks",
+            build: |host, _, config| {
+                Ok(Arc::new(crate::tasks::TasksPlugin::new(
+                    host.session_id.clone(),
+                    host.workspace.clone(),
+                    host.home_for(config),
+                )))
+            },
+        },
         Factory {
             name: "credentials",
             build: |host, _, config| {
@@ -132,6 +142,7 @@ mod tests {
             "subagent",
             "creator",
             "terminal",
+            "tasks",
         ] {
             assert_eq!(names.iter().filter(|n| **n == name).count(), 1, "{name}");
         }
