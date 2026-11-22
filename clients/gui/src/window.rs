@@ -18,6 +18,8 @@ use gpui::{
     point, prelude::*, px, size,
 };
 use pdh_client::pdh_protocol::{self as proto};
+
+use crate::chat::{ChatPane, Tick};
 use pdh_client::sessions::{self, Label};
 use pdh_client::view_model::Action;
 use pdh_client::{Endpoint, Transcript, attach};
@@ -361,6 +363,10 @@ pub struct Root {
     /// The `(cols, rows)` the terminal panel fits, from its last render.
     pub(crate) terminal_grid: Option<(u16, u16)>,
     focus: FocusHandle,
+    /// The chat, drawn as a cached view (see `chat.rs`).
+    pub(crate) chat: Entity<ChatPane>,
+    /// Repaints for terminal output, which leave the chat alone.
+    pub(crate) tick: Entity<Tick>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -381,10 +387,7 @@ impl Root {
     ) -> Self {
         cx.spawn(async move |this, cx| {
             while let Some(update) = updates.recv().await {
-                let alive = this.update(cx, |this, cx| {
-                    this.apply(update, cx);
-                    cx.notify();
-                });
+                let alive = this.update(cx, |this, cx| this.receive(update, cx));
                 if alive.is_err() {
                     break;
                 }
@@ -434,7 +437,12 @@ impl Root {
             let stamp = ExeStamp::of(&me);
             (me, stamp)
         });
+        let root = cx.entity();
+        let chat = cx.new(|cx| ChatPane::new(&root, cx));
+        let tick = cx.new(|_| Tick);
         Self {
+            chat,
+            tick,
             home,
             cmds,
             sessions: Vec::new(),
@@ -633,6 +641,19 @@ impl Root {
     }
 
     // ---- daemon updates --------------------------------------------------
+
+    /// Applies an update from the bridge and repaints. Terminal output only
+    /// repaints the terminal (through `tick`), not the chat.
+    pub(crate) fn receive(&mut self, update: Update, cx: &mut Context<Self>) {
+        let terminal_only =
+            matches!(&update, Update::Event(_, e) if e.topic.starts_with("terminal."));
+        self.apply(update, cx);
+        if terminal_only {
+            self.tick.update(cx, |_, cx| cx.notify());
+        } else {
+            cx.notify();
+        }
+    }
 
     pub fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
         match update {
@@ -1310,6 +1331,8 @@ impl Render for Root {
             .key_context(ROOT)
             .track_focus(&self.focus)
             .relative()
+            // Empty; notifying it repaints the window but not the chat.
+            .child(self.tick.clone())
             .size_full()
             .flex()
             .flex_col()
@@ -1359,7 +1382,7 @@ impl Render for Root {
                             .children(self.main_tab_bar(cx))
                             .child(match self.main_chosen() {
                                 Some((p, v)) => self.main_view(&p, &v, cx),
-                                None => self.transcript_view(cx).into_any_element(),
+                                None => ChatPane::element(&self.chat).into_any_element(),
                             })
                             .children(self.bottom_view(cx))
                             .children(self.approval_bar(cx))
@@ -3393,5 +3416,80 @@ mod tests {
                 .as_deref(),
             Some("No terminal in this session")
         );
+    }
+    #[gpui::test]
+    fn terminal_output_repaints_the_panel_but_not_the_chat(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        terminal_with(&h, cx, "hi");
+        let md = "Some **bold** text and `code`.\n\n```rust\nfn main() {}\n```\n- one\n- two\n"
+            .repeat(4);
+        let mut seq = 100;
+        h.root.update(cx, |root, cx| {
+            for _ in 0..40 {
+                for (topic, payload) in [
+                    ("session.user", json!({ "text": "do the thing" })),
+                    ("model.request", json!({ "model": "m" })),
+                    ("model.chunk", json!({ "text": md })),
+                ] {
+                    seq += 1;
+                    root.receive(Update::Event("s".into(), event(seq, topic, payload)), cx);
+                }
+            }
+        });
+        cx.run_until_parked();
+        let renders =
+            |cx: &mut VisualTestContext| h.root.update(cx, |root, cx| root.chat.read(cx).renders);
+        let before = renders(cx);
+        for i in 0..20 {
+            seq += 1;
+            h.root.update(cx, |root, cx| {
+                root.receive(
+                    Update::Event(
+                        "s".into(),
+                        event(
+                            seq,
+                            "terminal.output",
+                            json!({ "tab": "t1", "seq": i + 1, "data": format!("x{i}") }),
+                        ),
+                    ),
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            renders(cx),
+            before,
+            "terminal output laid the chat out again"
+        );
+        // The cached box still gives the chat its height, beside the panel.
+        paint(cx);
+        let chat = cx.debug_bounds("transcript").unwrap();
+        let panel = cx.debug_bounds("terminal-panel").unwrap();
+        assert!(f32::from(chat.size.height) > 200., "chat {chat:?}");
+        assert!(
+            chat.origin.x + chat.size.width <= panel.origin.x,
+            "{chat:?} {panel:?}"
+        );
+        h.root.update(cx, |root, _| {
+            let tab = root.terminals.get_mut("s").unwrap().active_mut().unwrap();
+            assert!(
+                tab.snapshot.rows[1].text().contains("x19"),
+                "the panel repainted"
+            );
+        });
+        // Chat events still reach the chat.
+        seq += 1;
+        h.root.update(cx, |root, cx| {
+            root.receive(
+                Update::Event(
+                    "s".into(),
+                    event(seq, "model.chunk", json!({ "text": "more" })),
+                ),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(renders(cx) > before, "a chat event repaints the chat");
     }
 }

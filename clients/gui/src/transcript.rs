@@ -59,6 +59,7 @@ impl Root {
         }
         div()
             .relative()
+            .size_full()
             .flex_1()
             .min_h_0()
             .child(col)
