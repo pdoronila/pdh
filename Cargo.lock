@@ -5555,6 +5555,7 @@ dependencies = [
  "gpui",
  "notify-rust",
  "pdh-client",
+ "pdh-vt",
  "pulldown-cmark",
  "serde",
  "serde_json",

@@ -29,6 +29,7 @@ use crate::dialog::NewSession;
 use crate::input::{InputEvent, TextInput};
 use crate::patches;
 use crate::persist::{GuiState, Handoff};
+use crate::terminal;
 use crate::theme;
 
 actions!(
@@ -37,6 +38,7 @@ actions!(
         NewSessionAction,
         ToggleSidebar,
         TogglePanels,
+        ToggleTerminal,
         Escape,
         FocusComposer,
         PrevSession,
@@ -247,6 +249,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-n", NewSessionAction, c),
         KeyBinding::new("cmd-b", ToggleSidebar, c),
         KeyBinding::new("cmd-alt-b", TogglePanels, c),
+        KeyBinding::new("cmd-j", ToggleTerminal, c),
         KeyBinding::new("escape", Escape, c),
         KeyBinding::new("cmd-l", FocusComposer, c),
         KeyBinding::new("cmd-[", PrevSession, c),
@@ -351,6 +354,12 @@ pub struct Root {
     /// A scroll offset from a handoff, applied once the transcript is
     /// laid out.
     pub(crate) pending_scroll: Option<f32>,
+    /// Each session's terminal tabs, as this window draws them.
+    pub(crate) terminals: terminal::BySession,
+    /// The terminal body; while it has focus, keys go to the shell.
+    pub(crate) terminal_focus: FocusHandle,
+    /// The `(cols, rows)` the terminal panel fits, from its last render.
+    pub(crate) terminal_grid: Option<(u16, u16)>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -478,6 +487,9 @@ impl Root {
             last_edit: None,
             drafts: HashMap::new(),
             pending_scroll: None,
+            terminals: HashMap::new(),
+            terminal_focus: cx.focus_handle(),
+            terminal_grid: None,
             focus,
             _subscriptions: subscriptions,
         }
@@ -660,6 +672,7 @@ impl Root {
                             .find(|s| s.parent.is_none())
                             .map(|s| s.session_id.clone())
                     });
+                    self.ensure_terminal();
                 }
                 self.attach_live();
             }
@@ -711,6 +724,9 @@ impl Root {
                 self.completion_query = Some(query);
             }
             Update::CommandResult(result) => self.command_result(result, cx),
+            u @ (Update::TerminalTabs { .. }
+            | Update::TerminalOpened { .. }
+            | Update::TerminalError { .. }) => self.terminal_update(u),
             Update::Forked(id) => {
                 self.status = "forked".into();
                 self.switch_to(&id, cx);
@@ -763,6 +779,7 @@ impl Root {
         if !applied {
             return;
         }
+        self.terminal_event(&session, event);
         match sessions::label(event) {
             Some(Label::Agent(a)) => {
                 self.agent.insert(session.clone(), a);
@@ -819,6 +836,7 @@ impl Root {
         self.picker = None;
         let profile = self.info(id).and_then(|s| s.profile.clone());
         self.attach(id, profile);
+        self.ensure_terminal();
         cx.notify();
     }
 
@@ -1132,7 +1150,21 @@ impl Root {
         cx.notify();
     }
 
+    fn on_toggle_terminal(
+        &mut self,
+        _: &ToggleTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_terminal(window, cx);
+    }
+
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        // Escape is the shell's while the terminal has focus.
+        if self.terminal_focused(window) {
+            self.terminal_type("\x1b".into());
+            return;
+        }
         if self.popover_step(PopoverKey::Close, cx) {
             cx.notify();
             return;
@@ -1169,7 +1201,12 @@ impl Root {
     }
 
     /// Y / N answer the approval when the composer is empty.
-    fn on_key_capture(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_capture(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The terminal gets every key while it has focus (popover, mode
+        // and approval keys are the composer's).
+        if self.terminal_focused(window) {
+            return;
+        }
         let k = &e.keystroke;
         if self.dialog.is_none() && self.renaming.is_none() && self.popover_keys(k, cx) {
             cx.stop_propagation();
@@ -1266,6 +1303,8 @@ impl Render for Root {
         let views = self.transcript().map(|t| t.views.len()).unwrap_or(0);
         let panels =
             self.ui.panels_open && !self.region_views(pdh_client::Region::Right).is_empty();
+        let terminal = (self.ui.terminal_open && self.current.is_some())
+            .then(|| self.terminal_view(window, cx));
         div()
             .id("root")
             .key_context(ROOT)
@@ -1280,6 +1319,7 @@ impl Render for Root {
             .on_action(cx.listener(Self::on_new_session))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_panels))
+            .on_action(cx.listener(Self::on_toggle_terminal))
             .on_action(cx.listener(Self::on_escape))
             .on_action(cx.listener(Self::on_focus_composer))
             .on_action(cx.listener(Self::on_prev))
@@ -1330,7 +1370,8 @@ impl Render for Root {
                     .when(panels, |d| {
                         d.child(drag_handle("drag-panels", Edge::Panels, cx))
                             .child(self.panels_view(cx))
-                    }),
+                    })
+                    .children(terminal),
             )
             .children(self.picker_view(cx))
             .children(self.dialog_view(window, cx))
@@ -1443,6 +1484,16 @@ impl Root {
                 button("new-session", "+ New", theme::accent())
                     .on_click(cx.listener(|this, _, window, cx| this.open_new_session(window, cx))),
             )
+            .when(self.current.is_some(), |d| {
+                d.child(
+                    icon_button("toggle-terminal", ">_", "Terminal (Cmd-J)")
+                        .debug_selector(|| "toggle-terminal".into())
+                        .when(self.ui.terminal_open, |b| b.text_color(theme::accent()))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx)),
+                        ),
+                )
+            })
             .when(views > 0, |d| {
                 d.child(
                     icon_button("toggle-panels", "▤", "Panels (Cmd-Alt-B)").on_click(cx.listener(
@@ -3147,5 +3198,200 @@ mod tests {
                 "no build"
             );
         });
+    }
+
+    /// Session `s`, current, with the terminal panel open and one tab
+    /// that printed `text`.
+    fn terminal_with(h: &Harness, cx: &mut VisualTestContext, text: &str) {
+        h.root.update(cx, |root, cx| {
+            root.ui.terminal_open = true;
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    event(
+                        1,
+                        "terminal.opened",
+                        json!({ "tab": "t1", "title": "zsh", "cols": 60, "rows": 10 }),
+                    ),
+                ),
+                cx,
+            );
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    event(
+                        2,
+                        "terminal.output",
+                        json!({ "tab": "t1", "seq": 0, "data": format!("{text}\r\n$ ") }),
+                    ),
+                ),
+                cx,
+            );
+        });
+        paint(cx);
+    }
+
+    #[gpui::test]
+    fn the_terminal_button_toggles_the_panel(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx)
+        });
+        paint(cx);
+        assert!(!h.root.read_with(cx, |r, _| r.ui.terminal_open));
+        let button = cx
+            .debug_bounds("toggle-terminal")
+            .expect("the terminal button in the header");
+        h.sent();
+        cx.simulate_click(button.center(), Modifiers::none());
+        paint(cx);
+        assert!(h.root.read_with(cx, |r, _| r.ui.terminal_open));
+        assert!(cx.debug_bounds("terminal-panel").is_some());
+        assert!(
+            h.sent().contains(&Cmd::TerminalList {
+                session: "s".into()
+            }),
+            "opening the panel asks for the session's tabs"
+        );
+        // Persisted.
+        assert!(GuiState::load(&h.home).terminal_open);
+        // No tabs: one is opened, sized for the panel.
+        h.root.update(cx, |root, _| {
+            root.terminal_update(Update::TerminalTabs {
+                session: "s".into(),
+                tabs: Vec::new(),
+            })
+        });
+        let sent = h.sent();
+        assert!(
+            sent.iter().any(|c| matches!(
+                c,
+                Cmd::TerminalOpen { session, cols: Some(_), rows: Some(_) } if session == "s"
+            )),
+            "{sent:?}"
+        );
+        cx.simulate_click(button.center(), Modifiers::none());
+        paint(cx);
+        assert!(!h.root.read_with(cx, |r, _| r.ui.terminal_open));
+        // Cmd-J does the same.
+        cx.simulate_keystrokes("cmd-j");
+        paint(cx);
+        assert!(h.root.read_with(cx, |r, _| r.ui.terminal_open));
+    }
+
+    #[gpui::test]
+    fn terminal_events_make_a_tab_the_panel_draws(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        terminal_with(&h, cx, "hello from the shell");
+        assert!(cx.debug_bounds("term-tab-0").is_some(), "the tab bar");
+        assert!(cx.debug_bounds("term-new").is_some(), "the + button");
+        let panel = cx.debug_bounds("terminal-panel").unwrap();
+        let transcript = cx.debug_bounds("transcript").unwrap();
+        assert!(panel.origin.x > transcript.origin.x, "right of the chat");
+        assert_eq!(f32::from(panel.size.width), terminal::PANEL_WIDTH);
+        h.root.update(cx, |root, _| {
+            let t = root.terminals.get_mut("s").unwrap();
+            assert_eq!(t.active.as_deref(), Some("t1"));
+            let tab = t.active_mut().unwrap();
+            assert_eq!(tab.title, "zsh");
+            // The render read the screen.
+            let drawn: Vec<String> = tab.snapshot.rows.iter().map(|r| r.text()).collect();
+            assert_eq!(drawn[0], "hello from the shell");
+            assert_eq!(tab.snapshot.cursor.row, 1);
+        });
+        // A closed tab goes.
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    event(3, "terminal.closed", json!({ "tab": "t1" })),
+                ),
+                cx,
+            );
+            assert!(root.terminals["s"].tabs.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn plus_opens_a_tab_and_x_closes_one(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        terminal_with(&h, cx, "hi");
+        h.sent();
+        let plus = cx.debug_bounds("term-new").unwrap();
+        cx.simulate_click(plus.center(), Modifiers::none());
+        paint(cx);
+        let sent = h.sent();
+        assert!(
+            sent.iter()
+                .any(|c| matches!(c, Cmd::TerminalOpen { session, .. } if session == "s")),
+            "{sent:?}"
+        );
+        let close = cx.debug_bounds("term-close-0").unwrap();
+        cx.simulate_click(close.center(), Modifiers::none());
+        paint(cx);
+        assert!(h.sent().contains(&Cmd::TerminalClose {
+            session: "s".into(),
+            tab: "t1".into()
+        }));
+    }
+
+    #[gpui::test]
+    fn keys_go_to_the_focused_terminal_not_the_composer(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        terminal_with(&h, cx, "hi");
+        let body = cx.debug_bounds("terminal-body").unwrap();
+        cx.simulate_click(body.center(), Modifiers::none());
+        paint(cx);
+        h.sent();
+        cx.simulate_keystrokes("l s enter ctrl-c escape");
+        paint(cx);
+        let typed: Vec<String> = h
+            .sent()
+            .into_iter()
+            .filter_map(|c| match c {
+                Cmd::TerminalInput { session, tab, data } if session == "s" && tab == "t1" => {
+                    Some(data)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(typed, ["l", "s", "\r", "\x03", "\x1b"]);
+        assert!(
+            h.root
+                .read_with(cx, |r, cx| r.composer.read(cx).text().is_empty()),
+            "nothing reached the composer"
+        );
+    }
+
+    #[gpui::test]
+    fn a_session_without_the_plugin_says_so_in_the_panel(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.ui.terminal_open = true;
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.apply(
+                Update::TerminalError {
+                    session: "s".into(),
+                    message: "No terminal in this session".into(),
+                },
+                cx,
+            );
+        });
+        paint(cx);
+        h.sent();
+        h.root.update(cx, |root, _| root.ensure_terminal());
+        assert!(
+            !h.sent()
+                .iter()
+                .any(|c| matches!(c, Cmd::TerminalOpen { .. } | Cmd::TerminalList { .. })),
+            "no retry loop"
+        );
+        assert_eq!(
+            h.root
+                .read_with(cx, |r, _| r.terminals["s"].note.clone())
+                .as_deref(),
+            Some("No terminal in this session")
+        );
     }
 }

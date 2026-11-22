@@ -26,6 +26,8 @@ pub struct GuiState {
     /// Restart into a new build by itself when idle (also
     /// `PDH_GUI_AUTO_RESTART=1`).
     pub auto_restart: bool,
+    /// The terminal side panel (Cmd-J) is shown.
+    pub terminal_open: bool,
 }
 
 impl Default for GuiState {
@@ -41,6 +43,7 @@ impl Default for GuiState {
             last_agent: None,
             window_bounds: None,
             auto_restart: false,
+            terminal_open: false,
         }
     }
 }
@@ -206,6 +209,25 @@ mod tests {
                 .unwrap();
         assert_eq!(s.window_bounds, Some([1., 2., 800., 600.]));
         assert!(s.auto_restart);
+    }
+
+    #[test]
+    fn the_terminal_panel_flag_round_trips_and_defaults_off() {
+        // A gui.json from before the terminal panel: closed.
+        let s: GuiState = serde_json::from_str(r#"{"sidebar_open": true}"#).unwrap();
+        assert!(!s.terminal_open);
+        assert!(!GuiState::default().terminal_open);
+        let dir = std::env::temp_dir().join(format!("pdh-gui-term-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = GuiState {
+            terminal_open: true,
+            ..GuiState::default()
+        };
+        s.save(&dir);
+        let loaded = GuiState::load(&dir);
+        assert!(loaded.terminal_open);
+        assert_eq!(loaded, s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

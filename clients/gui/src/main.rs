@@ -25,6 +25,8 @@ mod persist;
 #[cfg(target_os = "macos")]
 mod sidebar;
 #[cfg(target_os = "macos")]
+mod terminal;
+#[cfg(target_os = "macos")]
 mod theme;
 #[cfg(target_os = "macos")]
 mod transcript;
