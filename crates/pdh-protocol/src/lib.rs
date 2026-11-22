@@ -250,6 +250,8 @@ pub enum Call {
     SessionSettings(SessionSettings),
     #[serde(rename = "session.configure")]
     SessionConfigure(SessionConfigure),
+    #[serde(rename = "session.mode_submit")]
+    SessionModeSubmit(SessionModeSubmit),
 }
 
 impl Call {
@@ -287,6 +289,7 @@ impl Call {
             Call::UiState(_) => UiState::NAME,
             Call::SessionSettings(_) => SessionSettings::NAME,
             Call::SessionConfigure(_) => SessionConfigure::NAME,
+            Call::SessionModeSubmit(_) => SessionModeSubmit::NAME,
         }
     }
 }
@@ -800,6 +803,33 @@ method!(
     SessionConfigure,
     "session.configure",
     Value
+);
+
+/// Sets a session's mode, then submits `text` as a turn, as one step
+/// (approving a plan). Nothing is submitted unless the mode change
+/// succeeded; while a turn is running it fails with [`code::BUSY`].
+/// `session.settings.changed` is logged before the turn's `session.user`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionModeSubmit {
+    pub session_id: SessionRef,
+    /// `ask`, `auto` or `plan`.
+    pub mode: String,
+    pub text: String,
+}
+
+/// What `session.mode_submit` answers: the new settings (as
+/// `session.configure` answers them) and the started turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModeSubmitted {
+    pub settings: Value,
+    /// 1-based turn number, as in [`Submitted`].
+    pub turn: u64,
+}
+method!(
+    SessionModeSubmit,
+    SessionModeSubmit,
+    "session.mode_submit",
+    ModeSubmitted
 );
 
 /// The session's models from the catalog (`/models`); `refresh` fetches

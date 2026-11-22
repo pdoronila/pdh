@@ -104,6 +104,15 @@ fn every_method_round_trips() {
             json!({"method":"ui.state","params":{"session_id":"0190-abc","plugin":"pdh.ui.changes","view":"changes","state":{"selected":"src/lib.rs"}}}),
         ),
         (
+            SessionModeSubmit {
+                session_id: s(),
+                mode: "auto".into(),
+                text: "The plan is approved".into(),
+            }
+            .into(),
+            json!({"method":"session.mode_submit","params":{"session_id":"0190-abc","mode":"auto","text":"The plan is approved"}}),
+        ),
+        (
             CommandList { session_id: s() }.into(),
             json!({"method":"command.list","params":{"session_id":"0190-abc"}}),
         ),

@@ -1228,6 +1228,186 @@ async fn settings_change_mode_patches_and_refresh_mid_session() {
     h.stop().await;
 }
 
+/// `session.mode_submit` from plan mode: the mode changes first (logged
+/// before the turn's `session.user`), the plan prompt is gone, and a call
+/// plan mode would deny and ask mode would ask about runs at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn mode_submit_switches_mode_then_runs_the_turn() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    std::fs::write(
+        ws.path().join(".pdh/mock-fix.json"),
+        json!({ "responses": [
+            { "tool_calls": [{ "name": "shell.exec", "input": { "cmd": "true" } }] },
+            { "text": "done" }
+        ] })
+        .to_string(),
+    )
+    .unwrap();
+    let patch = h.home.path().join("plan.toml");
+    std::fs::write(
+        &patch,
+        format!(
+            "[[plugin]]\nslot = \"plan\"\nwasm = \"{}/plan\"\ndata = \"{}\"\n",
+            dist().display(),
+            h.home.path().join("plans").display()
+        ),
+    )
+    .unwrap();
+    let (client, mut notices) = h.client().await;
+    let id = client
+        .call(proto::SessionCreate {
+            profile: h.profile.clone(),
+            workspace: ws.path().to_owned(),
+            env: Default::default(),
+            title: None,
+            patches: vec![patch],
+            safe: false,
+            agent: None,
+        })
+        .await
+        .unwrap()
+        .session_id;
+    attach(&client, &id, None).await;
+    client
+        .call(proto::SessionConfigure {
+            session_id: id.clone(),
+            mode: Some("plan".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let done = client
+        .call(proto::SessionModeSubmit {
+            session_id: id.clone(),
+            mode: "auto".into(),
+            text: "The plan is approved: go".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(done.settings["mode"], "auto");
+    assert_eq!(done.turn, 1);
+    let events = until(&mut notices, topic("session.turn.finished")).await;
+    let shell = events
+        .iter()
+        .find(|e| e.topic == "tool.call.finished" && e.payload["name"] == "shell.exec")
+        .unwrap();
+    assert_eq!(shell.payload["status"], "ok", "{}", shell.payload);
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.topic == "tool.call.approval.requested")
+    );
+    let request = events.iter().find(|e| e.topic == "model.request").unwrap();
+    assert!(!request.payload.to_string().contains("PLAN MODE"));
+
+    let log = common::events(&h.log(&id));
+    let changed = log
+        .iter()
+        .rfind(|e| e.topic == "session.settings.changed")
+        .unwrap();
+    assert_eq!(changed.payload["mode"], "auto");
+    let user = log.iter().find(|e| e.topic == "session.user").unwrap();
+    assert!(user.payload.to_string().contains("The plan is approved"));
+    assert!(changed.seq < user.seq, "the mode changes before the turn");
+    let back = client
+        .call(proto::SessionSettings {
+            session_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(back["mode"], "auto");
+    h.stop().await;
+}
+
+/// A mode that can't be set submits nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn mode_submit_with_a_bad_mode_submits_nothing() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    let (client, _notices) = h.client().await;
+    let id = h.create(&client, ws.path()).await;
+    attach(&client, &id, None).await;
+    let error = client
+        .call(proto::SessionModeSubmit {
+            session_id: id.clone(),
+            mode: "bogus".into(),
+            text: "go".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("bogus"), "{error}");
+    // Give a wrongly started turn time to log its input.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let log = common::events(&h.log(&id));
+    assert!(!log.iter().any(|e| e.topic == "session.user"));
+    let settings = client
+        .call(proto::SessionSettings {
+            session_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(settings["mode"], "ask");
+    h.stop().await;
+}
+
+/// While a turn runs (here: waiting on an approval), settings changes and
+/// mode-then-submit are refused as BUSY.
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_changes_are_busy_while_a_turn_runs() {
+    let h = Harness::start().await;
+    let ws = workspace("sample-repo");
+    let (client, mut notices) = h.client().await;
+    let id = h.create(&client, ws.path()).await;
+    attach(&client, &id, None).await;
+    submit(&client, &id, "Fix the failing test").await;
+    let events = until(&mut notices, topic("tool.call.approval.requested")).await;
+    let ask = events.last().unwrap().payload.clone();
+
+    let busy = |e: &pdh_client::ClientError| {
+        matches!(e, pdh_client::ClientError::Rpc(r) if r.code == proto::code::BUSY)
+    };
+    let configure = client
+        .call(proto::SessionConfigure {
+            session_id: id.clone(),
+            mode: Some("auto".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(busy(&configure), "{configure:?}");
+    let mode_submit = client
+        .call(proto::SessionModeSubmit {
+            session_id: id.clone(),
+            mode: "auto".into(),
+            text: "go".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(busy(&mode_submit), "{mode_submit:?}");
+    assert!(mode_submit.to_string().contains("stop it"), "{mode_submit}");
+
+    client
+        .call(proto::ApprovalRespond {
+            session_id: id.clone(),
+            call_id: ask["call_id"].as_str().unwrap().into(),
+            approved: false,
+        })
+        .await
+        .unwrap();
+    client
+        .call(proto::TurnCancel {
+            session_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    let log = common::events(&h.log(&id));
+    let users = log.iter().filter(|e| e.topic == "session.user").count();
+    assert_eq!(users, 1, "only the first turn's text");
+    h.stop().await;
+}
+
 /// Plan mode end to end: the agent reads, its edit is denied, it submits a
 /// plan that lands in a file and a "Plan" view; approving through the
 /// view's button asks the client to switch mode and send the plan (as

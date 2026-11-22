@@ -45,6 +45,10 @@ pub enum DaemonError {
     #[error("session is not ready: {0}")]
     NotReady(String),
 
+    /// A turn is running; the request has to wait for it (`code::BUSY`).
+    #[error("{0}")]
+    Busy(String),
+
     #[error(transparent)]
     Kernel(#[from] pdh_kernel::KernelError),
 

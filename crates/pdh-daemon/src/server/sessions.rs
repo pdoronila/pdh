@@ -49,7 +49,7 @@ impl Running {
         self.dir.join("session.jsonl")
     }
 
-    fn turn_running(&self) -> bool {
+    pub fn turn_running(&self) -> bool {
         self.turn
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -176,7 +176,7 @@ impl Running {
         change: crate::settings::Change,
     ) -> Result<crate::settings::Settings, DaemonError> {
         if self.turn_running() {
-            return Err(DaemonError::NotReady(
+            return Err(DaemonError::Busy(
                 "a turn is running; change settings between turns".into(),
             ));
         }

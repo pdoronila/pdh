@@ -161,7 +161,10 @@ impl Connection {
             }
             Call::DaemonInfo(_) => to_value(s.info().await),
             Call::DaemonUpgrade(req) => to_value(s.upgrade(req).await.map_err(failed)?),
-            Call::SessionCreate(_) | Call::SessionFork(_) | Call::TurnSubmit(_)
+            Call::SessionCreate(_)
+            | Call::SessionFork(_)
+            | Call::TurnSubmit(_)
+            | Call::SessionModeSubmit(_)
                 if s.upgrading() =>
             {
                 return Err(RpcError::new(
@@ -206,9 +209,7 @@ impl Connection {
             }
             Call::TurnSubmit(req) => {
                 let running = s.running(&req.session_id).await?;
-                to_value(proto::Submitted {
-                    turn: running.submit(req.text, req.images)?,
-                })
+                to_value(submit_turn(&running, req.text, req.images)?)
             }
             Call::TurnCancel(req) => {
                 let running = s.running(&req.session_id).await?;
@@ -309,6 +310,32 @@ impl Connection {
                     .await
                     .map_err(failed)?
                     .json()
+            }
+            Call::SessionModeSubmit(req) => {
+                let running = s.running(&req.session_id).await?;
+                if running.turn_running() {
+                    return Err(RpcError::new(
+                        code::BUSY,
+                        "a turn is running: stop it, then approve again",
+                    ));
+                }
+                // The mode first; only once it holds does the text go in.
+                let settings = running
+                    .configure(
+                        &s.config.home,
+                        crate::settings::Change {
+                            mode: Some(req.mode),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(failed)?
+                    .json();
+                let submitted = submit_turn(&running, req.text, Vec::new())?;
+                to_value(proto::ModeSubmitted {
+                    settings,
+                    turn: submitted.turn,
+                })
             }
             Call::ModelList(req) => {
                 let running = s.running(&req.session_id).await?;
@@ -588,6 +615,17 @@ impl Connection {
     }
 }
 
+/// Starts a turn: `turn.submit`, and the submit half of `session.mode_submit`.
+fn submit_turn(
+    running: &Arc<Running>,
+    text: String,
+    images: Vec<proto::Image>,
+) -> Result<proto::Submitted, RpcError> {
+    Ok(proto::Submitted {
+        turn: running.submit(text, images)?,
+    })
+}
+
 fn to_value(value: impl serde::Serialize) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
@@ -601,7 +639,11 @@ struct FailedError(i64, String);
 
 impl From<DaemonError> for FailedError {
     fn from(e: DaemonError) -> Self {
-        Self(code::FAILED, e.to_string())
+        let code = match e {
+            DaemonError::Busy(_) => code::BUSY,
+            _ => code::FAILED,
+        };
+        Self(code, e.to_string())
     }
 }
 
