@@ -144,9 +144,8 @@ async fn attach(client: &Client, id: &str, from: Option<u64>) -> proto::Attached
 /// Reads notices until the session goes quiet, so a later `until` starts
 /// from the events it asked for.
 async fn drain(notices: &mut Notices) {
-    while let Ok(Some(_)) =
-        tokio::time::timeout(Duration::from_millis(150), notices.recv()).await
-    {}
+    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(150), notices.recv()).await {
+    }
 }
 
 /// Collects events until one matches `stop` (inclusive).
@@ -272,7 +271,11 @@ async fn a_client_opens_types_runs_and_reads_output() {
         })
         .await
         .unwrap();
-    assert!(until_output(&mut notices, &tab, HELLO).await.contains(HELLO));
+    assert!(
+        until_output(&mut notices, &tab, HELLO)
+            .await
+            .contains(HELLO)
+    );
 
     // A resize reaches the shell too.
     let resized = client
@@ -407,10 +410,7 @@ async fn the_terminal_methods_are_routed_and_bad_calls_are_errors() {
             "terminal.resize",
             json!({ "session_id": id, "tab": "nope", "cols": 1, "rows": 1 }),
         ),
-        (
-            "terminal.close",
-            json!({ "session_id": id, "tab": "nope" }),
-        ),
+        ("terminal.close", json!({ "session_id": id, "tab": "nope" })),
         ("terminal.list", json!({ "session_id": id })),
     ] {
         // A routed method may well succeed (`terminal.open` and
@@ -497,7 +497,10 @@ async fn raw_call(socket: &Path, method: &str, params: Value) -> Reply {
     });
     let request = json!({ "jsonrpc": "2.0", "id": 2, "method": method, "params": params });
     for req in [init, request] {
-        write.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+        write
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
     }
     let _: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     let reply: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
