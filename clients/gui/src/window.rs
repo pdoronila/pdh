@@ -115,6 +115,35 @@ pub fn older_than_daemon(daemon: &Path, me: &ExeStamp) -> bool {
 }
 
 /// The note for a GUI built before its daemon.
+/// A poll slower than this turns the connection light yellow.
+pub const SLOW_MS: u64 = 1500;
+
+/// The connection light's states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Health {
+    Ok,
+    Warn,
+    Down,
+}
+
+impl Health {
+    pub fn color(self) -> gpui::Hsla {
+        match self {
+            Self::Ok => theme::green(),
+            Self::Warn => theme::yellow(),
+            Self::Down => theme::red(),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "Connected to the daemon",
+            Self::Warn => "Connected, but something is off",
+            Self::Down => "Not connected to the daemon",
+        }
+    }
+}
+
 pub const OLDER_THAN_DAEMON: &str = "This pdh-gui was built before the daemon it's connected \
     to, so some buttons and commands may do nothing. Rebuild it (`cargo build -p pdh-gui`) \
     and restart; once it's rebuilt, **New build · Restart** appears.";
@@ -288,6 +317,11 @@ pub struct Root {
     pub(crate) current: Option<String>,
     pub(crate) status: String,
     pub(crate) connected: bool,
+    /// What `daemon.info` last said, the last poll's round trip (ms), and
+    /// whether the connection light's popover is open.
+    pub(crate) daemon_status: Option<proto::DaemonStatus>,
+    pub(crate) latency: Option<u64>,
+    pub(crate) daemon_open: bool,
     /// Expanded tool calls and thinking rows.
     pub(crate) expanded: BTreeSet<String>,
     pub(crate) agent: HashMap<String, String>,
@@ -462,6 +496,9 @@ impl Root {
             current: None,
             status: "connecting to the daemon…".into(),
             connected: false,
+            daemon_status: None,
+            latency: None,
+            daemon_open: false,
             expanded: BTreeSet::new(),
             agent: HashMap::new(),
             model: HashMap::new(),
@@ -669,7 +706,7 @@ impl Root {
             Update::Event(session, e) => {
                 e.topic.starts_with("terminal.") || current.as_deref() != Some(session.as_str())
             }
-            Update::Sessions(_) => true,
+            Update::Sessions(_) | Update::Latency(_) | Update::DaemonStatus(_) => true,
             _ => false,
         };
         self.apply(update, cx);
@@ -703,9 +740,13 @@ impl Root {
                 }
                 self.daemon = Some(daemon);
             }
+            Update::DaemonStatus(status) => self.daemon_status = Some(status),
+            Update::Latency(ms) => self.latency = Some(ms),
             Update::Disconnected(why) => {
                 self.connected = false;
                 self.attached.clear();
+                self.latency = None;
+                self.daemon_status = None;
                 self.status = why;
             }
             Update::Sessions(list) => {
@@ -1138,6 +1179,173 @@ impl Root {
             .map_or("ask", |s| s.mode.as_str())
     }
 
+    /// The connection light: green when the daemon answers promptly, yellow
+    /// when something is off, red when disconnected; and why.
+    pub(crate) fn health(&self) -> (Health, Vec<String>) {
+        if !self.connected {
+            let why = if self.status.is_empty() {
+                "not connected".into()
+            } else {
+                self.status.clone()
+            };
+            return (Health::Down, vec![why]);
+        }
+        let mut off = Vec::new();
+        if let Some(ms) = self.latency.filter(|ms| *ms > SLOW_MS) {
+            off.push(format!("the daemon is slow to answer ({ms} ms)"));
+        }
+        match &self.daemon_status {
+            None => off.push("waiting for the daemon's details".into()),
+            Some(d) => {
+                if d.upgrading {
+                    off.push("the daemon is upgrading".into());
+                }
+                if d.protocol != proto::PROTOCOL_VERSION {
+                    off.push(format!(
+                        "protocol {} (this window speaks {})",
+                        d.protocol,
+                        proto::PROTOCOL_VERSION
+                    ));
+                }
+            }
+        }
+        if self.new_build.is_some() {
+            off.push("a new build is ready: restart into it".into());
+        }
+        if self.note.as_deref() == Some(OLDER_THAN_DAEMON) {
+            off.push("this window is older than the daemon".into());
+        }
+        if off.is_empty() {
+            (Health::Ok, Vec::new())
+        } else {
+            (Health::Warn, off)
+        }
+    }
+
+    fn daemon_light(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (health, _) = self.health();
+        div()
+            .id("daemon-light")
+            .debug_selector(|| "daemon-light".into())
+            .flex_none()
+            .p_1()
+            .cursor_pointer()
+            .child(
+                div()
+                    .w(px(10.))
+                    .h(px(10.))
+                    .rounded_full()
+                    .bg(health.color()),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.daemon_open = !this.daemon_open;
+                if this.daemon_open {
+                    this.send(Cmd::DaemonInfo);
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// The connection light's popover: health, the daemon's details, and
+    /// Restart (the daemon comes back by itself).
+    pub(crate) fn daemon_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.daemon_open {
+            return None;
+        }
+        let (health, why) = self.health();
+        let row = |k: &str, v: String| {
+            div()
+                .flex()
+                .gap_2()
+                .text_xs()
+                .child(
+                    div()
+                        .w(px(90.))
+                        .flex_none()
+                        .text_color(theme::dim())
+                        .child(k.to_owned()),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(v))
+        };
+        let mut card = div()
+            .id("daemon-popover")
+            .debug_selector(|| "daemon-popover".into())
+            .absolute()
+            .top(px(44.))
+            .right(px(12.))
+            .w(px(360.))
+            .p_3()
+            .rounded_md()
+            .bg(theme::raised())
+            .border_1()
+            .border_color(theme::border())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(10.))
+                            .h(px(10.))
+                            .rounded_full()
+                            .bg(health.color()),
+                    )
+                    .child(div().text_sm().child(health.label())),
+            )
+            .children(why.into_iter().map(|w| {
+                div()
+                    .text_xs()
+                    .text_color(theme::dim())
+                    .child(format!("· {w}"))
+            }));
+        if let Some(d) = &self.daemon_status {
+            card = card
+                .child(row("Version", d.version.clone()))
+                .child(row("Protocol", d.protocol.to_string()))
+                .child(row("Pid", d.pid.to_string()))
+                .child(row("Started", d.started.clone()))
+                .child(row("Sessions", format!("{} loaded", d.sessions)))
+                .children(
+                    d.binary
+                        .as_ref()
+                        .map(|b| row("Binary", b.display().to_string())),
+                );
+        }
+        if let Some(ms) = self.latency {
+            card = card.child(row("Answers in", format!("{ms} ms")));
+        }
+        card = card.child(row("This window", env!("CARGO_PKG_VERSION").to_owned()));
+        card = card.child(
+            div()
+                .pt_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    button("daemon-restart", "⟳ Restart daemon", theme::accent())
+                        .debug_selector(|| "daemon-restart".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.send(Cmd::RestartDaemon);
+                            this.daemon_open = false;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::dim())
+                        .child("Running turns stop; sessions resume in the new daemon, which starts by itself."),
+                ),
+        );
+        Some(card.into_any_element())
+    }
+
     /// Whether the current session is codemaxing (ADR 0025).
     pub(crate) fn codemax_on(&self) -> bool {
         self.current
@@ -1276,6 +1484,11 @@ impl Root {
             return;
         }
         if self.popover_step(PopoverKey::Close, cx) {
+            cx.notify();
+            return;
+        }
+        if self.daemon_open {
+            self.daemon_open = false;
             cx.notify();
             return;
         }
@@ -1504,6 +1717,7 @@ impl Render for Root {
                     .children(terminal),
             )
             .children(self.picker_view(cx))
+            .children(self.daemon_view(cx))
             .children(self.dialog_view(window, cx))
     }
 }
@@ -1617,6 +1831,7 @@ impl Root {
                 )
             })
             .children(self.status_items(cx))
+            .child(self.daemon_light(cx))
             .child(
                 div()
                     .text_xs()
@@ -4316,5 +4531,47 @@ mod tests {
             short_model("openrouter/deepseek/deepseek-v4"),
             "deepseek-v4"
         );
+    }
+
+    /// The connection light: red disconnected, yellow when slow or a new
+    /// build waits, green otherwise; its popover shows the daemon and
+    /// restarts it.
+    #[gpui::test]
+    fn the_connection_light_shows_health_and_restarts_the_daemon(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let status = proto::DaemonStatus {
+            pid: 42,
+            version: "0.1.0".into(),
+            protocol: proto::PROTOCOL_VERSION,
+            binary_hash: None,
+            binary: None,
+            started: "2026-11-22T10:00:00Z".into(),
+            upgraded_from: None,
+            upgrading: false,
+            sessions: 3,
+        };
+        h.root.update(cx, |r, cx| {
+            r.apply(Update::Disconnected("connection lost".into()), cx);
+            assert_eq!(r.health().0, Health::Down);
+            r.apply(Update::Connected("0.1.0".into()), cx);
+            assert_eq!(r.health().0, Health::Warn, "no details yet");
+            r.apply(Update::DaemonStatus(status.clone()), cx);
+            r.apply(Update::Latency(40), cx);
+            assert_eq!(r.health(), (Health::Ok, vec![]));
+            r.apply(Update::Latency(SLOW_MS + 1), cx);
+            assert_eq!(r.health().0, Health::Warn);
+            r.apply(Update::Latency(40), cx);
+        });
+        paint(cx);
+        h.sent();
+        let light = cx.debug_bounds("daemon-light").expect("the light");
+        cx.simulate_click(light.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::DaemonInfo));
+        paint(cx);
+        assert!(cx.debug_bounds("daemon-popover").is_some());
+        let restart = cx.debug_bounds("daemon-restart").expect("Restart");
+        cx.simulate_click(restart.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::RestartDaemon));
+        assert!(!h.root.read_with(cx, |r, _| r.daemon_open));
     }
 }

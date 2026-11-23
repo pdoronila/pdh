@@ -45,6 +45,10 @@ pub enum Cmd {
     SettingsCheck(String),
     /// List a provider's models with its saved key.
     SettingsTest(String),
+    /// `daemon.info` again (opening the connection light's popover).
+    DaemonInfo,
+    /// Stops the daemon; the bridge reconnects, which starts a new one.
+    RestartDaemon,
     /// A provider's whole model list (`models:<provider>` result).
     SettingsModels(String),
     SettingsPick {
@@ -185,6 +189,10 @@ pub enum Update {
     Connected(String),
     /// The running daemon's executable (from `daemon.info`).
     DaemonBinary(std::path::PathBuf),
+    /// What `daemon.info` says (the connection light's popover).
+    DaemonStatus(proto::DaemonStatus),
+    /// How long the last session-list poll took, in ms (the light's health).
+    Latency(u64),
     Disconnected(String),
     Sessions(Vec<proto::SessionInfo>),
     Event(String, Box<Event>),
@@ -270,7 +278,13 @@ async fn run(
     mut cmds: mpsc::UnboundedReceiver<Cmd>,
     up: mpsc::UnboundedSender<Update>,
 ) {
+    // Set while Restart stops the daemon: reconnecting then would start a
+    // new daemon while the old one still closes its sessions.
+    let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
+        while stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         let (client, mut notices) = match pdh_client::connect_or_start(&endpoint).await {
             Ok(c) => c,
             Err(e) => {
@@ -281,10 +295,11 @@ async fn run(
         };
         let client = Arc::new(client);
         let _ = up.send(Update::Connected(client.info.daemon_version.clone()));
-        if let Ok(info) = client.call(proto::DaemonInfo {}).await
-            && let Some(binary) = info.binary
-        {
-            let _ = up.send(Update::DaemonBinary(binary));
+        if let Ok(info) = client.call(proto::DaemonInfo {}).await {
+            if let Some(binary) = info.binary.clone() {
+                let _ = up.send(Update::DaemonBinary(binary));
+            }
+            let _ = up.send(Update::DaemonStatus(info));
         }
         // The session list is polled in its own task: this loop carries
         // keystrokes and their echoes, which must never wait for it.
@@ -297,8 +312,11 @@ async fn run(
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     tick.tick().await;
+                    let asked = std::time::Instant::now();
                     match client.call(proto::SessionList {}).await {
                         Ok(list) => {
+                            let ms = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let _ = up.send(Update::Latency(ms));
                             let _ = up.send(Update::Sessions(list));
                         }
                         Err(_) => {
@@ -321,6 +339,31 @@ async fn run(
                 },
                 cmd = cmds.recv() => {
                     let Some(cmd) = cmd else { return };
+                    if matches!(cmd, Cmd::RestartDaemon) {
+                        // Stop it; this loop sees the connection go and
+                        // starts a new daemon (clients start it on demand).
+                        let bin = endpoint.pdh_bin.clone().unwrap_or_else(|| "pdh".into());
+                        let up = up.clone();
+                        let stopping = Arc::clone(&stopping);
+                        stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+                        tokio::task::spawn_blocking(move || {
+                            let _ = up.send(Update::Status("restarting the daemon…".into()));
+                            let out = std::process::Command::new(&bin)
+                                .args(["daemon", "stop"])
+                                .output();
+                            if let Err(e) = out.as_ref().map_err(ToString::to_string).and_then(|o| {
+                                if o.status.success() {
+                                    Ok(())
+                                } else {
+                                    Err(String::from_utf8_lossy(&o.stderr).trim().to_owned())
+                                }
+                            }) {
+                                let _ = up.send(Update::Note(format!("The daemon did not stop: {e}")));
+                            }
+                            stopping.store(false, std::sync::atomic::Ordering::SeqCst);
+                        });
+                        continue;
+                    }
                     // Settings changes finish before later commands start:
                     // approving a plan is "mode, then send the plan".
                     // Keystrokes must reach the shell in the order typed.
@@ -532,6 +575,13 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 Err(e) => note(format!("The test failed: {}", reason(&e))),
             }
         }
+        Cmd::DaemonInfo => {
+            if let Ok(info) = client.call(proto::DaemonInfo {}).await {
+                let _ = up.send(Update::DaemonStatus(info));
+            }
+        }
+        // Handled in the connection loop (it needs the endpoint).
+        Cmd::RestartDaemon => {}
         Cmd::SettingsModels(provider) => {
             let key = format!("models:{provider}");
             match client.call(proto::SettingsModels { provider }).await {
