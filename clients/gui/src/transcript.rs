@@ -178,42 +178,53 @@ impl Root {
         // (ADR 0023): from that session, not from you.
         let handed_back = user.starts_with("↩ [Session ");
         let mut col = div().flex().flex_col().gap_2().child(
-            div().flex().when(!handed_back, |d| d.justify_end()).child(
-                div()
-                    .id(SharedString::from(format!("user-{key}")))
-                    .max_w(px(720.))
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .bg(theme::raised())
-                    .when(handed_back, |d| {
-                        d.border_l_2().border_color(theme::accent())
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .when(handed_back, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::accent())
-                                .child("↩ from a session"),
-                        )
-                    })
-                    .child(match user.strip_prefix("↩ ").filter(|_| handed_back) {
-                        Some(rest) => rest.to_owned(),
-                        None => user.clone(),
-                    })
-                    .when(turn.images > 0, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::dim())
-                                .child(format!("🖼 {} image(s)", turn.images)),
-                        )
-                    })
-                    .child(copy_link(&format!("copy-user-{key}"), user)),
-            ),
+            // A column, not a row: in a row the bubble's height comes from its
+            // text unwrapped, and the wrapped lines spill over what follows.
+            div()
+                .flex()
+                .flex_col()
+                .when(!handed_back, |d| d.items_end())
+                .child(
+                    div()
+                        .id(SharedString::from(format!("user-{key}")))
+                        .debug_selector({
+                            let k = key.clone();
+                            move || format!("user-{k}")
+                        })
+                        .max_w(px(720.))
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(theme::raised())
+                        .when(handed_back, |d| {
+                            d.border_l_2().border_color(theme::accent())
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .when(handed_back, |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::accent())
+                                    .child("↩ from a session"),
+                            )
+                        })
+                        .child(match user.strip_prefix("↩ ").filter(|_| handed_back) {
+                            // An agent's answer: Markdown, like the agent's own.
+                            Some(rest) => markdown::render(rest, &format!("handed-{key}")),
+                            None => div().w_full().child(user.clone()).into_any_element(),
+                        })
+                        .when(turn.images > 0, |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::dim())
+                                    .child(format!("🖼 {} image(s)", turn.images)),
+                            )
+                        })
+                        .child(copy_link(&format!("copy-user-{key}"), user)),
+                ),
         );
         for (i, item) in turn.items.iter().enumerate() {
             let item_key = format!("{key}-{i}");
@@ -244,7 +255,7 @@ impl Root {
                 }
                 // Sent while the turn ran: your message, marked as a steer.
                 Item::Steer(text) => col.child(
-                    div().flex().justify_end().child(
+                    div().flex().flex_col().items_end().child(
                         div()
                             .id(SharedString::from(format!("steer-{item_key}")))
                             .debug_selector({
@@ -265,7 +276,7 @@ impl Root {
                                     .text_color(theme::dim())
                                     .child("↪ sent while it worked"),
                             )
-                            .child(text.clone()),
+                            .child(div().w_full().child(text.clone())),
                     ),
                 ),
             };

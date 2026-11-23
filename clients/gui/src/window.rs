@@ -3854,4 +3854,64 @@ mod tests {
         assert_eq!(back(cx), 0);
         assert!(visible(cx).iter().any(|l| l == "new 2"));
     }
+    #[gpui::test]
+    fn a_long_message_gets_a_bubble_tall_enough_for_its_wrapped_lines(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let long = "word ".repeat(600);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            for (seq, topic, payload) in [
+                (1, "session.user", json!({ "text": long })),
+                (2, "model.request", json!({ "model": "m" })),
+                (3, "session.steer", json!({ "text": "more ".repeat(600) })),
+                (4, "model.chunk", json!({ "text": "after" })),
+                (5, "session.turn.finished", json!({})),
+                (6, "session.user", json!({ "text": "hi" })),
+            ] {
+                root.apply(Update::Event("s".into(), event(seq, topic, payload)), cx);
+            }
+        });
+        paint(cx);
+        let bubble = cx.debug_bounds("user-s-1").expect("the message bubble");
+        let width: f32 = bubble.size.width.into();
+        let height: f32 = bubble.size.height.into();
+        // 3,000 characters at 720 px cannot fit in a few lines.
+        assert!(height > 120., "bubble {width}x{height}: its text overflows");
+        let steer = cx.debug_bounds("steer-s-1-1").expect("the steer bubble");
+        assert!(f32::from(steer.size.height) > 120., "steer {steer:?}");
+        // A short message keeps a bubble that fits it.
+        let short = cx.debug_bounds("user-s-2").expect("the short bubble");
+        assert!(f32::from(short.size.width) < 200., "short {short:?}");
+    }
+    #[gpui::test]
+    fn markdown_handed_back_to_main_stays_inside_its_bubble(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let text = include_str!("handed_back_fixture.md");
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            for (seq, topic, payload) in [
+                (1, "session.user", json!({ "text": text })),
+                (2, "model.request", json!({ "model": "m" })),
+                (3, "model.chunk", json!({ "text": "after the bubble" })),
+            ] {
+                root.apply(Update::Event("s".into(), event(seq, topic, payload)), cx);
+            }
+        });
+        paint(cx);
+        let bubble = cx.debug_bounds("user-s-1").expect("the bubble");
+        let code = (0..12)
+            .find_map(|n| {
+                let selector: &'static str =
+                    Box::leak(format!("code-handed-s-1-{n}").into_boxed_str());
+                cx.debug_bounds(selector)
+            })
+            .expect("its code block");
+        let bottom = |b: gpui::Bounds<gpui::Pixels>| f32::from(b.origin.y + b.size.height);
+        assert!(
+            bottom(code) <= bottom(bubble) + 1.,
+            "the code block ends at {} but the bubble at {}",
+            bottom(code),
+            bottom(bubble)
+        );
+    }
 }

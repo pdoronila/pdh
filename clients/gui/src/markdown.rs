@@ -380,6 +380,11 @@ fn block(b: &Block, id: &str, n: &mut usize) -> AnyElement {
 pub fn code_block(lang: &str, text: &str, key: &str) -> AnyElement {
     let copy = text.to_owned();
     div()
+        .id(SharedString::from(format!("code-{key}")))
+        .debug_selector({
+            let key = key.to_owned();
+            move || format!("code-{key}")
+        })
         .flex()
         .flex_col()
         .rounded_md()
