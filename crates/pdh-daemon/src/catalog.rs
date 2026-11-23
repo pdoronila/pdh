@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 
-pub use pdh_catalog::{Catalog, Model, base_name};
+pub use pdh_catalog::{Catalog, Model, base_name, models_json, models_table};
 
 /// The live-list cache file under `home`.
 pub fn cache_path(home: &std::path::Path) -> std::path::PathBuf {

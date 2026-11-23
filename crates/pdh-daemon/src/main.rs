@@ -25,7 +25,7 @@ const USAGE: &str = "usage:
   pdh replay <session> [--profile <p>] [--swap <slot>=<profile.toml>]... [--live-tools --workspace <dir>] [--yes]
   pdh verify <session.jsonl>
   pdh auth add|remove|test <provider|ENV_NAME> ; pdh auth list   (secrets in the OS keychain)
-  pdh models [--refresh] [--provider <slot>] [--profile <p>] [--patch <file>]...   (the model catalog)
+  pdh models [--refresh] [--provider <slot>] [--profile <p>] [--patch <file>]... [--json]   (the model catalog)
   pdh eval run [--suite <evals dir>] [--agent <name> [--repeat <n>]] [--dist <plugins-dist>] [--patch <file>]...
                [--task <glob>] [--json] [--out <file>] [--update-baseline] [--record-golden] [--no-gate] [--keep]
   pdh eval gate --report <report.json> [--suite <evals dir>] [--baseline <file>] [--json]
@@ -1248,6 +1248,7 @@ async fn auth(args: &[String]) -> Result<()> {
 /// providers in a profile; `--refresh` fetches their live model lists.
 async fn models(args: &[String]) -> Result<()> {
     let mut refresh = false;
+    let mut json = false;
     let mut only: Option<String> = None;
     let mut profile_name = "coding".to_owned();
     let mut patches = Vec::new();
@@ -1255,6 +1256,7 @@ async fn models(args: &[String]) -> Result<()> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--refresh" => refresh = true,
+            "--json" => json = true,
             "--provider" => only = it.next().cloned(),
             "--profile" => profile_name = it.next().context("--profile needs a value")?.clone(),
             "--patch" => patches.push(PathBuf::from(it.next().context("--patch needs a value")?)),
@@ -1331,16 +1333,7 @@ async fn models(args: &[String]) -> Result<()> {
         .iter()
         .filter_map(|i| i["provider"].as_str().map(str::to_owned))
         .collect();
-    println!(
-        "{:<14} {:<44} {:>9} {:>5} {:>5} {:>9} {:>9}  source",
-        "provider", "model", "context", "tools", "think", "in $/M", "out $/M"
-    );
-    let fmt = |v: Option<f64>| v.map_or("-".to_owned(), |x| format!("{x:.2}"));
-    let flag = |v: Option<bool>| match v {
-        Some(true) => "yes",
-        Some(false) => "no",
-        None => "-",
-    };
+    let mut rows = Vec::new();
     for p in providers
         .iter()
         .filter(|p| only.as_deref().is_none_or(|o| o == p.as_str()))
@@ -1365,19 +1358,15 @@ async fn models(args: &[String]) -> Result<()> {
                     }),
             ];
         }
-        for m in list {
-            println!(
-                "{:<14} {:<44} {:>9} {:>5} {:>5} {:>9} {:>9}  {}",
-                m.provider,
-                m.model,
-                m.context_window.map_or("-".into(), |c| c.to_string()),
-                flag(m.tools),
-                flag(m.thinking),
-                fmt(m.input),
-                fmt(m.output),
-                m.source
-            );
-        }
+        rows.extend(list);
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&pdh_daemon::catalog::models_json(&rows))?
+        );
+    } else {
+        print!("{}", pdh_daemon::catalog::models_table(&rows));
     }
     Ok(())
 }

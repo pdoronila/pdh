@@ -86,6 +86,41 @@ pub fn base_name(model: &str) -> &str {
         .unwrap_or(m)
 }
 
+/// `pdh models --json`: a JSON array of [`Model::to_json`], in order.
+pub fn models_json(models: &[Model]) -> Value {
+    Value::Array(models.iter().map(Model::to_json).collect())
+}
+
+/// `pdh models`: a fixed-width table, a header line then one line per model.
+pub fn models_table(models: &[Model]) -> String {
+    use std::fmt::Write as _;
+    let fmt = |v: Option<f64>| v.map_or("-".to_owned(), |x| format!("{x:.2}"));
+    let flag = |v: Option<bool>| match v {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "-",
+    };
+    let mut out = format!(
+        "{:<14} {:<44} {:>9} {:>5} {:>5} {:>9} {:>9}  source\n",
+        "provider", "model", "context", "tools", "think", "in $/M", "out $/M"
+    );
+    for m in models {
+        let _ = writeln!(
+            out,
+            "{:<14} {:<44} {:>9} {:>5} {:>5} {:>9} {:>9}  {}",
+            m.provider,
+            m.model,
+            m.context_window.map_or("-".into(), |c| c.to_string()),
+            flag(m.tools),
+            flag(m.thinking),
+            fmt(m.input),
+            fmt(m.output),
+            m.source
+        );
+    }
+    out
+}
+
 /// The catalog's entries, keyed by (provider, model).
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
@@ -314,6 +349,78 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use serde_json::json;
+
+    fn two_models() -> Vec<Model> {
+        vec![
+            Model {
+                provider: "anthropic".into(),
+                model: "claude-opus-5-5".into(),
+                context_window: Some(200_000),
+                tools: Some(true),
+                thinking: Some(false),
+                input: Some(5.0),
+                output: Some(25.0),
+                source: "shipped".into(),
+                ..Default::default()
+            },
+            Model {
+                provider: "local".into(),
+                model: "mystery".into(),
+                source: "not in the catalog (pdh models --refresh)".into(),
+                ..Default::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn models_json_lists_every_model() {
+        let v = models_json(&two_models());
+        let a = v.as_array().unwrap();
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0]["provider"], "anthropic");
+        assert_eq!(a[0]["model"], "claude-opus-5-5");
+        assert_eq!(a[0]["context_window"], 200_000);
+        assert_eq!(a[0]["tools"], true);
+        assert_eq!(a[0]["input"], 5.0);
+        assert_eq!(a[0]["output"], 25.0);
+        assert_eq!(a[0]["source"], "shipped");
+        assert!(a[0]["max_output"].is_null());
+        assert_eq!(a[1]["provider"], "local");
+        assert_eq!(a[1]["model"], "mystery");
+        assert_eq!(a[1]["source"], "not in the catalog (pdh models --refresh)");
+        for k in [
+            "context_window",
+            "tools",
+            "thinking",
+            "input",
+            "output",
+            "cached_input",
+        ] {
+            assert!(a[1][k].is_null(), "{k} should be null");
+        }
+        assert_eq!(models_json(&[]), json!([]));
+    }
+
+    #[test]
+    fn models_table_has_a_header_and_a_row_per_model() {
+        let t = models_table(&two_models());
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(t.ends_with('\n'));
+        assert_eq!(
+            lines[0],
+            format!(
+                "{:<14} {:<44} {:>9} {:>5} {:>5} {:>9} {:>9}  source",
+                "provider", "model", "context", "tools", "think", "in $/M", "out $/M"
+            )
+        );
+        assert!(lines[1].starts_with("anthropic      claude-opus-5-5 "));
+        assert!(lines[1].contains("   200000   yes    no      5.00     25.00  shipped"));
+        assert!(lines[2].starts_with("local          mystery "));
+        assert!(lines[2].ends_with(
+            "        -     -     -         -         -  not in the catalog (pdh models --refresh)"
+        ));
+    }
 
     #[test]
     fn plan_usage_is_free_but_the_api_is_not() {
