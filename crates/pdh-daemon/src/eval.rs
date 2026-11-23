@@ -576,6 +576,8 @@ impl RunCtx<'_> {
         let mut composed = profile::compose_with(&path, self.home, self.patches, false)?;
         let p = &mut composed.profile;
         match self.agent {
+            // `default`: the coding profile as it is.
+            Some("default") => {}
             Some(name) => {
                 let agent = crate::agent::load(&crate::agent::locate(
                     name,

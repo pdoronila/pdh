@@ -228,7 +228,12 @@ impl Root {
             );
         }
         let mut agents = div().flex().flex_wrap().gap_1();
-        let names = std::iter::once(None).chain(self.agents.iter().map(|a| Some(a.name.clone())));
+        let names = std::iter::once(None).chain(
+            self.agents
+                .iter()
+                .filter(|a| a.name != "default")
+                .map(|a| Some(a.name.clone())),
+        );
         for (i, name) in names.enumerate() {
             let selected = d.agent == name;
             let label = name.clone().unwrap_or_else(|| "profile default".into());

@@ -909,6 +909,10 @@ pub struct AgentInfo {
     pub description: String,
     #[serde(default)]
     pub models: Vec<String>,
+    /// Shipped with PDH (`default`, `self-improve`); agents you make are
+    /// listed after these.
+    #[serde(default)]
+    pub builtin: bool,
 }
 method!(AgentList, AgentList, "agent.list", Vec<AgentInfo>);
 

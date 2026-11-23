@@ -1,6 +1,6 @@
 # Self-hosting (Phase 10): the self.* tools for improving PDH itself.
-#   pdh run --profile coding --patch profiles/patches/selfhost.toml --agent selfhost "..."
-#   (TUI: new session, profile coding, this patch, then /agent selfhost)
+#   pdh run --profile coding --agent self-improve "..."
+#   (the self-improve agent brings this patch; GUI/TUI: pick the agent)
 #
 # self.check runs the tests in a worktree, self.eval builds it and gates it
 # on the trusted eval suite (this checkout's evals/), self.merge and

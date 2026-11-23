@@ -319,6 +319,9 @@ pub struct Root {
     pub(crate) patches: Vec<patches::PatchInfo>,
     pub(crate) agents: Vec<proto::AgentInfo>,
     pub(crate) models: Vec<String>,
+    /// The model list answered since the picker opened (empty then means
+    /// none, not loading).
+    pub(crate) models_loaded: bool,
     /// The chosen tab of each panel region.
     pub(crate) panel_tabs: HashMap<pdh_client::Region, (String, String)>,
     /// The `main` view shown instead of the transcript (`None`: Chat).
@@ -483,6 +486,7 @@ impl Root {
             patches: Vec::new(),
             agents: Vec::new(),
             models: Vec::new(),
+            models_loaded: false,
             panel_tabs: HashMap::new(),
             main_tab: None,
             commands: Vec::new(),
@@ -777,7 +781,10 @@ impl Root {
                 self.profiles = list;
             }
             Update::Agents(list) => self.agents = list,
-            Update::Models(list) => self.models = list,
+            Update::Models(list) => {
+                self.models = list;
+                self.models_loaded = true;
+            }
             Update::Commands { session, list } => {
                 self.commands = list;
                 self.commands_for = Some(session);
@@ -1542,10 +1549,14 @@ impl Root {
                 .child(
                     chip(
                         "model-chip",
-                        &format!("model: {}", model.as_deref().unwrap_or("—")),
+                        &format!(
+                            "model: {}",
+                            model.as_deref().map_or("—".into(), short_model)
+                        ),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.picker = (this.picker != Some(Picker::Model)).then_some(Picker::Model);
+                        this.models_loaded = false;
                         if let Some(session) = this.current.clone() {
                             this.send(Cmd::ListModels { session });
                         }
@@ -1661,21 +1672,55 @@ impl Root {
     fn picker_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let picker = self.picker?;
         let session = self.current.clone()?;
-        let (title, items): (&str, Vec<(String, String)>) = match picker {
-            Picker::Agent => (
-                "Switch agent",
-                self.agents
-                    .iter()
-                    .map(|a| (a.name.clone(), a.description.clone()))
-                    .collect(),
-            ),
-            Picker::Model => (
-                "Switch model",
-                self.models
-                    .iter()
-                    .map(|m| (m.clone(), String::new()))
-                    .collect(),
-            ),
+        // (what a click picks, what is shown, a line under it); an empty
+        // pick is a heading.
+        let mut empty = "loading…";
+        let (title, items): (&str, Vec<(String, String, String)>) = match picker {
+            Picker::Agent => {
+                let on = self
+                    .agent
+                    .get(&session)
+                    .cloned()
+                    .unwrap_or_else(|| "default".into());
+                let row = |a: &proto::AgentInfo| {
+                    let mark = if a.name == on { "✓ " } else { "" };
+                    (
+                        a.name.clone(),
+                        format!("{mark}{}", a.name),
+                        a.description.clone(),
+                    )
+                };
+                let mut items: Vec<(String, String, String)> =
+                    self.agents.iter().filter(|a| a.builtin).map(row).collect();
+                let yours: Vec<(String, String, String)> =
+                    self.agents.iter().filter(|a| !a.builtin).map(row).collect();
+                if !yours.is_empty() {
+                    items.push((String::new(), "Your agents".into(), String::new()));
+                    items.extend(yours);
+                }
+                ("Switch agent", items)
+            }
+            Picker::Model => {
+                if self.models_loaded {
+                    empty = "No models: tick some in Settings → Models";
+                }
+                let on = self.model.get(&session).cloned().unwrap_or_default();
+                (
+                    "Switch model",
+                    self.models
+                        .iter()
+                        .map(|m| {
+                            let mark = if *m == on { "✓ " } else { "" };
+                            let provider = m.split_once('/').map_or(m.as_str(), |(p, _)| p);
+                            (
+                                m.clone(),
+                                format!("{mark}{}", short_model(m)),
+                                provider_title(provider).to_owned(),
+                            )
+                        })
+                        .collect(),
+                )
+            }
             Picker::Patches => {
                 let on: Vec<String> = self
                     .settings
@@ -1688,15 +1733,17 @@ impl Root {
                             == Some(p.name.as_str())
                     })
                 };
-                let mut items: Vec<(String, String)> = self
+                let mut items: Vec<(String, String, String)> = self
                     .patches
                     .iter()
                     .map(|p| {
                         let mark = if is_on(p) { "✓" } else { "○" };
-                        (format!("{mark} {}", p.name), p.summary.clone())
+                        let label = format!("{mark} {}", p.name);
+                        (label.clone(), label, p.summary.clone())
                     })
                     .collect();
                 items.push((
+                    "⟳ Refresh profile".into(),
                     "⟳ Refresh profile".into(),
                     "Re-read the profile and patches into this session".into(),
                 ));
@@ -1725,11 +1772,24 @@ impl Root {
             .gap_1()
             .child(div().text_xs().text_color(theme::dim()).px_2().child(title));
         if items.is_empty() {
-            list = list.child(div().px_2().text_color(theme::dim()).child("loading…"));
+            list = list.child(div().px_2().text_color(theme::dim()).child(empty));
         }
-        for (i, (name, description)) in items.into_iter().enumerate() {
+        for (i, (key, name, description)) in items.into_iter().enumerate() {
+            if key.is_empty() {
+                list = list.child(
+                    div()
+                        .px_2()
+                        .pt_2()
+                        .text_xs()
+                        .text_color(theme::dim())
+                        .border_t_1()
+                        .border_color(theme::border())
+                        .child(name),
+                );
+                continue;
+            }
             let s = session.clone();
-            let n = name.clone();
+            let n = key.clone();
             list = list.child(
                 div()
                     .id(SharedString::from(format!("pick-{i}")))
@@ -1986,9 +2046,24 @@ fn media_type(format: gpui::ImageFormat) -> Option<&'static str> {
     }
 }
 
+/// A provider's name for people.
+pub(crate) fn provider_title(provider: &str) -> &str {
+    match provider {
+        "claude-plan" => "Claude Code (your plan)",
+        "commandcode" => "Command Code",
+        "openrouter" => "OpenRouter",
+        "anthropic" => "Anthropic API",
+        "bedrock" => "AWS Bedrock",
+        "ollama" => "Ollama",
+        "lmstudio" => "LM Studio",
+        other => other,
+    }
+}
+
 /// A model id for a line of UI: `claude-plan/claude-opus-5-5` as
 /// "Opus 5.5", others as their last part.
 pub(crate) fn short_model(id: &str) -> String {
+    let id = id.trim();
     let name = id.rsplit('/').next().unwrap_or(id);
     if let Some(rest) = name.strip_prefix("claude-") {
         let mut parts = rest.splitn(2, '-');
@@ -4232,6 +4307,11 @@ mod tests {
             codemax: Some(true),
         }));
         assert_eq!(short_model("claude-plan/claude-opus-5-5"), "Opus 5.5");
+        assert_eq!(
+            short_model("commandcode/z-ai/glm-5.3-flash"),
+            "glm-5.3-flash"
+        );
+        assert_eq!(provider_title("commandcode"), "Command Code");
         assert_eq!(
             short_model("openrouter/deepseek/deepseek-v4"),
             "deepseek-v4"

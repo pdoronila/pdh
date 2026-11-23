@@ -289,8 +289,13 @@ impl Running {
     pub async fn switch_agent(&self, home: &Path, name: &str) -> Result<Value, DaemonError> {
         let from =
             crate::agent::active(&crate::profile::Profile::read(self.session.profile_path())?);
-        let path = crate::agent::locate(name, home, self.session.workspace())?;
-        let agent = crate::agent::load(&path)?;
+        let (to, models) = if name == "default" {
+            ("default".to_owned(), Vec::new())
+        } else {
+            let path = crate::agent::locate(name, home, self.session.workspace())?;
+            let agent = crate::agent::load(&path)?;
+            (agent.name, agent.models)
+        };
         self.configure(
             home,
             crate::settings::Change {
@@ -299,7 +304,7 @@ impl Running {
             },
         )
         .await?;
-        let payload = json!({ "from": from, "to": agent.name, "models": agent.models });
+        let payload = json!({ "from": from, "to": to, "models": models });
         self.session
             .kernel()
             .emit("agent.switched", payload.clone())?;

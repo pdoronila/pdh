@@ -456,7 +456,7 @@ impl Service {
             Ok(())
         } else {
             Err(refuse(
-                "self.* tools need a self-improvement agent (hard per-task and per-day budgets): switch with /agent selfhost",
+                "self.* tools need a self-improvement agent (hard per-task and per-day budgets): switch with /agent self-improve",
             ))
         }
     }

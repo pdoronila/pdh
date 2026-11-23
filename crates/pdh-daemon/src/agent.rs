@@ -13,6 +13,7 @@
 //! budget = { tokens = 2_000_000, dollars = 5.0 }
 //! session_budget = { dollars = 20.0 }
 //! max_steps = 40
+//! patches = ["rust-hooks"]                # profile patches it brings (by name)
 //! ```
 //!
 //! A self-improvement agent (Phase 10) adds hard limits the router enforces:
@@ -28,6 +29,10 @@
 //! policy rules and the loop's `max_steps`. Agents are found by name under
 //! `$PDH_HOME/agents`, `<workspace>/agents`, `<workspace>/.pdh/agents` and
 //! `./agents`, or by path.
+//!
+//! Built in: `default` (the profile as it is) and `self-improve` in
+//! `./agents`; agents you make (`$PDH_HOME/agents`, the workspace's) list
+//! after them.
 
 use std::path::{Path, PathBuf};
 
@@ -52,6 +57,9 @@ pub struct Agent {
     pub kind: Option<String>,
     pub task_budget: Value,
     pub daily_budget: Value,
+    /// Profile patches (by name or path) a session gets while on this
+    /// agent: `self-improve` brings `selfhost`.
+    pub patches: Vec<String>,
 }
 
 impl Agent {
@@ -75,7 +83,20 @@ pub fn dirs(home: &Path, workspace: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
+/// Old agent names that still work.
+fn renamed(name: &str) -> Option<&'static str> {
+    (name == "selfhost").then_some("self-improve")
+}
+
 pub fn locate(name: &str, home: &Path, workspace: Option<&Path>) -> Result<PathBuf, DaemonError> {
+    if let Some(to) = renamed(name)
+        && let Ok(p) = locate(to, home, workspace)
+        && !dirs(home, workspace)
+            .iter()
+            .any(|d| d.join(format!("{name}.toml")).is_file())
+    {
+        return Ok(p);
+    }
     let as_path = PathBuf::from(name);
     if as_path.extension().is_some() || as_path.components().count() > 1 {
         return Ok(as_path);
@@ -127,13 +148,25 @@ pub fn load(path: &Path) -> Result<Agent, DaemonError> {
         kind: a["kind"].as_str().map(str::to_owned),
         task_budget: a["task_budget"].clone(),
         daily_budget: a["daily_budget"].clone(),
+        patches: strings(&a["patches"]),
     })
 }
 
 /// Every agent found, by name (the first directory wins).
 pub fn list(home: &Path, workspace: Option<&Path>) -> Vec<Agent> {
-    let mut out: Vec<Agent> = Vec::new();
+    listed(home, workspace)
+        .into_iter()
+        .map(|(a, _)| a)
+        .collect()
+}
+
+/// Every agent found, the built-in ones (`./agents`) first, each with
+/// whether it is built in; the first directory wins a name.
+pub fn listed(home: &Path, workspace: Option<&Path>) -> Vec<(Agent, bool)> {
+    let builtin_dir = PathBuf::from("agents");
+    let mut out: Vec<(Agent, bool)> = Vec::new();
     for dir in dirs(home, workspace) {
+        let builtin = dir == builtin_dir;
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -145,12 +178,14 @@ pub fn list(home: &Path, workspace: Option<&Path>) -> Vec<Agent> {
         paths.sort();
         for p in paths {
             if let Ok(a) = load(&p)
-                && !out.iter().any(|o| o.name == a.name)
+                && !out.iter().any(|(o, _)| o.name == a.name)
             {
-                out.push(a);
+                out.push((a, builtin));
             }
         }
     }
+    // Stable: built-in first, each group in the order found.
+    out.sort_by_key(|(_, builtin)| !*builtin);
     out
 }
 
@@ -323,5 +358,36 @@ wasm = "/d/loop-react"
         let mut direct: Profile =
             toml::from_str("[[plugin]]\nslot = \"model\"\nwasm = \"/d/model-mock\"\n").unwrap();
         assert!(apply(&mut direct, &agent).is_err());
+    }
+
+    #[test]
+    fn your_agents_list_after_built_in_ones_and_selfhost_is_self_improve() {
+        let home = tempfile::TempDir::new().unwrap();
+        let agents = home.path().join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("self-improve.toml"),
+            "[agent]\ndescription = \"improves\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            agents.join("mine.toml"),
+            "[agent]\ndescription = \"mine\"\n",
+        )
+        .unwrap();
+        // The old name finds the new file.
+        assert_eq!(
+            locate("selfhost", home.path(), None).unwrap(),
+            agents.join("self-improve.toml")
+        );
+        // From $PDH_HOME: yours, not built in.
+        let listed = listed(home.path(), None);
+        let mine = listed.iter().find(|(a, _)| a.name == "mine").unwrap();
+        assert!(!mine.1);
+        let first_yours = listed.iter().position(|(_, b)| !b).unwrap_or(listed.len());
+        assert!(
+            listed[first_yours..].iter().all(|(_, b)| !b),
+            "built-in first"
+        );
     }
 }

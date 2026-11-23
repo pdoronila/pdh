@@ -9,7 +9,7 @@ You are running inside the program you are about to change. Every change goes th
 
 ## Before you start
 
-- You need a self-improvement agent (`/agent selfhost`). The `self.*` tools refuse otherwise. That agent has limits per task and per day. When the task budget runs out, the human is asked whether to extend it; if you still get `budget exceeded`, they said no (or it is the hard daily limit): stop and report what's done and what's left.
+- You need a self-improvement agent (`/agent self-improve`). The `self.*` tools refuse otherwise. That agent has limits per task and per day. When the task budget runs out, the human is asked whether to extend it; if you still get `budget exceeded`, they said no (or it is the hard daily limit): stop and report what's done and what's left.
 - Read `CLAUDE.md` and `docs/design.md` (Kernel section) for kernel work. The kernel (`crates/pdh-kernel`) has a 5,000-line budget, excluding tests; new kernel features need an ADR in `docs/adr/`. Scope disposal and remount ordering need proptests.
 
 ## The loop
@@ -36,7 +36,7 @@ After `self.upgrade`, the build's `pdh-gui` and `pdh-tui` are kept next to its `
 
 | You see | Meaning | Do |
 | --- | --- | --- |
-| `self.* tools need a self-improvement agent` | wrong agent | `/agent selfhost`, or ask the human |
+| `self.* tools need a self-improvement agent` | wrong agent | `/agent self-improve`, or ask the human |
 | `the worktree has uncommitted changes` | loose edits | commit in the worktree |
 | `not a worktree of …` / `work in a worktree` | wrong path | use the `workspace` from `agent.run` (`~/…` and absolute paths both work) |
 | `… is outside this session's workspace` | a file tool was given a worktree path | `agent.run` with `worktree` set to that path, and let the subagent edit |

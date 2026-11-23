@@ -280,24 +280,46 @@ pub fn models_page(provider: &str, listed: Result<Vec<String>, String>, s: &User
     }
 }
 
-/// What a model picker shows from `listed` (`model.list` entries): the ids
-/// ticked in Settings plus `keep` (the codemax models), or everything when
-/// nothing is ticked.
-pub fn picked(listed: Vec<Value>, s: &UserSettings, keep: &[String]) -> Vec<Value> {
+/// What a model picker shows from `listed` (`model.list` entries), given
+/// the session's `providers` (with their configured models): when models
+/// are ticked in Settings, the ticked ones the session can reach (listed
+/// or not by its catalog) plus `keep` (what it routes to; a bare provider
+/// means its configured model); with none ticked, everything.
+pub fn picked(
+    listed: Vec<Value>,
+    s: &UserSettings,
+    keep: &[String],
+    providers: &[(String, String)],
+) -> Vec<Value> {
     if s.models.is_empty() {
         return listed;
     }
-    listed
-        .into_iter()
-        .filter(|m| {
-            let id = format!(
-                "{}/{}",
-                m["provider"].as_str().unwrap_or_default(),
-                m["model"].as_str().unwrap_or_default()
-            );
-            s.models.contains(&id) || keep.contains(&id)
+    let id_of = |m: &Value| {
+        format!(
+            "{}/{}",
+            m["provider"].as_str().unwrap_or_default(),
+            m["model"].as_str().unwrap_or_default()
+        )
+    };
+    let keep: Vec<String> = keep
+        .iter()
+        .map(|k| match providers.iter().find(|(p, _)| p == k) {
+            Some((p, model)) => format!("{p}/{model}"),
+            None => k.clone(),
         })
-        .collect()
+        .collect();
+    let wanted = |id: &str| s.models.iter().any(|m| m == id) || keep.iter().any(|k| k == id);
+    let mut out: Vec<Value> = listed.into_iter().filter(|m| wanted(&id_of(m))).collect();
+    // Wanted models the catalog doesn't list, on a provider the session has.
+    for id in s.models.iter().chain(keep.iter()) {
+        let Some((provider, model)) = id.split_once('/') else {
+            continue;
+        };
+        if providers.iter().any(|(p, _)| p == provider) && !out.iter().any(|m| id_of(m) == *id) {
+            out.push(json!({ "provider": provider, "model": model, "source": "settings" }));
+        }
+    }
+    out
 }
 
 /// The default profile's slots, with the ones switched off in Settings.
@@ -370,4 +392,57 @@ fn patches_of(home: &Path, profile: Option<&Path>, s: &UserSettings) -> Vec<Valu
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn pickers_show_ticked_models_the_session_can_reach_and_what_it_routes_to() {
+        let listed = vec![
+            json!({ "provider": "claude-plan", "model": "claude-opus-5-5" }),
+            json!({ "provider": "claude-plan", "model": "claude-haiku-5-5" }),
+            json!({ "provider": "commandcode", "model": "deepseek/deepseek-v4-flash", "source": "configured" }),
+        ];
+        let providers = vec![
+            ("claude-plan".to_owned(), "claude-opus-5-5".to_owned()),
+            (
+                "commandcode".to_owned(),
+                "deepseek/deepseek-v4-flash".to_owned(),
+            ),
+        ];
+        let none = UserSettings::default();
+        assert_eq!(
+            picked(listed.clone(), &none, &[], &providers).len(),
+            3,
+            "none ticked: all"
+        );
+        let s = UserSettings {
+            models: vec![
+                "commandcode/z-ai/glm-5.3-flash".into(),
+                "openrouter/x".into(),
+            ],
+            ..UserSettings::default()
+        };
+        let ids: Vec<String> = picked(listed, &s, &["claude-plan".into()], &providers)
+            .iter()
+            .map(|m| {
+                format!(
+                    "{}/{}",
+                    m["provider"].as_str().unwrap(),
+                    m["model"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "claude-plan/claude-opus-5-5",
+                "commandcode/z-ai/glm-5.3-flash"
+            ],
+            "the routed model, and a ticked one the catalog doesn't list; not a provider the session lacks"
+        );
+    }
 }

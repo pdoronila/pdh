@@ -332,7 +332,7 @@ async fn codemax_routes_by_mode_and_pickers_show_ticked_models() {
     assert!(all.len() >= 2, "{all:?}");
     client
         .call(proto::SettingsPick {
-            ids: vec!["b/mock-b".into()],
+            ids: vec!["b/unlisted".into(), "zz/elsewhere".into()],
             on: true,
         })
         .await
@@ -354,7 +354,9 @@ async fn codemax_routes_by_mode_and_pickers_show_ticked_models() {
             )
         })
         .collect();
-    assert_eq!(ids, ["b/mock-b"]);
+    // What it routes to (a, b), and a ticked model its catalog doesn't
+    // list; not a provider the session lacks.
+    assert_eq!(ids, ["a/mock-a", "b/mock-b", "b/unlisted"]);
     daemon.shutdown().await;
     let log = events(&created.log);
     let picked = log

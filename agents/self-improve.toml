@@ -1,6 +1,7 @@
 # Improves PDH itself (Phase 10): branch in a worktree, implement, test,
-# eval, ask a human, upgrade. Needs the self-hosting patch:
-#   pdh run --profile coding --patch profiles/patches/selfhost.toml --agent selfhost "..."
+# eval, ask a human, upgrade. Brings the self-hosting patch (the self.* tools)
+# while it is on:
+#   pdh run --profile coding --agent self-improve "..."
 # Hard limits (the router refuses without them): per task and per day,
 # counted in $PDH_HOME/budgets/self-improvement. Claude on your plan costs
 # $0 per token, so the limits are in tokens. Prompt cache reads count a tenth
@@ -16,6 +17,7 @@ models = ["claude-plan/claude-opus-5-5", "anthropic/claude-opus-5-5"]
 task_budget = { tokens = 10_000_000, dollars = 20.0 }
 daily_budget = { tokens = 50_000_000, dollars = 60.0 }
 max_steps = 80
+patches = ["selfhost"]
 # self.merge and self.upgrade stay guarded: a human approves them whatever this says.
 policy = [
   { tool = "self.check", action = "allow" },

@@ -307,17 +307,23 @@ impl Connection {
                     Some(id) => s.running(id).await?.session.workspace().map(Path::to_owned),
                     None => None,
                 };
-                let agents = crate::agent::list(&s.config.home, workspace.as_deref());
-                to_value(
-                    agents
-                        .into_iter()
-                        .map(|a| proto::AgentInfo {
-                            name: a.name,
-                            description: a.description,
-                            models: a.models,
-                        })
-                        .collect::<Vec<_>>(),
-                )
+                let agents = crate::agent::listed(&s.config.home, workspace.as_deref());
+                // `default`: the profile as it is, no agent layered on.
+                let mut out = vec![proto::AgentInfo {
+                    name: "default".into(),
+                    description: "The profile's own models, tools and prompt".into(),
+                    models: Vec::new(),
+                    builtin: true,
+                }];
+                out.extend(agents.into_iter().filter(|(a, _)| a.name != "default").map(
+                    |(a, builtin)| proto::AgentInfo {
+                        name: a.name,
+                        description: a.description,
+                        models: a.models,
+                        builtin,
+                    },
+                ));
+                to_value(out)
             }
             Call::SessionAgent(req) => {
                 let running = s.running(&req.session_id).await?;
@@ -409,18 +415,36 @@ impl Connection {
                         out.extend(entries);
                     }
                 }
-                // Only the models ticked in Settings (ADR 0025), and the
-                // session's codemax models.
+                // Only the models ticked in Settings (ADR 0025), plus the
+                // ones the session routes to (its profile's or agent's list,
+                // codemax's models).
                 let user =
                     crate::user_settings::UserSettings::load(&s.config.home).unwrap_or_default();
-                let codemax =
-                    crate::settings::Settings::load(&running.dir).is_some_and(|x| x.codemax);
-                let keep = if codemax {
-                    vec![user.codemax.plan_model(), user.codemax.implement_model()]
-                } else {
-                    Vec::new()
-                };
-                to_value(super::settings_page::picked(out, &user, &keep))
+                let configured: Vec<(String, String)> = providers["providers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| {
+                        Some((
+                            p["provider"].as_str()?.to_owned(),
+                            p["model"].as_str().unwrap_or_default().to_owned(),
+                        ))
+                    })
+                    .collect();
+                let mut keep: Vec<String> =
+                    crate::profile::Profile::read(running.session.profile_path())
+                        .ok()
+                        .and_then(|p| p.entry("model").map(|e| e.config["models"].clone()))
+                        .and_then(|m| m.as_array().cloned())
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|m| m.as_str().map(str::to_owned))
+                        .collect();
+                if crate::settings::Settings::load(&running.dir).is_some_and(|x| x.codemax) {
+                    keep.push(user.codemax.plan_model());
+                    keep.push(user.codemax.implement_model());
+                }
+                to_value(super::settings_page::picked(out, &user, &keep, &configured))
             }
             Call::SessionModel(req) => {
                 let running = s.running(&req.session_id).await?;

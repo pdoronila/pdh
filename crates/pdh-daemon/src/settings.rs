@@ -187,12 +187,38 @@ pub fn compose(
             base
         }
     };
-    let composed = crate::profile::compose_with(&source, home, &settings.patches, settings.safe)?;
-    let base = composed.profile.clone();
+    let agent = match &settings.agent {
+        Some(name) => Some(crate::agent::load(&crate::agent::locate(
+            name, home, workspace,
+        )?)?),
+        None => None,
+    };
+    // The agent's patches join while it is on (self-improve: selfhost); they
+    // are not saved with the session's own patches.
+    let mut patches = settings.patches.clone();
+    if let Some(a) = &agent {
+        let dirs = patch_dirs(home, settings.source.as_deref());
+        for name in &a.patches {
+            let p = find_patch(name, &dirs)?;
+            if !patches
+                .iter()
+                .any(|q| q == &p || q.file_stem() == p.file_stem())
+            {
+                patches.push(p);
+            }
+        }
+    }
+    let composed = crate::profile::compose_with(&source, home, &patches, settings.safe)?;
+    // The base is the session without its agent, so without the agent's
+    // patches too.
+    let base = if patches.len() == settings.patches.len() {
+        composed.profile.clone()
+    } else {
+        crate::profile::compose_with(&source, home, &settings.patches, settings.safe)?.profile
+    };
     let mut effective = composed.profile;
-    if let Some(name) = &settings.agent {
-        let path = crate::agent::locate(name, home, workspace)?;
-        crate::agent::apply(&mut effective, &crate::agent::load(&path)?)?;
+    if let Some(a) = &agent {
+        crate::agent::apply(&mut effective, a)?;
     }
     if settings.codemax {
         let picks = if settings.safe {
@@ -374,6 +400,53 @@ config = { models = ["claude-plan/claude-opus-5-5", "commandcode/x"] }
                 "claude-plan/claude-opus-5-5",
                 "commandcode/x"
             ])
+        );
+    }
+
+    #[test]
+    fn an_agent_brings_its_patches_while_it_is_on() {
+        let home = tempfile::TempDir::new().unwrap();
+        let dir = home.path();
+        std::fs::create_dir_all(dir.join("agents")).unwrap();
+        std::fs::create_dir_all(dir.join("patches")).unwrap();
+        std::fs::write(
+            dir.join("agents/fixer.toml"),
+            "[agent]\ndescription = \"fixes\"\npatches = [\"extra\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("patches/extra.toml"),
+            "[[plugin]]\nslot = \"extra\"\nnative = \"tasks\"\n",
+        )
+        .unwrap();
+        let source = dir.join("p.toml");
+        std::fs::write(
+            &source,
+            "[[plugin]]\nslot = \"model\"\nnative = \"router\"\n",
+        )
+        .unwrap();
+        let session = dir.join("s");
+        std::fs::create_dir_all(&session).unwrap();
+        let mut s = Settings {
+            source: Some(source),
+            patches: vec![],
+            agent: Some("fixer".into()),
+            mode: ask(),
+            safe: false,
+            codemax: false,
+        };
+        let built = compose(&s, &session, dir, None).unwrap();
+        assert!(
+            built.effective.entry("extra").is_some(),
+            "the agent's patch"
+        );
+        assert!(built.base.entry("extra").is_none(), "not in the base");
+        assert!(s.patches.is_empty(), "not saved as the session's own");
+        s.agent = None;
+        let built = compose(&s, &session, dir, None).unwrap();
+        assert!(
+            built.effective.entry("extra").is_none(),
+            "gone with the agent"
         );
     }
 }

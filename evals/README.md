@@ -19,9 +19,9 @@ PDH's regression suite for self-made changes (Phase 10; docs/adr/0012-eval-gate.
 ```bash
 pdh eval run                      # the mock suite, gated against baseline.json
 pdh eval run --dist <plugins-dist> # a candidate plugin build
-pdh eval run --agent worker       # real models (baseline in $PDH_HOME/evals)
-pdh eval run --agent worker --task '*-mini-*'   # just the Rust-workspace tasks
-pdh eval run --agent worker --task '*-mini-*' --keep   # keep the sessions and workspaces to inspect
+pdh eval run --agent default      # real models on the coding profile (baseline in $PDH_HOME/evals)
+pdh eval run --agent default --task '*-mini-*'   # just the Rust-workspace tasks
+pdh eval run --agent default --task '*-mini-*' --keep   # keep the sessions and workspaces to inspect
 pdh eval run --record-golden && pdh eval run --update-baseline   # after an intended change
 ```
 
