@@ -126,6 +126,8 @@ pub struct TextInput {
     selecting: bool,
     /// Remembered x for Up/Down through rows of different lengths.
     goal_x: Option<Pixels>,
+    /// A secret (an API key): drawn as `*`, and copy and cut do nothing.
+    masked: bool,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -162,6 +164,15 @@ impl TextInput {
             layout: None,
             selecting: false,
             goal_x: None,
+            masked: false,
+        }
+    }
+
+    /// A one-line input for a secret: drawn as `*`, never copied out.
+    pub fn secret(placeholder: &str, cx: &mut Context<Self>) -> Self {
+        Self {
+            masked: true,
+            ..Self::new(placeholder, false, cx)
         }
     }
 
@@ -353,14 +364,14 @@ impl TextInput {
         self.moved(cx);
     }
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.buf.selection().is_empty() {
+        if !self.masked && !self.buf.selection().is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.buf.selected_text().to_owned(),
             ));
         }
     }
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.buf.selection().is_empty() {
+        if !self.masked && !self.buf.selection().is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.buf.selected_text().to_owned(),
             ));
@@ -651,6 +662,9 @@ fn display(input: &TextInput, window: &Window) -> (SharedString, Vec<TextRun>) {
     let style = window.text_style();
     let (text, color): (SharedString, Hsla) = if input.buf.is_empty() {
         (input.placeholder.clone(), theme::dim())
+    } else if input.masked {
+        // One `*` per byte, so offsets (cursor, selection) stay the same.
+        ("*".repeat(input.buf.text().len()).into(), style.color)
     } else {
         (input.buf.text().to_owned().into(), style.color)
     };

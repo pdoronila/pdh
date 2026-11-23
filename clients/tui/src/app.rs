@@ -90,6 +90,8 @@ pub enum Action {
     },
     /// Opens the main session (`session.main`), creating it on first use.
     OpenMain,
+    /// `/settings`: shows a summary of the Settings page in the status line.
+    ShowSettings,
     /// Takes a queued message back, or (`send`) sends it now.
     Unqueue {
         session: String,
@@ -179,6 +181,8 @@ pub enum Slash {
     Tasks,
     /// `/main`: the main session (ADR 0023).
     Main,
+    /// `/settings`: a summary of the Settings page (ADR 0024).
+    Settings,
 }
 
 /// `/agent planner`, `/model openrouter/deepseek/deepseek-v4-flash`, ...;
@@ -209,6 +213,7 @@ pub fn parse_slash(text: &str) -> Option<Slash> {
         ("/queue", "") => Some(Slash::Queue),
         ("/tasks", "") => Some(Slash::Tasks),
         ("/main", "") => Some(Slash::Main),
+        ("/settings", "") => Some(Slash::Settings),
         ("/unqueue", n) => n.parse().ok().map(|n| Slash::Unqueue(n, false)),
         ("/send", n) => n.parse().ok().map(|n| Slash::Unqueue(n, true)),
         _ => None,
@@ -799,10 +804,18 @@ impl App {
                             self.status = "opening the main session…".into();
                             return vec![Action::OpenMain];
                         }
+                        Slash::Settings => {
+                            self.status = "reading settings…".into();
+                            return vec![Action::ShowSettings];
+                        }
                         _ => {}
                     }
                     return vec![match slash {
-                        Slash::Queue | Slash::Unqueue(..) | Slash::Tasks | Slash::Main => {
+                        Slash::Queue
+                        | Slash::Unqueue(..)
+                        | Slash::Tasks
+                        | Slash::Main
+                        | Slash::Settings => {
                             unreachable!("handled above")
                         }
                         Slash::Agents => Action::ListAgents(session),
@@ -1236,3 +1249,39 @@ fn parse_load(text: &str) -> Option<(String, proto::PluginSource)> {
 pub use pdh_client::sessions::short;
 
 pub use pdh_client::sessions::{depth, nest};
+
+/// `/settings` in one line: each CLI's login, keys saved, plugins off. Full
+/// editing is the GUI's Settings page (Cmd-,).
+pub fn settings_summary(page: &serde_json::Value) -> String {
+    let list = |k: &str| page[k].as_array().cloned().unwrap_or_default();
+    let clis: Vec<String> = list("clis")
+        .iter()
+        .map(|c| {
+            let state = match (c["installed"].as_bool(), c["logged_in"].as_bool()) {
+                (Some(false), _) => "not installed",
+                (_, Some(true)) => "logged in",
+                (_, Some(false)) => "NOT logged in",
+                _ => "installed",
+            };
+            format!("{} {state}", c["name"].as_str().unwrap_or("?"))
+        })
+        .collect();
+    let keys = list("providers")
+        .iter()
+        .filter(|p| p["stored"] == true)
+        .count();
+    let off: Vec<String> = list("plugins")
+        .iter()
+        .filter(|p| p["enabled"] == false)
+        .filter_map(|p| p["slot"].as_str().map(str::to_owned))
+        .collect();
+    format!(
+        "{} · {keys} provider key(s) saved · plugins off: {} · edit in the GUI (Cmd-,)",
+        clis.join(", "),
+        if off.is_empty() {
+            "none".into()
+        } else {
+            off.join(", ")
+        }
+    )
+}

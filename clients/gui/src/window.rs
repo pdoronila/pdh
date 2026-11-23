@@ -47,6 +47,7 @@ actions!(
         NextSession,
         ShowChat,
         ShowMainView,
+        OpenSettings,
     ]
 );
 
@@ -258,6 +259,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-]", NextSession, c),
         KeyBinding::new("cmd-1", ShowChat, c),
         KeyBinding::new("cmd-2", ShowMainView, c),
+        KeyBinding::new("cmd-,", OpenSettings, c),
     ]);
 }
 
@@ -364,6 +366,8 @@ pub struct Root {
     pub(crate) terminal_grid: Option<(u16, u16)>,
     /// The `global` views' panel (the task list) is open.
     pub(crate) global_open: bool,
+    /// The Settings page (ADR 0024).
+    pub(crate) prefs: crate::settings::SettingsState,
     focus: FocusHandle,
     /// The chat, drawn as a cached view (see `chat.rs`).
     pub(crate) chat: Entity<ChatPane>,
@@ -501,6 +505,7 @@ impl Root {
             terminal_focus: cx.focus_handle(),
             terminal_grid: None,
             global_open: false,
+            prefs: Default::default(),
             focus,
             _subscriptions: subscriptions,
         }
@@ -634,6 +639,7 @@ impl Root {
             && self.dialog.is_none()
             && self.renaming.is_none()
             && self.picker.is_none()
+            && !self.prefs.open
             && idle
     }
 
@@ -710,6 +716,10 @@ impl Root {
                 self.attach_live();
             }
             Update::Event(session, event) => self.on_event(session, &event, cx),
+            Update::SettingsPage(page) => self.prefs.page = Some(page),
+            Update::SettingsResult(key, value) => {
+                self.prefs.results.insert(key, value);
+            }
             Update::Main(id) => {
                 self.status = "main session".into();
                 self.switch_to(&id, cx);
@@ -842,6 +852,7 @@ impl Root {
         }
         let title = sessions::title_of(&self.sessions, &session);
         if self.notify
+            && self.ui.notify
             && let Some(text) = sessions::notification(event, &title, watching)
         {
             notify(text);
@@ -1213,7 +1224,10 @@ impl Root {
             cx.notify();
             return;
         }
-        if self.dialog.take().is_some()
+        if self.prefs.open {
+            self.close_settings(cx);
+            self.focus_composer(window, cx);
+        } else if self.dialog.take().is_some()
             || self.picker.take().is_some()
             || self.renaming.take().is_some()
         {
@@ -1252,6 +1266,10 @@ impl Root {
             return;
         }
         let k = &e.keystroke;
+        // Keys typed on the Settings page are its fields', not shortcuts.
+        if self.prefs.open {
+            return;
+        }
         if self.dialog.is_none() && self.renaming.is_none() && self.popover_keys(k, cx) {
             cx.stop_propagation();
             cx.notify();
@@ -1368,6 +1386,13 @@ impl Render for Root {
             .on_action(cx.listener(Self::on_toggle_panels))
             .on_action(cx.listener(Self::on_toggle_terminal))
             .on_action(cx.listener(Self::on_escape))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                if this.prefs.open {
+                    this.close_settings(cx);
+                } else {
+                    this.open_settings(cx);
+                }
+            }))
             .on_action(cx.listener(Self::on_focus_composer))
             .on_action(cx.listener(Self::on_prev))
             .on_action(cx.listener(Self::on_next))
@@ -1406,6 +1431,7 @@ impl Render for Root {
                             .children(self.main_tab_bar(cx))
                             .child(match self.main_chosen() {
                                 Some((p, v)) => self.main_view(&p, &v, cx),
+                                None if self.prefs.open => self.settings_view(cx),
                                 None => ChatPane::element(&self.chat).into_any_element(),
                             })
                             .children(self.bottom_view(cx))
@@ -1528,6 +1554,18 @@ impl Root {
                         theme::red()
                     })
                     .child(self.status.clone()),
+            )
+            .child(
+                icon_button("open-settings", "⚙", "Settings (Cmd-,)")
+                    .debug_selector(|| "open-settings".into())
+                    .when(self.prefs.open, |b| b.text_color(theme::accent()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.prefs.open {
+                            this.close_settings(cx);
+                        } else {
+                            this.open_settings(cx);
+                        }
+                    })),
             )
             .child(
                 button("new-session", "+ New", theme::accent())
@@ -3913,5 +3951,115 @@ mod tests {
             bottom(code),
             bottom(bubble)
         );
+    }
+    fn settings_page() -> serde_json::Value {
+        json!({
+            "keychain": true,
+            "clis": [{ "name": "claude", "title": "Claude Code", "installed": true, "version": "2.1 (Claude Code)",
+                       "logged_in": false, "login_cmd": "claude auth login", "used_by": "claude-plan", "install": "" }],
+            "providers": [{ "id": "openrouter", "title": "OpenRouter", "env": "OPENROUTER_API_KEY", "stored": false }],
+            "credentials": [],
+            "plugins": [
+                { "slot": "web-search", "source": "web-search", "enabled": true, "required": false },
+                { "slot": "model", "source": "router", "enabled": true, "required": true }
+            ],
+            "patches": [{ "name": "rust-hooks", "about": "cargo check after edits", "on": false }],
+            "budgets": {},
+            "general": { "default_profile": "coding", "profiles": ["coding", "main"], "aws": {} },
+            "file": "/tmp/settings.toml"
+        })
+    }
+
+    #[gpui::test]
+    fn the_settings_page_saves_keys_toggles_plugins_and_logs_in(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let mut main = session("m");
+        main.role = Some("main".into());
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![main, session("s")]), cx);
+        });
+        paint(cx);
+        h.sent();
+        let gear = cx.debug_bounds("open-settings").expect("the ⚙ button");
+        cx.simulate_click(gear.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::SettingsGet));
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::SettingsPage(settings_page()), cx)
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("settings-page").is_some());
+        // CLIs: Log in runs the login in the main session's terminal.
+        let login = cx.debug_bounds("login-claude").expect("Log in");
+        cx.simulate_click(login.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::TerminalRun {
+            session: "m".into(),
+            cmd: "claude auth login".into()
+        }));
+        assert!(
+            h.root
+                .read_with(cx, |r, _| r.ui.terminal_open && !r.prefs.open)
+        );
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r.current.clone()).as_deref(),
+            Some("m")
+        );
+        // Back to Settings: Providers & keys.
+        h.root.update(cx, |root, cx| root.open_settings(cx));
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::SettingsPage(settings_page()), cx);
+            root.prefs.section = 1;
+        });
+        paint(cx);
+        h.sent();
+        let field = h
+            .root
+            .read_with(cx, |r, _| {
+                r.prefs.inputs.get("openrouter:OPENROUTER_API_KEY").cloned()
+            })
+            .expect("the key field");
+        field.update(cx, |i, cx| i.set_text("sk-or-secret-xyz", cx));
+        let save = cx.debug_bounds("save-openrouter").expect("Save");
+        cx.simulate_click(save.center(), Modifiers::none());
+        let sent = h.sent();
+        assert!(
+            sent.contains(&Cmd::SettingsCredential(proto::SettingsCredential {
+                name: "OPENROUTER_API_KEY".into(),
+                value: Some("sk-or-secret-xyz".into()),
+            }))
+        );
+        assert!(
+            !format!("{sent:?}").contains("sk-or-secret-xyz"),
+            "Debug hides the key"
+        );
+        assert_eq!(
+            field.read_with(cx, |i, _| i.text().to_owned()),
+            "",
+            "the field is cleared"
+        );
+        let test = cx.debug_bounds("test-openrouter").expect("Test");
+        cx.simulate_click(test.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::SettingsTest("openrouter".into())));
+        // Plugins: a toggle sends the change; a required one does nothing.
+        h.root.update(cx, |root, _| root.prefs.section = 2);
+        paint(cx);
+        let off = cx
+            .debug_bounds("toggle-plugin-web-search")
+            .expect("its toggle");
+        cx.simulate_click(off.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::SettingsPlugin {
+            slot: "web-search".into(),
+            enabled: false
+        }));
+        let locked = cx
+            .debug_bounds("toggle-plugin-model")
+            .expect("model's toggle");
+        cx.simulate_click(locked.center(), Modifiers::none());
+        assert!(
+            h.sent().is_empty(),
+            "a required plugin can't be switched off"
+        );
+        // Escape closes the page.
+        cx.simulate_keystrokes("escape");
+        assert!(!h.root.read_with(cx, |r, _| r.prefs.open));
     }
 }

@@ -861,12 +861,26 @@ impl Sessions {
         std::fs::create_dir_all(&dir)
             .map_err(|e| DaemonError::Profile(format!("{}: {e}", dir.display())))?;
         let safe = req.safe || self.config.safe;
+        // Patches switched on in Settings (ADR 0024) join every new session.
+        let mut patches = req.patches.clone();
+        if !safe {
+            let dirs = crate::settings::patch_dirs(&self.config.home, Some(&req.profile));
+            for name in crate::user_settings::UserSettings::load(&self.config.home)?.patches {
+                match crate::settings::find_patch(&name, &dirs) {
+                    Ok(p) if !patches.contains(&p) => patches.push(p),
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "a default patch from Settings is missing")
+                    }
+                }
+            }
+        }
         let mut settings = crate::settings::Settings {
             source: Some(
                 std::path::absolute(&req.profile)
                     .map_err(|e| DaemonError::Profile(e.to_string()))?,
             ),
-            patches: req.patches.clone(),
+            patches,
             agent: req.agent.clone(),
             mode: "ask".into(),
             safe,

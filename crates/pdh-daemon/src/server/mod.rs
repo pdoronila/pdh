@@ -8,6 +8,7 @@
 mod conn;
 pub(crate) mod queue;
 pub(crate) mod sessions;
+mod settings_page;
 pub mod upgrade;
 
 use std::net::SocketAddr;

@@ -7,10 +7,12 @@
 
 pub mod agent;
 pub mod catalog;
+pub mod clis;
 pub mod credentials;
 pub mod eval;
 pub mod export;
 pub mod git;
+pub mod keys;
 mod log_tail;
 pub mod logcli;
 pub mod mode;
@@ -27,6 +29,7 @@ pub mod settings;
 pub mod skills;
 pub mod subagent;
 pub mod tasks;
+pub mod user_settings;
 
 use std::path::PathBuf;
 

@@ -650,3 +650,23 @@ fn slash_main_opens_the_main_session_and_agents_show_under_sessions() {
     assert!(screen.contains("from Main"), "{screen}");
     assert!(screen.contains("◆ Main"), "{screen}");
 }
+
+#[test]
+fn slash_settings_asks_for_the_page_and_sums_it_up() {
+    let events = fixture();
+    let mut app = app_with(&events);
+    for c in "/settings".chars() {
+        app.on_key(key(KeyCode::Char(c)));
+    }
+    assert_eq!(app.on_key(key(KeyCode::Enter)), vec![Action::ShowSettings]);
+    let line = crate::app::settings_summary(&serde_json::json!({
+        "clis": [{ "name": "claude", "installed": true, "logged_in": false },
+                 { "name": "devin", "installed": false }],
+        "providers": [{ "id": "openrouter", "stored": true }],
+        "plugins": [{ "slot": "web-search", "enabled": false }, { "slot": "fs", "enabled": true }],
+    }));
+    assert_eq!(
+        line,
+        "claude NOT logged in, devin not installed · 1 provider key(s) saved · plugins off: web-search · edit in the GUI (Cmd-,)"
+    );
+}

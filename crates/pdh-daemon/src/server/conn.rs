@@ -186,6 +186,22 @@ impl Connection {
             Call::SessionCreate(req) => to_value(s.create(req).await.map_err(failed)?),
             Call::SessionList(_) => to_value(s.list().await),
             Call::SessionMain(req) => to_value(s.main(req.profile).await.map_err(failed)?),
+            Call::SettingsGet(_) => s.settings_get().await.map_err(failed)?,
+            Call::SettingsCredential(req) => s
+                .settings_credential(&req.name, req.value)
+                .await
+                .map_err(failed)?,
+            Call::SettingsPlugin(req) => s
+                .settings_plugin(&req.slot, req.enabled)
+                .await
+                .map_err(failed)?,
+            Call::SettingsPatch(req) => {
+                s.settings_patch(&req.name, req.on).await.map_err(failed)?
+            }
+            Call::SettingsBudgets(req) => s.settings_budgets(&req.budgets).await.map_err(failed)?,
+            Call::SettingsGeneral(req) => s.settings_general(&req.general).await.map_err(failed)?,
+            Call::SettingsCheck(req) => s.settings_check(&req.cli).await.map_err(failed)?,
+            Call::SettingsTest(req) => s.settings_test(&req.provider).await.map_err(failed)?,
             Call::SessionAttach(_) => {
                 return Err(RpcError::new(
                     code::INTERNAL,

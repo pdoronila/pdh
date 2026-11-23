@@ -24,6 +24,9 @@ pdh-credentials.workspace = true
 rpassword = "7"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+# AWS SigV4 for the Settings page's Bedrock test (plugins/model-bedrock/src/sigv4.rs).
+hmac = "0.12"
+sha2 = "0.10"
 pdh-index.workspace = true
 pdh-kernel.workspace = true
 pdh-log.workspace = true

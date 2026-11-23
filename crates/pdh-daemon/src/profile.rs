@@ -376,28 +376,28 @@ const BUILT_IN_WASM: [(&str, &str, Option<&str>); 4] = [
 ];
 
 /// One patch entry: like [`Entry`] but every field optional, plus `remove`.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchEntry {
     pub slot: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wasm: Option<PathBuf>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<PathBuf>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<Vec<String>>,
-    #[serde(default, rename = "as")]
+    #[serde(default, rename = "as", skip_serializing_if = "Option::is_none")]
     pub provide_as: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirs: Option<Vec<PathBuf>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<PathBuf>,
     /// Drop this slot.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remove: bool,
 }
 
@@ -483,7 +483,38 @@ pub fn compose_with(
         .then_some(home_file)
         .into_iter()
         .chain(patches.iter().cloned());
+    // The Settings page's layer (ADR 0024) comes after the home patch and
+    // before `--patch` files.
+    let settings_file = crate::user_settings::path(home);
+    let mut switched_off: Vec<String> = Vec::new();
+    let mut files: Vec<PathBuf> = files.collect();
+    let cli_patches = files.split_off(usize::from(home_patch(home).is_file() && !safe));
     for file in files {
+        let text = read(&file)?;
+        layers.push(Layer {
+            source: file.display().to_string(),
+            hash: hash(&text),
+        });
+        let patch = parse_patch(&text, &file.display().to_string(), &absolute_dir(&file))?;
+        apply(&mut out, patch);
+    }
+    if !safe && settings_file.is_file() {
+        let text = read(&settings_file)?;
+        let settings = crate::user_settings::UserSettings::load(home)?;
+        layers.push(Layer {
+            source: settings_file.display().to_string(),
+            hash: hash(&text),
+        });
+        switched_off = settings.disabled();
+        apply(
+            &mut out,
+            Patch {
+                plugins: settings.plugins,
+                redaction: Redaction::default(),
+            },
+        );
+    }
+    for file in cli_patches {
         let text = read(&file)?;
         layers.push(Layer {
             source: file.display().to_string(),
@@ -511,6 +542,10 @@ pub fn compose_with(
     out.migrate();
     for (slot, plugin, folder) in BUILT_IN_WASM {
         let dist = out.dist_for(plugin);
+        // A built-in switched off in Settings stays off.
+        if switched_off.iter().any(|s| s == slot) {
+            continue;
+        }
         if out.entry(slot).is_none() && dist.is_absolute() {
             out.plugins.push(Entry {
                 slot: slot.into(),

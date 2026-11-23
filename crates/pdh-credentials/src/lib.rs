@@ -150,14 +150,24 @@ pub const PRESETS: &[Preset] = &[
         help: "Command Code Provider API key (plan with API access)",
     },
     Preset {
+        provider: "bedrock-key-id",
+        env: "AWS_ACCESS_KEY_ID",
+        help: "AWS Bedrock: access key ID (or leave empty to use an AWS profile / SSO from ~/.aws)",
+    },
+    Preset {
+        provider: "bedrock-secret",
+        env: "AWS_SECRET_ACCESS_KEY",
+        help: "AWS Bedrock: secret access key",
+    },
+    Preset {
+        provider: "bedrock-session-token",
+        env: "AWS_SESSION_TOKEN",
+        help: "AWS Bedrock: session token (temporary credentials only)",
+    },
+    Preset {
         provider: "openai",
         env: "OPENAI_API_KEY",
         help: "platform.openai.com/api-keys",
-    },
-    Preset {
-        provider: "deepseek",
-        env: "DEEPSEEK_API_KEY",
-        help: "platform.deepseek.com",
     },
     Preset {
         provider: "tavily",

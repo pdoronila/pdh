@@ -55,8 +55,11 @@ pub fn patch_dirs(home: &Path, source: Option<&Path>) -> Vec<PathBuf> {
     let mut out = vec![home.join("patches")];
     if let Some(dir) = source.and_then(Path::parent) {
         out.push(dir.join("patches"));
+        // External agents (Claude Code, Codex, Devin) are patches too.
+        out.push(dir.join("agents-external"));
     }
     out.push(PathBuf::from("profiles/patches"));
+    out.push(PathBuf::from("profiles/agents-external"));
     out
 }
 

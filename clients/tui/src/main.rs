@@ -258,6 +258,10 @@ async fn perform(
     let client = c.client.clone();
     let tx = results.clone();
     match action {
+        Action::ShowSettings => match client.call(proto::SettingsGet {}).await {
+            Ok(page) => app.status = crate::app::settings_summary(&page),
+            Err(e) => app.status = format!("settings: {e}"),
+        },
         Action::OpenMain => match client.call(proto::SessionMain { profile: None }).await {
             Ok(main) => {
                 let id = main.session_id;

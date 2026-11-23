@@ -1,0 +1,57 @@
+# 0024: A Settings page, its layer, and secrets that stay in the daemon
+
+Status: accepted (2026-11-22).
+
+## Context
+Setting PDH up meant editing TOML and running commands: `pdh auth add`, `claude` then `/login`, profile patches, agent files for budgets. The GUI had no plugin UI. Nothing showed whether Claude Code or Codex was installed or logged in, and an expired Claude login made every turn fail with nothing pointing at the cause.
+
+## Decisions
+1. **A layer the page owns: `$PDH_HOME/settings.toml`.** It is composed after `profile.patch.toml` (which stays yours to edit by hand) and before `--patch` files. It is recorded in `layers`, and skipped in `--safe`. The daemon rewrites it whole. It holds:
+   - `[[plugin]]` entries, as in a patch:
+     - `remove = true` for plugins switched off. A switched-off built-in slot (catalog, budgets) is no longer re-added;
+     - the `model` slot's budgets, deep-merged into the router config: `daily_budget`, `session_budget`, `budget`, `ask_to_extend`;
+   - `patches`: names every new session starts with, which `session.create` adds;
+   - `default_profile`;
+   - `aws` (Bedrock's region and profile);
+   - `clis` (a command per CLI when it isn't the one on `PATH`).
+2. **Protocol (additive):**
+   - **`settings.get`:** the whole page. It has:
+     - CLIs (probed);
+     - providers and every credential preset, as stored yes/no;
+     - the default profile's slots (enabled, or locked as required);
+     - patches (with `agents-external/`);
+     - budgets and general.
+   - **Changes:** `settings.credential`, `settings.plugin`, `settings.patch`, `settings.budgets` and `settings.general` each change the file or the keychain and answer the page again.
+   - **`settings.check {cli}`** probes one CLI again. **`settings.test {provider}`** lists the provider's models with its saved key.
+3. **Secrets stay in the daemon:**
+   - **Write-only:** a key is written to the keychain (`settings.credential`), and no method returns it.
+   - **On the page:** the page reports stored yes/no.
+   - **Test:** it uses the key inside the daemon and answers a count, a few model names, or the provider's error.
+   - **Debug output:** `SettingsCredential`'s Debug redacts the value.
+   - **In the GUI:** key fields draw `*` per byte, can't be copied or cut, are cleared when saved, and are dropped when the page closes.
+4. **Agent CLIs** (`clis.rs`) are probed from the daemon, so with the `PATH` its plugins get, and each probe has a 10 s timeout:
+
+   | CLI | Login check | Login command |
+   |---|---|---|
+   | Claude Code | `claude auth status --json` (`loggedIn`, method, expiry) | `claude auth login` |
+   | Codex | `codex login status` | `codex login` |
+   | Devin | not known: there's no status command, so it shows as unknown | `devin` |
+
+   **Log in** runs the login command in a terminal tab of the main session (or the open one), using `terminal.run`, so the CLI's own sign-in flow runs as usual. Devin joins as an ACP agent (`profiles/agents-external/devin.toml`: `devin acp`), the way Codex can.
+5. **Provider tests** (`keys.rs`):
+   - **OpenRouter and Command Code:** OpenAI-compatible `GET /models`.
+   - **Anthropic (key or setup-token):** `GET /v1/models`. These three reuse `catalog::fetch`.
+   - **Bedrock:** `ListFoundationModels`, signed with SigV4. It uses the key pair saved in Settings (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, new presets), or else the standard AWS chain with the profile and region from Settings. The signer is `plugins/model-bedrock/src/sigv4.rs`, compiled into the daemon too, so one implementation is tested against AWS's test suite.
+6. **The page** opens from the GUI header (⚙) or Cmd-,. Its sections are Agent CLIs, Providers & keys, Plugins (and patches), Budgets, and General: the default profile, plus this window's notifications and auto-restart, which live in `gui.json`.
+   - **Applying changes:** they apply to new sessions. **Apply to open sessions** sends `session.configure {refresh}` (ADR 0018) to each loaded session.
+   - **Keys:** while the page is open, the window's single-key shortcuts are off.
+   - **TUI:** `/settings` shows a one-line summary.
+
+## Consequences
+- **No kernel or WIT change.** The protocol change is additive (`PROTOCOL_VERSION` stays 1).
+- **Two hand-editable files** compose before CLI patches: `profile.patch.toml` and `settings.toml`. The page never touches the first.
+- **Not done:**
+  - per-session plugin editing in the GUI (the TUI's Plugins tab has it);
+  - editing agents (`agents/*.toml`);
+  - a ledger spend readout on the Budgets page;
+  - Devin's login state.

@@ -33,6 +33,8 @@ pub struct GuiState {
     pub agents_collapsed: bool,
     /// Sessions showing their subagents (the rest fold them away).
     pub open_sessions: std::collections::BTreeSet<String>,
+    /// Desktop notifications when an agent finishes or waits (Settings).
+    pub notify: bool,
 }
 
 impl Default for GuiState {
@@ -52,6 +54,7 @@ impl Default for GuiState {
             sessions_collapsed: false,
             agents_collapsed: false,
             open_sessions: Default::default(),
+            notify: true,
         }
     }
 }

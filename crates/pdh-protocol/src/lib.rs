@@ -205,6 +205,22 @@ pub enum Call {
     SessionList(SessionList),
     #[serde(rename = "session.main")]
     SessionMain(SessionMain),
+    #[serde(rename = "settings.get")]
+    SettingsGet(SettingsGet),
+    #[serde(rename = "settings.credential")]
+    SettingsCredential(SettingsCredential),
+    #[serde(rename = "settings.plugin")]
+    SettingsPlugin(SettingsPlugin),
+    #[serde(rename = "settings.patch")]
+    SettingsPatch(SettingsPatch),
+    #[serde(rename = "settings.budgets")]
+    SettingsBudgets(SettingsBudgets),
+    #[serde(rename = "settings.general")]
+    SettingsGeneral(SettingsGeneral),
+    #[serde(rename = "settings.check")]
+    SettingsCheck(SettingsCheck),
+    #[serde(rename = "settings.test")]
+    SettingsTest(SettingsTest),
     #[serde(rename = "session.attach")]
     SessionAttach(SessionAttach),
     #[serde(rename = "session.detach")]
@@ -288,6 +304,14 @@ impl Call {
             Call::SessionCreate(_) => SessionCreate::NAME,
             Call::SessionList(_) => SessionList::NAME,
             Call::SessionMain(_) => SessionMain::NAME,
+            Call::SettingsGet(_) => SettingsGet::NAME,
+            Call::SettingsCredential(_) => SettingsCredential::NAME,
+            Call::SettingsPlugin(_) => SettingsPlugin::NAME,
+            Call::SettingsPatch(_) => SettingsPatch::NAME,
+            Call::SettingsBudgets(_) => SettingsBudgets::NAME,
+            Call::SettingsGeneral(_) => SettingsGeneral::NAME,
+            Call::SettingsCheck(_) => SettingsCheck::NAME,
+            Call::SettingsTest(_) => SettingsTest::NAME,
             Call::SessionAttach(_) => SessionAttach::NAME,
             Call::SessionDetach(_) => SessionDetach::NAME,
             Call::SessionClose(_) => SessionClose::NAME,
@@ -468,6 +492,87 @@ pub struct MainSession {
     pub created: bool,
 }
 method!(SessionMain, SessionMain, "session.main", MainSession);
+
+// ---- the Settings page (ADR 0024) -----------------------------------------
+// Each changing method rewrites `$PDH_HOME/settings.toml` (or the keychain)
+// and answers the whole page again, like `settings.get`.
+
+/// The whole page: CLIs, provider keys (stored yes/no, never values),
+/// plugins and patches of the default profile, budgets, general.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsGet {}
+method!(SettingsGet, SettingsGet, "settings.get", Value);
+
+/// Saves a key in the keychain (`value`), or removes it (`null`). `name` is
+/// a preset (`openrouter`) or an env name. Write-only: no method reads it.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsCredential {
+    pub name: String,
+    #[serde(default)]
+    pub value: Option<String>,
+}
+
+impl std::fmt::Debug for SettingsCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SettingsCredential")
+            .field("name", &self.name)
+            .field("value", &self.value.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+method!(
+    SettingsCredential,
+    SettingsCredential,
+    "settings.credential",
+    Value
+);
+
+/// Switches a plugin slot on or off for new sessions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsPlugin {
+    pub slot: String,
+    pub enabled: bool,
+}
+method!(SettingsPlugin, SettingsPlugin, "settings.plugin", Value);
+
+/// A patch every new session starts with (`on`), or not.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsPatch {
+    pub name: String,
+    pub on: bool,
+}
+method!(SettingsPatch, SettingsPatch, "settings.patch", Value);
+
+/// `{daily_budget, session_budget, budget: {tokens, dollars}, ask_to_extend}`;
+/// a key set to `null` clears it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsBudgets {
+    pub budgets: Value,
+}
+method!(SettingsBudgets, SettingsBudgets, "settings.budgets", Value);
+
+/// `{default_profile?, aws: {region?, profile?}?, clis: {name: [command]}?}`;
+/// only the keys given change.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsGeneral {
+    pub general: Value,
+}
+method!(SettingsGeneral, SettingsGeneral, "settings.general", Value);
+
+/// Probes one CLI again (`claude`, `codex`, `devin`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsCheck {
+    pub cli: String,
+}
+method!(SettingsCheck, SettingsCheck, "settings.check", Value);
+
+/// Lists a provider's models with its saved key: `{ok, count, sample}` or
+/// `{ok: false, error}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsTest {
+    pub provider: String,
+}
+method!(SettingsTest, SettingsTest, "settings.test", Value);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionAttach {

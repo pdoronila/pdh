@@ -1,0 +1,9 @@
+# Devin as a subagent tool: `devin.task {prompt}` runs Devin's CLI as an
+# ACP server (`devin acp`, JSON-RPC over stdio) in the workspace, with its
+# tool calls mapped into PDH's log. Install and sign in to the Devin CLI
+# first (Settings › Agent CLIs › Log in).
+
+[[plugin]]
+slot = "devin"
+process = "../../plugins-dist/agent-cli"
+config = { agents = [{ name = "devin", kind = "acp", acp_command = ["devin", "acp"] }] }

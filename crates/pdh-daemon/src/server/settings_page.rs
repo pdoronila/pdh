@@ -1,0 +1,289 @@
+//! The Settings page's methods (ADR 0024): `settings.get` builds the page;
+//! the others change `$PDH_HOME/settings.toml` (or the keychain) and answer
+//! the page again. Secret values are written, never read back: the page
+//! says whether each key is stored.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::sessions::Sessions;
+use crate::DaemonError;
+use crate::user_settings::UserSettings;
+
+/// Slots every session needs: Settings will not switch them off.
+pub const REQUIRED: [&str; 9] = [
+    "model",
+    "policy",
+    "loop",
+    "registry",
+    "session",
+    "exec",
+    "prompt",
+    "prompt-base",
+    "credentials",
+];
+
+impl Sessions {
+    fn user_settings(&self) -> Result<UserSettings, DaemonError> {
+        UserSettings::load(&self.config.home)
+    }
+
+    /// The default profile's file: Settings' choice, else `coding`.
+    fn default_profile_path(&self, s: &UserSettings) -> Option<PathBuf> {
+        let home = &self.config.home;
+        let name = s.default_profile.clone().unwrap_or_else(|| "coding".into());
+        crate::profile::locate(&name, home).ok().or_else(|| {
+            crate::profile::list(home, None)
+                .into_iter()
+                .find(|p| p.name == name)
+                .map(|p| p.path)
+        })
+    }
+
+    /// A key's value from the keychain, else the daemon's env (for tests
+    /// and the Test button; never sent to a client).
+    fn key(&self, name: &str) -> Option<String> {
+        self.config
+            .credentials
+            .as_ref()
+            .and_then(|c| c.get(name).ok().flatten())
+            .or_else(|| std::env::var(name).ok().filter(|v| !v.is_empty()))
+    }
+
+    pub async fn settings_get(&self) -> Result<Value, DaemonError> {
+        let s = self.user_settings()?;
+        let home = &self.config.home;
+        let stored = self
+            .config
+            .credentials
+            .as_ref()
+            .map(pdh_credentials::Credentials::names)
+            .unwrap_or_default();
+        let credentials: Vec<Value> = pdh_credentials::PRESETS
+            .iter()
+            .map(|p| {
+                json!({ "provider": p.provider, "env": p.env, "help": p.help,
+                        "stored": stored.contains(p.env),
+                        "in_env": std::env::var(p.env).is_ok_and(|v| !v.is_empty()) })
+            })
+            .collect();
+        let custom: Vec<&String> = stored
+            .iter()
+            .filter(|n| !pdh_credentials::PRESETS.iter().any(|p| p.env == n.as_str()))
+            .collect();
+        let providers: Vec<Value> = crate::keys::PROVIDERS
+            .iter()
+            .map(|(id, title, env)| {
+                json!({ "id": id, "title": title, "env": env,
+                        "stored": stored.contains(*env) || self.key(env).is_some() })
+            })
+            .collect();
+        let profile = self.default_profile_path(&s);
+        let plugins = match &profile {
+            Some(p) => plugins_of(p, home, &s),
+            None => Vec::new(),
+        };
+        let patches = patches_of(home, profile.as_deref(), &s);
+        let profiles: Vec<String> = crate::profile::list(home, None)
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        Ok(json!({
+            "clis": crate::clis::probe_all(&s.clis).await,
+            "providers": providers,
+            "credentials": credentials,
+            "custom_credentials": custom,
+            "keychain": self.config.credentials.is_some(),
+            "plugins": plugins,
+            "patches": patches,
+            "budgets": s.budgets(),
+            "general": { "default_profile": s.default_profile.clone().unwrap_or_else(|| "coding".into()),
+                         "profiles": profiles, "aws": s.aws, "clis": s.clis },
+            "file": crate::user_settings::path(home),
+        }))
+    }
+
+    pub async fn settings_credential(
+        &self,
+        name: &str,
+        value: Option<String>,
+    ) -> Result<Value, DaemonError> {
+        let creds = self.config.credentials.as_ref().ok_or_else(|| {
+            DaemonError::Profile(
+                "this daemon has no keychain (started with credentials off)".into(),
+            )
+        })?;
+        let env =
+            pdh_credentials::env_name(name).map_err(|e| DaemonError::Profile(e.to_string()))?;
+        match value.filter(|v| !v.trim().is_empty()) {
+            Some(v) => creds
+                .set(&env, v.trim())
+                .map_err(|e| DaemonError::Profile(e.to_string()))?,
+            None => {
+                creds
+                    .delete(&env)
+                    .map_err(|e| DaemonError::Profile(e.to_string()))?;
+            }
+        }
+        self.settings_get().await
+    }
+
+    pub async fn settings_plugin(&self, slot: &str, enabled: bool) -> Result<Value, DaemonError> {
+        if !enabled && REQUIRED.contains(&slot) {
+            return Err(DaemonError::Profile(format!(
+                "{slot} is needed by every session; it can't be switched off"
+            )));
+        }
+        let mut s = self.user_settings()?;
+        s.set_plugin(slot, enabled);
+        s.save(&self.config.home)?;
+        self.settings_get().await
+    }
+
+    pub async fn settings_patch(&self, name: &str, on: bool) -> Result<Value, DaemonError> {
+        let mut s = self.user_settings()?;
+        s.set_patch(name, on);
+        s.save(&self.config.home)?;
+        self.settings_get().await
+    }
+
+    pub async fn settings_budgets(&self, budgets: &Value) -> Result<Value, DaemonError> {
+        let mut s = self.user_settings()?;
+        s.set_budgets(budgets);
+        s.save(&self.config.home)?;
+        self.settings_get().await
+    }
+
+    pub async fn settings_general(&self, general: &Value) -> Result<Value, DaemonError> {
+        let mut s = self.user_settings()?;
+        let text = |v: &Value| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+        };
+        if let Some(p) = general.get("default_profile") {
+            s.default_profile = text(p);
+        }
+        if let Some(aws) = general.get("aws") {
+            if let Some(r) = aws.get("region") {
+                s.aws.region = text(r);
+            }
+            if let Some(p) = aws.get("profile") {
+                s.aws.profile = text(p);
+            }
+        }
+        if let Some(clis) = general.get("clis").and_then(Value::as_object) {
+            for (name, cmd) in clis {
+                let cmd: Vec<String> = match cmd {
+                    Value::String(c) => c.split_whitespace().map(str::to_owned).collect(),
+                    Value::Array(a) => a
+                        .iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if cmd.is_empty() {
+                    s.clis.remove(name);
+                } else {
+                    s.clis.insert(name.clone(), cmd);
+                }
+            }
+        }
+        s.save(&self.config.home)?;
+        self.settings_get().await
+    }
+
+    pub async fn settings_check(&self, cli: &str) -> Result<Value, DaemonError> {
+        let s = self.user_settings()?;
+        let c = crate::clis::CLIS
+            .iter()
+            .find(|c| c.name == cli)
+            .ok_or_else(|| DaemonError::Profile(format!("no CLI {cli}")))?;
+        Ok(crate::clis::probe(c, s.clis.get(cli).map(Vec::as_slice)).await)
+    }
+
+    pub async fn settings_test(&self, provider: &str) -> Result<Value, DaemonError> {
+        let s = self.user_settings()?;
+        Ok(crate::keys::test(
+            provider,
+            |name| self.key(name),
+            &s.aws,
+            &crate::keys::Endpoints::default(),
+        )
+        .await)
+    }
+}
+
+/// The default profile's slots, with the ones switched off in Settings.
+fn plugins_of(profile: &Path, home: &Path, s: &UserSettings) -> Vec<Value> {
+    let composed = match crate::profile::compose(profile, home, &[]) {
+        Ok(c) => c,
+        Err(error) => return vec![json!({ "error": error.to_string() })],
+    };
+    let mut out: Vec<Value> = composed
+        .profile
+        .plugins
+        .iter()
+        .map(|e| {
+            let source = e
+                .native
+                .clone()
+                .map(|n| format!("native {n}"))
+                .or_else(|| {
+                    e.wasm
+                        .as_ref()
+                        .and_then(|w| w.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                })
+                .or_else(|| {
+                    e.process
+                        .as_ref()
+                        .and_then(|w| w.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                })
+                .unwrap_or_default();
+            json!({ "slot": e.slot, "source": source, "enabled": true,
+                    "required": REQUIRED.contains(&e.slot.as_str()) })
+        })
+        .collect();
+    for slot in s.disabled() {
+        out.push(json!({ "slot": slot, "source": "", "enabled": false, "required": false }));
+    }
+    out
+}
+
+/// Every patch file the default profile can take, and whether new sessions
+/// start with it.
+fn patches_of(home: &Path, profile: Option<&Path>, s: &UserSettings) -> Vec<Value> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for dir in crate::settings::patch_dirs(home, profile) {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+            .collect();
+        files.sort();
+        for f in files {
+            let Some(name) = f.file_stem().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let about = std::fs::read_to_string(&f)
+                .ok()
+                .and_then(|t| {
+                    t.lines()
+                        .find_map(|l| l.strip_prefix('#').map(|c| c.trim().to_owned()))
+                })
+                .unwrap_or_default();
+            out.push(json!({ "name": name, "about": about, "on": s.patches.contains(&name) }));
+        }
+    }
+    out
+}

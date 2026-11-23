@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use pdh_client::pdh_protocol::{self as proto, Event, Notice};
 use pdh_client::{Client, ClientError, Endpoint};
+use serde_json::Value;
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -26,6 +27,32 @@ pub enum Cmd {
         /// While a turn runs: steer into it or queue (ADR 0021).
         when: Option<proto::When>,
     },
+    /// The Settings page (ADR 0024).
+    SettingsGet,
+    /// A key for the keychain (its Debug never shows the value).
+    SettingsCredential(proto::SettingsCredential),
+    SettingsPlugin {
+        slot: String,
+        enabled: bool,
+    },
+    SettingsPatch {
+        name: String,
+        on: bool,
+    },
+    SettingsBudgets(Value),
+    SettingsGeneral(Value),
+    /// Probe one CLI again.
+    SettingsCheck(String),
+    /// List a provider's models with its saved key.
+    SettingsTest(String),
+    /// Runs `cmd` in a new terminal tab of `session` (a CLI's login).
+    TerminalRun {
+        session: String,
+        cmd: String,
+    },
+    /// Re-reads every listed session's profile (Settings' "Apply to open
+    /// sessions").
+    RefreshAll(Vec<String>),
     /// Opens the main session (ADR 0023), creating it on first use with
     /// `profile` (the listed `main` profile, if the window knows it).
     OpenMain {
@@ -154,6 +181,10 @@ pub enum Update {
     Created(String),
     /// The main session's id (`session.main`).
     Main(String),
+    /// The Settings page as the daemon sees it.
+    SettingsPage(Value),
+    /// One check or test's answer: `("cli:claude" | "test:openrouter", …)`.
+    SettingsResult(String, Value),
     Status(String),
     /// Something went wrong that a person must see: the note banner above
     /// the composer (like a command's `{note}`), not just the status line.
@@ -458,6 +489,68 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 )),
                 Err(e) => note(format!("`{command}` failed: {}", reason(&e))),
             }
+        }
+        Cmd::SettingsGet => settings(client, proto::SettingsGet {}, up).await,
+        Cmd::SettingsCredential(req) => settings(client, req, up).await,
+        Cmd::SettingsPlugin { slot, enabled } => {
+            settings(client, proto::SettingsPlugin { slot, enabled }, up).await
+        }
+        Cmd::SettingsPatch { name, on } => {
+            settings(client, proto::SettingsPatch { name, on }, up).await
+        }
+        Cmd::SettingsBudgets(budgets) => {
+            settings(client, proto::SettingsBudgets { budgets }, up).await
+        }
+        Cmd::SettingsGeneral(general) => {
+            settings(client, proto::SettingsGeneral { general }, up).await
+        }
+        Cmd::SettingsCheck(cli) => {
+            let key = format!("cli:{cli}");
+            match client.call(proto::SettingsCheck { cli }).await {
+                Ok(v) => {
+                    let _ = up.send(Update::SettingsResult(key, v));
+                }
+                Err(e) => note(format!("The check failed: {}", reason(&e))),
+            }
+        }
+        Cmd::SettingsTest(provider) => {
+            let key = format!("test:{provider}");
+            match client.call(proto::SettingsTest { provider }).await {
+                Ok(v) => {
+                    let _ = up.send(Update::SettingsResult(key, v));
+                }
+                Err(e) => note(format!("The test failed: {}", reason(&e))),
+            }
+        }
+        Cmd::TerminalRun { session, cmd } => {
+            // An interactive login: don't wait for it to finish.
+            let r = client
+                .call(proto::TerminalRun {
+                    session_id: session,
+                    tab: None,
+                    cmd,
+                    idle_ms: Some(1_500),
+                    timeout_s: Some(5),
+                })
+                .await;
+            if let Err(e) = r {
+                note(format!("The login could not start: {}", reason(&e)));
+            }
+        }
+        Cmd::RefreshAll(ids) => {
+            for session_id in ids {
+                let _ = client
+                    .call(proto::SessionConfigure {
+                        session_id,
+                        mode: None,
+                        patches: None,
+                        agent: None,
+                        toggle_patch: None,
+                        refresh: true,
+                    })
+                    .await;
+            }
+            note("Open sessions now use the new settings.".into());
         }
         Cmd::OpenMain { profile } => match client.call(proto::SessionMain { profile }).await {
             Ok(main) => {
@@ -858,6 +951,21 @@ fn short(v: &serde_json::Value) -> String {
     match s.char_indices().nth(80) {
         Some((i, _)) => format!("{}…", &s[..i]),
         None => s,
+    }
+}
+
+/// A settings call whose answer is the whole page.
+async fn settings<M>(client: &Client, req: M, up: &mpsc::UnboundedSender<Update>)
+where
+    M: proto::Method<Result = Value> + Send,
+{
+    match client.call(req).await {
+        Ok(page) => {
+            let _ = up.send(Update::SettingsPage(page));
+        }
+        Err(e) => {
+            let _ = up.send(Update::Note(format!("Settings: {}", reason(&e))));
+        }
     }
 }
 
