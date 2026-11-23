@@ -36,6 +36,11 @@ fn app_with(events: &[Event]) -> App {
         turns: 1,
         forked_from: None,
         parent: None,
+        doing: None,
+        ended: None,
+        outcome: None,
+        role: None,
+        delegated_by: None,
     }];
     app.switch_to(ID);
     for e in events {
@@ -359,6 +364,11 @@ fn subagent_sessions_nest_under_their_parent() {
         turns: 0,
         forked_from: None,
         parent: parent.map(Into::into),
+        doing: None,
+        ended: None,
+        outcome: None,
+        role: None,
+        delegated_by: None,
     };
     let list = vec![
         info("c1", Some("p")),
@@ -612,4 +622,31 @@ fn slash_tasks_shows_the_panels_and_open_session_attaches() {
     assert_eq!(actions, vec![Action::Attach("child-1".into())]);
     assert_eq!(app.current.as_deref(), Some("child-1"));
     assert_eq!(app.tab, Tab::Transcript);
+}
+
+#[test]
+fn slash_main_opens_the_main_session_and_agents_show_under_sessions() {
+    let events = fixture();
+    let mut app = app_with(&events);
+    for c in "/main".chars() {
+        app.on_key(key(KeyCode::Char(c)));
+    }
+    assert_eq!(app.on_key(key(KeyCode::Enter)), vec![Action::OpenMain]);
+    // A delegated session at work shows in the Agents box, from Main.
+    let mut main = app.sessions[0].clone();
+    main.session_id = "main-1".into();
+    main.role = Some("main".into());
+    let mut working = app.sessions[0].clone();
+    working.session_id = "w-1".into();
+    working.title = Some("fix tests".into());
+    working.state = proto::SessionState::Running;
+    working.doing = Some("cargo.test".into());
+    working.delegated_by = Some("main-1".into());
+    app.sessions.push(main);
+    app.sessions.push(working);
+    let screen = screen(&app, 120, 40);
+    assert!(screen.contains("Agents"), "{screen}");
+    assert!(screen.contains("fix tests"), "{screen}");
+    assert!(screen.contains("from Main"), "{screen}");
+    assert!(screen.contains("◆ Main"), "{screen}");
 }

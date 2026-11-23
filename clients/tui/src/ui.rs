@@ -30,7 +30,16 @@ pub fn draw(f: &mut Frame, app: &App) {
         .direction(Direction::Horizontal)
         .constraints([Constraint::Length(30), Constraint::Min(30)])
         .split(rows[0]);
-    sessions(f, app, cols[0]);
+    // Sessions above, Agents below (ADR 0023).
+    let agent_rows =
+        pdh_client::agents::agents(&app.sessions, &app.transcripts, chrono::Utc::now());
+    let agents_height = (agent_rows.len() as u16 * 2 + 2).clamp(3, 14);
+    let side = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(6), Constraint::Length(agents_height)])
+        .split(cols[0]);
+    sessions(f, app, side[0]);
+    agents(f, app, &agent_rows, side[1]);
     main(f, app, cols[1]);
     composer(f, app, rows[1]);
     status(f, app, rows[2]);
@@ -75,7 +84,17 @@ fn sessions(f: &mut Frame, app: &App, area: Rect) {
                 (Activity::Stopped, None) => ("·", Color::DarkGray),
             };
             let current = app.current.as_deref() == Some(s.session_id.as_str());
-            let title = s.title.clone().unwrap_or_else(|| "(new session)".into());
+            let is_main = s.role.as_deref() == Some("main");
+            let (mark, color) = if is_main && mark == "○" {
+                ("◆", Color::Cyan)
+            } else {
+                (mark, color)
+            };
+            let title = if is_main {
+                "Main".to_owned()
+            } else {
+                s.title.clone().unwrap_or_else(|| "(new session)".into())
+            };
             let indent = match crate::app::depth(&app.sessions, s) {
                 0 => String::new(),
                 d => format!("{}└ ", "  ".repeat(d - 1)),
@@ -116,6 +135,54 @@ fn sessions(f: &mut Frame, app: &App, area: Rect) {
         .block(block("Sessions", app.focus == Focus::Sessions))
         .highlight_style(Style::new().bg(Color::Rgb(40, 44, 52)));
     f.render_stateful_widget(list, area, &mut state);
+}
+
+/// What is working now and what finished recently, with what each is doing.
+fn agents(f: &mut Frame, app: &App, rows: &[pdh_client::agents::AgentRow], area: Rect) {
+    use pdh_client::agents::State;
+    let now = chrono::Utc::now();
+    let items: Vec<ListItem> = if rows.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            "none right now",
+            DIM,
+        )))]
+    } else {
+        rows.iter()
+            .map(|a| {
+                let (mark, color) = match a.state {
+                    State::Working => ("●", Color::Green),
+                    State::Waiting => ("?", Color::Yellow),
+                    State::Done => ("✓", Color::Cyan),
+                    State::Failed => ("✗", Color::Red),
+                };
+                let current = app.current.as_deref() == Some(a.session_id.as_str());
+                let detail = [
+                    a.from.as_ref().map(|f| format!("from {f}")),
+                    a.doing.clone(),
+                    a.since.map(|t| pdh_client::agents::age(t, now)),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ");
+                ListItem::new(vec![
+                    Line::from(vec![
+                        Span::styled(format!("{mark} "), Style::new().fg(color)),
+                        Span::styled(
+                            a.title.clone(),
+                            if current {
+                                Style::new().bold()
+                            } else {
+                                Style::new()
+                            },
+                        ),
+                    ]),
+                    Line::from(Span::styled(format!("  {detail}"), DIM)),
+                ])
+            })
+            .collect()
+    };
+    f.render_widget(List::new(items).block(block("Agents", false)), area);
 }
 
 fn main(f: &mut Frame, app: &App, area: Rect) {

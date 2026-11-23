@@ -26,6 +26,11 @@ pub enum Cmd {
         /// While a turn runs: steer into it or queue (ADR 0021).
         when: Option<proto::When>,
     },
+    /// Opens the main session (ADR 0023), creating it on first use with
+    /// `profile` (the listed `main` profile, if the window knows it).
+    OpenMain {
+        profile: Option<PathBuf>,
+    },
     /// Takes a queued message back, or (`send`) sends it now.
     Unqueue {
         session: String,
@@ -147,6 +152,8 @@ pub enum Update {
     Sessions(Vec<proto::SessionInfo>),
     Event(String, Box<Event>),
     Created(String),
+    /// The main session's id (`session.main`).
+    Main(String),
     Status(String),
     /// Something went wrong that a person must see: the note banner above
     /// the composer (like a command's `{note}`), not just the status line.
@@ -452,6 +459,12 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 Err(e) => note(format!("`{command}` failed: {}", reason(&e))),
             }
         }
+        Cmd::OpenMain { profile } => match client.call(proto::SessionMain { profile }).await {
+            Ok(main) => {
+                let _ = up.send(Update::Main(main.session_id));
+            }
+            Err(e) => note(format!("The main session could not start: {}", reason(&e))),
+        },
         Cmd::Create {
             profile,
             workspace,

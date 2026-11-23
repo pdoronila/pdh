@@ -710,6 +710,10 @@ impl Root {
                 self.attach_live();
             }
             Update::Event(session, event) => self.on_event(session, &event, cx),
+            Update::Main(id) => {
+                self.status = "main session".into();
+                self.switch_to(&id, cx);
+            }
             Update::Created(id) => {
                 self.status = "session started".into();
                 self.switch_to(&id, cx);
@@ -2055,6 +2059,11 @@ mod tests {
             turns: 1,
             forked_from: None,
             parent: None,
+            doing: None,
+            ended: None,
+            outcome: None,
+            role: None,
+            delegated_by: None,
         }
     }
 
@@ -3669,5 +3678,115 @@ mod tests {
             );
             assert_eq!(root.current.as_deref(), Some("child"));
         });
+    }
+    #[gpui::test]
+    fn main_sessions_and_agents_in_the_sidebar(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let mut main = session("m");
+        main.role = Some("main".into());
+        let mut working = session("w");
+        working.title = Some("fix tests".into());
+        working.state = proto::SessionState::Running;
+        working.doing = Some("shell.exec".into());
+        working.delegated_by = Some("m".into());
+        // No main session yet: the Main row asks the daemon for one.
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+        });
+        paint(cx);
+        h.sent();
+        let row = cx.debug_bounds("main-session").expect("the Main row");
+        cx.simulate_click(row.center(), Modifiers::none());
+        assert!(h.sent().iter().any(|c| matches!(c, Cmd::OpenMain { .. })));
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Sessions(vec![main.clone(), working.clone(), session("s")]),
+                cx,
+            );
+            root.apply(Update::Main("m".into()), cx);
+            assert_eq!(root.current.as_deref(), Some("m"));
+        });
+        paint(cx);
+        // The working agent is listed, from Main, with what it is doing.
+        let rows = h.root.update(cx, |root, _| {
+            pdh_client::agents::agents(&root.sessions, &root.transcripts, chrono::Utc::now())
+        });
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].from.as_deref(), Some("Main"));
+        assert_eq!(rows[0].doing.as_deref(), Some("shell.exec"));
+        let agent = cx.debug_bounds("agent-w").expect("the agent row");
+        cx.simulate_click(agent.center(), Modifiers::none());
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r.current.clone()).as_deref(),
+            Some("w")
+        );
+        // Folding a section hides its rows and is saved.
+        let header = cx.debug_bounds("section-agents").unwrap();
+        cx.simulate_click(header.center(), Modifiers::none());
+        paint(cx);
+        assert!(h.root.read_with(cx, |r, _| r.ui.agents_collapsed));
+        assert!(GuiState::load(&h.home).agents_collapsed);
+        let header = cx.debug_bounds("section-sessions").unwrap();
+        cx.simulate_click(header.center(), Modifiers::none());
+        assert!(h.root.read_with(cx, |r, _| r.ui.sessions_collapsed));
+    }
+    #[gpui::test]
+    fn agents_stay_in_view_and_subagents_fold_under_their_parent(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let mut list: Vec<proto::SessionInfo> =
+            (0..60).map(|i| session(&format!("s{i}"))).collect();
+        let mut child = session("child");
+        child.parent = Some("s0".into());
+        child.title = Some("a subagent".into());
+        list.insert(1, child);
+        let mut busy = session("busy");
+        busy.state = proto::SessionState::Running;
+        list.push(busy);
+        h.root
+            .update(cx, |root, cx| root.apply(Update::Sessions(list), cx));
+        paint(cx);
+        // The Agents box is inside the window however long the list is.
+        let agents = cx.debug_bounds("agents-list").expect("the Agents box");
+        let window = cx.update(|window, _| window.viewport_size());
+        assert!(
+            agents.origin.y + px(10.) < window.height,
+            "{agents:?} in {window:?}"
+        );
+        assert!(
+            cx.debug_bounds("agent-busy").is_some(),
+            "its working agent shows"
+        );
+        // The subagent is folded under s0 until ▸ opens it.
+        let root = h.root.clone();
+        let rows = |cx: &mut VisualTestContext| {
+            root.update(cx, |root, _| {
+                root.sessions
+                    .iter()
+                    .filter(|s| {
+                        !pdh_client::sessions::folded_away(
+                            &root.sessions,
+                            s,
+                            &root.ui.open_sessions,
+                        )
+                    })
+                    .any(|s| s.session_id == "child")
+            })
+        };
+        assert!(!rows(cx), "folded by default");
+        h.root.update(cx, |root, cx| root.switch_to("s5", cx));
+        h.sent();
+        let fold = cx.debug_bounds("fold-s0").expect("s0 has a fold toggle");
+        cx.simulate_click(fold.center(), Modifiers::none());
+        paint(cx);
+        assert!(rows(cx), "open now");
+        assert!(
+            GuiState::load(&h.home).open_sessions.contains("s0"),
+            "and saved"
+        );
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r.current.clone()).as_deref(),
+            Some("s5"),
+            "the toggle does not open the session"
+        );
     }
 }

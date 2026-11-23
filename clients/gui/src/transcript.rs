@@ -174,8 +174,11 @@ impl Root {
     fn turn_view(&self, turn: &Turn, cx: &mut Context<Self>) -> AnyElement {
         let key = format!("{}-{}", self.current.as_deref().unwrap_or(""), turn.number);
         let user = turn.user.clone();
+        // A delegated session's answer handed back to the main session
+        // (ADR 0023): from that session, not from you.
+        let handed_back = user.starts_with("↩ [Session ");
         let mut col = div().flex().flex_col().gap_2().child(
-            div().flex().justify_end().child(
+            div().flex().when(!handed_back, |d| d.justify_end()).child(
                 div()
                     .id(SharedString::from(format!("user-{key}")))
                     .max_w(px(720.))
@@ -183,10 +186,24 @@ impl Root {
                     .py_2()
                     .rounded_lg()
                     .bg(theme::raised())
+                    .when(handed_back, |d| {
+                        d.border_l_2().border_color(theme::accent())
+                    })
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(user.clone())
+                    .when(handed_back, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::accent())
+                                .child("↩ from a session"),
+                        )
+                    })
+                    .child(match user.strip_prefix("↩ ").filter(|_| handed_back) {
+                        Some(rest) => rest.to_owned(),
+                        None => user.clone(),
+                    })
                     .when(turn.images > 0, |d| {
                         d.child(
                             div()

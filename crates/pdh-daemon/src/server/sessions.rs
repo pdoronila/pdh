@@ -488,6 +488,142 @@ impl crate::selfhost::Upgrader for DaemonUpgrader {
     }
 }
 
+/// The main session's way into the daemon (ADR 0023).
+struct DaemonOrchestrator(std::sync::Weak<Sessions>);
+
+impl DaemonOrchestrator {
+    fn sessions(&self) -> Result<Arc<Sessions>, String> {
+        self.0
+            .upgrade()
+            .ok_or_else(|| "the daemon is shutting down".to_owned())
+    }
+}
+
+impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
+    fn list(&self) -> pdh_kernel::BoxFuture<'_, Vec<proto::SessionInfo>> {
+        Box::pin(async move {
+            match self.sessions() {
+                Ok(s) => s.list().await,
+                Err(_) => Vec::new(),
+            }
+        })
+    }
+
+    fn start(
+        &self,
+        from: &str,
+        spec: crate::orchestrator::Start,
+    ) -> pdh_kernel::BoxFuture<'_, Result<String, String>> {
+        let from = from.to_owned();
+        Box::pin(async move {
+            let s = self.sessions()?;
+            let home = &s.config.home;
+            let name = spec.profile.clone().unwrap_or_else(|| "coding".into());
+            let profile = crate::profile::locate(&name, home)
+                .or_else(|e| {
+                    crate::profile::list(home, Some(&spec.workspace))
+                        .into_iter()
+                        .find(|p| p.name == name)
+                        .map(|p| p.path)
+                        .ok_or(e)
+                })
+                .map_err(|e| e.to_string())?;
+            let created = s
+                .create(proto::SessionCreate {
+                    profile,
+                    workspace: spec.workspace.clone(),
+                    env: Default::default(),
+                    title: spec.title.clone(),
+                    patches: Vec::new(),
+                    safe: false,
+                    agent: spec.agent.clone(),
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            let id = created.session_id;
+            let _ = std::fs::write(s.sessions_dir().join(&id).join("delegated_by"), &from);
+            let running = s.running(&id).await.map_err(|e| e.message)?;
+            s.watch(&running, &from);
+            running
+                .submit(spec.task, Vec::new(), None)
+                .map_err(|e| e.message)?;
+            Ok(id)
+        })
+    }
+
+    fn send(
+        &self,
+        from: &str,
+        id: &str,
+        text: String,
+        steer: bool,
+    ) -> pdh_kernel::BoxFuture<'_, Result<String, String>> {
+        let (from, id) = (from.to_owned(), id.to_owned());
+        Box::pin(async move {
+            let s = self.sessions()?;
+            uuid_of(&id).map_err(|e| e.message)?;
+            let (running, _) = s
+                .resume(&id, Default::default())
+                .await
+                .map_err(|e| e.to_string())?;
+            s.watch(&running, &from);
+            let when = if steer {
+                proto::When::Steer
+            } else {
+                proto::When::Queue
+            };
+            let out = running
+                .submit(text, Vec::new(), Some(when))
+                .map_err(|e| e.message)?;
+            Ok(if out.steered {
+                "steered"
+            } else if out.queued.is_some() {
+                "queued"
+            } else {
+                "started"
+            }
+            .to_owned())
+        })
+    }
+
+    fn read(&self, id: &str, turns: usize) -> Result<Value, String> {
+        let s = self.sessions()?;
+        uuid_of(id).map_err(|e| e.message)?;
+        let events = read_events(&s.sessions_dir().join(id).join("session.jsonl"), 0)
+            .map_err(|e| e.to_string())?;
+        Ok(json!(last_turns(&events, turns)))
+    }
+}
+
+/// `[{asked, answered, ended}]` for the last `n` turns of a log: the user's
+/// message and the model's last answer in each.
+fn last_turns(events: &[Event], n: usize) -> Vec<Value> {
+    let mut turns: Vec<Value> = Vec::new();
+    for e in events {
+        match e.topic.as_str() {
+            "session.user" => turns.push(json!({ "asked": e.payload["text"], "answered": null })),
+            "session.assistant" => {
+                if let Some(t) = turns.last_mut()
+                    && e.payload["text"].as_str().is_some_and(|x| !x.is_empty())
+                {
+                    t["answered"] = e.payload["text"].clone();
+                }
+            }
+            "session.turn.finished" | "session.turn.failed" | "session.turn.cancelled" => {
+                if let Some(t) = turns.last_mut() {
+                    t["ended"] = json!(e.topic.trim_start_matches("session.turn."));
+                    if let Some(err) = e.payload.get("error") {
+                        t["error"] = err.clone();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let skip = turns.len().saturating_sub(n);
+    turns.into_iter().skip(skip).collect()
+}
+
 /// All sessions the daemon has loaded.
 pub struct Sessions {
     pub config: DaemonConfig,
@@ -500,7 +636,16 @@ pub struct Sessions {
     pub upgrade: super::upgrade::UpgradeCtl,
     /// A handle to itself: sessions start their subagents here.
     me: std::sync::Weak<Sessions>,
+    /// Sessions the main session handed work to, watched for the end of
+    /// their turns (ADR 0023).
+    watched: Mutex<std::collections::HashSet<String>>,
+    /// Reactions in a row per main session since the user last wrote.
+    reactions: Mutex<HashMap<String, u32>>,
 }
+
+/// After this many reactions in a row without a message from the user, the
+/// main session gets a note instead of a new turn (a loop guard).
+const MAX_REACTIONS: u32 = 20;
 
 impl Sessions {
     pub fn shared(config: DaemonConfig) -> Arc<Self> {
@@ -510,6 +655,8 @@ impl Sessions {
             starting: AsyncMutex::new(HashMap::new()),
             upgrade: Default::default(),
             me: me.clone(),
+            watched: Mutex::new(Default::default()),
+            reactions: Mutex::new(HashMap::new()),
         })
     }
 
@@ -534,6 +681,178 @@ impl Sessions {
                 format!("session {id} is not running; attach to resume it"),
             )
         })
+    }
+
+    /// The main session's id (ADR 0023), created on first use: workspace
+    /// `$PDH_HOME/main`, profile `profile` or the one named `main`, and a
+    /// `role` file saying `main`.
+    pub async fn main(&self, profile: Option<PathBuf>) -> Result<proto::MainSession, DaemonError> {
+        static ONE_AT_A_TIME: AsyncMutex<()> = AsyncMutex::const_new(());
+        let _once = ONE_AT_A_TIME.lock().await;
+        if let Some(id) = self.find_main() {
+            return Ok(proto::MainSession {
+                session_id: id,
+                created: false,
+            });
+        }
+        let home = &self.config.home;
+        let profile = match profile {
+            Some(p) => p,
+            None => crate::profile::locate("main", home).or_else(|e| {
+                crate::profile::list(home, None)
+                    .into_iter()
+                    .find(|p| p.name == "main")
+                    .map(|p| p.path)
+                    .ok_or(e)
+            })?,
+        };
+        let workspace = home.join("main");
+        std::fs::create_dir_all(&workspace)
+            .map_err(|e| DaemonError::Profile(format!("{}: {e}", workspace.display())))?;
+        let created = self
+            .create(proto::SessionCreate {
+                profile,
+                workspace,
+                env: Default::default(),
+                title: Some("Main".into()),
+                patches: Vec::new(),
+                safe: false,
+                agent: None,
+            })
+            .await?;
+        std::fs::write(
+            self.sessions_dir().join(&created.session_id).join("role"),
+            "main\n",
+        )
+        .map_err(|e| DaemonError::Profile(e.to_string()))?;
+        Ok(proto::MainSession {
+            session_id: created.session_id,
+            created: true,
+        })
+    }
+
+    /// Watches a session the main session `main` handed work to: each turn
+    /// it ends comes back to `main` as a queued turn (ADR 0023).
+    fn watch(&self, child: &Arc<Running>, main: &str) {
+        if !self
+            .watched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(child.id.clone())
+        {
+            return;
+        }
+        let Ok(mut events) = child.session.kernel().subscribe("session.*", 1 << 10) else {
+            return;
+        };
+        let (me, child_id, main) = (self.me.clone(), child.id.clone(), main.to_owned());
+        let title = std::fs::read_to_string(self.sessions_dir().join(&child_id).join("title"))
+            .ok()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| {
+                child_id
+                    .chars()
+                    .rev()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect()
+            });
+        tokio::spawn(async move {
+            let (mut answer, mut turn) = (String::new(), 0u64);
+            while let Some(e) = events.recv().await {
+                match e.topic.as_str() {
+                    "session.user" => {
+                        turn += 1;
+                        answer.clear();
+                    }
+                    "session.assistant" => {
+                        if let Some(t) = e.payload["text"].as_str().filter(|t| !t.is_empty()) {
+                            answer = t.to_owned();
+                        }
+                    }
+                    "session.turn.finished" | "session.turn.failed" => {
+                        let failed =
+                            e.topic == "session.turn.failed" || e.payload.get("error").is_some();
+                        let body: String = if failed {
+                            format!(
+                                "failed: {}",
+                                e.payload["error"].as_str().unwrap_or("unknown error")
+                            )
+                        } else {
+                            answer.chars().take(1500).collect()
+                        };
+                        let msg = format!(
+                            "↩ [Session \"{title}\" ({child_id}) {} turn {turn}]\n{body}",
+                            if failed { "failed" } else { "finished" }
+                        );
+                        let Some(s) = me.upgrade() else { break };
+                        s.react(&main, msg).await;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(s) = me.upgrade() {
+                s.watched
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&child_id);
+            }
+        });
+    }
+
+    /// A delegated session's result for the main session: a queued turn, or
+    /// past [`MAX_REACTIONS`] in a row, a note that waits for the user.
+    async fn react(&self, main: &str, msg: String) {
+        let n = {
+            let mut r = self
+                .reactions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let n = r.entry(main.to_owned()).or_insert(0);
+            *n += 1;
+            *n
+        };
+        let Ok((running, _)) = self.resume(main, Default::default()).await else {
+            return;
+        };
+        if n > MAX_REACTIONS {
+            let _ = running.session.kernel().emit(
+                "session.note",
+                json!({ "source": "orchestrator",
+                        "text": format!("{msg}\n\n(Not acted on: {MAX_REACTIONS} results in a row came back without a message from you.)") }),
+            );
+            return;
+        }
+        if let Err(error) = running.submit(msg, Vec::new(), Some(proto::When::Queue)) {
+            tracing::warn!(main, error = %error.message, "orchestrator: could not hand back a result");
+        }
+    }
+
+    /// The user wrote to `id`: its reactions count starts over.
+    pub fn user_wrote(&self, id: &str) {
+        self.reactions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+    }
+
+    /// The session whose `role` file says `main` (the oldest, if several).
+    fn find_main(&self) -> Option<String> {
+        let mut found: Vec<(std::time::SystemTime, String)> =
+            std::fs::read_dir(self.sessions_dir())
+                .ok()?
+                .flatten()
+                .filter(|e| read_note(&e.path(), "role").as_deref() == Some("main"))
+                .filter_map(|e| {
+                    let made = e.metadata().and_then(|m| m.created()).ok()?;
+                    Some((made, e.file_name().to_string_lossy().into_owned()))
+                })
+                .collect();
+        found.sort();
+        found.into_iter().next().map(|(_, id)| id)
     }
 
     pub async fn create(&self, req: proto::SessionCreate) -> Result<proto::Created, DaemonError> {
@@ -698,6 +1017,7 @@ impl Sessions {
                 parent,
                 children: Some(children),
                 upgrader: Some(Arc::new(DaemonUpgrader(self.me.clone()))),
+                orchestrator: Some(Arc::new(DaemonOrchestrator(self.me.clone()))),
                 credentials: self.config.credentials.clone(),
             },
         )
@@ -868,6 +1188,11 @@ impl Sessions {
                 turns: meta.turns,
                 forked_from: meta.forked_from,
                 parent: meta.parent,
+                doing: meta.doing.now,
+                ended: meta.doing.ended,
+                outcome: meta.doing.outcome,
+                role: read_note(&dir, "role"),
+                delegated_by: read_note(&dir, "delegated_by"),
             });
         }
         out.sort_by(|a, b| b.updated.cmp(&a.updated));
@@ -1052,6 +1377,98 @@ struct Meta {
     turns: u64,
     forked_from: Option<String>,
     parent: Option<String>,
+    /// What it is doing now (ADR 0023), see [`Doing::fold`].
+    doing: Doing,
+}
+
+/// What a session is doing, folded from its log: the model's turn, the
+/// tool it runs, an approval it waits for, subagents it waits on.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub(crate) struct Doing {
+    pub now: Option<String>,
+    /// When and how the last turn ended.
+    pub ended: Option<String>,
+    pub outcome: Option<String>,
+    /// Subagents started and not finished yet.
+    subagents: u32,
+    /// Tools running, by call id (an external agent's calls nest inside).
+    tools: Vec<(String, String)>,
+}
+
+impl Doing {
+    pub fn fold(&mut self, topic: &str, payload: &Value, ts: &str) {
+        let name = |p: &Value| p["name"].as_str().unwrap_or("a tool").to_owned();
+        let id = |p: &Value| p["call_id"].as_str().unwrap_or_default().to_owned();
+        match topic {
+            "session.user" => {
+                self.tools.clear();
+                self.subagents = 0;
+                self.now = Some("thinking".into());
+            }
+            "model.request" => {
+                if self.tools.is_empty() && self.subagents == 0 {
+                    self.now = Some("thinking".into());
+                }
+            }
+            "tool.call.started" => {
+                self.tools.push((id(payload), name(payload)));
+                self.now = Some(self.tool_line());
+            }
+            "tool.call.approval.requested" => {
+                self.now = Some(format!("waiting for you: {}", name(payload)));
+            }
+            "tool.call.finished" => {
+                let call = id(payload);
+                self.tools.retain(|(c, _)| *c != call);
+                self.now = Some(if self.tools.is_empty() {
+                    "thinking".into()
+                } else {
+                    self.tool_line()
+                });
+            }
+            "subagent.started" | "subagent.finished" => {
+                self.subagents = if topic == "subagent.started" {
+                    self.subagents + 1
+                } else {
+                    self.subagents.saturating_sub(1)
+                };
+                if !self.tools.is_empty() {
+                    self.now = Some(self.tool_line());
+                }
+            }
+            "session.turn.finished" | "session.turn.failed" | "session.turn.cancelled" => {
+                self.now = None;
+                self.tools.clear();
+                self.subagents = 0;
+                self.ended = Some(ts.to_owned());
+                let failed = topic == "session.turn.failed" || payload.get("error").is_some();
+                self.outcome = Some(
+                    match topic {
+                        "session.turn.cancelled" => "cancelled",
+                        _ if failed => "failed",
+                        _ => "finished",
+                    }
+                    .into(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// The innermost running tool, with how many subagents run under it.
+    fn tool_line(&self) -> String {
+        let (_, tool) = self.tools.last().cloned().unwrap_or_default();
+        // An external agent's own calls are `<agent>:<tool>`.
+        let tool = match tool.split_once(':') {
+            Some((agent, inner)) => format!("{}: {inner}", agent.replace('_', " ")),
+            None => tool,
+        };
+        if self.subagents > 0 {
+            format!("{tool} ({} subagent(s))", self.subagents)
+        } else {
+            tool
+        }
+    }
 }
 
 /// What each log said so far, and how many bytes of it that covers.
@@ -1119,7 +1536,10 @@ fn read_meta_from(log: &Path, offset: u64, mut meta: Option<Meta>) -> Option<(u6
             turns: 0,
             forked_from: None,
             parent: None,
+            doing: Doing::default(),
         });
+        m.doing
+            .fold(&event.topic, &event.payload, &event.ts.to_rfc3339());
         match event.topic.as_str() {
             "session.started" => {
                 if m.profile.is_none() {
@@ -1156,6 +1576,14 @@ fn read_meta_from(log: &Path, offset: u64, mut meta: Option<Meta>) -> Option<(u6
         m.updated = Some(event.ts.to_rfc3339());
     }
     Some((read, meta))
+}
+
+/// A one-line file in a session's folder (`role`, `delegated_by`).
+fn read_note(dir: &Path, name: &str) -> Option<String> {
+    std::fs::read_to_string(dir.join(name))
+        .ok()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
 }
 
 fn count_turns(log: &Path) -> u64 {
@@ -1332,6 +1760,78 @@ mod panic_tests {
 mod meta_tests {
     #![allow(clippy::unwrap_used)]
     use std::io::Write;
+
+    use serde_json::json;
+
+    #[test]
+    fn doing_follows_the_model_tools_approvals_subagents_and_the_end() {
+        let mut d = super::Doing::default();
+        let mut step = |topic: &str, p: serde_json::Value| {
+            d.fold(topic, &p, "2026-11-22T10:00:00Z");
+            d.now.clone()
+        };
+        assert_eq!(step("session.user", json!({})).as_deref(), Some("thinking"));
+        assert_eq!(
+            step(
+                "tool.call.approval.requested",
+                json!({ "call_id": "c1", "name": "shell.exec" })
+            )
+            .as_deref(),
+            Some("waiting for you: shell.exec")
+        );
+        assert_eq!(
+            step(
+                "tool.call.started",
+                json!({ "call_id": "c1", "name": "shell.exec" })
+            )
+            .as_deref(),
+            Some("shell.exec")
+        );
+        assert_eq!(
+            step("tool.call.finished", json!({ "call_id": "c1" })).as_deref(),
+            Some("thinking")
+        );
+        // An external agent: its own calls nest inside the `.task` call.
+        step(
+            "tool.call.started",
+            json!({ "call_id": "c2", "name": "claude_code.task" }),
+        );
+        assert_eq!(
+            step(
+                "tool.call.started",
+                json!({ "call_id": "c2/x", "name": "claude_code:Edit", "external": "claude_code" })
+            )
+            .as_deref(),
+            Some("claude code: Edit")
+        );
+        assert_eq!(
+            step("tool.call.finished", json!({ "call_id": "c2/x" })).as_deref(),
+            Some("claude_code.task")
+        );
+        step("tool.call.finished", json!({ "call_id": "c2" }));
+        // Subagents under agent.run.
+        step(
+            "tool.call.started",
+            json!({ "call_id": "c3", "name": "agent.run" }),
+        );
+        step("subagent.started", json!({}));
+        assert_eq!(
+            step("subagent.started", json!({})).as_deref(),
+            Some("agent.run (2 subagent(s))")
+        );
+        assert_eq!(
+            step("model.request", json!({})).as_deref(),
+            Some("agent.run (2 subagent(s))"),
+            "a child's request is not ours"
+        );
+        step("subagent.finished", json!({}));
+        step("tool.call.finished", json!({ "call_id": "c3" }));
+        assert_eq!(step("session.turn.finished", json!({})), None);
+        assert_eq!(d.outcome.as_deref(), Some("finished"));
+        assert_eq!(d.ended.as_deref(), Some("2026-11-22T10:00:00Z"));
+        d.fold("session.turn.failed", &json!({ "error": "x" }), "t");
+        assert_eq!(d.outcome.as_deref(), Some("failed"));
+    }
 
     use super::{read_meta, read_meta_from};
 

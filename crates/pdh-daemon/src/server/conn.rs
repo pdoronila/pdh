@@ -171,6 +171,7 @@ impl Connection {
             Call::DaemonInfo(_) => to_value(s.info().await),
             Call::DaemonUpgrade(req) => to_value(s.upgrade(req).await.map_err(failed)?),
             Call::SessionCreate(_)
+            | Call::SessionMain(_)
             | Call::SessionFork(_)
             | Call::TurnSubmit(_)
             | Call::TurnUnqueue(_)
@@ -184,6 +185,7 @@ impl Connection {
             }
             Call::SessionCreate(req) => to_value(s.create(req).await.map_err(failed)?),
             Call::SessionList(_) => to_value(s.list().await),
+            Call::SessionMain(req) => to_value(s.main(req.profile).await.map_err(failed)?),
             Call::SessionAttach(_) => {
                 return Err(RpcError::new(
                     code::INTERNAL,
@@ -219,6 +221,7 @@ impl Connection {
             }
             Call::TurnSubmit(req) => {
                 let running = s.running(&req.session_id).await?;
+                s.user_wrote(&req.session_id);
                 to_value(running.submit(req.text, req.images, req.when)?)
             }
             Call::TurnUnqueue(req) => {

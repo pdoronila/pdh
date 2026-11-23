@@ -31,6 +31,7 @@ pub(crate) struct SessionParts {
     pub approvals: Approvals,
     pub children: Option<Arc<dyn crate::subagent::Children>>,
     pub upgrader: Option<Arc<dyn crate::selfhost::Upgrader>>,
+    pub orchestrator: Option<Arc<dyn crate::orchestrator::Orchestrator>>,
     pub credentials: Option<pdh_credentials::Credentials>,
     pub redactor: Arc<Redactor>,
     /// The session itself, once it exists (Creator drives it).
@@ -42,8 +43,18 @@ fn parts(host: &NativeHost) -> Result<Arc<SessionParts>, String> {
         .ok_or_else(|| "this plugin needs a daemon session".to_owned())
 }
 
-fn factories() -> [Factory; 5] {
+fn factories() -> [Factory; 6] {
     [
+        Factory {
+            name: "orchestrator",
+            build: |host, _, _| {
+                let p = parts(host)?;
+                Ok(Arc::new(crate::orchestrator::OrchestratorPlugin::new(
+                    host.session_id.clone(),
+                    p.orchestrator.clone(),
+                )))
+            },
+        },
         Factory {
             name: "tasks",
             build: |host, _, config| {
@@ -143,6 +154,7 @@ mod tests {
             "creator",
             "terminal",
             "tasks",
+            "orchestrator",
         ] {
             assert_eq!(names.iter().filter(|n| **n == name).count(), 1, "{name}");
         }

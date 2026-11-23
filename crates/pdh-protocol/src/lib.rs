@@ -203,6 +203,8 @@ pub enum Call {
     SessionCreate(SessionCreate),
     #[serde(rename = "session.list")]
     SessionList(SessionList),
+    #[serde(rename = "session.main")]
+    SessionMain(SessionMain),
     #[serde(rename = "session.attach")]
     SessionAttach(SessionAttach),
     #[serde(rename = "session.detach")]
@@ -285,6 +287,7 @@ impl Call {
             Call::Initialize(_) => Initialize::NAME,
             Call::SessionCreate(_) => SessionCreate::NAME,
             Call::SessionList(_) => SessionList::NAME,
+            Call::SessionMain(_) => SessionMain::NAME,
             Call::SessionAttach(_) => SessionAttach::NAME,
             Call::SessionDetach(_) => SessionDetach::NAME,
             Call::SessionClose(_) => SessionClose::NAME,
@@ -428,8 +431,43 @@ pub struct SessionInfo {
     /// The session whose subagent this is (`agent.run`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<SessionRef>,
+    /// What it is doing right now (`thinking`, a tool's name, `waiting
+    /// for you: shell.exec`); `None` between turns (ADR 0023).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<String>,
+    /// When its last turn ended (RFC 3339), so a client can show recently
+    /// finished agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
+    /// How the last turn ended: `finished`, `failed` or `cancelled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// `main` for the main (orchestrator) session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The session that started this one with `sessions.start` (the main
+    /// session).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<SessionRef>,
 }
 method!(SessionList, SessionList, "session.list", Vec<SessionInfo>);
+
+/// The main session (ADR 0023): one per daemon home, not tied to a project;
+/// it starts sessions and hands them work. Created on the first call (in
+/// `$PDH_HOME/main`, with `profile` or the profile named `main`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionMain {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MainSession {
+    pub session_id: SessionRef,
+    /// True when this call created it.
+    pub created: bool,
+}
+method!(SessionMain, SessionMain, "session.main", MainSession);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionAttach {

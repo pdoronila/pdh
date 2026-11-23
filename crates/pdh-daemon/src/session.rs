@@ -66,6 +66,8 @@ pub struct Links {
     pub children: Option<Arc<dyn crate::subagent::Children>>,
     /// The daemon, for `self.upgrade` (none in-process).
     pub upgrader: Option<Arc<dyn crate::selfhost::Upgrader>>,
+    /// The daemon, for the main session's `sessions.*` (none in-process).
+    pub orchestrator: Option<Arc<dyn crate::orchestrator::Orchestrator>>,
     /// The keychain: granted env names not set by the client are looked up
     /// here before the process env. `None` (tests, `Session::start`) skips it.
     pub credentials: Option<pdh_credentials::Credentials>,
@@ -245,6 +247,7 @@ impl Session {
             approvals: options.approvals,
             children: links.children,
             upgrader: links.upgrader,
+            orchestrator: links.orchestrator,
             credentials: links.credentials.clone(),
             redactor: Arc::clone(&redactor),
             session: Arc::clone(&me),

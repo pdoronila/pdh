@@ -28,6 +28,11 @@ pub struct GuiState {
     pub auto_restart: bool,
     /// The terminal side panel (Cmd-J) is shown.
     pub terminal_open: bool,
+    /// The sidebar's Sessions and Agents sections are folded (ADR 0023).
+    pub sessions_collapsed: bool,
+    pub agents_collapsed: bool,
+    /// Sessions showing their subagents (the rest fold them away).
+    pub open_sessions: std::collections::BTreeSet<String>,
 }
 
 impl Default for GuiState {
@@ -44,6 +49,9 @@ impl Default for GuiState {
             window_bounds: None,
             auto_restart: false,
             terminal_open: false,
+            sessions_collapsed: false,
+            agents_collapsed: false,
+            open_sessions: Default::default(),
         }
     }
 }

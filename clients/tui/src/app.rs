@@ -88,6 +88,8 @@ pub enum Action {
         /// While a turn runs: steer into it or queue (ADR 0021).
         when: Option<proto::When>,
     },
+    /// Opens the main session (`session.main`), creating it on first use.
+    OpenMain,
     /// Takes a queued message back, or (`send`) sends it now.
     Unqueue {
         session: String,
@@ -175,6 +177,8 @@ pub enum Slash {
     Unqueue(usize, bool),
     /// `/tasks`: the Panels tab, where the task list is (ADR 0022).
     Tasks,
+    /// `/main`: the main session (ADR 0023).
+    Main,
 }
 
 /// `/agent planner`, `/model openrouter/deepseek/deepseek-v4-flash`, ...;
@@ -204,6 +208,7 @@ pub fn parse_slash(text: &str) -> Option<Slash> {
         }),
         ("/queue", "") => Some(Slash::Queue),
         ("/tasks", "") => Some(Slash::Tasks),
+        ("/main", "") => Some(Slash::Main),
         ("/unqueue", n) => n.parse().ok().map(|n| Slash::Unqueue(n, false)),
         ("/send", n) => n.parse().ok().map(|n| Slash::Unqueue(n, true)),
         _ => None,
@@ -790,10 +795,14 @@ impl App {
                             self.focus = Focus::Main;
                             return Vec::new();
                         }
+                        Slash::Main => {
+                            self.status = "opening the main session…".into();
+                            return vec![Action::OpenMain];
+                        }
                         _ => {}
                     }
                     return vec![match slash {
-                        Slash::Queue | Slash::Unqueue(..) | Slash::Tasks => {
+                        Slash::Queue | Slash::Unqueue(..) | Slash::Tasks | Slash::Main => {
                             unreachable!("handled above")
                         }
                         Slash::Agents => Action::ListAgents(session),

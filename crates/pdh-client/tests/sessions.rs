@@ -41,6 +41,11 @@ fn info(id: &str, parent: Option<&str>, state: SessionState) -> SessionInfo {
         turns: 0,
         forked_from: None,
         parent: parent.map(Into::into),
+        doing: None,
+        ended: None,
+        outcome: None,
+        role: None,
+        delegated_by: None,
     }
 }
 
@@ -124,4 +129,33 @@ fn labels_and_notifications() {
     assert_eq!(sessions::notification(&approval, "Fix it", true), None);
     let failed = event("session.turn.failed", json!({}));
     assert_eq!(sessions::turn_ended(&failed), Some(true));
+}
+
+#[test]
+fn subagents_fold_under_their_parent_until_it_is_opened() {
+    use std::collections::BTreeSet;
+    let list = vec![
+        info("p", None, SessionState::Idle),
+        info("c", Some("p"), SessionState::Idle),
+        info("g", Some("c"), SessionState::Idle),
+        info("x", None, SessionState::Idle),
+    ];
+    let open: BTreeSet<String> = BTreeSet::new();
+    assert_eq!(sessions::descendants(&list, "p"), 2);
+    assert_eq!(sessions::descendants(&list, "x"), 0);
+    let hidden = |open: &BTreeSet<String>| -> Vec<&str> {
+        list.iter()
+            .filter(|s| sessions::folded_away(&list, s, open))
+            .map(|s| s.session_id.as_str())
+            .collect()
+    };
+    assert_eq!(hidden(&open), ["c", "g"], "folded by default");
+    let open: BTreeSet<String> = ["p".to_owned()].into();
+    assert_eq!(
+        hidden(&open),
+        ["g"],
+        "its child shows; the grandchild waits for c"
+    );
+    let open: BTreeSet<String> = ["p".to_owned(), "c".to_owned()].into();
+    assert!(hidden(&open).is_empty());
 }

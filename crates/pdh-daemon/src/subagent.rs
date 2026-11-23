@@ -127,6 +127,7 @@ impl Children for LocalChildren {
                         home: self.home.clone(),
                     })),
                     upgrader: None,
+                    orchestrator: None,
                     credentials: spec.credentials,
                 },
             )

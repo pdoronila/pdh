@@ -8,6 +8,7 @@
 //!   serves backlog and live events, so a reattached client rebuilds exactly
 //!   the screen it had.
 
+pub mod agents;
 pub mod attach;
 pub mod sessions;
 pub mod terminal;

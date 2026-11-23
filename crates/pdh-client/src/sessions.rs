@@ -157,6 +157,34 @@ pub fn nest(list: Vec<SessionInfo>) -> Vec<SessionInfo> {
 }
 
 /// How deep a session is nested under parents present in `list`.
+/// How many subagent sessions (any depth) `id` has.
+pub fn descendants(list: &[SessionInfo], id: &str) -> usize {
+    list.iter()
+        .filter(|s| descends_from(list, &s.session_id, id))
+        .count()
+}
+
+/// Whether `s` sits under a parent (at any depth) that is folded: only the
+/// sessions in `open` show their subagents.
+pub fn folded_away(
+    list: &[SessionInfo],
+    s: &SessionInfo,
+    open: &std::collections::BTreeSet<String>,
+) -> bool {
+    let mut parent = s.parent.clone();
+    for _ in 0..8 {
+        let Some(p) = parent else { return false };
+        let Some(x) = list.iter().find(|x| x.session_id == p) else {
+            return false;
+        };
+        if !open.contains(&p) {
+            return true;
+        }
+        parent = x.parent.clone();
+    }
+    false
+}
+
 pub fn depth(list: &[SessionInfo], s: &SessionInfo) -> usize {
     let mut depth = 0;
     let mut parent = s.parent.clone();

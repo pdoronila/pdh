@@ -1,8 +1,12 @@
-//! The session list: subagents nested under their parents, activity, unread
-//! marks, workspace and age; hover to rename and delete
-//! (✕ asks "Delete?" first; a second click removes the session and its log).
+//! The sidebar (ADR 0023): ◆ Main (the main session) on top, then two
+//! sections that fold: Sessions (subagents nested under their parents,
+//! activity, unread marks, workspace and age; hover to rename and delete,
+//! ✕ asks "Delete?" first) and Agents (everything working now, with what it
+//! is doing, and what finished in the last 10 minutes).
 
-use gpui::{Context, Focusable, SharedString, div, prelude::*, px};
+use chrono::Utc;
+use gpui::{Context, Focusable, Hsla, SharedString, div, prelude::*, px, relative};
+use pdh_client::agents::{AgentRow, State};
 use pdh_client::pdh_protocol::SessionInfo;
 use pdh_client::sessions::{self, Activity};
 
@@ -13,53 +17,288 @@ use crate::window::Root;
 
 impl Root {
     pub(crate) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list =
-            div()
-                .id("sidebar")
-                .w(px(self.ui.sidebar_width))
-                .flex_none()
-                .h_full()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_px()
-                .p_2()
-                .bg(theme::surface())
-                .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .items_center()
-                        .px_2()
-                        .pb_2()
-                        .child(div().text_color(theme::accent()).child("Sessions"))
-                        .child(
-                            div()
-                                .id("sidebar-new")
-                                .px_2()
-                                .rounded_md()
-                                .text_color(theme::dim())
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme::raised()).text_color(theme::fg()))
-                                .child("+")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_new_session(window, cx)
-                                })),
-                        ),
-                );
-        if self.sessions.is_empty() {
-            list = list.child(
+        let main_id = self.main_id();
+        let listed: Vec<&SessionInfo> = self
+            .sessions
+            .iter()
+            .filter(|s| Some(s.session_id.as_str()) != main_id.as_deref())
+            .filter(|s| !sessions::folded_away(&self.sessions, s, &self.ui.open_sessions))
+            .collect();
+        let agents = pdh_client::agents::agents(&self.sessions, &self.transcripts, Utc::now());
+        let working = agents
+            .iter()
+            .filter(|a| matches!(a.state, State::Working | State::Waiting))
+            .count();
+        let (sessions_open, agents_open) = (!self.ui.sessions_collapsed, !self.ui.agents_collapsed);
+        // Each section scrolls on its own, so Agents stays in view however
+        // long the session list is: Sessions takes what is left, Agents up
+        // to 40% (all of it when Sessions is folded).
+        let mut sessions_box = div()
+            .id("sessions-list")
+            .debug_selector(|| "sessions-list".into())
+            .flex()
+            .flex_col()
+            .gap_px()
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0();
+        if listed.is_empty() {
+            sessions_box = sessions_box.child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(theme::dim())
+                    .child("No sessions yet. Cmd-N starts one, or ask Main."),
+            );
+        }
+        for s in listed {
+            sessions_box = sessions_box.child(self.row(s, cx));
+        }
+        let mut agents_box = div()
+            .id("agents-list")
+            .debug_selector(|| "agents-list".into())
+            .flex()
+            .flex_col()
+            .gap_px()
+            .overflow_y_scroll()
+            .min_h_0()
+            .when(sessions_open, |d| d.flex_none().max_h(relative(0.4)))
+            .when(!sessions_open, |d| d.flex_1());
+        if agents.is_empty() {
+            agents_box = agents_box.child(
                 div()
                     .px_2()
                     .text_xs()
                     .text_color(theme::dim())
-                    .child("No sessions yet. Cmd-N starts one."),
+                    .child("Nothing working right now."),
             );
         }
-        for s in &self.sessions {
-            list = list.child(self.row(s, cx));
+        for a in agents {
+            agents_box = agents_box.child(self.agent_row(a, cx));
         }
-        list
+        div()
+            .id("sidebar")
+            .w(px(self.ui.sidebar_width))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .p_2()
+            .bg(theme::surface())
+            .child(self.main_row(cx))
+            .child(self.section_header(
+                "sessions",
+                "Sessions",
+                self.ui.sessions_collapsed,
+                None,
+                true,
+                cx,
+            ))
+            .when(sessions_open, |d| d.child(sessions_box))
+            .child(self.section_header(
+                "agents",
+                "Agents",
+                self.ui.agents_collapsed,
+                (working > 0).then(|| working.to_string()),
+                false,
+                cx,
+            ))
+            .when(agents_open, |d| d.child(agents_box))
+    }
+
+    /// The main session's id, once the session list has it.
+    pub(crate) fn main_id(&self) -> Option<String> {
+        self.sessions
+            .iter()
+            .find(|s| s.role.as_deref() == Some("main"))
+            .map(|s| s.session_id.clone())
+    }
+
+    /// Opens the main session, asking the daemon for it (created on first
+    /// use) unless the list already has it.
+    pub(crate) fn open_main(&mut self, cx: &mut Context<Self>) {
+        match self.main_id() {
+            Some(id) => self.switch_to(&id, cx),
+            None => {
+                let profile = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.name == "main")
+                    .map(|p| p.path.clone());
+                self.status = "starting the main session…".into();
+                self.send(Cmd::OpenMain { profile });
+                cx.notify();
+            }
+        }
+    }
+
+    /// ◆ Main: the main session, with its activity and unread mark.
+    fn main_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = self.main_id();
+        let current = id.is_some() && self.current == id;
+        let (mark, color) = match id.as_deref() {
+            Some(id) => mark_of(sessions::activity(&self.sessions, &self.transcripts, id)),
+            None => ("◆", theme::accent()),
+        };
+        let doing = id.as_deref().and_then(|id| {
+            self.sessions
+                .iter()
+                .find(|s| s.session_id == id)
+                .and_then(|s| s.doing.clone())
+        });
+        let unread = id.as_deref().and_then(|id| self.unread.get(id).copied());
+        div()
+            .id("main-session")
+            .debug_selector(|| "main-session".into())
+            .flex()
+            .gap_2()
+            .px_2()
+            .py_2()
+            .mb_2()
+            .rounded_md()
+            .cursor_pointer()
+            .border_1()
+            .border_color(theme::border())
+            .when(current, |d| d.bg(theme::raised()))
+            .hover(|st| st.bg(theme::raised()))
+            .on_click(cx.listener(|this, _, _, cx| this.open_main(cx)))
+            .child(div().text_color(color).child(mark))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_color(theme::fg()).child("Main"))
+                    .child(div().text_xs().truncate().text_color(theme::dim()).child(
+                        doing.unwrap_or_else(|| "start and follow work across projects".into()),
+                    )),
+            )
+            .children(unread.map(|failed| {
+                div()
+                    .text_color(if failed {
+                        theme::red()
+                    } else {
+                        theme::accent()
+                    })
+                    .child("•")
+            }))
+    }
+
+    /// "▾ Sessions  +" / "▸ Agents 2": a click on the title folds it.
+    fn section_header(
+        &self,
+        key: &'static str,
+        title: &'static str,
+        collapsed: bool,
+        count: Option<String>,
+        plus: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .justify_between()
+            .items_center()
+            .px_2()
+            .pt_2()
+            .pb_1()
+            .child(
+                div()
+                    .id(SharedString::from(format!("section-{key}")))
+                    .debug_selector(move || format!("section-{key}"))
+                    .flex()
+                    .gap_1()
+                    .cursor_pointer()
+                    .text_color(theme::accent())
+                    .child(if collapsed { "▸" } else { "▾" })
+                    .child(title)
+                    .children(
+                        count.map(|n| div().text_xs().text_color(theme::dim()).pt(px(1.)).child(n)),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match key {
+                            "sessions" => this.ui.sessions_collapsed = !this.ui.sessions_collapsed,
+                            _ => this.ui.agents_collapsed = !this.ui.agents_collapsed,
+                        }
+                        this.save_ui();
+                        cx.notify();
+                    })),
+            )
+            .when(plus, |d| {
+                d.child(
+                    div()
+                        .id("sidebar-new")
+                        .px_2()
+                        .rounded_md()
+                        .text_color(theme::dim())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::raised()).text_color(theme::fg()))
+                        .child("+")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_new_session(window, cx)),
+                        ),
+                )
+            })
+    }
+
+    /// One agent: its state, title, where it came from, what it is doing
+    /// and for how long; a click opens its session.
+    fn agent_row(&self, a: AgentRow, cx: &mut Context<Self>) -> impl IntoElement {
+        let (mark, color) = match a.state {
+            State::Working => ("●", theme::green()),
+            State::Waiting => ("?", theme::yellow()),
+            State::Done => ("✓", theme::accent()),
+            State::Failed => ("✗", theme::red()),
+        };
+        let now = Utc::now();
+        let detail = [
+            a.from.map(|f| format!("from {f}")),
+            a.doing.clone(),
+            a.since.map(|t| match a.state {
+                State::Working | State::Waiting => pdh_client::agents::age(t, now),
+                _ => format!("{} ago", pdh_client::agents::age(t, now)),
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let current = self.current.as_deref() == Some(a.session_id.as_str());
+        let id = a.session_id.clone();
+        div()
+            .id(SharedString::from(format!("agent-{}", a.session_id)))
+            .debug_selector({
+                let id = a.session_id.clone();
+                move || format!("agent-{id}")
+            })
+            .flex()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .when(current, |d| d.bg(theme::raised()))
+            .hover(|st| st.bg(theme::raised()))
+            .on_click(cx.listener(move |this, _, _, cx| this.switch_to(&id, cx)))
+            .child(div().pt(px(1.)).text_color(color).child(mark))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().child(a.title))
+                    .when(!detail.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .truncate()
+                                .text_color(theme::dim())
+                                .child(detail),
+                        )
+                    }),
+            )
     }
 
     fn row(
@@ -70,13 +309,7 @@ impl Root {
         let id = s.session_id.clone();
         let depth = sessions::depth(&self.sessions, s);
         let activity = sessions::activity(&self.sessions, &self.transcripts, &id);
-        let (mark, color) = match activity {
-            Activity::Running => ("●", theme::green()),
-            Activity::Waiting => ("?", theme::yellow()),
-            Activity::Failed => ("✗", theme::red()),
-            Activity::Idle => ("○", theme::accent()),
-            Activity::Stopped => ("·", theme::dim()),
-        };
+        let (mark, color) = mark_of(activity);
         let current = self.current.as_deref() == Some(id.as_str());
         let hovered = self.hovered_row.as_deref() == Some(id.as_str());
         let title = s.title.clone().unwrap_or_else(|| "(new session)".into());
@@ -124,6 +357,7 @@ impl Root {
                 cx.notify();
             }))
             .on_click(cx.listener(move |this, _, _, cx| this.switch_to(&click_id, cx)))
+            .children(self.fold_toggle(&id, cx))
             .child(div().pt(px(1.)).text_color(color).child(mark))
             .child(
                 div()
@@ -188,6 +422,39 @@ impl Root {
                         })),
                 )
             })
+    }
+
+    /// ▸ 3 / ▾ 3 on a session with subagents: shows or hides them.
+    fn fold_toggle(&self, id: &str, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let n = sessions::descendants(&self.sessions, id);
+        if n == 0 {
+            return None;
+        }
+        let open = self.ui.open_sessions.contains(id);
+        let key = id.to_owned();
+        Some(
+            div()
+                .id(SharedString::from(format!("fold-{id}")))
+                .debug_selector({
+                    let id = id.to_owned();
+                    move || format!("fold-{id}")
+                })
+                .flex_none()
+                .pt(px(1.))
+                .text_xs()
+                .text_color(theme::dim())
+                .hover(|s| s.text_color(theme::fg()))
+                .child(format!("{} {n}", if open { "▾" } else { "▸" }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if !this.ui.open_sessions.remove(&key) {
+                        this.ui.open_sessions.insert(key.clone());
+                    }
+                    this.save_ui();
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
     }
 
     /// ✕ asks first; clicking "Delete?" deletes.
@@ -293,6 +560,17 @@ fn ago(ts: &str) -> Option<String> {
     })
 }
 
+/// An activity's mark and color.
+fn mark_of(activity: Activity) -> (&'static str, Hsla) {
+    match activity {
+        Activity::Running => ("●", theme::green()),
+        Activity::Waiting => ("?", theme::yellow()),
+        Activity::Failed => ("✗", theme::red()),
+        Activity::Idle => ("○", theme::accent()),
+        Activity::Stopped => ("·", theme::dim()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ago, remove_with_subagents};
@@ -310,6 +588,11 @@ mod tests {
             turns: 0,
             forked_from: None,
             parent: parent.map(str::to_owned),
+            doing: None,
+            ended: None,
+            outcome: None,
+            role: None,
+            delegated_by: None,
         }
     }
 

@@ -258,6 +258,20 @@ async fn perform(
     let client = c.client.clone();
     let tx = results.clone();
     match action {
+        Action::OpenMain => match client.call(proto::SessionMain { profile: None }).await {
+            Ok(main) => {
+                let id = main.session_id;
+                if !c.attached.contains(&id)
+                    && let Err(e) = attach(c, app, &id).await
+                {
+                    app.status = format!("attach failed: {e}");
+                    return;
+                }
+                app.switch_to(&id);
+                app.status = "main session".into();
+            }
+            Err(e) => app.status = format!("the main session could not start: {e}"),
+        },
         Action::Attach(id) => {
             if !c.attached.contains(&id) {
                 app.status = "attaching…".into();

@@ -176,6 +176,10 @@ fn every_method_round_trips() {
             json!({"method":"turn.submit","params":{"session_id":"0190-abc","text":"also","when":"steer"}}),
         ),
         (
+            SessionMain { profile: None }.into(),
+            json!({"method":"session.main","params":{}}),
+        ),
+        (
             TurnCancel { session_id: s() }.into(),
             json!({"method":"turn.cancel","params":{"session_id":"0190-abc"}}),
         ),

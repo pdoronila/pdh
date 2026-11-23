@@ -15,6 +15,7 @@ mod log_tail;
 pub mod logcli;
 pub mod mode;
 mod natives;
+pub mod orchestrator;
 pub mod printer;
 mod process;
 pub mod profile;
