@@ -591,6 +591,15 @@ impl Session {
         )?)
     }
 
+    /// Drops a model picked with [`Self::select_model`]: the router goes
+    /// back to the profile's (or the mode's) models.
+    pub fn clear_model(&self) -> Result<u64, DaemonError> {
+        Ok(self.inner.kernel.emit(
+            "model.selected",
+            json!({ "provider": null, "model": null, "cleared": true }),
+        )?)
+    }
+
     /// Calls a service the session provides (the catalog, the router).
     pub async fn call_service(
         &self,

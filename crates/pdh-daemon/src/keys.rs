@@ -45,8 +45,38 @@ pub async fn test(
     aws: &crate::user_settings::Aws,
     at: &Endpoints,
 ) -> Value {
+    match list(provider, key, aws, at).await {
+        Ok(models) => json!({ "ok": true, "count": models.len(),
+                              "sample": models.iter().take(5).collect::<Vec<_>>() }),
+        Err(error) => json!({ "ok": false, "error": error }),
+    }
+}
+
+/// The slot (model-id prefix) a Settings provider's models route under.
+pub fn slot(provider: &str) -> &str {
+    if provider == "anthropic-oauth" {
+        "anthropic"
+    } else {
+        provider
+    }
+}
+
+/// Every model id `provider` reaches with its stored key. `claude-plan`
+/// (Claude Code on your plan) has no list endpoint: its shipped catalog
+/// entries are its list.
+pub async fn list(
+    provider: &str,
+    key: impl Fn(&str) -> Option<String>,
+    aws: &crate::user_settings::Aws,
+    at: &Endpoints,
+) -> Result<Vec<String>, String> {
     let client = reqwest::Client::new();
-    let listed = match provider {
+    match provider {
+        "claude-plan" => Ok(crate::catalog::Catalog::shipped()
+            .list(Some("claude-plan"))
+            .into_iter()
+            .map(|m| m.model)
+            .collect()),
         "openrouter" => {
             openai_compat(
                 &client,
@@ -87,12 +117,7 @@ pub async fn test(
             }
         }
         "bedrock" => bedrock(&client, &key, aws, at.bedrock.as_deref()).await,
-        other => Err(format!("no test for {other}")),
-    };
-    match listed {
-        Ok(models) => json!({ "ok": true, "count": models.len(),
-                              "sample": models.iter().take(5).collect::<Vec<_>>() }),
-        Err(error) => json!({ "ok": false, "error": error }),
+        other => Err(format!("no model list for {other}")),
     }
 }
 

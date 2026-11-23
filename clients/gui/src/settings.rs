@@ -4,6 +4,9 @@
 //! reaches), plugins and patches for new sessions, budgets, and general
 //! choices. Everything but the window's own choices lives in the daemon
 //! (`settings.*`), which answers with the whole page after each change.
+//! Models (ADR 0025): each provider's Models button lists what it reaches;
+//! ticked models are all the model pickers show, and the Models section
+//! picks codemax's plan and implement models.
 
 use std::collections::HashMap;
 
@@ -17,9 +20,10 @@ use crate::theme;
 use crate::window::{Root, button};
 
 /// The page's sections, in order.
-pub const SECTIONS: [&str; 5] = [
+pub const SECTIONS: [&str; 6] = [
     "Agent CLIs",
     "Providers & keys",
+    "Models",
     "Plugins",
     "Budgets",
     "General",
@@ -36,6 +40,8 @@ pub struct SettingsState {
     pub results: HashMap<String, Value>,
     /// Text fields by key, made when first drawn.
     pub inputs: HashMap<String, Entity<TextInput>>,
+    /// The provider whose model list is open under its card.
+    pub models_open: Option<String>,
 }
 
 /// The fields each provider card has: `(key, env or general key, label,
@@ -100,6 +106,169 @@ impl Root {
                 })
             })
             .clone()
+    }
+
+    /// A filter field: the page redraws as it is typed into.
+    fn filter_field(&mut self, key: &str, cx: &mut Context<Self>) -> Entity<TextInput> {
+        if let Some(f) = self.prefs.inputs.get(key) {
+            return f.clone();
+        }
+        let input = cx.new(|cx| TextInput::new("filter", false, cx));
+        cx.observe(&input, |_, _, cx| cx.notify()).detach();
+        self.prefs.inputs.insert(key.to_owned(), input.clone());
+        input
+    }
+
+    /// Opens (asking the daemon) or closes `provider`'s model list.
+    pub(crate) fn toggle_models(&mut self, provider: &str, cx: &mut Context<Self>) {
+        if self.prefs.models_open.as_deref() == Some(provider) {
+            self.prefs.models_open = None;
+        } else {
+            self.prefs.models_open = Some(provider.to_owned());
+            self.prefs
+                .results
+                .insert(format!("models:{provider}"), json!({ "pending": true }));
+            self.send(Cmd::SettingsModels(provider.to_owned()));
+        }
+        cx.notify();
+    }
+
+    /// The open model list under `provider`'s card: filter, tick all or
+    /// none (of the shown), and a tick per model.
+    fn models_list(
+        &mut self,
+        provider: &str,
+        page: &Value,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if self.prefs.models_open.as_deref() != Some(provider) {
+            return None;
+        }
+        let result = self
+            .prefs
+            .results
+            .get(&format!("models:{provider}"))?
+            .clone();
+        if result["pending"] == true {
+            return Some(dim("listing models…"));
+        }
+        if result["ok"] != true {
+            return Some(line(&format!(
+                "✗ {}",
+                result["error"].as_str().unwrap_or("failed")
+            )));
+        }
+        let filter = self.filter_field(&format!("filter:{provider}"), cx);
+        let needle = filter.read(cx).text().trim().to_lowercase();
+        let ticked = picked_ids(page);
+        let shown: Vec<Value> = result["models"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| {
+                needle.is_empty()
+                    || m["id"]
+                        .as_str()
+                        .is_some_and(|id| id.to_lowercase().contains(&needle))
+            })
+            .collect();
+        let ids: Vec<String> = shown
+            .iter()
+            .filter_map(|m| m["id"].as_str().map(str::to_owned))
+            .collect();
+        let (all, none) = (ids.clone(), ids);
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(input_box(filter)))
+                    .child(
+                        button(&format!("tick-all-{provider}"), "Tick all", theme::accent())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.send(Cmd::SettingsPick {
+                                    ids: all.clone(),
+                                    on: true,
+                                });
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        button(
+                            &format!("untick-all-{provider}"),
+                            "Untick all",
+                            theme::dim(),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send(Cmd::SettingsPick {
+                                ids: none.clone(),
+                                on: false,
+                            });
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(dim(&format!(
+                "{} shown · ticked models are all the model pickers show (none ticked: all)",
+                shown.len()
+            )));
+        for m in shown {
+            let id = m["id"].as_str().unwrap_or_default().to_owned();
+            let on = ticked.contains(&id);
+            let pick = id.clone();
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        toggle(&format!("pick-{id}"), on, true).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.send(Cmd::SettingsPick {
+                                    ids: vec![pick.clone()],
+                                    on: !on,
+                                });
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(id.clone()),
+                    )
+                    .child(dim(&model_facts(&m))),
+            );
+        }
+        Some(list)
+    }
+
+    /// A Models button for `provider`'s card.
+    fn models_button(
+        &mut self,
+        provider: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let open = self.prefs.models_open.as_deref() == Some(provider);
+        let p = provider.to_owned();
+        button(
+            &format!("models-{provider}"),
+            if open { "Hide models" } else { "Models" },
+            theme::accent(),
+        )
+        .debug_selector({
+            let p = provider.to_owned();
+            move || format!("models-{p}")
+        })
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_models(&p, cx)))
     }
 
     /// What `key`'s field holds, then clears it.
@@ -206,8 +375,9 @@ impl Root {
             Some(page) => match section {
                 0 => self.clis_section(&page, cx),
                 1 => self.providers_section(&page, cx),
-                2 => self.plugins_section(&page, cx),
-                3 => self.budgets_section(&page, cx),
+                2 => self.models_section(&page, cx),
+                3 => self.plugins_section(&page, cx),
+                4 => self.budgets_section(&page, cx),
                 _ => self.general_section(&page, cx),
             },
         };
@@ -323,6 +493,13 @@ impl Root {
             };
             let cmd = cli["login_cmd"].as_str().unwrap_or_default().to_owned();
             let check = name.clone();
+            // Claude Code on your plan is a model provider too (claude-plan).
+            let models = (name == "claude").then(|| self.models_button("claude-plan", cx));
+            let list = if name == "claude" {
+                self.models_list("claude-plan", page, cx)
+            } else {
+                None
+            };
             col = col.child(
                 card(cli["title"].as_str().unwrap_or(&name))
                     .child(line(&status))
@@ -349,8 +526,10 @@ impl Root {
                                         this.send(Cmd::SettingsCheck(check.clone()));
                                         cx.notify();
                                     })),
-                            ),
-                    ),
+                            )
+                            .children(models),
+                    )
+                    .children(list),
             );
         }
         col.into_any_element()
@@ -398,6 +577,8 @@ impl Root {
                 c = c.child(line(&test_line(result)));
             }
             let (save, remove, test) = (id.clone(), id.clone(), id.clone());
+            let models = self.models_button(&id, cx);
+            let list = self.models_list(&id, page, cx);
             c = c.child(
                 div()
                     .flex()
@@ -426,6 +607,7 @@ impl Root {
                                 cx.notify();
                             })),
                     )
+                    .child(models)
                     .when(stored, |d| {
                         d.child(
                             button(&format!("remove-{id}"), "Remove", theme::red()).on_click(
@@ -436,7 +618,7 @@ impl Root {
                         )
                     }),
             );
-            col = col.child(c);
+            col = col.child(c.children(list));
         }
         // Every other key: search, fetch, GitHub, …
         let mut others = card("Other keys");
@@ -498,6 +680,113 @@ impl Root {
             );
         }
         col.child(others).into_any_element()
+    }
+
+    fn models_section(&mut self, page: &Value, cx: &mut Context<Self>) -> AnyElement {
+        let ticked = picked_ids(page);
+        let mut list = card("Models the pickers show").child(dim(if ticked.is_empty() {
+            "None ticked, so pickers show every model. Tick models from a provider's Models button (Providers & keys, or Claude Code under Agent CLIs)."
+        } else {
+            "Untick one to hide it. A ticked model whose provider a profile lacks brings that provider into new sessions when its key is saved."
+        }));
+        for id in &ticked {
+            let un = id.clone();
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(id.clone()),
+                    )
+                    .child(
+                        button(&format!("untick-{id}"), "Untick", theme::dim()).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.send(Cmd::SettingsPick {
+                                    ids: vec![un.clone()],
+                                    on: false,
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            );
+        }
+        let cm = &page["codemax"];
+        let plan = cm["plan"].as_str().unwrap_or_default().to_owned();
+        let implement = cm["implement"].as_str().unwrap_or_default().to_owned();
+        let on = cm["on_by_default"] == true;
+        let choices = codemax_choices(&ticked, &plan, &implement);
+        let mut codemax = card("Codemax").child(dim(
+            "Plan on a bigger model, implement on a cheaper one. A codemax session starts in plan mode on the plan model; approving the plan (or any mode but plan) routes to the implement model. Switch it per session in the New session dialog or the header's Codemax chip.",
+        ));
+        codemax = codemax.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(toggle("codemax-default", on, true).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.send(Cmd::SettingsGeneral(
+                            json!({ "codemax": { "on_by_default": !on } }),
+                        ));
+                        cx.notify();
+                    },
+                )))
+                .child(line(
+                    "Codemax on for new sessions (and the dialog's default)",
+                )),
+        );
+        for (role, title, current) in [
+            ("plan", "Plan model", &plan),
+            ("implement", "Implement model", &implement),
+        ] {
+            let mut row = div().flex().flex_wrap().gap_2();
+            for id in &choices {
+                let chosen = id == current;
+                let (r, pick) = (role.to_owned(), id.clone());
+                row = row.child(
+                    button(
+                        &format!("codemax-{role}-{id}"),
+                        id,
+                        if chosen {
+                            theme::accent()
+                        } else {
+                            theme::dim()
+                        },
+                    )
+                    .debug_selector({
+                        let key = format!("codemax-{role}-{id}");
+                        move || key.clone()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.send(Cmd::SettingsGeneral(
+                            json!({ "codemax": { r.clone(): pick.clone() } }),
+                        ));
+                        cx.notify();
+                    })),
+                );
+            }
+            codemax = codemax
+                .child(dim(&format!("{title} · now {current}")))
+                .child(row);
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading(
+                "Models",
+                "Which models the model pickers show, and codemax's models.",
+            ))
+            .child(list)
+            .child(codemax)
+            .into_any_element()
     }
 
     fn plugins_section(&mut self, page: &Value, cx: &mut Context<Self>) -> AnyElement {
@@ -828,6 +1117,50 @@ fn toggle(id: &str, on: bool, enabled: bool) -> gpui::Stateful<gpui::Div> {
         .child(if on { "On" } else { "Off" })
 }
 
+/// The model ids ticked in Settings.
+fn picked_ids(page: &Value) -> Vec<String> {
+    page["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// What codemax's pickers offer: the ticked models (or Claude's on the
+/// plan when none are), plus the current choices.
+fn codemax_choices(ticked: &[String], plan: &str, implement: &str) -> Vec<String> {
+    let mut out: Vec<String> = if ticked.is_empty() {
+        [
+            "claude-plan/claude-opus-5-5",
+            "claude-plan/claude-sonnet-5-5",
+            "claude-plan/claude-haiku-5-5",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    } else {
+        ticked.to_vec()
+    };
+    for c in [plan, implement] {
+        if !c.is_empty() && !out.iter().any(|o| o == c) {
+            out.push(c.to_owned());
+        }
+    }
+    out
+}
+
+/// A model's context and prices, as a short line.
+fn model_facts(m: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(c) = m["context_window"].as_u64() {
+        parts.push(format!("{}k ctx", c / 1000));
+    }
+    if let (Some(i), Some(o)) = (m["input"].as_f64(), m["output"].as_f64()) {
+        parts.push(format!("${i}/${o} per M"));
+    }
+    parts.join(" · ")
+}
+
 /// A test's answer as one line.
 fn test_line(r: &Value) -> String {
     if r["pending"] == true {
@@ -870,5 +1203,26 @@ mod tests {
             "✗ HTTP 401 invalid key"
         );
         assert_eq!(test_line(&json!({ "pending": true })), "testing…");
+    }
+
+    #[test]
+    fn codemax_offers_the_ticked_models_and_the_current_choices() {
+        assert_eq!(
+            codemax_choices(&[], "claude-plan/claude-opus-5-5", "openrouter/x"),
+            [
+                "claude-plan/claude-opus-5-5",
+                "claude-plan/claude-sonnet-5-5",
+                "claude-plan/claude-haiku-5-5",
+                "openrouter/x"
+            ]
+        );
+        assert_eq!(
+            codemax_choices(&["a/1".into()], "a/1", "b/2"),
+            ["a/1", "b/2"]
+        );
+        assert_eq!(
+            model_facts(&json!({ "context_window": 200000, "input": 3.0, "output": 15.0 })),
+            "200k ctx · $3/$15 per M"
+        );
     }
 }

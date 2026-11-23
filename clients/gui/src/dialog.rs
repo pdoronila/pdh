@@ -1,6 +1,6 @@
 //! The new-session dialog: workspace (typed, chosen, or recent), profile
 //! (`profile.list` for that workspace), agent (optional), profile patches
-//! (optional, any number) and title.
+//! (optional, any number), codemax (ADR 0025) and title.
 
 use std::path::{Path, PathBuf};
 
@@ -24,6 +24,9 @@ pub struct NewSession {
     pub agent: Option<String>,
     /// Selected patches, in the order they are listed (and applied).
     pub patches: Vec<PathBuf>,
+    /// Start in plan mode on the plan model, implement on the implement
+    /// model; Settings' default first.
+    pub codemax: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -74,6 +77,7 @@ impl NewSession {
             profile: None,
             agent: ui.last_agent.clone(),
             patches: Vec::new(),
+            codemax: ui.codemax_default,
             _subscriptions: subs,
         };
         dialog.profiles_loaded(profiles, ui);
@@ -129,6 +133,7 @@ impl NewSession {
             profile: self.profile.clone(),
             agent: self.agent.clone(),
             patches: self.patches.clone(),
+            codemax: self.codemax,
         }
     }
 
@@ -140,6 +145,7 @@ impl NewSession {
         self.profile = s.profile.or(self.profile.take());
         self.agent = s.agent;
         self.patches = s.patches;
+        self.codemax = s.codemax;
     }
 
     /// The `session.create` this dialog describes, if it is complete.
@@ -156,6 +162,7 @@ impl NewSession {
             agent: self.agent.clone(),
             title: (!title.is_empty()).then_some(title),
             patches: self.patches.clone(),
+            codemax: Some(self.codemax),
         })
     }
 }
@@ -304,128 +311,175 @@ impl Root {
                         .child(input),
                 )
         };
-        let card = div()
-            .id("new-session")
-            .w(px(600.))
-            .max_h(px(720.))
-            .overflow_y_scroll()
-            .p_4()
-            .rounded_lg()
-            .bg(theme::surface())
-            .border_1()
-            .border_color(theme::border())
-            .flex()
-            .flex_col()
-            .gap_3()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().text_lg().child("New session"))
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(field("Workspace", d.workspace.clone())),
-                    )
-                    .child(
-                        button("choose-folder", "Choose…", theme::accent()).on_click(cx.listener(
-                            |_, _, window, cx| {
-                                let paths = cx.prompt_for_paths(PathPromptOptions {
-                                    files: false,
-                                    directories: true,
-                                    multiple: false,
-                                    prompt: Some("Use as workspace".into()),
-                                });
-                                cx.spawn_in(window, async move |this, cx| {
-                                    let Ok(Ok(Some(paths))) = paths.await else {
-                                        return;
-                                    };
-                                    let Some(path) = paths.into_iter().next() else {
-                                        return;
-                                    };
-                                    let _ = this.update_in(cx, |this, _, cx| {
-                                        if let Some(d) = this.dialog.as_ref() {
-                                            let text = path.display().to_string();
-                                            d.workspace.update(cx, |i, cx| i.set_text(&text, cx));
-                                        }
-                                    });
-                                })
-                                .detach();
-                            },
-                        )),
-                    ),
-            )
-            .when(!valid && !typed.is_empty(), |c| {
-                c.child(
+        let card =
+            div()
+                .id("new-session")
+                .w(px(600.))
+                .max_h(px(720.))
+                .overflow_y_scroll()
+                .p_4()
+                .rounded_lg()
+                .bg(theme::surface())
+                .border_1()
+                .border_color(theme::border())
+                .flex()
+                .flex_col()
+                .gap_3()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(div().text_lg().child("New session"))
+                .child(
                     div()
-                        .text_xs()
-                        .text_color(theme::red())
-                        .child("Not a folder."),
+                        .flex()
+                        .items_end()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(field("Workspace", d.workspace.clone())),
+                        )
+                        .child(
+                            button("choose-folder", "Choose…", theme::accent()).on_click(
+                                cx.listener(|_, _, window, cx| {
+                                    let paths = cx.prompt_for_paths(PathPromptOptions {
+                                        files: false,
+                                        directories: true,
+                                        multiple: false,
+                                        prompt: Some("Use as workspace".into()),
+                                    });
+                                    cx.spawn_in(window, async move |this, cx| {
+                                        let Ok(Ok(Some(paths))) = paths.await else {
+                                            return;
+                                        };
+                                        let Some(path) = paths.into_iter().next() else {
+                                            return;
+                                        };
+                                        let _ = this.update_in(cx, |this, _, cx| {
+                                            if let Some(d) = this.dialog.as_ref() {
+                                                let text = path.display().to_string();
+                                                d.workspace
+                                                    .update(cx, |i, cx| i.set_text(&text, cx));
+                                            }
+                                        });
+                                    })
+                                    .detach();
+                                }),
+                            ),
+                        ),
                 )
-            })
-            .when(!recent.is_empty(), |c| {
-                c.child(div().flex().flex_wrap().gap_1().children(
-                    recent.into_iter().enumerate().map(|(i, w)| {
-                        let text = w.display().to_string();
-                        let label = w
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| text.clone());
+                .when(!valid && !typed.is_empty(), |c| {
+                    c.child(
                         div()
-                            .id(SharedString::from(format!("recent-{i}")))
-                            .px_2()
-                            .py_px()
-                            .rounded_md()
                             .text_xs()
-                            .bg(theme::raised())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::border()))
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(d) = this.dialog.as_ref() {
-                                    d.workspace.update(cx, |i, cx| i.set_text(&text, cx));
-                                }
-                            }))
-                    }),
-                ))
-            })
-            .child(div().text_xs().text_color(theme::dim()).child("Profile"))
-            .child(
-                div()
-                    .id("profiles")
-                    .max_h(px(240.))
-                    .overflow_y_scroll()
-                    .child(profiles),
-            )
-            .child(div().text_xs().text_color(theme::dim()).child("Agent"))
-            .child(agents)
-            .when(!self.patches.is_empty(), |c| {
-                c.child(div().text_xs().text_color(theme::dim()).child("Patches"))
-                    .child(patches)
-            })
-            .child(field("Title", d.title.clone()))
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        button("dialog-cancel", "Cancel", theme::dim()).on_click(cx.listener(
-                            |this, _, window, cx| {
+                            .text_color(theme::red())
+                            .child("Not a folder."),
+                    )
+                })
+                .when(!recent.is_empty(), |c| {
+                    c.child(div().flex().flex_wrap().gap_1().children(
+                        recent.into_iter().enumerate().map(|(i, w)| {
+                            let text = w.display().to_string();
+                            let label = w
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| text.clone());
+                            div()
+                                .id(SharedString::from(format!("recent-{i}")))
+                                .px_2()
+                                .py_px()
+                                .rounded_md()
+                                .text_xs()
+                                .bg(theme::raised())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::border()))
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(d) = this.dialog.as_ref() {
+                                        d.workspace.update(cx, |i, cx| i.set_text(&text, cx));
+                                    }
+                                }))
+                        }),
+                    ))
+                })
+                .child(div().text_xs().text_color(theme::dim()).child("Profile"))
+                .child(
+                    div()
+                        .id("profiles")
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .child(profiles),
+                )
+                .child(div().text_xs().text_color(theme::dim()).child("Agent"))
+                .child(agents)
+                .when(!self.patches.is_empty(), |c| {
+                    c.child(div().text_xs().text_color(theme::dim()).child("Patches"))
+                        .child(patches)
+                })
+                .child(
+                    div()
+                        .id("dialog-codemax")
+                        .debug_selector(|| "dialog-codemax".into())
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .w(px(16.))
+                                .h(px(16.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(theme::border())
+                                .text_xs()
+                                .when(d.codemax, |b| {
+                                    b.bg(theme::accent()).text_color(theme::bg()).child("✓")
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(div().text_sm().child("Codemaxing"))
+                                .child(div().text_xs().text_color(theme::dim()).child(
+                                    if d.codemax {
+                                        format!(
+                                            "starts in plan mode on {}, implements on {}",
+                                            self.codemax_models.0, self.codemax_models.1
+                                        )
+                                    } else {
+                                        "plan with a bigger model, implement with a cheaper one"
+                                            .into()
+                                    },
+                                )),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(d) = this.dialog.as_mut() {
+                                d.codemax = !d.codemax;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(field("Title", d.title.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(button("dialog-cancel", "Cancel", theme::dim()).on_click(
+                            cx.listener(|this, _, window, cx| {
                                 this.dialog = None;
                                 this.focus_composer(window, cx);
                                 cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        button("dialog-start", "Start session ↵", theme::accent()).on_click(
-                            cx.listener(|this, _, window, cx| this.start_session(window, cx)),
+                            }),
+                        ))
+                        .child(
+                            button("dialog-start", "Start session ↵", theme::accent()).on_click(
+                                cx.listener(|this, _, window, cx| this.start_session(window, cx)),
+                            ),
                         ),
-                    ),
-            );
+                );
         Some(
             div()
                 .absolute()

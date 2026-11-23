@@ -664,9 +664,19 @@ fn slash_settings_asks_for_the_page_and_sums_it_up() {
                  { "name": "devin", "installed": false }],
         "providers": [{ "id": "openrouter", "stored": true }],
         "plugins": [{ "slot": "web-search", "enabled": false }, { "slot": "fs", "enabled": true }],
+        "models": ["openrouter/a"],
+        "codemax": { "plan": "claude-plan/claude-opus-5-5", "implement": "openrouter/a", "on_by_default": true },
     }));
     assert_eq!(
         line,
-        "claude NOT logged in, devin not installed · 1 provider key(s) saved · plugins off: web-search · edit in the GUI (Cmd-,)"
+        "claude NOT logged in, devin not installed · 1 provider key(s) saved · plugins off: web-search · models shown: 1 · codemax claude-plan/claude-opus-5-5 → openrouter/a (on by default) · edit in the GUI (Cmd-,)"
+    );
+    assert_eq!(
+        crate::app::parse_slash("/codemax on"),
+        Some(crate::app::Slash::Codemax(Some(true)))
+    );
+    assert_eq!(
+        crate::app::parse_slash("/codemax"),
+        Some(crate::app::Slash::Codemax(None))
     );
 }

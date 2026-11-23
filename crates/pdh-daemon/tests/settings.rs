@@ -9,7 +9,7 @@ mod common;
 use std::path::Path;
 use std::sync::Arc;
 
-use common::mock_profile;
+use common::{dist, events, mock_profile, workspace};
 use pdh_client::Client;
 use pdh_client::pdh_protocol as proto;
 use pdh_daemon::server::{Daemon, DaemonConfig, ServeOptions};
@@ -163,4 +163,206 @@ async fn keys_plugins_and_budgets_are_set_from_the_settings_page() {
         "--safe ignores Settings"
     );
     daemon.shutdown().await;
+}
+
+/// The mock profile with the model slot replaced by the router over two
+/// scripted providers, `a` and `b`.
+fn router_profile(dir: &Path) -> std::path::PathBuf {
+    let d = dist().display().to_string();
+    let base = std::fs::read_to_string(mock_profile(dir)).unwrap();
+    let start = base.find("[[plugin]]\nslot = \"model\"").unwrap();
+    let end = start + base[start..].find("\n\n").unwrap();
+    let models = format!(
+        r#"[[plugin]]
+slot = "model"
+native = "router"
+config = {{ models = ["a", "b"] }}
+
+[[plugin]]
+slot = "a"
+wasm = "{d}/model-mock"
+as = "model-provider@1"
+config = {{ fixture = ".pdh/a.json", model = "mock-a" }}
+
+[[plugin]]
+slot = "b"
+wasm = "{d}/model-mock"
+as = "model-provider@1"
+config = {{ fixture = ".pdh/b.json", model = "mock-b" }}"#
+    );
+    let path = dir.join("router.toml");
+    std::fs::write(&path, format!("{}{models}{}", &base[..start], &base[end..])).unwrap();
+    path
+}
+
+/// The router's model list in a session's current profile.
+fn routed_models(log: &Path) -> Value {
+    let text = std::fs::read_to_string(log.parent().unwrap().join("profile.toml")).unwrap();
+    let p: pdh_daemon::profile::Profile = toml::from_str(&text).unwrap();
+    p.entry("model").unwrap().config["models"].clone()
+}
+
+/// Codemax (ADR 0025): plan mode routes to the plan model, approval to the
+/// implement model; a model picked by hand is cleared when the mode
+/// changes. Ticked models are all the pickers show.
+#[tokio::test(flavor = "multi_thread")]
+async fn codemax_routes_by_mode_and_pickers_show_ticked_models() {
+    let home = TempDir::new().unwrap();
+    let ws = workspace("sample-repo");
+    let socket = home.path().join("d.sock");
+    let daemon = Daemon::serve(ServeOptions {
+        config: DaemonConfig {
+            home: home.path().to_owned(),
+            token: TOKEN.to_owned(),
+            redaction_key: Some([9; 32]),
+            safe: false,
+            credentials: Some(pdh_credentials::Credentials::new(
+                Arc::new(pdh_credentials::Memory::default()),
+                home.path(),
+            )),
+        },
+        socket: Some(socket.clone()),
+        websocket: false,
+        write_runtime_info: false,
+    })
+    .await
+    .unwrap();
+    let (client, _notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
+    client
+        .call(proto::SettingsGeneral {
+            general: json!({ "codemax": { "plan": "a/mock-a", "implement": "b/mock-b" } }),
+        })
+        .await
+        .unwrap();
+    // claude-plan's models come from the shipped catalog (no key needed).
+    let listed = client
+        .call(proto::SettingsModels {
+            provider: "claude-plan".into(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        listed["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "claude-plan/claude-opus-5-5"),
+        "{listed}"
+    );
+
+    let created = client
+        .call(proto::SessionCreate {
+            profile: router_profile(home.path()),
+            workspace: ws.path().to_owned(),
+            env: Default::default(),
+            title: None,
+            patches: Vec::new(),
+            safe: false,
+            agent: None,
+            codemax: Some(true),
+        })
+        .await
+        .unwrap();
+    let id = created.session_id.clone();
+    let settings = client
+        .call(proto::SessionSettings {
+            session_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        (settings["mode"].as_str(), settings["codemax"].as_bool()),
+        (Some("plan"), Some(true))
+    );
+    let profile =
+        std::fs::read_to_string(created.log.parent().unwrap().join("profile.toml")).unwrap();
+    let effective: pdh_daemon::profile::Profile = toml::from_str(&profile).unwrap();
+    assert_eq!(
+        effective.entry("model").unwrap().config["models"],
+        json!(["a/mock-a", "a", "b"]),
+        "plan mode: the plan model first"
+    );
+
+    // A pick by hand, then approval: the pick is cleared, b leads.
+    client
+        .call(proto::SessionModel {
+            session_id: id.clone(),
+            provider: "a".into(),
+            model: None,
+        })
+        .await
+        .unwrap();
+    client
+        .call(proto::SessionConfigure {
+            session_id: id.clone(),
+            mode: Some("auto".into()),
+            patches: None,
+            agent: None,
+            toggle_patch: None,
+            codemax: None,
+            refresh: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(routed_models(&created.log)[0], "b/mock-b");
+
+    // Codemax off: a mode change keeps the models and clears nothing.
+    client
+        .call(proto::SessionConfigure {
+            session_id: id.clone(),
+            mode: None,
+            patches: None,
+            agent: None,
+            toggle_patch: None,
+            codemax: Some(false),
+            refresh: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(routed_models(&created.log), json!(["a", "b"]));
+
+    // Pickers: everything, then only what's ticked.
+    let all = client
+        .call(proto::ModelList {
+            session_id: id.clone(),
+            refresh: false,
+        })
+        .await
+        .unwrap();
+    assert!(all.len() >= 2, "{all:?}");
+    client
+        .call(proto::SettingsPick {
+            ids: vec!["b/mock-b".into()],
+            on: true,
+        })
+        .await
+        .unwrap();
+    let ticked = client
+        .call(proto::ModelList {
+            session_id: id.clone(),
+            refresh: false,
+        })
+        .await
+        .unwrap();
+    let ids: Vec<String> = ticked
+        .iter()
+        .map(|m| {
+            format!(
+                "{}/{}",
+                m["provider"].as_str().unwrap(),
+                m["model"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(ids, ["b/mock-b"]);
+    daemon.shutdown().await;
+    let log = events(&created.log);
+    let picked = log
+        .iter()
+        .rposition(|e| e.topic == "model.selected" && e.payload["provider"] == "a")
+        .unwrap();
+    let cleared = log
+        .iter()
+        .rposition(|e| e.topic == "model.selected" && e.payload["cleared"] == true);
+    assert!(cleared.is_some_and(|c| c > picked), "the pick is cleared");
 }

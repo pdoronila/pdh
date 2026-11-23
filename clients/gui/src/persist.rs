@@ -35,6 +35,8 @@ pub struct GuiState {
     pub open_sessions: std::collections::BTreeSet<String>,
     /// Desktop notifications when an agent finishes or waits (Settings).
     pub notify: bool,
+    /// Settings' "codemax on for new sessions", the dialog's default.
+    pub codemax_default: bool,
 }
 
 impl Default for GuiState {
@@ -55,6 +57,7 @@ impl Default for GuiState {
             agents_collapsed: false,
             open_sessions: Default::default(),
             notify: true,
+            codemax_default: false,
         }
     }
 }
@@ -138,6 +141,7 @@ pub struct DialogState {
     pub profile: Option<PathBuf>,
     pub agent: Option<String>,
     pub patches: Vec<PathBuf>,
+    pub codemax: bool,
 }
 
 impl Handoff {
@@ -260,6 +264,7 @@ mod tests {
                 profile: Some("/p/coding.toml".into()),
                 agent: Some("planner".into()),
                 patches: vec!["/p/a.toml".into(), "/p/b.toml".into()],
+                codemax: true,
             }),
         };
         h.save(&dir);

@@ -307,6 +307,7 @@ impl Root {
                             agent: self.agent.get(&session).cloned(),
                             title: text("title"),
                             patches: Vec::new(),
+                            codemax: self.settings.get(&session).map(|s| s.codemax),
                         });
                         self.status = "starting a new session…".into();
                     }
@@ -367,6 +368,7 @@ impl Root {
                     mode: Some(mode),
                     toggle_patch: None,
                     refresh: false,
+                    codemax: None,
                 }),
                 None => self.cycle_mode(),
             },
@@ -376,6 +378,7 @@ impl Root {
                     mode: None,
                     toggle_patch: Some(name),
                     refresh: false,
+                    codemax: None,
                 }),
                 None => {
                     self.picker = Some(Picker::Patches);
@@ -388,6 +391,7 @@ impl Root {
                 mode: None,
                 toggle_patch: None,
                 refresh: true,
+                codemax: None,
             }),
             "open" => {
                 if let Some(path) = text("path") {

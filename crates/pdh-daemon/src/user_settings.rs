@@ -7,7 +7,10 @@
 //!   switched off (built-in ones too), and the `model` slot's budgets;
 //! - `patches`: patches every new session starts with;
 //! - `default_profile`, `aws` (Bedrock's region and profile), `clis` (a
-//!   command per CLI when it is not the one on `PATH`).
+//!   command per CLI when it is not the one on `PATH`);
+//! - `models`: the `provider/model` ids model pickers show (none: all);
+//! - `[codemax]`: the plan and implement models, and whether new sessions
+//!   start with codemax on (ADR 0025).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,8 +40,46 @@ pub struct UserSettings {
     /// A command per CLI (`claude`, `codex`, `devin`) when not on `PATH`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub clis: BTreeMap<String, Vec<String>>,
+    /// The `provider/model` ids model pickers show; empty shows them all.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    #[serde(skip_serializing_if = "Codemax::is_empty")]
+    pub codemax: Codemax,
     #[serde(rename = "plugin", skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PatchEntry>,
+}
+
+/// Plan on a bigger model, implement on a cheaper one (ADR 0025).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Codemax {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub on_by_default: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub implement: Option<String>,
+}
+
+pub const PLAN_MODEL: &str = "claude-plan/claude-opus-5-5";
+pub const IMPLEMENT_MODEL: &str = "claude-plan/claude-sonnet-5-5";
+
+impl Codemax {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The model plan mode routes to.
+    pub fn plan_model(&self) -> String {
+        self.plan.clone().unwrap_or_else(|| PLAN_MODEL.into())
+    }
+
+    /// The model the other modes route to.
+    pub fn implement_model(&self) -> String {
+        self.implement
+            .clone()
+            .unwrap_or_else(|| IMPLEMENT_MODEL.into())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -106,6 +147,16 @@ impl UserSettings {
         self.patches.retain(|p| p != name);
         if on {
             self.patches.push(name.to_owned());
+        }
+    }
+
+    /// Ticks or unticks model ids for the pickers, keeping their order.
+    pub fn pick(&mut self, ids: &[String], on: bool) {
+        for id in ids {
+            self.models.retain(|m| m != id);
+            if on {
+                self.models.push(id.clone());
+            }
         }
     }
 
@@ -193,6 +244,9 @@ mod tests {
         s.set_budgets(&json!({ "daily_budget": { "dollars": 5.0 }, "ask_to_extend": false }));
         s.default_profile = Some("codemaxing".into());
         s.aws.region = Some("us-west-2".into());
+        s.pick(&["openrouter/a".into(), "openrouter/b".into()], true);
+        s.codemax.on_by_default = true;
+        s.codemax.implement = Some("openrouter/b".into());
         s.save(dir.path()).unwrap();
         let text = std::fs::read_to_string(path(dir.path())).unwrap();
         assert!(text.starts_with("# Written by PDH's Settings page"));
@@ -200,11 +254,16 @@ mod tests {
         assert_eq!(back, s);
         assert_eq!(back.disabled(), ["web-search", "budgets"]);
         assert_eq!(back.budgets()["daily_budget"]["dollars"], 5.0);
+        assert_eq!(back.models, ["openrouter/a", "openrouter/b"]);
+        assert_eq!(back.codemax.plan_model(), PLAN_MODEL, "the default");
+        assert_eq!(back.codemax.implement_model(), "openrouter/b");
         // Undo each: nothing is left.
         s.set_plugin("web-search", true);
         s.set_plugin("budgets", true);
         s.set_patch("rust-hooks", false);
         s.set_budgets(&json!({ "daily_budget": null, "ask_to_extend": null }));
+        s.pick(&["openrouter/a".into(), "openrouter/b".into()], false);
+        assert!(s.models.is_empty());
         assert!(s.plugins.is_empty(), "{:?}", s.plugins);
         assert!(s.patches.is_empty());
     }

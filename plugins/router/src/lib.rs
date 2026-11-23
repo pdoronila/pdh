@@ -812,5 +812,10 @@ mod tests {
         assert_eq!(s.selected.as_deref(), Some("bedrock/m"));
         s.fold(&json!({ "topic": "model.selected", "payload": { "provider": "anthropic" } }));
         assert_eq!(s.selected.as_deref(), Some("anthropic"));
+        // Codemax clears the pick when the mode changes (ADR 0025).
+        s.fold(
+            &json!({ "topic": "model.selected", "payload": { "provider": null, "cleared": true } }),
+        );
+        assert_eq!(s.selected, None);
     }
 }

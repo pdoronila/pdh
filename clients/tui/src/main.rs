@@ -314,6 +314,7 @@ async fn perform(
             session,
             mode,
             toggle_patch,
+            codemax,
             refresh,
         } => {
             // Awaited, not spawned: a following Submit (plan approval: mode,
@@ -323,6 +324,7 @@ async fn perform(
                     session_id: session,
                     mode,
                     toggle_patch,
+                    codemax,
                     refresh,
                     ..Default::default()
                 })
@@ -527,6 +529,7 @@ async fn perform(
                         patches: Vec::new(),
                         safe: std::env::var("PDH_SAFE").is_ok_and(|v| v == "1"),
                         agent: None,
+                        codemax: None,
                     })
                     .await;
                 let _ = tx.send(match r {

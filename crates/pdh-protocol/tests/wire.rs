@@ -51,6 +51,7 @@ fn every_method_round_trips() {
                 patches: Vec::new(),
                 safe: false,
                 agent: None,
+                codemax: None,
             }
             .into(),
             json!({"method":"session.create","params":{"profile":"profiles/test/mock.toml","workspace":"/ws","env":{"K":"v"}}}),

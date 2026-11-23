@@ -18,7 +18,7 @@ const USAGE: &str = "usage:
   pdh [--safe] <command>    (--safe: built-in plugins only)
   pdh daemon [stop|status|info]
   pdh version [--json]
-  pdh run --profile <name|path> [--agent <name>] [--workspace <dir>] [--patch <file>]... [--resume <id>] [--yes] \"prompt\"
+  pdh run --profile <name|path> [--agent <name>] [--codemax] [--workspace <dir>] [--patch <file>]... [--resume <id>] [--yes] \"prompt\"
   pdh run --in-process [--session <dir> | --resume <dir>] ...   (no daemon)
   pdh tui | pdh gui           (clients; cargo build -p pdh-tui / -p pdh-gui first)
   pdh log tail|tree|list|search|stats|verify|export [<session>|last] ...   (pdh log help)
@@ -105,6 +105,8 @@ struct RunArgs {
     in_process: bool,
     patches: Vec<PathBuf>,
     agent: Option<String>,
+    /// Codemax (ADR 0025); `--profile codemaxing` is `coding` with it on.
+    codemax: Option<bool>,
     prompt: String,
 }
 
@@ -118,6 +120,7 @@ fn run_args(args: &[String]) -> Result<RunArgs> {
         in_process: false,
         patches: Vec::new(),
         agent: None,
+        codemax: None,
         prompt: String::new(),
     };
     let mut prompt = None;
@@ -135,6 +138,7 @@ fn run_args(args: &[String]) -> Result<RunArgs> {
             "--resume" => out.resume = Some(value()?.clone()),
             "--yes" => out.yes = true,
             "--agent" => out.agent = Some(value()?.clone()),
+            "--codemax" => out.codemax = Some(true),
             "--in-process" => out.in_process = true,
             "--patch" => out.patches.push(std::path::absolute(value()?)?),
             flag if flag.starts_with("--") => bail!("unknown flag {flag}\n{USAGE}"),
@@ -143,6 +147,10 @@ fn run_args(args: &[String]) -> Result<RunArgs> {
         }
     }
     out.prompt = prompt.context(USAGE)?;
+    if let Some((name, codemax)) = out.profile.as_deref().and_then(profile::alias) {
+        out.profile = Some(name.to_owned());
+        out.codemax = out.codemax.or(Some(codemax));
+    }
     out.workspace = out
         .workspace
         .canonicalize()
@@ -268,6 +276,7 @@ async fn run_client(args: RunArgs) -> Result<()> {
                     patches: args.patches.clone(),
                     safe: profile::safe_mode(),
                     agent: args.agent.clone(),
+                    codemax: args.codemax,
                 })
                 .await?;
             created.session_id

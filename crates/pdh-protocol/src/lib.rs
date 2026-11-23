@@ -221,6 +221,10 @@ pub enum Call {
     SettingsCheck(SettingsCheck),
     #[serde(rename = "settings.test")]
     SettingsTest(SettingsTest),
+    #[serde(rename = "settings.models")]
+    SettingsModels(SettingsModels),
+    #[serde(rename = "settings.pick")]
+    SettingsPick(SettingsPick),
     #[serde(rename = "session.attach")]
     SessionAttach(SessionAttach),
     #[serde(rename = "session.detach")]
@@ -312,6 +316,8 @@ impl Call {
             Call::SettingsGeneral(_) => SettingsGeneral::NAME,
             Call::SettingsCheck(_) => SettingsCheck::NAME,
             Call::SettingsTest(_) => SettingsTest::NAME,
+            Call::SettingsModels(_) => SettingsModels::NAME,
+            Call::SettingsPick(_) => SettingsPick::NAME,
             Call::SessionAttach(_) => SessionAttach::NAME,
             Call::SessionDetach(_) => SessionDetach::NAME,
             Call::SessionClose(_) => SessionClose::NAME,
@@ -414,6 +420,10 @@ pub struct SessionCreate {
     /// An agent profile (agents/<name>.toml) to start with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Codemax (ADR 0025): start in plan mode on the plan model, implement
+    /// on the implement model. `None` takes Settings' default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codemax: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -573,6 +583,24 @@ pub struct SettingsTest {
     pub provider: String,
 }
 method!(SettingsTest, SettingsTest, "settings.test", Value);
+
+/// Every model a provider reaches (with its saved key, or the shipped
+/// catalog for `claude-plan`): `{ok, models: [{id, context_window?, input?,
+/// output?, picked}]}` or `{ok: false, error}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsModels {
+    pub provider: String,
+}
+method!(SettingsModels, SettingsModels, "settings.models", Value);
+
+/// Ticks (`on`) or unticks `provider/model` ids for the model pickers;
+/// answers the page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsPick {
+    pub ids: Vec<String>,
+    pub on: bool,
+}
+method!(SettingsPick, SettingsPick, "settings.pick", Value);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionAttach {
@@ -1008,6 +1036,9 @@ pub struct SessionConfigure {
     /// A patch to turn on or off, by name (`rust-hooks`) or path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toggle_patch: Option<String>,
+    /// Codemax on or off (ADR 0025); on also enters plan mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codemax: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refresh: bool,
 }

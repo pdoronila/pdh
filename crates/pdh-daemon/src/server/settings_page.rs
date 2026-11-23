@@ -32,7 +32,10 @@ impl Sessions {
     /// The default profile's file: Settings' choice, else `coding`.
     fn default_profile_path(&self, s: &UserSettings) -> Option<PathBuf> {
         let home = &self.config.home;
-        let name = s.default_profile.clone().unwrap_or_else(|| "coding".into());
+        let mut name = s.default_profile.clone().unwrap_or_else(|| "coding".into());
+        if let Some((to, _)) = crate::profile::alias(&name) {
+            name = to.into();
+        }
         crate::profile::locate(&name, home).ok().or_else(|| {
             crate::profile::list(home, None)
                 .into_iter()
@@ -43,7 +46,7 @@ impl Sessions {
 
     /// A key's value from the keychain, else the daemon's env (for tests
     /// and the Test button; never sent to a client).
-    fn key(&self, name: &str) -> Option<String> {
+    pub(crate) fn key(&self, name: &str) -> Option<String> {
         self.config
             .credentials
             .as_ref()
@@ -98,6 +101,10 @@ impl Sessions {
             "plugins": plugins,
             "patches": patches,
             "budgets": s.budgets(),
+            "models": s.models,
+            "codemax": { "on_by_default": s.codemax.on_by_default,
+                         "plan": s.codemax.plan_model(),
+                         "implement": s.codemax.implement_model() },
             "general": { "default_profile": s.default_profile.clone().unwrap_or_else(|| "coding".into()),
                          "profiles": profiles, "aws": s.aws, "clis": s.clis },
             "file": crate::user_settings::path(home),
@@ -174,6 +181,17 @@ impl Sessions {
                 s.aws.profile = text(p);
             }
         }
+        if let Some(c) = general.get("codemax") {
+            if let Some(on) = c.get("on_by_default").and_then(Value::as_bool) {
+                s.codemax.on_by_default = on;
+            }
+            if let Some(m) = c.get("plan") {
+                s.codemax.plan = text(m);
+            }
+            if let Some(m) = c.get("implement") {
+                s.codemax.implement = text(m);
+            }
+        }
         if let Some(clis) = general.get("clis").and_then(Value::as_object) {
             for (name, cmd) in clis {
                 let cmd: Vec<String> = match cmd {
@@ -204,6 +222,26 @@ impl Sessions {
         Ok(crate::clis::probe(c, s.clis.get(cli).map(Vec::as_slice)).await)
     }
 
+    /// Every model `provider` reaches, each with whether the pickers show it.
+    pub async fn settings_models(&self, provider: &str) -> Result<Value, DaemonError> {
+        let s = self.user_settings()?;
+        let listed = crate::keys::list(
+            provider,
+            |name| self.key(name),
+            &s.aws,
+            &crate::keys::Endpoints::default(),
+        )
+        .await;
+        Ok(models_page(provider, listed, &s))
+    }
+
+    pub async fn settings_pick(&self, ids: &[String], on: bool) -> Result<Value, DaemonError> {
+        let mut s = self.user_settings()?;
+        s.pick(ids, on);
+        s.save(&self.config.home)?;
+        self.settings_get().await
+    }
+
     pub async fn settings_test(&self, provider: &str) -> Result<Value, DaemonError> {
         let s = self.user_settings()?;
         Ok(crate::keys::test(
@@ -214,6 +252,52 @@ impl Sessions {
         )
         .await)
     }
+}
+
+/// `settings.models`' answer: ids as `slot/model`, with prices and context
+/// from the shipped catalog where it knows them.
+pub fn models_page(provider: &str, listed: Result<Vec<String>, String>, s: &UserSettings) -> Value {
+    let slot = crate::keys::slot(provider);
+    let catalog = crate::catalog::Catalog::shipped();
+    match listed {
+        Ok(mut ids) => {
+            ids.sort();
+            ids.dedup();
+            let models: Vec<Value> = ids
+                .iter()
+                .map(|m| {
+                    let id = format!("{slot}/{m}");
+                    let known = catalog.get(slot, m);
+                    json!({ "id": id, "picked": s.models.contains(&id),
+                            "context_window": known.as_ref().and_then(|k| k.context_window),
+                            "input": known.as_ref().and_then(|k| k.input),
+                            "output": known.as_ref().and_then(|k| k.output) })
+                })
+                .collect();
+            json!({ "ok": true, "provider": provider, "models": models })
+        }
+        Err(error) => json!({ "ok": false, "provider": provider, "error": error }),
+    }
+}
+
+/// What a model picker shows from `listed` (`model.list` entries): the ids
+/// ticked in Settings plus `keep` (the codemax models), or everything when
+/// nothing is ticked.
+pub fn picked(listed: Vec<Value>, s: &UserSettings, keep: &[String]) -> Vec<Value> {
+    if s.models.is_empty() {
+        return listed;
+    }
+    listed
+        .into_iter()
+        .filter(|m| {
+            let id = format!(
+                "{}/{}",
+                m["provider"].as_str().unwrap_or_default(),
+                m["model"].as_str().unwrap_or_default()
+            );
+            s.models.contains(&id) || keep.contains(&id)
+        })
+        .collect()
 }
 
 /// The default profile's slots, with the ones switched off in Settings.

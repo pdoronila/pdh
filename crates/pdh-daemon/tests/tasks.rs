@@ -76,6 +76,7 @@ async fn session(client: &Client, profile: &Path, ws: &Path) -> String {
             patches: Vec::new(),
             safe: false,
             agent: None,
+            codemax: None,
         })
         .await
         .unwrap()

@@ -202,6 +202,8 @@ impl Connection {
             Call::SettingsGeneral(req) => s.settings_general(&req.general).await.map_err(failed)?,
             Call::SettingsCheck(req) => s.settings_check(&req.cli).await.map_err(failed)?,
             Call::SettingsTest(req) => s.settings_test(&req.provider).await.map_err(failed)?,
+            Call::SettingsModels(req) => s.settings_models(&req.provider).await.map_err(failed)?,
+            Call::SettingsPick(req) => s.settings_pick(&req.ids, req.on).await.map_err(failed)?,
             Call::SessionAttach(_) => {
                 return Err(RpcError::new(
                     code::INTERNAL,
@@ -340,6 +342,7 @@ impl Connection {
                             patches: req.patches,
                             agent: req.agent,
                             toggle_patch: req.toggle_patch,
+                            codemax: req.codemax,
                         },
                     )
                     .await
@@ -406,7 +409,18 @@ impl Connection {
                         out.extend(entries);
                     }
                 }
-                to_value(out)
+                // Only the models ticked in Settings (ADR 0025), and the
+                // session's codemax models.
+                let user =
+                    crate::user_settings::UserSettings::load(&s.config.home).unwrap_or_default();
+                let codemax =
+                    crate::settings::Settings::load(&running.dir).is_some_and(|x| x.codemax);
+                let keep = if codemax {
+                    vec![user.codemax.plan_model(), user.codemax.implement_model()]
+                } else {
+                    Vec::new()
+                };
+                to_value(super::settings_page::picked(out, &user, &keep))
             }
             Call::SessionModel(req) => {
                 let running = s.running(&req.session_id).await?;

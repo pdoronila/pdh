@@ -368,6 +368,8 @@ pub struct Root {
     pub(crate) global_open: bool,
     /// The Settings page (ADR 0024).
     pub(crate) prefs: crate::settings::SettingsState,
+    /// Codemax's plan and implement models, short (from Settings).
+    pub(crate) codemax_models: (String, String),
     focus: FocusHandle,
     /// The chat, drawn as a cached view (see `chat.rs`).
     pub(crate) chat: Entity<ChatPane>,
@@ -506,6 +508,7 @@ impl Root {
             terminal_grid: None,
             global_open: false,
             prefs: Default::default(),
+            codemax_models: ("Opus 5.5".into(), "Sonnet 5.5".into()),
             focus,
             _subscriptions: subscriptions,
         }
@@ -716,7 +719,20 @@ impl Root {
                 self.attach_live();
             }
             Update::Event(session, event) => self.on_event(session, &event, cx),
-            Update::SettingsPage(page) => self.prefs.page = Some(page),
+            Update::SettingsPage(page) => {
+                let cm = &page["codemax"];
+                let on = cm["on_by_default"] == true;
+                if let (Some(plan), Some(implement)) =
+                    (cm["plan"].as_str(), cm["implement"].as_str())
+                {
+                    self.codemax_models = (short_model(plan), short_model(implement));
+                }
+                if self.ui.codemax_default != on {
+                    self.ui.codemax_default = on;
+                    self.save_ui();
+                }
+                self.prefs.page = Some(page);
+            }
             Update::SettingsResult(key, value) => {
                 self.prefs.results.insert(key, value);
             }
@@ -1115,6 +1131,37 @@ impl Root {
             .map_or("ask", |s| s.mode.as_str())
     }
 
+    /// Whether the current session is codemaxing (ADR 0025).
+    pub(crate) fn codemax_on(&self) -> bool {
+        self.current
+            .as_deref()
+            .and_then(|c| self.settings.get(c))
+            .is_some_and(|s| s.codemax)
+    }
+
+    /// Turns codemax on (entering plan mode) or off for the current session.
+    pub(crate) fn toggle_codemax(&mut self) {
+        let Some(session) = self.current.clone() else {
+            return;
+        };
+        let on = !self.codemax_on();
+        self.status = if on {
+            format!(
+                "codemax on: plans on {}, implements on {}",
+                self.codemax_models.0, self.codemax_models.1
+            )
+        } else {
+            "codemax off".into()
+        };
+        self.send(Cmd::Configure {
+            session,
+            mode: None,
+            toggle_patch: None,
+            refresh: false,
+            codemax: Some(on),
+        });
+    }
+
     /// Switches the current session to the next mode (Shift-Tab, the chip).
     pub(crate) fn cycle_mode(&mut self) {
         let Some(session) = self.current.clone() else {
@@ -1127,6 +1174,7 @@ impl Root {
             mode: Some(next),
             toggle_patch: None,
             refresh: false,
+            codemax: None,
         });
     }
 
@@ -1514,6 +1562,21 @@ impl Root {
                 )
                 .child(
                     chip(
+                        "codemax-chip",
+                        if self.codemax_on() {
+                            "codemax: on"
+                        } else {
+                            "codemax: off"
+                        },
+                    )
+                    .debug_selector(|| "codemax-chip".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_codemax();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    chip(
                         "patches-chip",
                         &format!(
                             "patches: {}",
@@ -1693,6 +1756,7 @@ impl Root {
                                     mode: None,
                                     toggle_patch: (!refresh).then(|| name.to_owned()),
                                     refresh,
+                                    codemax: None,
                                 });
                             }
                             Picker::Model => {
@@ -1920,6 +1984,24 @@ fn media_type(format: gpui::ImageFormat) -> Option<&'static str> {
         gpui::ImageFormat::Gif => Some("image/gif"),
         _ => None,
     }
+}
+
+/// A model id for a line of UI: `claude-plan/claude-opus-5-5` as
+/// "Opus 5.5", others as their last part.
+pub(crate) fn short_model(id: &str) -> String {
+    let name = id.rsplit('/').next().unwrap_or(id);
+    if let Some(rest) = name.strip_prefix("claude-") {
+        let mut parts = rest.splitn(2, '-');
+        let family = parts.next().unwrap_or_default();
+        let version = parts.next().unwrap_or_default().replace('-', ".");
+        let mut c = family.chars();
+        let family: String = c
+            .next()
+            .map(|f| f.to_uppercase().chain(c).collect())
+            .unwrap_or_default();
+        return format!("{family} {version}").trim().to_owned();
+    }
+    name.to_owned()
 }
 
 pub fn button(id: &str, label: &str, color: Hsla) -> gpui::Stateful<gpui::Div> {
@@ -2212,6 +2294,10 @@ mod tests {
             d.workspace.update(cx, |i, cx| i.set_text(&text, cx));
         });
         paint(cx);
+        assert!(
+            cx.debug_bounds("dialog-codemax").is_some(),
+            "the Codemaxing checkbox"
+        );
         // Enter in the workspace field starts it.
         cx.simulate_keystrokes("enter");
         let create = h
@@ -2227,6 +2313,7 @@ mod tests {
                 agent: None,
                 title: None,
                 patches: Vec::new(),
+                codemax: Some(false),
             }
         );
         h.root.update(cx, |root, cx| {
@@ -2846,6 +2933,7 @@ mod tests {
             mode: Some(mode.into()),
             toggle_patch: None,
             refresh: false,
+            codemax: None,
         };
         assert!(h.sent().contains(&configure("ask")));
         // A plan's Approve: the mode and the plan as one step, nothing else.
@@ -2961,6 +3049,7 @@ mod tests {
                 mode: Some("auto".into()),
                 toggle_patch: None,
                 refresh: false,
+                codemax: None,
             }),
             "{sent:?}"
         );
@@ -3232,6 +3321,7 @@ mod tests {
                 profile: Some("/p/coding.toml".into()),
                 agent: Some("planner".into()),
                 patches: vec!["/p/a.toml".into()],
+                codemax: true,
             }),
         }
     }
@@ -4040,7 +4130,7 @@ mod tests {
         cx.simulate_click(test.center(), Modifiers::none());
         assert!(h.sent().contains(&Cmd::SettingsTest("openrouter".into())));
         // Plugins: a toggle sends the change; a required one does nothing.
-        h.root.update(cx, |root, _| root.prefs.section = 2);
+        h.root.update(cx, |root, _| root.prefs.section = 3);
         paint(cx);
         let off = cx
             .debug_bounds("toggle-plugin-web-search")
@@ -4061,5 +4151,90 @@ mod tests {
         // Escape closes the page.
         cx.simulate_keystrokes("escape");
         assert!(!h.root.read_with(cx, |r, _| r.prefs.open));
+    }
+
+    /// ADR 0025: a provider's Models list ticks models for the pickers,
+    /// the Models section picks codemax's models, and the dialog and the
+    /// header switch codemax.
+    #[gpui::test]
+    fn models_are_ticked_and_codemax_is_switched(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let mut page = settings_page();
+        page["models"] = json!([]);
+        page["codemax"] = json!({ "on_by_default": false,
+            "plan": "claude-plan/claude-opus-5-5", "implement": "claude-plan/claude-sonnet-5-5" });
+        h.root.update(cx, |root, cx| {
+            root.open_settings(cx);
+            root.apply(Update::SettingsPage(page.clone()), cx);
+            root.prefs.section = 1;
+        });
+        paint(cx);
+        h.sent();
+        let models = cx.debug_bounds("models-openrouter").expect("Models");
+        cx.simulate_click(models.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::SettingsModels("openrouter".into())));
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::SettingsResult(
+                    "models:openrouter".into(),
+                    json!({ "ok": true, "models": [{ "id": "openrouter/a" }, { "id": "openrouter/b" }] }),
+                ),
+                cx,
+            )
+        });
+        paint(cx);
+        let tick = cx
+            .debug_bounds("toggle-pick-openrouter/a")
+            .expect("a tick per model");
+        cx.simulate_click(tick.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::SettingsPick {
+            ids: vec!["openrouter/a".into()],
+            on: true
+        }));
+        // Models: codemax on by default, and a plan model.
+        h.root.update(cx, |root, _| root.prefs.section = 2);
+        paint(cx);
+        let on = cx
+            .debug_bounds("toggle-codemax-default")
+            .expect("on by default");
+        cx.simulate_click(on.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::SettingsGeneral(
+            json!({ "codemax": { "on_by_default": true } })
+        )));
+        let haiku = cx
+            .debug_bounds("codemax-plan-claude-plan/claude-haiku-5-5")
+            .expect("a plan model choice");
+        cx.simulate_click(haiku.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::SettingsGeneral(
+            json!({ "codemax": { "plan": "claude-plan/claude-haiku-5-5" } })
+        )));
+        // The default reaches the dialog.
+        page["codemax"]["on_by_default"] = json!(true);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::SettingsPage(page), cx);
+            root.close_settings(cx);
+        });
+        assert!(h.root.read_with(cx, |r, _| r.ui.codemax_default));
+        // The header chip switches the open session's codemax.
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.current = Some("s".into());
+        });
+        paint(cx);
+        h.sent();
+        let chip = cx.debug_bounds("codemax-chip").expect("the Codemax chip");
+        cx.simulate_click(chip.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::Configure {
+            session: "s".into(),
+            mode: None,
+            toggle_patch: None,
+            refresh: false,
+            codemax: Some(true),
+        }));
+        assert_eq!(short_model("claude-plan/claude-opus-5-5"), "Opus 5.5");
+        assert_eq!(
+            short_model("openrouter/deepseek/deepseek-v4"),
+            "deepseek-v4"
+        );
     }
 }

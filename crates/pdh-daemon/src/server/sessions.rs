@@ -321,10 +321,16 @@ impl Running {
             ));
         }
         let mut settings = crate::settings::Settings::load_or_legacy(&self.dir)?;
+        let before = (settings.mode.clone(), settings.codemax);
         settings.apply(change, home)?;
         let built = crate::settings::compose(&settings, &self.dir, home, self.session.workspace())?;
         crate::settings::write(&self.dir, &settings, &built)?;
         settings.save(&self.dir)?;
+        // Codemax (ADR 0025): a new mode routes to its model, so a model
+        // picked by hand lasts until the mode changes.
+        if settings.codemax && (before.0 != settings.mode || !before.1) {
+            self.session.clear_model()?;
+        }
         self.session.reload_profile().await?;
         let mut payload = settings.json();
         payload["models"] = built
@@ -537,6 +543,7 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
                     patches: Vec::new(),
                     safe: false,
                     agent: spec.agent.clone(),
+                    codemax: None,
                 })
                 .await
                 .map_err(|e| e.to_string())?;
@@ -718,6 +725,7 @@ impl Sessions {
                 patches: Vec::new(),
                 safe: false,
                 agent: None,
+                codemax: None,
             })
             .await?;
         std::fs::write(
@@ -855,17 +863,68 @@ impl Sessions {
         found.into_iter().next().map(|(_, id)| id)
     }
 
+    /// Provider patches (`providers/<name>.toml`) for the providers of
+    /// `ids` the profile has no slot for, skipping ones without a saved key.
+    fn provider_patches(
+        &self,
+        profile: &crate::profile::Profile,
+        ids: &[String],
+        source: &Path,
+        user: &crate::user_settings::UserSettings,
+    ) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(d) = source.parent() {
+            dirs.push(d.join("providers"));
+        }
+        dirs.push(PathBuf::from("profiles/providers"));
+        let mut out: Vec<PathBuf> = Vec::new();
+        for id in ids {
+            let Some((slot, _)) = id.split_once('/') else {
+                continue;
+            };
+            if profile.entry(slot).is_some() {
+                continue;
+            }
+            let has = |env: &str| self.key(env).is_some();
+            let file = match slot {
+                "openrouter" if has("OPENROUTER_API_KEY") => "openrouter",
+                "commandcode" if has("COMMAND_CODE_API_KEY") => "commandcode",
+                "bedrock" if has("AWS_ACCESS_KEY_ID") || user.aws.profile.is_some() => "bedrock",
+                "anthropic" if has("ANTHROPIC_API_KEY") => "anthropic",
+                "anthropic" if has("CLAUDE_CODE_OAUTH_TOKEN") => "anthropic-oauth",
+                "claude-plan" | "ollama" | "lmstudio" => slot,
+                _ => {
+                    tracing::warn!(model = %id, "no saved key for this model's provider");
+                    continue;
+                }
+            };
+            let found = crate::settings::find_patch(file, &dirs);
+            match found {
+                Ok(p) if !out.contains(&p) => out.push(p),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(%error, "a provider patch is missing"),
+            }
+        }
+        out
+    }
+
     pub async fn create(&self, req: proto::SessionCreate) -> Result<proto::Created, DaemonError> {
         let id = SessionId::new();
         let dir = self.sessions_dir().join(id.0.to_string());
         std::fs::create_dir_all(&dir)
             .map_err(|e| DaemonError::Profile(format!("{}: {e}", dir.display())))?;
         let safe = req.safe || self.config.safe;
+        let user = if safe {
+            crate::user_settings::UserSettings::default()
+        } else {
+            crate::user_settings::UserSettings::load(&self.config.home)?
+        };
+        let codemax = req.codemax.unwrap_or(user.codemax.on_by_default);
         // Patches switched on in Settings (ADR 0024) join every new session.
         let mut patches = req.patches.clone();
         if !safe {
             let dirs = crate::settings::patch_dirs(&self.config.home, Some(&req.profile));
-            for name in crate::user_settings::UserSettings::load(&self.config.home)?.patches {
+            for name in user.patches.clone() {
                 match crate::settings::find_patch(&name, &dirs) {
                     Ok(p) if !patches.contains(&p) => patches.push(p),
                     Ok(_) => {}
@@ -882,13 +941,37 @@ impl Sessions {
             ),
             patches,
             agent: req.agent.clone(),
-            mode: "ask".into(),
+            mode: if codemax { "plan" } else { "ask" }.into(),
             safe,
+            codemax,
         };
         let mut built =
             crate::settings::compose(&settings, &dir, &self.config.home, Some(&req.workspace))?;
-        // A profile may start its sessions in another mode (codemaxing: plan).
-        if let Some(mode) = built.default_mode.clone().filter(|m| m != "ask") {
+        // Models ticked in Settings (and codemax's) whose provider the
+        // profile lacks bring its provider patch, when its key is saved.
+        if !safe {
+            let mut wanted = user.models.clone();
+            if codemax {
+                wanted.push(user.codemax.plan_model());
+                wanted.push(user.codemax.implement_model());
+            }
+            let added = self.provider_patches(&built.effective, &wanted, &req.profile, &user);
+            if !added.is_empty() {
+                settings.patches.extend(added);
+                built = crate::settings::compose(
+                    &settings,
+                    &dir,
+                    &self.config.home,
+                    Some(&req.workspace),
+                )?;
+            }
+        }
+        // A profile may start its sessions in another mode.
+        if let Some(mode) = built
+            .default_mode
+            .clone()
+            .filter(|m| m != "ask" && !codemax)
+        {
             settings.mode = mode;
             built =
                 crate::settings::compose(&settings, &dir, &self.config.home, Some(&req.workspace))?;

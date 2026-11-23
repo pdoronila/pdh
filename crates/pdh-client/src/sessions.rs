@@ -217,6 +217,9 @@ pub struct SessionSettings {
     pub mode: String,
     pub patches: Vec<String>,
     pub agent: String,
+    /// Codemax (ADR 0025): plan on the plan model, implement on the
+    /// implement model.
+    pub codemax: bool,
 }
 
 impl SessionSettings {
@@ -232,6 +235,7 @@ impl SessionSettings {
                 .filter_map(|v| v.as_str().map(str::to_owned))
                 .collect(),
             agent: p["agent"].as_str().unwrap_or("default").to_owned(),
+            codemax: p["codemax"] == true,
         }
     }
 }

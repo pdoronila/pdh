@@ -183,30 +183,38 @@ fn the_shipped_patches_compose_onto_the_shipped_profiles() {
 }
 
 /// A profile may extend another: the parent composes first and the child
-/// is a layer over it. codemaxing is coding with Opus for plan mode and
-/// Sonnet otherwise, starting in plan mode.
+/// is a layer over it. Codemax (ADR 0025) on coding: Opus in plan mode,
+/// Sonnet otherwise, coding's own models after as fallbacks.
 #[test]
-fn codemaxing_extends_coding_and_plans_on_opus() {
+fn profiles_extend_and_codemax_plans_on_opus() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
         .unwrap();
     let home = TempDir::new().unwrap();
     let coding = compose(&root.join("profiles/coding.toml"), home.path(), &[]).unwrap();
-    let max = compose(&root.join("profiles/codemaxing.toml"), home.path(), &[]).unwrap();
+    let child_dir = TempDir::new().unwrap();
+    let child = child_dir.path().join("planner.toml");
+    std::fs::write(
+        &child,
+        format!(
+            "extends = {:?}\ndefault_mode = \"plan\"\n\n[[plugin]]\nslot = \"model\"\nconfig = {{ models = [\"claude-plan/claude-sonnet-5-5\"] }}\n",
+            root.join("profiles/coding.toml").display().to_string()
+        ),
+    )
+    .unwrap();
+    let max = compose(&child, home.path(), &[]).unwrap();
     assert_eq!(max.default_mode.as_deref(), Some("plan"));
     assert_eq!(coding.default_mode, None);
     let slots = |c: &pdh_daemon::profile::Composed| -> Vec<String> {
         c.profile.plugins.iter().map(|e| e.slot.clone()).collect()
     };
     assert_eq!(slots(&max), slots(&coding), "same plugins as coding");
-    // Both mount the daemon-owned terminal tabs (terminal@1, ADR 0020).
-    for c in [&coding, &max] {
-        assert_eq!(
-            c.profile.entry("terminal").unwrap().native.as_deref(),
-            Some("terminal")
-        );
-    }
+    // coding mounts the daemon-owned terminal tabs (terminal@1, ADR 0020).
+    assert_eq!(
+        coding.profile.entry("terminal").unwrap().native.as_deref(),
+        Some("terminal")
+    );
     let model = &max.profile.entry("model").unwrap();
     assert!(
         model
@@ -222,18 +230,29 @@ fn codemaxing_extends_coding_and_plans_on_opus() {
     );
     assert!(max.layers.iter().any(|l| l.source.ends_with("coding.toml")));
 
-    // In plan mode the router gets the Opus list.
-    let mut plan = max.profile.clone();
-    pdh_daemon::mode::apply(&mut plan, "plan").unwrap();
+    // Codemax on coding: the plan model in plan mode, the implement model
+    // otherwise; `codemaxing` is an alias for it.
     assert_eq!(
-        plan.entry("model").unwrap().config["models"][0],
-        "claude-plan/claude-opus-5-5"
+        pdh_daemon::profile::alias("codemaxing"),
+        Some(("coding", true))
     );
-    let mut ask = max.profile.clone();
-    pdh_daemon::mode::apply(&mut ask, "ask").unwrap();
-    assert_eq!(
-        ask.entry("model").unwrap().config["models"][0],
-        "claude-plan/claude-sonnet-5-5"
+    let mut on = coding.profile.clone();
+    pdh_daemon::settings::codemax(&mut on, &Default::default());
+    let routed = |mode: &str| {
+        let mut p = on.clone();
+        pdh_daemon::mode::apply(&mut p, mode).unwrap();
+        p.entry("model").unwrap().config["models"].clone()
+    };
+    assert_eq!(routed("plan")[0], "claude-plan/claude-opus-5-5");
+    assert_eq!(routed("ask")[0], "claude-plan/claude-sonnet-5-5");
+    assert_eq!(routed("auto")[0], "claude-plan/claude-sonnet-5-5");
+    assert!(
+        routed("ask")
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "commandcode/deepseek/deepseek-v4-flash"),
+        "coding's models stay as fallbacks"
     );
 
     // Cycles and missing parents name the file.

@@ -45,6 +45,12 @@ pub enum Cmd {
     SettingsCheck(String),
     /// List a provider's models with its saved key.
     SettingsTest(String),
+    /// A provider's whole model list (`models:<provider>` result).
+    SettingsModels(String),
+    SettingsPick {
+        ids: Vec<String>,
+        on: bool,
+    },
     /// Runs `cmd` in a new terminal tab of `session` (a CLI's login).
     TerminalRun {
         session: String,
@@ -83,6 +89,8 @@ pub enum Cmd {
         title: Option<String>,
         /// Profile patches, applied in this order.
         patches: Vec<PathBuf>,
+        /// Codemax (ADR 0025); `None` takes Settings' default.
+        codemax: Option<bool>,
     },
     /// Stop the session and remove it (and its subagents) from disk.
     Delete(String),
@@ -108,6 +116,8 @@ pub enum Cmd {
         session: String,
         mode: Option<String>,
         toggle_patch: Option<String>,
+        /// Codemax on or off (ADR 0025).
+        codemax: Option<bool>,
         refresh: bool,
     },
     /// `session.mode_submit`: set the mode, then send `text`, as one step
@@ -522,6 +532,18 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 Err(e) => note(format!("The test failed: {}", reason(&e))),
             }
         }
+        Cmd::SettingsModels(provider) => {
+            let key = format!("models:{provider}");
+            match client.call(proto::SettingsModels { provider }).await {
+                Ok(v) => {
+                    let _ = up.send(Update::SettingsResult(key, v));
+                }
+                Err(e) => note(format!("Listing models failed: {}", reason(&e))),
+            }
+        }
+        Cmd::SettingsPick { ids, on } => {
+            settings(client, proto::SettingsPick { ids, on }, up).await
+        }
         Cmd::TerminalRun { session, cmd } => {
             // An interactive login: don't wait for it to finish.
             let r = client
@@ -547,6 +569,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                         agent: None,
                         toggle_patch: None,
                         refresh: true,
+                        codemax: None,
                     })
                     .await;
             }
@@ -564,6 +587,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
             agent,
             title,
             patches,
+            codemax,
         } => {
             let env = pdh_client::granted_env(&profile);
             match client
@@ -575,6 +599,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                     patches,
                     safe: false,
                     agent,
+                    codemax,
                 })
                 .await
             {
@@ -670,12 +695,14 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
             session,
             mode,
             toggle_patch,
+            codemax,
             refresh,
         } => match client
             .call(proto::SessionConfigure {
                 session_id: session.clone(),
                 mode,
                 toggle_patch,
+                codemax,
                 refresh,
                 ..Default::default()
             })

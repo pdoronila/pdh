@@ -20,7 +20,7 @@
     "mode_models": {
       "type": "object",
       "additionalProperties": { "type": "array", "items": { "type": "string" } },
-      "description": "Model lists by session mode (ask, auto, plan); the daemon copies the current mode's list into models (codemaxing: plan on Opus, the rest on Sonnet)."
+      "description": "Model lists by session mode (ask, auto, plan); the daemon copies the current mode's list into models (codemax, ADR 0025: plan on the plan model, the rest on the implement model)."
     },
     "agent": { "type": "string", "description": "The agent these requests count against (default \"default\")." },
     "budget": { "$ref": "#/$defs/budget", "description": "This agent's limit in the session." },

@@ -79,6 +79,7 @@ impl Harness {
                 patches: Vec::new(),
                 safe: false,
                 agent: None,
+                codemax: None,
             })
             .await
             .unwrap()

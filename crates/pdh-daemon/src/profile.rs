@@ -284,6 +284,12 @@ pub fn locate(profile: &str, home: &Path) -> Result<PathBuf, DaemonError> {
     .ok_or_else(|| DaemonError::Profile(format!("no profile named {profile:?}")))
 }
 
+/// Profile names kept as aliases: `codemaxing` is now `coding` with codemax
+/// on (ADR 0025).
+pub fn alias(name: &str) -> Option<(&'static str, bool)> {
+    (name == "codemaxing").then_some(("coding", true))
+}
+
 /// A profile a session can start with.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listed {

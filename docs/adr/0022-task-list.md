@@ -6,7 +6,7 @@ Status: accepted (2026-11-22).
 `agent.run` subagents commit to `pdh/sub-*` branches in `$PDH_HOME/worktrees/<id>/<repo>`, and nothing tracked them after the call returned. Work piled up unmerged: eight worktrees at the time of writing, two of them whole GUI features (the Trajectory tab, the terminal panel) that looked missing until someone merged them by hand. `just clean-worktrees` removes only what is already merged.
 
 ## Decisions
-1. **A native plugin, `tasks`** (`crates/pdh-daemon/src/tasks.rs`), in the `coding` profile (so `codemaxing` too).
+1. **A native plugin, `tasks`** (`crates/pdh-daemon/src/tasks.rs`), in the `coding` profile (codemax sessions too, ADR 0025).
    - **Why native:** it runs git in the main checkout and touches worktrees under `$PDH_HOME`, also when a session's commands run in the container sandbox. That is the same reason `terminal` and `selfhost` are native.
    - **Shared git code:** the helpers it shares with `self.merge` moved to `crates/pdh-daemon/src/git.rs`.
 2. **Tasks are global by storage:** one JSON file each in `$PDH_HOME/tasks/`, written atomically.

@@ -25,7 +25,7 @@ Comparing PDH with Claude Code, Hermes, Orca and DeepSeek Harness showed four ga
 3. **Models per mode:** the router's `mode_models = { plan = [...] }` replaces `models` for that mode. This is applied after the agent, so it wins over the agent's list, and `/model` still wins over both.
 4. **Profiles can `extends` another profile.** The parent composes first and the child is a layer with patch merge rules (a cycle or more than 4 levels is an error).
    - **`default_mode`:** a top-level key that sets a new session's mode.
-   - **`codemaxing`** is `coding` with Opus for plan mode and Sonnet otherwise, starting in plan mode.
+   - **`codemaxing`** is `coding` with Opus for plan mode and Sonnet otherwise, starting in plan mode. (Superseded by ADR 0025: codemax is now a per-session switch, and `codemaxing` is an alias for `coding` with it on.)
 5. **Plan mode is the `plan` plugin**, a `service-plugin` that provides `tool@1`, `prompt-section@1` and `ui@1`.
    - **Tool and prompt:** in plan mode it offers `plan.submit {title, markdown}` and a prompt section.
    - **Plan files:** each plan is a Markdown file in its own folder (`$PDH_HOME/data/pdh.plan/<session>/plan-<n>.md`). The daemon passes the folder's host path as `config.data_path` so Edit can open it.

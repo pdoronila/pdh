@@ -47,6 +47,8 @@ Setting PDH up meant editing TOML and running commands: `pdh auth add`, `claude`
    - **Keys:** while the page is open, the window's single-key shortcuts are off.
    - **TUI:** `/settings` shows a one-line summary.
 
+7. **Models** (ADR 0025): a Models section, with each provider's (and Claude Code's) **Models** button. They add `settings.models` and `settings.pick`, and `models` plus `[codemax]` in `settings.toml`.
+
 ## Consequences
 - **No kernel or WIT change.** The protocol change is additive (`PROTOCOL_VERSION` stays 1).
 - **Two hand-editable files** compose before CLI patches: `profile.patch.toml` and `settings.toml`. The page never touches the first.

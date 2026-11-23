@@ -148,6 +148,8 @@ pub enum Action {
         session: String,
         mode: Option<String>,
         toggle_patch: Option<String>,
+        /// Codemax on or off (ADR 0025).
+        codemax: Option<bool>,
         refresh: bool,
     },
     /// `/agent <name>`.
@@ -183,6 +185,8 @@ pub enum Slash {
     Main,
     /// `/settings`: a summary of the Settings page (ADR 0024).
     Settings,
+    /// `/codemax [on|off]` (ADR 0025); no argument switches it.
+    Codemax(Option<bool>),
 }
 
 /// `/agent planner`, `/model openrouter/deepseek/deepseek-v4-flash`, ...;
@@ -214,6 +218,9 @@ pub fn parse_slash(text: &str) -> Option<Slash> {
         ("/tasks", "") => Some(Slash::Tasks),
         ("/main", "") => Some(Slash::Main),
         ("/settings", "") => Some(Slash::Settings),
+        ("/codemax", "") => Some(Slash::Codemax(None)),
+        ("/codemax", "on") => Some(Slash::Codemax(Some(true))),
+        ("/codemax", "off") => Some(Slash::Codemax(Some(false))),
         ("/unqueue", n) => n.parse().ok().map(|n| Slash::Unqueue(n, false)),
         ("/send", n) => n.parse().ok().map(|n| Slash::Unqueue(n, true)),
         _ => None,
@@ -258,6 +265,8 @@ pub struct App {
     pub model: BTreeMap<String, String>,
     /// Each session's mode (`ask`, `auto`, `plan`), from its settings events.
     pub mode: BTreeMap<String, String>,
+    /// Sessions codemaxing (ADR 0025).
+    pub codemax: BTreeMap<String, bool>,
     pub connected: bool,
     pub focused: bool,
     pub defaults: (String, String),
@@ -297,6 +306,7 @@ impl App {
             status: String::new(),
             agent: BTreeMap::new(),
             mode: BTreeMap::new(),
+            codemax: BTreeMap::new(),
             model: BTreeMap::new(),
             connected: false,
             focused: true,
@@ -432,6 +442,7 @@ impl App {
                     mode: Some(mode),
                     toggle_patch: None,
                     refresh: false,
+                    codemax: None,
                 }]
             }
             "patch" => text("name")
@@ -441,6 +452,7 @@ impl App {
                         mode: None,
                         toggle_patch: Some(name),
                         refresh: false,
+                        codemax: None,
                     }]
                 })
                 .unwrap_or_default(),
@@ -449,6 +461,7 @@ impl App {
                 mode: None,
                 toggle_patch: None,
                 refresh: true,
+                codemax: None,
             }],
             "open" => {
                 self.status = format!("open {}", a["path"].as_str().unwrap_or("?"));
@@ -503,6 +516,7 @@ impl App {
             Some(Label::Settings(st)) => {
                 self.agent.insert(session.to_owned(), st.agent);
                 self.mode.insert(session.to_owned(), st.mode);
+                self.codemax.insert(session.to_owned(), st.codemax);
             }
             None => {}
         }
@@ -808,6 +822,23 @@ impl App {
                             self.status = "reading settings…".into();
                             return vec![Action::ShowSettings];
                         }
+                        Slash::Codemax(on) => {
+                            let on = on.unwrap_or_else(|| {
+                                !self.codemax.get(&session).copied().unwrap_or(false)
+                            });
+                            self.status = if on {
+                                "codemax on: plan mode on the plan model".into()
+                            } else {
+                                "codemax off".into()
+                            };
+                            return vec![Action::Configure {
+                                session,
+                                mode: None,
+                                toggle_patch: None,
+                                codemax: Some(on),
+                                refresh: false,
+                            }];
+                        }
                         _ => {}
                     }
                     return vec![match slash {
@@ -815,7 +846,8 @@ impl App {
                         | Slash::Unqueue(..)
                         | Slash::Tasks
                         | Slash::Main
-                        | Slash::Settings => {
+                        | Slash::Settings
+                        | Slash::Codemax(_) => {
                             unreachable!("handled above")
                         }
                         Slash::Agents => Action::ListAgents(session),
@@ -1275,13 +1307,27 @@ pub fn settings_summary(page: &serde_json::Value) -> String {
         .filter(|p| p["enabled"] == false)
         .filter_map(|p| p["slot"].as_str().map(str::to_owned))
         .collect();
+    let ticked = list("models").len();
+    let cm = &page["codemax"];
     format!(
-        "{} · {keys} provider key(s) saved · plugins off: {} · edit in the GUI (Cmd-,)",
+        "{} · {keys} provider key(s) saved · plugins off: {} · models shown: {} · codemax {} → {}{} · edit in the GUI (Cmd-,)",
         clis.join(", "),
         if off.is_empty() {
             "none".into()
         } else {
             off.join(", ")
+        },
+        if ticked == 0 {
+            "all".into()
+        } else {
+            ticked.to_string()
+        },
+        cm["plan"].as_str().unwrap_or("?"),
+        cm["implement"].as_str().unwrap_or("?"),
+        if cm["on_by_default"] == true {
+            " (on by default)"
+        } else {
+            ""
         }
     )
 }

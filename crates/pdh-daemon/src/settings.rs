@@ -32,6 +32,10 @@ pub struct Settings {
     pub mode: String,
     #[serde(default)]
     pub safe: bool,
+    /// Codemax (ADR 0025): plan mode routes to the plan model, the other
+    /// modes to the implement model (both from `settings.toml`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codemax: bool,
 }
 
 fn ask() -> String {
@@ -47,6 +51,8 @@ pub struct Change {
     /// A patch to turn on or off, by name (`rust-hooks`) or path; names are
     /// looked up in [`patch_dirs`].
     pub toggle_patch: Option<String>,
+    /// Codemax on or off; turning it on also enters plan mode.
+    pub codemax: Option<bool>,
 }
 
 /// Where patches are found by name, first wins: `$PDH_HOME/patches`, then
@@ -95,6 +101,7 @@ impl Settings {
             agent: crate::agent::active(&current).filter(|a| a != "default"),
             mode: ask(),
             safe: false,
+            codemax: false,
         })
     }
 
@@ -114,6 +121,12 @@ impl Settings {
             } else {
                 self.patches.push(path);
             }
+        }
+        if let Some(on) = change.codemax {
+            if on && !self.codemax && change.mode.is_none() {
+                self.mode = "plan".into();
+            }
+            self.codemax = on;
         }
         if let Some(mode) = change.mode {
             if !crate::mode::MODES.contains(&mode.as_str()) {
@@ -140,6 +153,7 @@ impl Settings {
             "patches": self.patches,
             "agent": self.agent.as_deref().unwrap_or("default"),
             "source": self.source,
+            "codemax": self.codemax,
         })
     }
 }
@@ -180,6 +194,14 @@ pub fn compose(
         let path = crate::agent::locate(name, home, workspace)?;
         crate::agent::apply(&mut effective, &crate::agent::load(&path)?)?;
     }
+    if settings.codemax {
+        let picks = if settings.safe {
+            crate::user_settings::Codemax::default()
+        } else {
+            crate::user_settings::UserSettings::load(home)?.codemax
+        };
+        codemax(&mut effective, &picks);
+    }
     crate::mode::apply(&mut effective, &settings.mode)?;
     Ok(Built {
         base,
@@ -187,6 +209,41 @@ pub fn compose(
         layers: composed.layers,
         default_mode: composed.default_mode,
     })
+}
+
+/// Codemax's routing: `mode_models` with the plan model first in plan mode
+/// and the implement model first in the others, the profile's own models
+/// after each as fallbacks.
+pub fn codemax(profile: &mut Profile, picks: &crate::user_settings::Codemax) {
+    let Some(e) = profile.plugins.iter_mut().find(|e| e.slot == "model") else {
+        return;
+    };
+    if !e.config.is_object() {
+        e.config = json!({});
+    }
+    let rest: Vec<String> = e.config["models"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let first = |m: String| {
+        let mut list = vec![m.clone()];
+        list.extend(rest.iter().filter(|r| **r != m).cloned());
+        list
+    };
+    let mut modes = serde_json::Map::new();
+    for mode in crate::mode::MODES {
+        let model = if mode == "plan" {
+            picks.plan_model()
+        } else {
+            picks.implement_model()
+        };
+        modes.insert(mode.into(), json!(first(model)));
+    }
+    e.config["mode_models"] = Value::Object(modes);
 }
 
 /// Writes `profile.toml` (and, for sessions with a source, the pre-agent
@@ -216,6 +273,7 @@ mod tests {
             agent: None,
             mode: ask(),
             safe: false,
+            codemax: false,
         };
         let home = dir.path();
         s.apply(
@@ -224,6 +282,7 @@ mod tests {
                 patches: Some(vec!["/p/patches/yes.toml".into()]),
                 agent: Some("selfhost".into()),
                 toggle_patch: None,
+                codemax: None,
             },
             home,
         )
@@ -272,5 +331,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.agent, None);
+        // Codemax on enters plan mode; off leaves the mode alone.
+        s.mode = ask();
+        let codemax = |on| Change {
+            codemax: Some(on),
+            ..Change::default()
+        };
+        s.apply(codemax(true), home).unwrap();
+        assert_eq!((s.codemax, s.mode.as_str()), (true, "plan"));
+        assert_eq!(s.json()["codemax"], true);
+        s.apply(codemax(false), home).unwrap();
+        assert_eq!((s.codemax, s.mode.as_str()), (false, "plan"));
+    }
+
+    #[test]
+    fn codemax_routes_plan_and_implement_with_the_profile_models_after() {
+        let mut p: Profile = toml::from_str(
+            r#"
+[[plugin]]
+slot = "model"
+native = "router"
+config = { models = ["claude-plan/claude-opus-5-5", "commandcode/x"] }
+"#,
+        )
+        .unwrap();
+        let picks = crate::user_settings::Codemax {
+            implement: Some("openrouter/cheap".into()),
+            ..Default::default()
+        };
+        codemax(&mut p, &picks);
+        let mut plan = p.clone();
+        crate::mode::apply(&mut plan, "plan").unwrap();
+        assert_eq!(
+            plan.entry("model").unwrap().config["models"],
+            json!(["claude-plan/claude-opus-5-5", "commandcode/x"])
+        );
+        crate::mode::apply(&mut p, "auto").unwrap();
+        assert_eq!(
+            p.entry("model").unwrap().config["models"],
+            json!([
+                "openrouter/cheap",
+                "claude-plan/claude-opus-5-5",
+                "commandcode/x"
+            ])
+        );
     }
 }
