@@ -135,13 +135,14 @@ fn row(
     })
 }
 
-/// "42s", "3m", "1h 5m": how long ago `since` was.
+/// "42s", "3m", "1h 5m", "2d 2h": how long ago `since` was.
 pub fn age(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let s = (now - since).num_seconds().max(0);
     match s {
         0..60 => format!("{s}s"),
         60..3600 => format!("{}m", s / 60),
-        _ => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+        3600..86400 => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+        _ => format!("{}d {}h", s / 86400, (s % 86400) / 3600),
     }
 }
 
@@ -224,5 +225,18 @@ mod tests {
         );
         assert_eq!(age(rows[3].since.unwrap(), now), "5m");
         assert_eq!(age(now - Duration::seconds(3_900), now), "1h 5m");
+    }
+
+    #[test]
+    fn age_shows_days_past_a_day() {
+        let now = DateTime::parse_from_rfc3339("2026-11-22T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ago = |d: Duration| age(now - d, now);
+        assert_eq!(ago(Duration::seconds(42)), "42s");
+        assert_eq!(ago(Duration::minutes(65)), "1h 5m");
+        assert_eq!(ago(Duration::hours(23) + Duration::minutes(59)), "23h 59m");
+        assert_eq!(ago(Duration::hours(24)), "1d 0h");
+        assert_eq!(ago(Duration::hours(50)), "2d 2h");
     }
 }
