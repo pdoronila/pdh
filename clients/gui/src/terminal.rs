@@ -13,7 +13,8 @@ use std::ops::Range;
 
 use gpui::{
     AnyElement, Context, Focusable, FontStyle, FontWeight, HighlightStyle, Hsla, KeyDownEvent,
-    MouseButton, SharedString, StyledText, UnderlineStyle, Window, div, prelude::*, px, rgb,
+    MouseButton, ScrollWheelEvent, SharedString, StyledText, UnderlineStyle, Window, div,
+    prelude::*, px, rgb,
 };
 use pdh_vt::{Cell, Color, Row, ScreenHandle, Snapshot};
 use serde_json::Value;
@@ -51,6 +52,8 @@ pub struct Tab {
     pub size: (u16, u16),
     /// The size this window last asked for, so it asks once.
     requested: Option<(u16, u16)>,
+    /// Lines scrolled up into the history (0: following the live screen).
+    pub back: usize,
 }
 
 impl Tab {
@@ -65,6 +68,7 @@ impl Tab {
             dirty: true,
             size: (cols, rows),
             requested: None,
+            back: 0,
         }
     }
 
@@ -98,13 +102,29 @@ impl Tab {
             return;
         }
         self.dirty = false;
+        // Scrolled up while output arrives: keep the same lines in view (the
+        // history grew under them).
+        if self.back > 0
+            && let Some(s) = &self.screen
+            && let Ok(now) = s.snapshot_back_blocking(0)
+        {
+            self.back += now.history.saturating_sub(self.snapshot.history);
+        }
         if let Some(snapshot) = self
             .screen
             .as_ref()
-            .and_then(|s| s.snapshot_blocking().ok())
+            .and_then(|s| s.snapshot_back_blocking(self.back).ok())
         {
+            self.back = snapshot.back;
             self.snapshot = snapshot;
         }
+    }
+
+    /// Scrolls `lines` up (positive) or down into the history.
+    pub fn scroll(&mut self, lines: isize) {
+        let back = self.back as isize + lines;
+        self.back = back.clamp(0, self.snapshot.history as isize) as usize;
+        self.dirty = true;
     }
 
     /// The visible screen as plain text, trailing blanks trimmed.
@@ -576,6 +596,16 @@ impl Root {
         let Some(tab) = self.terminals.get(&session).and_then(|t| t.active.clone()) else {
             return;
         };
+        // Typing goes back to the live screen.
+        if let Some(t) = self
+            .terminals
+            .get_mut(&session)
+            .and_then(|t| t.active_mut())
+            && t.back > 0
+        {
+            t.back = 0;
+            t.dirty = true;
+        }
         self.send(Cmd::TerminalInput { session, tab, data });
     }
 
@@ -622,12 +652,14 @@ impl Root {
         let t = self.terminals.entry(session.clone()).or_default();
         let mut resize = None;
         let mut rows: Vec<AnyElement> = Vec::new();
+        let mut back = 0;
         if let Some(tab) = t.active_mut() {
             if tab.size != grid && tab.requested != Some(grid) {
                 tab.requested = Some(grid);
                 resize = Some(tab.id.clone());
             }
             tab.refresh();
+            back = tab.back;
             let cursor = tab.snapshot.cursor;
             let cursor_bg = if focused {
                 theme::accent()
@@ -741,6 +773,21 @@ impl Root {
             .key_context("Terminal")
             .track_focus(&self.terminal_focus)
             .on_key_down(cx.listener(Self::on_terminal_key))
+            .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| {
+                // Up (a positive delta) goes back into the history.
+                let dy: f32 = e.delta.pixel_delta(px(LINE_HEIGHT)).y.into();
+                let lines = (dy / LINE_HEIGHT).round() as isize;
+                if lines == 0 {
+                    return;
+                }
+                if let Some(s) = this.current.clone()
+                    && let Some(tab) = this.terminals.get_mut(&s).and_then(|t| t.active_mut())
+                {
+                    tab.scroll(lines);
+                    // Only the panel changed: repaint without the chat.
+                    this.tick.update(cx, |_, cx| cx.notify());
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -766,7 +813,25 @@ impl Root {
                         .child("No terminal tabs. Press + to open a shell in this session's workspace."),
                 )
             })
-            .children(rows);
+            .children(rows)
+            .relative()
+            .when(back > 0, |d| {
+                d.child(
+                    div()
+                        .id("terminal-scrolled")
+                        .debug_selector(|| "terminal-scrolled".into())
+                        .absolute()
+                        .bottom(px(6.))
+                        .right(px(10.))
+                        .px_2()
+                        .rounded_md()
+                        .bg(theme::raised())
+                        .font_family(".SystemUIFont")
+                        .text_xs()
+                        .text_color(theme::dim())
+                        .child(format!("↑ {back} lines · scroll down or type to return")),
+                )
+            });
         div()
             .id("terminal-panel")
             .debug_selector(|| "terminal-panel".into())

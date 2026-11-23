@@ -7,7 +7,7 @@ use libghostty_vt::fmt::{Format, Formatter, FormatterOptions};
 use libghostty_vt::render::{CellIterator, RenderState, RowIterator};
 use libghostty_vt::screen::{CellContentTag, CellWide};
 use libghostty_vt::style::{StyleColor, Underline};
-use libghostty_vt::terminal::{Options, Terminal};
+use libghostty_vt::terminal::{Options, ScrollViewport, Terminal};
 
 use crate::{Cell, Color, Cursor, Row, VtScreen, at_least_one, join_tail};
 
@@ -119,6 +119,23 @@ impl VtScreen for GhosttyScreen {
             tracing::warn!(?error, "ghostty render state failed");
             Vec::new()
         })
+    }
+
+    fn rows_back(&mut self, back: usize) -> Vec<Row> {
+        if back == 0 {
+            return self.rows();
+        }
+        let back = back.min(self.history());
+        self.term.scroll_viewport(ScrollViewport::Bottom);
+        self.term
+            .scroll_viewport(ScrollViewport::Delta(-(back as isize)));
+        let rows = self.rows();
+        self.term.scroll_viewport(ScrollViewport::Bottom);
+        rows
+    }
+
+    fn history(&self) -> usize {
+        self.term.scrollback_rows().unwrap_or(0)
     }
 
     fn plain_text(&self, scrollback_lines: usize) -> String {

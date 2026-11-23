@@ -12,6 +12,12 @@ pub struct Snapshot {
     pub cursor: Cursor,
     /// `(rows, cols)`.
     pub size: (u16, u16),
+    /// Lines of history above the visible screen.
+    #[serde(default)]
+    pub history: usize,
+    /// How far above the bottom `rows` are (0: the live screen).
+    #[serde(default)]
+    pub back: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -44,7 +50,8 @@ impl<T> Reply<T> {
 enum Command {
     Feed(Vec<u8>),
     Resize(u16, u16),
-    Snapshot(Reply<Snapshot>),
+    /// The screen `back` lines above the bottom (0: the live screen).
+    Snapshot(usize, Reply<Snapshot>),
     PlainText(usize, Reply<String>),
 }
 
@@ -74,11 +81,20 @@ impl ScreenHandle {
                     match command {
                         Command::Feed(bytes) => screen.feed(&bytes),
                         Command::Resize(rows, cols) => screen.resize(rows, cols),
-                        Command::Snapshot(reply) => reply.send(Snapshot {
-                            rows: screen.rows(),
-                            cursor: screen.cursor(),
-                            size: screen.size(),
-                        }),
+                        Command::Snapshot(back, reply) => {
+                            let history = screen.history();
+                            let back = back.min(history);
+                            let mut cursor = screen.cursor();
+                            // The cursor is on the live screen, not in history.
+                            cursor.visible &= back == 0;
+                            reply.send(Snapshot {
+                                rows: screen.rows_back(back),
+                                cursor,
+                                size: screen.size(),
+                                history,
+                                back,
+                            })
+                        }
                         Command::PlainText(n, reply) => reply.send(screen.plain_text(n)),
                     }
                 }
@@ -102,14 +118,20 @@ impl ScreenHandle {
     /// The screen after everything fed so far (blocks this thread; don't
     /// call from async code, use [`ScreenHandle::snapshot`]).
     pub fn snapshot_blocking(&self) -> Result<Snapshot, VtError> {
+        self.snapshot_back_blocking(0)
+    }
+
+    /// The screen `back` lines above the bottom (scrolled into history),
+    /// blocking; `back` is clamped to the history there is.
+    pub fn snapshot_back_blocking(&self, back: usize) -> Result<Snapshot, VtError> {
         let (tx, rx) = mpsc::sync_channel(1);
-        self.send(Command::Snapshot(Reply::Blocking(tx)))?;
+        self.send(Command::Snapshot(back, Reply::Blocking(tx)))?;
         rx.recv().map_err(|_| VtError::Closed)
     }
 
     pub async fn snapshot(&self) -> Result<Snapshot, VtError> {
         let (tx, rx) = oneshot::channel();
-        self.send(Command::Snapshot(Reply::Async(tx)))?;
+        self.send(Command::Snapshot(0, Reply::Async(tx)))?;
         rx.await.map_err(|_| VtError::Closed)
     }
 

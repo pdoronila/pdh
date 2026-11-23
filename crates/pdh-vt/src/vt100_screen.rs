@@ -55,6 +55,25 @@ impl VtScreen for Vt100Screen {
             .collect()
     }
 
+    fn rows_back(&mut self, back: usize) -> Vec<Row> {
+        if back == 0 {
+            return self.rows();
+        }
+        self.parser.get_mut().screen_mut().set_scrollback(back);
+        let rows = self.rows();
+        self.parser.get_mut().screen_mut().set_scrollback(0);
+        rows
+    }
+
+    fn history(&self) -> usize {
+        let mut parser = self.parser.borrow_mut();
+        let screen = parser.screen_mut();
+        screen.set_scrollback(usize::MAX);
+        let n = screen.scrollback();
+        screen.set_scrollback(0);
+        n
+    }
+
     fn plain_text(&self, scrollback_lines: usize) -> String {
         let mut parser = self.parser.borrow_mut();
         let screen = parser.screen_mut();

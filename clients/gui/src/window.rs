@@ -3789,4 +3789,69 @@ mod tests {
             "the toggle does not open the session"
         );
     }
+    #[gpui::test]
+    fn the_terminal_scrolls_into_its_history_and_typing_returns(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let lines: String = (0..100).map(|i| format!("line {i}\r\n")).collect();
+        terminal_with(&h, cx, &lines);
+        let body = cx.debug_bounds("terminal-body").expect("the terminal");
+        let root = h.root.clone();
+        let visible = |cx: &mut VisualTestContext| -> Vec<String> {
+            root.update(cx, |root, _| {
+                let tab = root.terminals.get_mut("s").unwrap().active_mut().unwrap();
+                tab.snapshot
+                    .rows
+                    .iter()
+                    .map(|r| r.text().trim_end().to_owned())
+                    .collect()
+            })
+        };
+        let back = |cx: &mut VisualTestContext| {
+            root.update(cx, |root, _| {
+                root.terminals
+                    .get_mut("s")
+                    .unwrap()
+                    .active_mut()
+                    .unwrap()
+                    .back
+            })
+        };
+        assert!(visible(cx).iter().any(|l| l == "line 99"));
+        assert!(cx.debug_bounds("terminal-scrolled").is_none());
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: body.center(),
+            delta: gpui::ScrollDelta::Lines(point(0., 30.)),
+            ..Default::default()
+        });
+        paint(cx);
+        assert_eq!(back(cx), 30);
+        let shown = visible(cx);
+        assert!(!shown.iter().any(|l| l == "line 99"), "{shown:?}");
+        assert!(shown.iter().any(|l| l == "line 65"), "{shown:?}");
+        assert!(
+            cx.debug_bounds("terminal-scrolled").is_some(),
+            "the marker shows"
+        );
+        // More output while scrolled up: the same lines stay in view.
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    event(
+                        9,
+                        "terminal.output",
+                        json!({ "tab": "t1", "seq": 1, "data": "new 1\r\nnew 2\r\n" }),
+                    ),
+                ),
+                cx,
+            );
+        });
+        paint(cx);
+        assert_eq!(visible(cx), shown, "pinned while output arrives");
+        // A keystroke goes back to the live screen.
+        h.root.update(cx, |root, _| root.terminal_type("x".into()));
+        paint(cx);
+        assert_eq!(back(cx), 0);
+        assert!(visible(cx).iter().any(|l| l == "new 2"));
+    }
 }

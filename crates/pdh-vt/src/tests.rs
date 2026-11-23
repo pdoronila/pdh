@@ -161,3 +161,69 @@ fn handle_is_send_and_sync() {
     fn check<T: Send + Sync + Clone>() {}
     check::<ScreenHandle>();
 }
+
+#[test]
+fn scrolled_rows_show_history_and_the_screen_stays_at_the_bottom() {
+    for (name, make) in backends() {
+        let mut s = make(10, 20, 1000);
+        for i in 0..100 {
+            s.feed(format!("line {i}\r\n").as_bytes());
+        }
+        let history = s.history();
+        assert!(history >= 85, "{name}: {history} lines of history");
+        let live: Vec<String> = s.rows().iter().map(Row::text).collect();
+        assert!(
+            live.iter().any(|l| l.trim_end() == "line 99"),
+            "{name}: {live:?}"
+        );
+        // Five lines up: the bottom row shows what was five lines higher.
+        let back: Vec<String> = s
+            .rows_back(5)
+            .iter()
+            .map(|r| r.text().trim_end().to_owned())
+            .collect();
+        let at = |rows: &[String], text: &str| rows.iter().position(|l| l == text);
+        assert_eq!(
+            at(&back, "line 94"),
+            at(
+                &live
+                    .iter()
+                    .map(|l| l.trim_end().to_owned())
+                    .collect::<Vec<_>>(),
+                "line 99"
+            ),
+            "{name}: {back:?}"
+        );
+        // As far up as it goes: the oldest kept line on top.
+        let top: Vec<String> = s
+            .rows_back(usize::MAX)
+            .iter()
+            .map(|r| r.text().trim_end().to_owned())
+            .collect();
+        assert!(!top.iter().any(|l| l == "line 99"), "{name}: {top:?}");
+        // Reading history leaves the live screen where it was.
+        let again: Vec<String> = s.rows().iter().map(Row::text).collect();
+        assert_eq!(again, live, "{name}");
+        s.feed(b"after\r\n");
+        assert!(
+            s.rows().iter().any(|r| r.text().trim_end() == "after"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_handle_snapshot_can_look_back_and_hides_the_cursor_there() {
+    let h = ScreenHandle::new(5, 20, 100).unwrap();
+    for i in 0..30 {
+        h.feed(format!("l{i}\r\n").into_bytes()).unwrap();
+    }
+    let live = h.snapshot_blocking().unwrap();
+    assert_eq!(live.back, 0);
+    assert!(live.history >= 20);
+    let back = h.snapshot_back_blocking(3).unwrap();
+    assert_eq!(back.back, 3);
+    assert!(!back.cursor.visible);
+    let clamped = h.snapshot_back_blocking(10_000).unwrap();
+    assert_eq!(clamped.back, clamped.history);
+}

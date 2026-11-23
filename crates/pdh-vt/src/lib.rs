@@ -117,6 +117,12 @@ pub trait VtScreen {
     fn size(&self) -> (u16, u16);
     /// Every visible row, top to bottom.
     fn rows(&self) -> Vec<Row>;
+    /// The rows a screen's height shows `back` lines above the bottom (into
+    /// the history; clamped to it). The screen stays at the bottom, so new
+    /// output keeps landing there.
+    fn rows_back(&mut self, back: usize) -> Vec<Row>;
+    /// Lines of history above the visible screen.
+    fn history(&self) -> usize;
     /// The visible screen plus up to `scrollback_lines` lines of history
     /// above it, one line per row, trailing blank lines dropped.
     fn plain_text(&self, scrollback_lines: usize) -> String;
