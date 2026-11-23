@@ -57,6 +57,8 @@ pub fn tone(tone: &str) -> Hsla {
         "tool" => yellow(),
         "subagent" => accent(),
         "error" => red(),
+        "ok" => green(),
+        "warn" => yellow(),
         _ => dim(),
     }
 }

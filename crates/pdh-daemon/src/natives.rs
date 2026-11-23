@@ -43,8 +43,18 @@ fn parts(host: &NativeHost) -> Result<Arc<SessionParts>, String> {
         .ok_or_else(|| "this plugin needs a daemon session".to_owned())
 }
 
-fn factories() -> [Factory; 6] {
+fn factories() -> [Factory; 7] {
     [
+        Factory {
+            name: "sessions",
+            build: |host, _, _| {
+                let p = parts(host)?;
+                Ok(Arc::new(crate::orchestrator::SessionsPlugin::new(
+                    host.session_id.clone(),
+                    p.orchestrator.clone(),
+                )))
+            },
+        },
         Factory {
             name: "orchestrator",
             build: |host, _, _| {
@@ -58,11 +68,14 @@ fn factories() -> [Factory; 6] {
         Factory {
             name: "tasks",
             build: |host, _, config| {
-                Ok(Arc::new(crate::tasks::TasksPlugin::new(
-                    host.session_id.clone(),
-                    host.workspace.clone(),
-                    host.home_for(config),
-                )))
+                Ok(Arc::new(
+                    crate::tasks::TasksPlugin::new(
+                        host.session_id.clone(),
+                        host.workspace.clone(),
+                        host.home_for(config),
+                    )
+                    .factory(config["factory"] == true),
+                ))
             },
         },
         Factory {
@@ -155,6 +168,7 @@ mod tests {
             "terminal",
             "tasks",
             "orchestrator",
+            "sessions",
         ] {
             assert_eq!(names.iter().filter(|n| **n == name).count(), 1, "{name}");
         }

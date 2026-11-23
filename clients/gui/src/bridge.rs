@@ -417,6 +417,19 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 status(format!("attach failed: {e}"));
                 return;
             }
+            // Its settings as they are now: a replay from a later seq would
+            // miss the event that set them (the chips would read defaults).
+            if let Ok(settings) = client
+                .call(proto::SessionSettings {
+                    session_id: session.clone(),
+                })
+                .await
+            {
+                let _ = up.send(Update::Settings {
+                    session: session.clone(),
+                    settings,
+                });
+            }
             // Which tabs are still alive: the replay may hold tabs of a
             // daemon that has since restarted.
             terminal_list(client, session, up).await;

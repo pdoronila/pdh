@@ -567,6 +567,11 @@ impl Service {
             json!({ "child": child.id, "call_id": call_id, "task": t.task, "workspace": workspace, "branch": branch, "log": child.log }),
         );
 
+        // Where the branch started: the child may commit on its own.
+        let start = match branch {
+            Some(_) => git(&workspace, &["rev-parse", "HEAD"]).ok(),
+            None => None,
+        };
         let session = child.session.session();
         let (status, text, tokens) = run_with_budget(session, &t.task, t.max_tokens).await;
         // The child's priced spend and agent, from its log.
@@ -588,7 +593,8 @@ impl Service {
             }
         }
 
-        // Commit what the child changed on its branch.
+        // Commit what the child left uncommitted, then report everything on
+        // its branch since it started (its own commits included).
         let (mut commit, mut files) = (None, Vec::new());
         if branch.is_some() {
             let (ws, msg) = (
@@ -598,16 +604,25 @@ impl Service {
                     t.task.lines().next().unwrap_or_default()
                 ),
             );
+            let start = start.clone();
             if let Ok(Ok((c, f))) =
                 blocking(move || -> Result<(Option<String>, Vec<String>), String> {
                     let changed = git(&ws, &["status", "--porcelain"])?;
-                    let files: Vec<String> = changed
-                        .lines()
-                        .filter(|l| l.len() > 3)
-                        .map(|l| l[3..].to_owned())
-                        .collect();
-                    if files.is_empty() {
-                        return Ok((None, files));
+                    let since_start =
+                        |ws: &std::path::Path| -> Result<(Option<String>, Vec<String>), String> {
+                            let head = git(ws, &["rev-parse", "HEAD"])?;
+                            let Some(start) = start.as_deref().filter(|s| *s != head) else {
+                                return Ok((None, Vec::new()));
+                            };
+                            let files =
+                                git(ws, &["diff", "--name-only", &format!("{start}..HEAD")])?
+                                    .lines()
+                                    .map(str::to_owned)
+                                    .collect();
+                            Ok((Some(head), files))
+                        };
+                    if changed.lines().all(|l| l.len() <= 3) {
+                        return since_start(&ws);
                     }
                     git(&ws, &["add", "-A"])?;
                     git(
@@ -623,7 +638,7 @@ impl Service {
                             &msg,
                         ],
                     )?;
-                    Ok((Some(git(&ws, &["rev-parse", "HEAD"])?), files))
+                    since_start(&ws)
                 })
                 .await
             {

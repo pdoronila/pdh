@@ -2,6 +2,8 @@
 
 Status: draft (2026-11-22). A plan, not a decision. Each workstream gets an ADR when it starts.
 
+Progress: phase 1 (step A plus `sessions@1`) is built (ADR 0026): the `factory` patch, `.pdh/project.toml` checks and a reviewer before a task merges.
+
 ## Where PDH is
 
 - **Foundations:**

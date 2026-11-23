@@ -1,0 +1,54 @@
+# 0026: The software factory's first gate: per-repo checks, a reviewer, and sessions@1
+
+Status: accepted (2026-11-23). Phase 1 of `ROADMAP.md`.
+
+## Context
+- **The merge gate was PDH's own.** A repo was "gated" if it had `evals/baseline.json`, and the gate built PDH and ran its eval suite. Other repos merged with no checks, and gate output went nowhere.
+- **Results only came back as turns.** The main session's orchestrator could start sessions, but answers came back only as new turns in the caller, so no plugin could start a session and wait for its answer.
+- **What the roadmap needs:** per-repo verification and an independent reviewer, as a switch you can leave off.
+
+## Decisions
+1. **A switch: the `factory` patch** (`profiles/patches/factory.toml`).
+   - **What it adds:** it sets the tasks slot's `config.factory = true` and adds the `sessions` slot.
+   - **Turning it on:** in Settings → Plugins (patches every new session starts with), or `/patch factory` in a session.
+   - **Off,** tasks behave as before.
+   - **On,** a repo without `.pdh/project.toml` behaves as before too.
+2. **`.pdh/project.toml`** (`project.rs`):
+   - **`[checks]`:** `build`, `test`, `lint` (argv lists, run in that order) and `timeout_s` (default 1800 s per command).
+   - **`[review]`:** `agent`, `profile`, and `block_on` (`block` by default, or `changes`).
+   - **Trust:** it is read from the main checkout (`task.repo`), never the task's worktree, so a branch can't loosen its own gate. This is the same rule as `evals/gate.toml`.
+3. **The gate order on Merge** (`tasks.rs`, `Shared::gates`):
+   1. the checks, in the task's worktree, on the host for now (phase 3 moves them into a container);
+   2. the eval gate, when the repo has one;
+   3. the review.
+
+   Each step sets the task to Merging with a progress note ("checks: test…", "review: …"). A failure puts it back to Done with the reason, and nothing merges. **Check** (a button, and the `task.check` tool) runs the same steps without merging.
+   - **Results:** `task.checks {id, commit, passed, results, log}` and `task.review {id, commit, verdict, findings, session}` are logged. The task keeps `checks` and `review` for its card.
+   - **Output:** the checks' output goes to `$PDH_HOME/tasks/<id>.checks.log`.
+   - **A passing Check is reused.** It records `passed {commit, project}`: the branch's commit and the hash of `.pdh/project.toml`. The card then offers **Merge** (and **Check again**). A merge of that same commit under that same file skips the checks and review, and runs only the eval gate, which Check doesn't run. Any new commit or edit to the project file runs everything again.
+   - **The card:** each check and the review's verdict show as colored badges, using a new `badges` view-tree node (additive; ok/warn/error tones). Each finding is a row tagged with its severity that expands to its text. The Tasks panel is resizable from its left edge, and its width is kept in `gui.json`.
+4. **The reviewer** (`agents/factory/reviewer.toml`). It's in a subfolder, so the agent picker (default, self-improve) doesn't list it. `agent::locate` looks in `factory/` after the plain folders.
+   - **Tools:** read-only (`fs.read/list/search`, `search.*`, `git.diff/log/status`), allowed up front because it runs unattended.
+   - **Its task:** the task's title and summary, plus `git diff base...branch` capped at 60k characters and marked as data. Its workspace is the task's worktree. The builder's reasoning is not included.
+   - **Its answer:** it ends with a fenced JSON block, `{verdict: approve|changes|block, findings: [{file, line, severity, text}]}`. The last such block counts. No verdict counts as `changes`, noted as "the reviewer gave no verdict".
+   - **Its session:** it's an ordinary session (titled "Review: <task>", delegated by the task's session), so you can open it from the card (**Open review**).
+5. **`sessions@1`** (native `sessions` plugin, `orchestrator.rs`): the orchestrator's tools as a service, for plugins.
+   - **Methods:** `list`, `start` (with `notify: false`, the answer is not pushed back as a turn), `send`, `read`, and **`wait {id, timeout_s}`**.
+   - **`wait`** answers `{status: finished|failed|timeout|idle, text, error?}`.
+   - **No missed answers:** for a session started with `notify: false`, `wait` listens from before its task goes in.
+   - **Who may call it:** a plugin that lists it in its manifest (the tasks plugin, optionally). There's no capability flag yet; one comes when a WASM plugin first calls it (phase 2).
+6. **Self-hosting gets the same review.** With the factory on (the `sessions@1` slot is present) and a `[review]` in the repo's `.pdh/project.toml`:
+   - **`self.eval` runs the review** once the eval gate passes. Its title and summary are the branch's commit messages since the main checkout's branch.
+   - **The verdict comes back with `self.eval`'s result,** and is logged as `selfhost.review`, so it's in front of the human before `self.merge` asks for approval.
+   - **A verdict that blocks** is kept with that commit's pass. `self.merge` and `self.upgrade` then refuse, logged as `selfhost.refused` with the reason.
+   - **Factory off but a `[review]` present:** `self.eval` says "review skipped: … the factory patch is off" in its result rather than skipping silently.
+   - **The review runs in `self.eval` rather than `self.merge`,** because `self.merge` asks the human before it runs: a review there would come after the decision.
+7. **A shared runner.** `runner.rs` holds `selfhost`'s command runner (streaming lines, a timeout, kill on timeout). `self.*` and the checks both use it.
+
+## Consequences
+- **No kernel or WIT change.** The protocol is unchanged (a `ui.command` named `check`, a `task.check` tool).
+- **The checks run on the host,** like PDH's eval gate always has. They run only after a human presses Merge or Check, or approves `task.merge`. Phase 3 runs them in a container.
+- **Not done:**
+  - streaming check output into the GUI (it goes to the log file and the note);
+  - a capability gate on `sessions@1`;
+  - running review and checks in parallel.

@@ -297,6 +297,8 @@ pub fn bind_keys(cx: &mut App) {
 pub enum Edge {
     Sidebar,
     Panels,
+    /// The Tasks panel's left edge.
+    Global,
 }
 
 /// The header dropdown that is open.
@@ -321,6 +323,8 @@ pub struct Root {
     /// whether the connection light's popover is open.
     pub(crate) daemon_status: Option<proto::DaemonStatus>,
     pub(crate) latency: Option<u64>,
+    /// Where a drag started: the mouse x and the dragged panel's width.
+    pub(crate) drag_from: (f32, f32),
     pub(crate) daemon_open: bool,
     /// Expanded tool calls and thinking rows.
     pub(crate) expanded: BTreeSet<String>,
@@ -499,6 +503,7 @@ impl Root {
             daemon_status: None,
             latency: None,
             daemon_open: false,
+            drag_from: (0., 0.),
             expanded: BTreeSet::new(),
             agent: HashMap::new(),
             model: HashMap::new(),
@@ -1608,6 +1613,12 @@ impl Root {
                 let width: f32 = window.viewport_size().width.into();
                 self.ui.panels_width = width - x;
             }
+            // Measured from where the drag started: other panels may sit
+            // to its right (the terminal).
+            Edge::Global => {
+                let (from_x, from_w) = self.drag_from;
+                self.ui.global_width = from_w + (from_x - x);
+            }
         }
         self.ui.clamp();
         cx.notify();
@@ -1713,7 +1724,10 @@ impl Render for Root {
                         d.child(drag_handle("drag-panels", Edge::Panels, cx))
                             .child(self.panels_view(cx))
                     })
-                    .children(global)
+                    .when_some(global, |d, g| {
+                        d.child(drag_handle("drag-global", Edge::Global, cx))
+                            .child(g)
+                    })
                     .children(terminal),
             )
             .children(self.picker_view(cx))
@@ -2219,8 +2233,10 @@ fn drag_handle(id: &str, edge: Edge, cx: &mut Context<Root>) -> impl IntoElement
         .hover(|s| s.bg(theme::border()))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _, _, cx| {
+            cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
                 this.drag = Some(edge);
+                let x: f32 = e.position.x.into();
+                this.drag_from = (x, this.ui.global_width);
                 cx.stop_propagation();
             }),
         )

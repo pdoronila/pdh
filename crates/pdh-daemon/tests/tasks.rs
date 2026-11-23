@@ -195,3 +195,73 @@ async fn an_old_worktree_is_imported_merged_from_its_button_and_seen_everywhere(
     assert_ne!(other, id);
     daemon.shutdown().await;
 }
+
+/// A branch merged by other means (`self.merge`, git by hand) is marked
+/// merged on the next look, and its worktree and branch go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_merged_elsewhere_is_marked_merged_and_cleaned_up() {
+    let home = TempDir::new().unwrap();
+    let repo: PathBuf = home.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && echo a>a && git add . && git commit -qm init",
+    );
+    let wt = home.path().join("worktrees/cd34ef56/repo");
+    sh(
+        &repo,
+        &format!(
+            "git worktree add -q -b pdh/sub-cd34ef56 {} && cd {} && echo c>c && git add c && git commit -qm 'pdh subagent: add c'",
+            wt.display(),
+            wt.display()
+        ),
+    );
+    let base = mock_profile(home.path());
+    let patch = home.path().join("tasks.patch.toml");
+    std::fs::write(
+        &patch,
+        format!(
+            "[[plugin]]\nslot = \"tasks\"\nnative = \"tasks\"\nconfig = {{ home = {:?} }}\n",
+            home.path().display().to_string()
+        ),
+    )
+    .unwrap();
+    let composed = pdh_daemon::profile::compose(&base, home.path(), &[patch]).unwrap();
+    let profile = home.path().join("effective-tasks.toml");
+    std::fs::write(&profile, toml::to_string(&composed.profile).unwrap()).unwrap();
+    let socket = home.path().join("d.sock");
+    let daemon = Daemon::serve(ServeOptions {
+        config: DaemonConfig {
+            home: home.path().to_owned(),
+            token: TOKEN.to_owned(),
+            redaction_key: Some([9; 32]),
+            safe: false,
+            credentials: None,
+        },
+        socket: Some(socket.clone()),
+        websocket: false,
+        write_runtime_info: false,
+    })
+    .await
+    .unwrap();
+    let (client, mut notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
+    let _id = session(&client, &profile, &repo).await;
+    until(&mut notices, view_with("Ready to merge · 1")).await;
+    // Merged outside the task list, then any change to the list.
+    sh(&repo, "git merge -q --ff-only pdh/sub-cd34ef56");
+    std::fs::write(home.path().join("tasks/poke"), "").unwrap();
+    let events = until(&mut notices, view_with("Merged · 1")).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e.topic == "task.merged" && e.payload["by"] == "other")
+    );
+    assert!(!wt.exists(), "the worktree is gone");
+    let branches = std::process::Command::new("git")
+        .args(["branch", "--list", "pdh/sub-*"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(branches.stdout.is_empty(), "and its branch");
+    daemon.shutdown().await;
+}

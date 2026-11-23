@@ -91,6 +91,12 @@ pub enum Node {
         #[serde(default)]
         items: Vec<ToolbarItem>,
     },
+    /// A row of colored status badges (✓ build, approve, …); `tone` names
+    /// the color: ok, warn, error, or the timeline tones.
+    Badges {
+        #[serde(default)]
+        items: Vec<Badge>,
+    },
     /// A node type this client doesn't know.
     Unsupported {
         kind: String,
@@ -127,6 +133,15 @@ pub struct TimelineSpan {
     pub tone: String,
     #[serde(default)]
     pub label: String,
+}
+
+/// A badge of a [`Node::Badges`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Badge {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub tone: String,
 }
 
 /// A chip of a [`Node::Toolbar`]; `on` highlights it.
@@ -253,6 +268,19 @@ impl Node {
                 indent: ms(&value["indent"]).min(3) as u8,
                 marker: cell(&value["marker"]),
                 meta: cell(&value["meta"]),
+            },
+            "badges" => Node::Badges {
+                items: value["items"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|i| Badge {
+                                label: cell(&i["label"]),
+                                tone: cell(&i["tone"]),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             },
             "toolbar" => Node::Toolbar {
                 items: value["items"]
@@ -400,6 +428,23 @@ mod tests {
         assert_eq!(
             (lanes[0].spans[0].start_ms, lanes[0].spans[0].end_ms),
             (3, 4)
+        );
+        assert_eq!(
+            Node::parse(
+                &json!({"type": "badges", "items": [{"label": "✓ build", "tone": "ok"}, {"label": 3}]})
+            ),
+            Node::Badges {
+                items: vec![
+                    Badge {
+                        label: "✓ build".into(),
+                        tone: "ok".into()
+                    },
+                    Badge {
+                        label: "3".into(),
+                        tone: String::new()
+                    },
+                ]
+            }
         );
         let n = Node::parse(&json!({"type": "toolbar", "items": [{"label": "x"}]}));
         assert_eq!(

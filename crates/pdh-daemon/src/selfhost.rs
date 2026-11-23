@@ -204,6 +204,9 @@ pub struct Pass {
     pub binary_hash: String,
     /// What `daemon.upgrade` checks (`passed`, `binary_hash`, …).
     pub gate: Value,
+    /// Why the factory's review (ADR 0026) stops a merge of this commit,
+    /// when it does.
+    pub blocked: Option<String>,
 }
 
 pub struct SelfHost {
@@ -218,7 +221,8 @@ impl SelfHost {
     pub fn new(config: Config, profile: PathBuf, upgrader: Option<Arc<dyn Upgrader>>) -> Self {
         Self {
             manifest: Manifest::new("pdh.selfhost", env!("CARGO_PKG_VERSION"))
-                .provides(svc("tool@1")),
+                .provides(svc("tool@1"))
+                .optionally(svc("sessions@1")),
             config,
             profile,
             upgrader,
@@ -279,142 +283,8 @@ fn refuse(msg: impl Into<String>) -> Refusal {
     Refusal(msg.into())
 }
 
-/// The last `max` characters of `text`.
-fn tail(text: &str, max: usize) -> String {
-    let n = text.chars().count();
-    if n <= max {
-        return text.to_owned();
-    }
-    let skip = n - max;
-    format!("…{}", text.chars().skip(skip).collect::<String>())
-}
-
-struct Ran {
-    ok: bool,
-    output: String,
-}
-
-/// Where command output goes as it arrives: `(stream, line)`, where `stream`
-/// is `"stdout"` or `"stderr"` and `line` keeps its trailing newline.
-pub type Sink<'a> = &'a (dyn Fn(&'static str, &str) + Send + Sync);
-
-/// A [`Sink`] that drops everything.
-pub fn quiet(_stream: &'static str, _line: &str) {}
-
-/// Runs `command` in `dir` with a timeout, capturing combined output and
-/// passing each line to `sink` as it arrives (after a `$ <command>` header).
-async fn run(
-    command: &[String],
-    dir: &Path,
-    env: &[(&str, Option<OsString>)],
-    timeout: Duration,
-    sink: Sink<'_>,
-) -> Ran {
-    let Some((program, args)) = command.split_first() else {
-        return Ran {
-            ok: false,
-            output: "empty command".into(),
-        };
-    };
-    sink("stdout", &format!("$ {}\n", command.join(" ")));
-    let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args)
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    for (k, v) in env {
-        match v {
-            Some(v) => cmd.env(k, v),
-            None => cmd.env_remove(k),
-        };
-    }
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            return Ran {
-                ok: false,
-                output: format!("{program}: {e}"),
-            };
-        }
-    };
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    if let Some(out) = child.stdout.take() {
-        tokio::spawn(forward_lines(out, "stdout", tx.clone()));
-    }
-    if let Some(err) = child.stderr.take() {
-        tokio::spawn(forward_lines(err, "stderr", tx.clone()));
-    }
-    drop(tx);
-    let mut output = String::new();
-    let collect = async {
-        while let Some((stream, line)) = rx.recv().await {
-            sink(stream, &line);
-            output.push_str(&line);
-        }
-        child.wait().await
-    };
-    let outcome = tokio::time::timeout(timeout, collect).await;
-    match outcome {
-        Ok(Ok(status)) => Ran {
-            ok: status.success(),
-            output,
-        },
-        Ok(Err(e)) => Ran {
-            ok: false,
-            output: format!("{program}: {e}"),
-        },
-        Err(_) => {
-            // The child is killed when dropped (`kill_on_drop`); be explicit.
-            if let Err(error) = child.start_kill() {
-                tracing::warn!(%error, "killing a timed-out command");
-            }
-            Ran {
-                ok: false,
-                output: format!(
-                    "{} timed out after {}s",
-                    command.join(" "),
-                    timeout.as_secs()
-                ),
-            }
-        }
-    }
-}
-
-async fn forward_lines(
-    reader: impl tokio::io::AsyncRead + Unpin,
-    stream: &'static str,
-    tx: tokio::sync::mpsc::UnboundedSender<(&'static str, String)>,
-) {
-    use tokio::io::AsyncBufReadExt;
-    // Bytes, not `lines()`: invalid UTF-8 must not stop the reader (and
-    // close the pipe under the child).
-    let mut reader = tokio::io::BufReader::new(reader);
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) => break,
-            Ok(_) => {
-                if buf.last() == Some(&b'\n') {
-                    buf.pop();
-                    if buf.last() == Some(&b'\r') {
-                        buf.pop();
-                    }
-                }
-                let line = format!("{}\n", String::from_utf8_lossy(&buf));
-                if tx.send((stream, line)).is_err() {
-                    break;
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, stream, "reading command output");
-                break;
-            }
-        }
-    }
-}
+pub use crate::runner::{Sink, quiet};
+use crate::runner::{run, tail};
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, Refusal> {
     crate::git::git(dir, args).map_err(Refusal)
@@ -505,13 +375,74 @@ impl Service {
                 cause,
             );
         }
-        if let Some(pass) = judged.pass {
+        let mut output = judged.output;
+        if let Some(mut pass) = judged.pass {
+            // The factory's review (ADR 0026), once the gate passed: its
+            // verdict is in front of the human before self.merge asks.
+            if let Some(verdict) = self.review(&wt, &commit, cause).await? {
+                pass.blocked = verdict["blocked"].as_str().map(str::to_owned);
+                output["review"] = verdict;
+            }
             self.passes
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(commit, pass);
         }
-        Ok(judged.output)
+        Ok(output)
+    }
+
+    /// The factory's review of `commit`, when the factory is on (the
+    /// `sessions@1` service is there) and the repo's `.pdh/project.toml` has
+    /// a `[review]`: `{verdict, findings, session, blocked?}`.
+    async fn review(
+        &self,
+        wt: &Path,
+        commit: &str,
+        cause: Option<u64>,
+    ) -> Result<Option<Value>, Refusal> {
+        let repo = &self.config.repo;
+        let Some(review) = crate::project::Project::load(repo)
+            .map_err(refuse)?
+            .and_then(|p| p.review)
+        else {
+            return Ok(None);
+        };
+        let Some(sessions) = self.ctx.inject(&svc("sessions@1")).ok().flatten() else {
+            // Said, so a skipped review is never a surprise.
+            return Ok(Some(json!({ "skipped":
+                "review skipped: the repo has a [review] but the factory patch is off (/patch factory)" })));
+        };
+        let base = git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+        let log = git(
+            repo,
+            &["log", "--format=%s%n%b", &format!("{base}..{commit}")],
+        )?;
+        let title = log
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("this change")
+            .to_owned();
+        let of = crate::project::ReviewOf {
+            repo,
+            worktree: wt,
+            base: &base,
+            head: commit,
+            title: &title,
+            summary: &log,
+        };
+        let mut verdict = crate::project::review(sessions.as_ref(), &of, &review, &|_| {})
+            .await
+            .map_err(refuse)?;
+        if let Some(why) = crate::project::blocked_by(&review, &verdict) {
+            verdict["blocked"] = json!(why);
+        }
+        self.emit(
+            "selfhost.review",
+            json!({ "commit": commit, "verdict": verdict["verdict"], "findings": verdict["findings"],
+                    "session": verdict["session"], "blocked": verdict["blocked"] }),
+            cause,
+        );
+        Ok(Some(verdict))
     }
 
     /// The recorded pass for the worktree's HEAD, still matching its binary.
@@ -542,6 +473,16 @@ impl Service {
             return Err(refuse(
                 "the evaluated build changed on disk; run self.eval again",
             ));
+        }
+        if let Some(why) = &pass.blocked {
+            self.emit(
+                "selfhost.refused",
+                json!({ "action": action, "commit": commit, "reason": why }),
+                cause,
+            );
+            return Err(refuse(format!(
+                "{action}: {why}. Fix it in the worktree, then self.check and self.eval again"
+            )));
         }
         Ok((wt, commit, pass))
     }
@@ -757,6 +698,7 @@ pub async fn judge(
         binary: keep.clone(),
         binary_hash: hash.clone(),
         gate: gate_json,
+        blocked: None,
     });
     Ok(Judged {
         output,

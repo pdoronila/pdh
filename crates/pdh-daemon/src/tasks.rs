@@ -14,6 +14,12 @@
 //!   - **A repo with an eval gate** (`evals/baseline.json`, PDH itself) first
 //!     builds and gates the branch (`selfhost::judge`, ADR 0012). A
 //!     regression blocks the merge.
+//!   - **The software factory** (`config = { factory = true }`, the
+//!     `factory` patch, ADR 0026): a repo with `.pdh/project.toml` runs its
+//!     checks (build, test, lint) in the task's worktree, then the eval gate
+//!     if it has one, then a reviewer session (`sessions@1`) that answers
+//!     approve, changes or block. Any failure stops the merge with the
+//!     reason. **Check** runs the same without merging.
 //!   - **After a merge,** the worktree and the branch are removed.
 //!   - **Discard** asks once, then force-removes both.
 //! - **Store:** tasks are global, one file each in `$PDH_HOME/tasks/`.
@@ -101,6 +107,13 @@ pub struct Task {
     pub confirm_discard: bool,
     pub created: Option<DateTime<Utc>>,
     pub updated: Option<DateTime<Utc>>,
+    /// The factory's last checks and review of this task (ADR 0026).
+    pub checks: Option<crate::project::Checked>,
+    pub review: Option<Value>,
+    /// What last passed the checks and review: `{commit, project}` (the
+    /// branch's commit and `.pdh/project.toml`'s hash). A merge of the same
+    /// commit under the same file reuses it.
+    pub passed: Option<Value>,
 }
 
 impl Task {
@@ -424,6 +437,11 @@ pub fn import(dir: &Path, home: &Path, store: &Store, session: &str) -> Vec<Task
 
 /// The view: what runs, what waits for a merge, what failed, what merged.
 pub fn tree(tasks: &[Task]) -> Value {
+    tree_with(tasks, false)
+}
+
+/// [`tree`], with the factory's buttons when it is on.
+pub fn tree_with(tasks: &[Task], factory: bool) -> Value {
     let short = |s: &str| s.chars().take(8).collect::<String>();
     let by = |s: Status| tasks.iter().filter(move |t| t.status == s);
     let mut children = Vec::new();
@@ -448,17 +466,17 @@ pub fn tree(tasks: &[Task]) -> Value {
     }
     let ready: Vec<&Task> = tasks.iter().filter(|t| t.mergeable()).collect();
     if !ready.is_empty() {
-        let items: Vec<Value> = ready.iter().map(|t| task_card(t)).collect();
+        let items: Vec<Value> = ready.iter().map(|t| task_card(t, factory)).collect();
         children.push(json!({ "type": "panel", "title": format!("Ready to merge · {}", ready.len()), "children": items }));
     }
     let failed: Vec<&Task> = by(Status::Failed).collect();
     if !failed.is_empty() {
-        let items: Vec<Value> = failed.iter().map(|t| task_card(t)).collect();
+        let items: Vec<Value> = failed.iter().map(|t| task_card(t, factory)).collect();
         children.push(json!({ "type": "panel", "title": format!("Failed · {}", failed.len()), "children": items }));
     }
     let done: Vec<&Task> = by(Status::Done).filter(|t| !t.mergeable()).collect();
     if !done.is_empty() {
-        let items: Vec<Value> = done.iter().map(|t| task_card(t)).collect();
+        let items: Vec<Value> = done.iter().map(|t| task_card(t, factory)).collect();
         children.push(json!({ "type": "panel", "title": format!("Done · {}", done.len()), "children": items }));
     }
     let merged: Vec<&Task> = by(Status::Merged).collect();
@@ -474,8 +492,37 @@ pub fn tree(tasks: &[Task]) -> Value {
     json!({ "type": "panel", "title": "Tasks", "children": children })
 }
 
+/// `{commit, project}` for a task now: its branch's commit and the main
+/// checkout's `.pdh/project.toml` hash.
+fn fingerprint(t: &Task) -> Option<Value> {
+    let (repo, branch) = (t.repo.as_ref()?, t.branch.as_ref()?);
+    let commit = git(repo, &["rev-parse", branch]).ok()?;
+    let project = crate::eval::file_hash(&repo.join(crate::project::FILE))?;
+    Some(json!({ "commit": commit, "project": project }))
+}
+
+/// Whether the last passing check still holds (same commit, same project
+/// file), from what the task recorded (no git call: the card draws often).
+fn still_passes(t: &Task) -> bool {
+    let (Some(passed), Some(repo)) = (&t.passed, &t.repo) else {
+        return false;
+    };
+    let project = crate::eval::file_hash(&repo.join(crate::project::FILE));
+    t.commit.is_some()
+        && passed["commit"].as_str() == t.commit.as_deref()
+        && passed["project"].as_str() == project.as_deref()
+}
+
+/// Whether the factory gates this task's repo.
+fn factory_gated(t: &Task, factory: bool) -> bool {
+    factory
+        && t.repo
+            .as_deref()
+            .is_some_and(|r| r.join(crate::project::FILE).is_file())
+}
+
 /// One task with its buttons.
-fn task_card(t: &Task) -> Value {
+fn task_card(t: &Task, factory: bool) -> Value {
     let id = json!({ "id": t.id });
     let button = |label: &str, command: &str| json!({ "type": "button", "label": label, "command": command, "args": id });
     let mut lines = Vec::new();
@@ -492,6 +539,49 @@ fn task_card(t: &Task) -> Value {
     if !meta.is_empty() {
         lines.push(json!({ "type": "markdown", "text": meta.join(" · ") }));
     }
+    // Checks and the review's verdict as badges; findings fold under.
+    let mut badges = Vec::new();
+    if let Some(checks) = &t.checks {
+        for r in &checks.results {
+            badges.push(
+                json!({ "label": format!("{} {}", if r.passed { "✓" } else { "✗" }, r.name),
+                                "tone": if r.passed { "ok" } else { "error" } }),
+            );
+        }
+    }
+    if let Some(review) = &t.review {
+        let verdict = review["verdict"].as_str().unwrap_or("?");
+        let tone = match verdict {
+            "approve" => "ok",
+            "changes" => "warn",
+            "pending" => "",
+            _ => "error",
+        };
+        let label = match verdict {
+            "approve" => "✓ review: approve".to_owned(),
+            "pending" => "review: running…".to_owned(),
+            other => format!("review: {other}"),
+        };
+        badges.push(json!({ "label": label, "tone": tone }));
+    }
+    if !badges.is_empty() {
+        lines.push(json!({ "type": "badges", "items": badges }));
+    }
+    if let Some(findings) = t.review.as_ref().and_then(|r| r["findings"].as_array()) {
+        for f in findings {
+            let severity = f["severity"].as_str().unwrap_or("note");
+            let at = match (f["file"].as_str(), f["line"].as_u64()) {
+                (Some(file), Some(line)) => format!("{file}:{line}"),
+                (Some(file), None) => file.to_owned(),
+                _ => String::new(),
+            };
+            let text = f["text"].as_str().unwrap_or_default();
+            lines.push(json!({ "type": "entry", "tag": severity,
+                "tone": match severity { "high" => "error", "medium" => "warn", _ => "" },
+                "text": if at.is_empty() { text.to_owned() } else { format!("{at} — {text}") },
+                "detail": text }));
+        }
+    }
     if let Some(note) = &t.note {
         lines.push(json!({ "type": "markdown", "text": format!("**Not merged:** {note}") }));
     }
@@ -504,11 +594,27 @@ fn task_card(t: &Task) -> Value {
         lines.push(button("Ask agent to rebase", "rebase"));
         lines.push(button("Discard", "discard"));
     } else if t.mergeable() {
+        let checked = factory_gated(t, factory);
         let gated = t.repo.as_deref().is_some_and(gated);
+        let passed = checked && still_passes(t);
         lines.push(button(
-            if gated { "Run eval & merge" } else { "Merge" },
+            if passed {
+                if gated { "Run eval & merge" } else { "Merge" }
+            } else if checked {
+                "Check & merge"
+            } else if gated {
+                "Run eval & merge"
+            } else {
+                "Merge"
+            },
             "merge",
         ));
+        if checked {
+            lines.push(button(
+                if passed { "Check again" } else { "Check" },
+                "check",
+            ));
+        }
         lines.push(button("Discard", "discard"));
     } else if t.worktree_exists() {
         lines.push(button(
@@ -524,6 +630,9 @@ fn task_card(t: &Task) -> Value {
     }
     if t.kind == Kind::Subagent {
         lines.push(json!({ "type": "button", "label": "Open session", "command": "open", "args": { "session": t.child_session.clone().unwrap_or_else(|| t.session.clone()) } }));
+    }
+    if let Some(session) = t.review.as_ref().and_then(|r| r["session"].as_str()) {
+        lines.push(json!({ "type": "button", "label": "Open review", "command": "open", "args": { "session": session } }));
     }
     json!({ "type": "panel", "title": t.title, "children": lines })
 }
@@ -541,6 +650,7 @@ pub struct TasksPlugin {
     session: String,
     workspace: PathBuf,
     home: PathBuf,
+    factory: bool,
 }
 
 impl TasksPlugin {
@@ -548,11 +658,19 @@ impl TasksPlugin {
         Self {
             manifest: Manifest::new(ID, env!("CARGO_PKG_VERSION"))
                 .provides(svc("tool@1"))
-                .provides(svc("ui@1")),
+                .provides(svc("ui@1"))
+                .optionally(svc("sessions@1")),
             session,
             workspace,
             home,
+            factory: false,
         }
+    }
+
+    /// With the software factory's gate (ADR 0026).
+    pub fn factory(mut self, on: bool) -> Self {
+        self.factory = on;
+        self
     }
 }
 
@@ -562,6 +680,8 @@ struct Shared {
     session: String,
     workspace: PathBuf,
     home: PathBuf,
+    /// The factory's gate is on (ADR 0026).
+    factory: bool,
     /// The last tree emitted, so an unchanged view is not logged again.
     last: Mutex<String>,
 }
@@ -578,6 +698,7 @@ impl Plugin for TasksPlugin {
             session: self.session.clone(),
             workspace: self.workspace.clone(),
             home: self.home.clone(),
+            factory: self.factory,
             last: Mutex::new(String::new()),
         });
         let s = Arc::clone(&shared);
@@ -589,6 +710,19 @@ impl Plugin for TasksPlugin {
         ctx.on("subagent.finished", move |e| {
             let s = Arc::clone(&s);
             async move { s.finished(&e.payload) }
+        })?;
+        // A merge by other means (`self.merge`, `git.*`): look again, so the
+        // merged task is marked and its worktree and branch go.
+        let s = Arc::clone(&shared);
+        ctx.on("tool.call.finished", move |e| {
+            let s = Arc::clone(&s);
+            async move {
+                let name = e.payload["name"].as_str().unwrap_or_default();
+                if e.payload["status"] == "ok" && (name == "self.merge" || name.starts_with("git."))
+                {
+                    let _ = tokio::task::spawn_blocking(move || s.publish()).await;
+                }
+            }
         })?;
         ctx.provide(svc("tool@1"), Arc::new(Tools(Arc::clone(&shared))))?;
         ctx.provide(svc("ui@1"), Arc::new(Ui(Arc::clone(&shared))))?;
@@ -660,13 +794,22 @@ impl Shared {
                 && merged(repo, base, branch)
             {
                 t.status = Status::Merged;
+                // Its work is on the base now: the worktree and branch go,
+                // unless something uncommitted is left in it.
+                if let Err(error) = remove(t, &self.home, false) {
+                    t.note = Some(format!("merged; not cleaned up: {error}"));
+                }
                 let mut copy = t.clone();
                 if self.store.put(&mut copy).is_ok() {
                     self.changed(&copy);
+                    self.emit(
+                        "task.merged",
+                        json!({ "id": t.id, "into": base, "by": "other" }),
+                    );
                 }
             }
         }
-        let tree = tree(&tasks);
+        let tree = tree_with(&tasks, self.factory);
         let n = attention(&tasks);
         let title = if n > 0 {
             format!("Tasks {n}")
@@ -755,8 +898,192 @@ impl Shared {
         self.store.get(id).ok_or_else(|| format!("no task {id}"))
     }
 
-    /// Merges a task, after the eval gate when its repo has one. Returns
-    /// what to tell the person or model.
+    /// Runs the factory's checks and review on a task without merging
+    /// (the **Check** button, `task.check`).
+    async fn check(self: &Arc<Self>, id: &str) -> Result<String, String> {
+        let mut task = self.store.get(id).ok_or_else(|| format!("no task {id}"))?;
+        if !task.mergeable() {
+            return Err(format!(
+                "task {id} has nothing to check ({:?})",
+                task.status
+            ));
+        }
+        // Say why nothing would run, rather than "passed".
+        let why = if !self.factory {
+            Some("the factory is off in this session: turn it on with /patch factory".to_owned())
+        } else if !task
+            .repo
+            .as_deref()
+            .is_some_and(|r| r.join(crate::project::FILE).is_file())
+        {
+            Some(format!("this repo has no {}", crate::project::FILE))
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            task.note = Some(why.clone());
+            self.put(&mut task)?;
+            return Err(why);
+        }
+        let before = fingerprint(&task);
+        self.gates(&mut task, false).await?;
+        task.status = Status::Done;
+        task.note = None;
+        // Recorded only if nothing moved while it ran.
+        task.passed = before.filter(|b| Some(b) == fingerprint(&task).as_ref());
+        if let Some(c) = task.passed.as_ref().and_then(|p| p["commit"].as_str()) {
+            task.commit = Some(c.to_owned());
+        }
+        self.put(&mut task)?;
+        Ok("checks and review passed: Merge reuses them".into())
+    }
+
+    /// The factory's gates (ADR 0026): the project's checks, then (when
+    /// `eval`) the eval gate, then the review. Leaves the task Done with
+    /// the reason when one fails.
+    async fn gates(self: &Arc<Self>, task: &mut Task, eval: bool) -> Result<(), String> {
+        let (Some(repo), Some(wt)) = (task.repo.clone(), task.worktree.clone()) else {
+            return Ok(());
+        };
+        let project = if self.factory {
+            match crate::project::Project::load(&repo) {
+                Ok(p) => p,
+                Err(e) => return self.blocked(task, e),
+            }
+        } else {
+            None
+        };
+        if let Some(checks) = project.as_ref().and_then(|p| p.checks.clone()) {
+            self.run_checks(task, &wt, &checks).await?;
+        }
+        if eval {
+            self.eval_gate(task).await?;
+        }
+        if let Some(review) = project.as_ref().and_then(|p| p.review.clone()) {
+            self.review(task, &repo, &wt, &review).await?;
+        }
+        Ok(())
+    }
+
+    /// Sets the task back to Done with `why`, and fails with it.
+    fn blocked<T>(&self, task: &mut Task, why: String) -> Result<T, String> {
+        task.status = Status::Done;
+        task.note = Some(why.clone());
+        self.put(task)?;
+        Err(why)
+    }
+
+    async fn run_checks(
+        self: &Arc<Self>,
+        task: &mut Task,
+        wt: &Path,
+        checks: &crate::project::Checks,
+    ) -> Result<(), String> {
+        task.status = Status::Merging;
+        task.note = Some("checks: starting…".into());
+        task.checks = None;
+        task.passed = None;
+        self.put(task)?;
+        let log = self.store.dir.join(format!("{}.checks.log", task.id));
+        let file = Mutex::new(std::fs::File::create(&log).ok());
+        let sink = |_: &'static str, line: &str| {
+            use std::io::Write;
+            if let Some(f) = file.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+                let _ = f.write_all(line.as_bytes());
+            }
+        };
+        let me = Arc::clone(self);
+        let id = task.id.clone();
+        let started = move |name: &str| {
+            if let Some(mut t) = me.store.get(&id) {
+                t.note = Some(format!("checks: {name}…"));
+                let _ = me.put(&mut t);
+            }
+        };
+        let checked = crate::project::check(checks, wt, &started, &sink).await;
+        if let Some(t) = self.store.get(&task.id) {
+            *task = t;
+        }
+        let commit = task.commit.clone();
+        self.emit(
+            "task.checks",
+            json!({ "id": task.id, "commit": commit, "passed": checked.passed,
+                    "results": checked.results, "log": log }),
+        );
+        let failed = checked.failed().map(str::to_owned);
+        task.checks = Some(checked);
+        match failed {
+            Some(name) => self.blocked(task, format!("{name} failed (see {})", log.display())),
+            None => Ok(()),
+        }
+    }
+
+    /// The task's change reviewed by a reviewer session (`sessions@1`).
+    async fn review(
+        self: &Arc<Self>,
+        task: &mut Task,
+        repo: &Path,
+        wt: &Path,
+        review: &crate::project::Review,
+    ) -> Result<(), String> {
+        let Some(sessions) = self.ctx.inject(&svc("sessions@1")).ok().flatten() else {
+            return self.blocked(
+                task,
+                "the review needs the factory patch (sessions@1)".into(),
+            );
+        };
+        let (Some(base), Some(branch)) = (task.base.clone(), task.branch.clone()) else {
+            return Ok(());
+        };
+        task.status = Status::Merging;
+        task.note = Some("review: starting the reviewer…".into());
+        task.review = None;
+        task.passed = None;
+        self.put(task)?;
+        let me = Arc::clone(self);
+        let id = task.id.clone();
+        let started = move |session: &str| {
+            if let Some(mut t) = me.store.get(&id) {
+                t.note = Some("review: the reviewer is reading the change…".into());
+                t.review = Some(json!({ "verdict": "pending", "session": session }));
+                let _ = me.put(&mut t);
+            }
+        };
+        let of = crate::project::ReviewOf {
+            repo,
+            worktree: wt,
+            base: &base,
+            head: &branch,
+            title: &task.title.clone(),
+            summary: &task.summary.clone(),
+        };
+        let reviewed = crate::project::review(sessions.as_ref(), &of, review, &started).await;
+        if let Some(t) = self.store.get(&task.id) {
+            *task = t;
+        }
+        let verdict = match reviewed {
+            Ok(v) => v,
+            Err(why) => {
+                if let Some(r) = task.review.as_mut() {
+                    r["verdict"] = json!("failed");
+                }
+                return self.blocked(task, why);
+            }
+        };
+        self.emit(
+            "task.review",
+            json!({ "id": task.id, "commit": task.commit, "verdict": verdict["verdict"],
+                    "findings": verdict["findings"], "session": verdict["session"] }),
+        );
+        task.review = Some(verdict.clone());
+        match crate::project::blocked_by(review, &verdict) {
+            Some(why) => self.blocked(task, why),
+            None => Ok(()),
+        }
+    }
+
+    /// Merges a task, after the factory's gates and the eval gate when its
+    /// repo has them. Returns what to tell the person or model.
     async fn merge(self: &Arc<Self>, id: &str) -> Result<String, String> {
         let mut task = self.store.get(id).ok_or_else(|| format!("no task {id}"))?;
         if !task.mergeable() {
@@ -765,6 +1092,27 @@ impl Shared {
                 task.status
             ));
         }
+        let now = fingerprint(&task);
+        let reuse = self.factory && now.is_some() && task.passed.is_some() && task.passed == now;
+        if reuse {
+            // A passing Check of this commit under this project file:
+            // only the eval gate (which Check doesn't run) is left.
+            self.eval_gate(&mut task).await?;
+        } else {
+            self.gates(&mut task, true).await?;
+            // Kept if the merge itself fails (conflicts): the next try
+            // reuses the checks and review.
+            if self.factory {
+                task.passed = now.filter(|b| Some(b) == fingerprint(&task).as_ref());
+            }
+        }
+        self.merge_now(id, task).await
+    }
+
+    /// PDH's eval gate, for a repo that has one (`evals/baseline.json`).
+    async fn eval_gate(self: &Arc<Self>, task: &mut Task) -> Result<(), String> {
+        let id = task.id.clone();
+        let id = id.as_str();
         if let (Some(repo), Some(wt), Some(branch)) = (
             task.repo.clone(),
             task.worktree.clone(),
@@ -773,7 +1121,7 @@ impl Shared {
         {
             task.status = Status::Merging;
             task.note = Some("running the eval gate (build and evals)…".into());
-            self.put(&mut task)?;
+            self.put(task)?;
             let commit = git(&repo, &["rev-parse", &branch])?;
             let config =
                 crate::selfhost::Config::from_json(&json!({ "repo": repo }), self.home.clone());
@@ -801,10 +1149,15 @@ impl Shared {
                 };
                 task.status = Status::Done;
                 task.note = Some(why.clone());
-                self.put(&mut task)?;
+                self.put(task)?;
                 return Err(why);
             }
         }
+        Ok(())
+    }
+
+    /// The merge itself, once the gates passed.
+    async fn merge_now(self: &Arc<Self>, id: &str, mut task: Task) -> Result<String, String> {
         // The merge owns the task from here: a redraw meanwhile (which marks
         // tasks merged by other means) leaves a merging task alone.
         task.status = Status::Merging;
@@ -904,6 +1257,8 @@ fn specs() -> Value {
           "input_schema": id, "requires_approval": true },
         { "name": "task.discard", "description": "Delete a task's worktree and branch, dropping work that was not merged. A human must approve.",
           "input_schema": id, "requires_approval": true },
+        { "name": "task.check", "description": "Run a done task's checks (the repo's .pdh/project.toml: build, test, lint) and its review, without merging. Says what failed, or that it is ready to merge.",
+          "input_schema": id },
     ])
 }
 
@@ -944,6 +1299,10 @@ impl Tools {
                 let mut task = s.task(input)?;
                 s.discard(&mut task)?;
                 Ok(json!({ "id": task.id, "status": task.status }))
+            }
+            "task.check" => {
+                let id = input["id"].as_str().ok_or("needs `id`")?;
+                s.check(id).await.map(|said| json!({ "id": id, "result": said }))
             }
             other => Err(format!("unknown tool {other}")),
         }
@@ -999,6 +1358,16 @@ impl Ui {
                 });
                 Ok(Value::Null)
             }
+            "check" => {
+                let shared = Arc::clone(s);
+                let id = task.id.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = shared.check(&id).await {
+                        tracing::info!(%error, id, "tasks: checks did not pass");
+                    }
+                });
+                Ok(Value::Null)
+            }
             // Unmerged work asks once; a clean-up of nothing to lose does not.
             "discard"
                 if task.confirm_discard || (!task.mergeable() && task.status != Status::Failed) =>
@@ -1036,7 +1405,7 @@ impl ServiceObj for Ui {
         Box::pin(async move {
             match method {
                 "views" => Ok(json!([VIEW])),
-                "render" => Ok(tree(&self.0.store.all())),
+                "render" => Ok(tree_with(&self.0.store.all(), self.0.factory)),
                 "state" => Ok(Value::Null),
                 "command" => {
                     if args["plugin"] != ID {

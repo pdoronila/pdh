@@ -499,15 +499,54 @@ impl crate::selfhost::Upgrader for DaemonUpgrader {
     }
 }
 
-/// The main session's way into the daemon (ADR 0023).
-struct DaemonOrchestrator(std::sync::Weak<Sessions>);
+/// The main session's way into the daemon (ADR 0023), and `sessions@1`'s
+/// (ADR 0026).
+struct DaemonOrchestrator {
+    sessions: std::sync::Weak<Sessions>,
+    /// Sessions started with `notify: false`: their first turn's end, for
+    /// `wait` (listened for before the task went in, so a fast answer is
+    /// never missed).
+    first: Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<Value>>>>,
+}
 
 impl DaemonOrchestrator {
+    fn new(sessions: std::sync::Weak<Sessions>) -> Self {
+        Self {
+            sessions,
+            first: Mutex::new(HashMap::new()),
+        }
+    }
+
     fn sessions(&self) -> Result<Arc<Sessions>, String> {
-        self.0
+        self.sessions
             .upgrade()
             .ok_or_else(|| "the daemon is shutting down".to_owned())
     }
+}
+
+/// The end of the next turn in `events`: `{status, text, error?}`.
+async fn turn_end(events: &mut pdh_kernel::Subscription) -> Value {
+    let mut text = String::new();
+    while let Some(e) = events.recv().await {
+        match e.topic.as_str() {
+            "session.assistant" => {
+                if let Some(t) = e.payload["text"].as_str().filter(|t| !t.is_empty()) {
+                    text = t.to_owned();
+                }
+            }
+            "session.turn.finished" | "session.turn.failed" | "session.turn.cancelled" => {
+                let failed = e.topic != "session.turn.finished" || e.payload.get("error").is_some();
+                let mut out =
+                    json!({ "status": if failed { "failed" } else { "finished" }, "text": text });
+                if let Some(err) = e.payload.get("error") {
+                    out["error"] = err.clone();
+                }
+                return out;
+            }
+            _ => {}
+        }
+    }
+    json!({ "status": "failed", "text": text, "error": "the session closed" })
 }
 
 impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
@@ -555,7 +594,24 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
             let id = created.session_id;
             let _ = std::fs::write(s.sessions_dir().join(&id).join("delegated_by"), &from);
             let running = s.running(&id).await.map_err(|e| e.message)?;
-            s.watch(&running, &from);
+            if spec.notify {
+                s.watch(&running, &from);
+            } else {
+                let mut events = running
+                    .session
+                    .kernel()
+                    .subscribe("session.*", 1 << 10)
+                    .map_err(|e| e.to_string())?;
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                self.first
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(id.clone(), rx);
+                tokio::spawn(async move {
+                    let end = turn_end(&mut events).await;
+                    let _ = tx.send(Some(end));
+                });
+            }
             running
                 .submit(spec.task, Vec::new(), None)
                 .map_err(|e| e.message)?;
@@ -604,6 +660,52 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
         let events = read_events(&s.sessions_dir().join(id).join("session.jsonl"), 0)
             .map_err(|e| e.to_string())?;
         Ok(json!(last_turns(&events, turns)))
+    }
+
+    fn wait(
+        &self,
+        id: &str,
+        timeout: std::time::Duration,
+    ) -> pdh_kernel::BoxFuture<'_, Result<Value, String>> {
+        let id = id.to_owned();
+        Box::pin(async move {
+            let first = self
+                .first
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&id)
+                .cloned();
+            if let Some(mut rx) = first {
+                let ended = tokio::time::timeout(timeout, rx.wait_for(Option::is_some)).await;
+                return Ok(match ended {
+                    Ok(Ok(v)) => {
+                        let v = v.clone().unwrap_or(Value::Null);
+                        self.first
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(&id);
+                        v
+                    }
+                    Ok(Err(_)) => json!({ "status": "failed", "error": "the session closed" }),
+                    Err(_) => json!({ "status": "timeout" }),
+                });
+            }
+            // Any other session: its turn in progress, if one is.
+            let s = self.sessions()?;
+            uuid_of(&id).map_err(|e| e.message)?;
+            let running = s.running(&id).await.map_err(|e| e.message)?;
+            let mut events = running
+                .session
+                .kernel()
+                .subscribe("session.*", 1 << 10)
+                .map_err(|e| e.to_string())?;
+            if !running.turn_running() {
+                return Ok(json!({ "status": "idle" }));
+            }
+            Ok(tokio::time::timeout(timeout, turn_end(&mut events))
+                .await
+                .unwrap_or_else(|_| json!({ "status": "timeout" })))
+        })
     }
 }
 
@@ -1119,7 +1221,7 @@ impl Sessions {
                 parent,
                 children: Some(children),
                 upgrader: Some(Arc::new(DaemonUpgrader(self.me.clone()))),
-                orchestrator: Some(Arc::new(DaemonOrchestrator(self.me.clone()))),
+                orchestrator: Some(Arc::new(DaemonOrchestrator::new(self.me.clone()))),
                 credentials: self.config.credentials.clone(),
             },
         )

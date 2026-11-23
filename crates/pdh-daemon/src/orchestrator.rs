@@ -20,6 +20,11 @@
 //! slot = "orchestrator"
 //! native = "orchestrator"
 //! ```
+//!
+//! `pdh.sessions` (native `sessions`, ADR 0026) is the same as a service,
+//! `sessions@1`, for plugins: `list`, `start` (with `notify: false` the
+//! answer is not pushed back as a turn), `send`, `read`, and `wait {id,
+//! timeout_s}` for the session's turn to end.
 
 use std::sync::Arc;
 
@@ -45,6 +50,10 @@ pub trait Orchestrator: Send + Sync {
     ) -> BoxFuture<'_, Result<String, String>>;
     /// The last `turns` turns of session `id`: `[{asked, answered}]`.
     fn read(&self, id: &str, turns: usize) -> Result<Value, String>;
+    /// Waits for session `id`'s turn to end (the first one, for a session
+    /// started with `notify: false`): `{status: finished|failed|timeout|idle,
+    /// text, error?}`.
+    fn wait(&self, id: &str, timeout: std::time::Duration) -> BoxFuture<'_, Result<Value, String>>;
 }
 
 /// `sessions.start`'s input.
@@ -56,6 +65,9 @@ pub struct Start {
     /// A profile name or path (default `coding`).
     pub profile: Option<String>,
     pub agent: Option<String>,
+    /// Push the session's answers back to the caller as turns (the main
+    /// session's way); `false` for a plugin that `wait`s instead.
+    pub notify: bool,
 }
 
 fn svc(name: &str) -> ServiceName {
@@ -171,6 +183,7 @@ impl Tools {
                             title: title.clone(),
                             profile: text("profile"),
                             agent: text("agent"),
+                            notify: input["notify"] != false,
                         },
                     )
                     .await?;
@@ -178,9 +191,11 @@ impl Tools {
                     "orchestrator.delegated",
                     json!({ "id": id, "workspace": workspace, "title": title, "how": "started" }),
                 );
-                Ok(
-                    json!({ "id": id, "note": "started; its answer will come back to you as a new message" }),
-                )
+                Ok(if input["notify"] == false {
+                    json!({ "id": id })
+                } else {
+                    json!({ "id": id, "note": "started; its answer will come back to you as a new message" })
+                })
             }
             "sessions.send" => {
                 let id = text("id").ok_or("needs `id`")?;
@@ -199,6 +214,11 @@ impl Tools {
                 let id = text("id").ok_or("needs `id`")?;
                 let turns = input["turns"].as_u64().unwrap_or(1).clamp(1, 10) as usize;
                 daemon.read(&id, turns)
+            }
+            "sessions.wait" => {
+                let id = text("id").ok_or("needs `id`")?;
+                let secs = input["timeout_s"].as_u64().unwrap_or(600).clamp(1, 3600);
+                daemon.wait(&id, std::time::Duration::from_secs(secs)).await
             }
             other => Err(format!("unknown tool {other}")),
         }
@@ -225,6 +245,64 @@ impl ServiceObj for Tools {
                 }
                 other => Err(ServiceError::UnknownMethod(other.to_owned())),
             }
+        })
+    }
+}
+
+/// `pdh.sessions`: `sessions@1` for plugins (ADR 0026).
+pub struct SessionsPlugin {
+    manifest: Manifest,
+    session: String,
+    daemon: Option<Arc<dyn Orchestrator>>,
+}
+
+impl SessionsPlugin {
+    pub fn new(session: String, daemon: Option<Arc<dyn Orchestrator>>) -> Self {
+        Self {
+            manifest: Manifest::new("pdh.sessions", env!("CARGO_PKG_VERSION"))
+                .provides(svc("sessions@1")),
+            session,
+            daemon,
+        }
+    }
+}
+
+impl Plugin for SessionsPlugin {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    fn apply(&self, ctx: &Context) -> Result<(), BoxError> {
+        ctx.provide(
+            svc("sessions@1"),
+            Arc::new(SessionsService(Tools {
+                ctx: ctx.clone(),
+                session: self.session.clone(),
+                daemon: self.daemon.clone(),
+            })),
+        )?;
+        Ok(())
+    }
+}
+
+/// `sessions@1`: each method is the `sessions.<method>` tool, answering its
+/// output or a service error.
+struct SessionsService(Tools);
+
+impl ServiceObj for SessionsService {
+    fn call<'a>(
+        &'a self,
+        method: &'a str,
+        args: Value,
+    ) -> BoxFuture<'a, Result<Value, ServiceError>> {
+        Box::pin(async move {
+            if !matches!(method, "list" | "start" | "send" | "read" | "wait") {
+                return Err(ServiceError::UnknownMethod(method.to_owned()));
+            }
+            self.0
+                .invoke(&format!("sessions.{method}"), &args)
+                .await
+                .map_err(ServiceError::Failed)
         })
     }
 }

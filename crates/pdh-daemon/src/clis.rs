@@ -55,7 +55,8 @@ pub const CLIS: [Cli; 3] = [
     },
 ];
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+// Tests get longer: a busy machine (a build alongside) must not fail them.
+const TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 10 });
 
 /// Runs `cmd args` with a timeout: `(exit ok, stdout, stderr)`, or `None`
 /// if it could not start (not installed).

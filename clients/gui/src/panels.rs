@@ -35,6 +35,16 @@ impl Root {
     /// One view's tree, its buttons numbered as `view_model::actions`
     /// numbers them across every view.
     fn view_body(&self, plugin: &str, view: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.view_body_with(plugin, view, false, cx)
+    }
+
+    fn view_body_with(
+        &self,
+        plugin: &str,
+        view: &str,
+        wrap: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let t = self.transcript()?;
         let tree = t.views.get(&(plugin.to_owned(), view.to_owned()))?;
         let actions = view_model::actions(&t.views);
@@ -48,6 +58,7 @@ impl Root {
             expanded: &self.expanded,
             view: format!("{plugin}/{view}"),
             entries: 0,
+            wrap,
         };
         Some(render_node(tree, &mut draw, cx))
     }
@@ -204,7 +215,7 @@ impl Root {
             div()
                 .id("global-panel")
                 .debug_selector(|| "global-panel".into())
-                .w(px(420.))
+                .w(px(self.ui.global_width))
                 .flex_none()
                 .h_full()
                 .overflow_y_scroll()
@@ -215,7 +226,7 @@ impl Root {
                 .bg(theme::bg())
                 .border_l_1()
                 .border_color(theme::border())
-                .children(self.view_body(&plugin, &view, cx))
+                .children(self.view_body_with(&plugin, &view, true, cx))
                 .into_any_element(),
         )
     }
@@ -300,6 +311,9 @@ pub struct Draw<'a> {
     pub view: String,
     /// Entries drawn so far (unique element ids).
     pub entries: usize,
+    /// Wrap entry rows instead of cutting them to one line (the Tasks
+    /// panel); log-like views keep one line per row.
+    pub wrap: bool,
 }
 
 /// The `Root::expanded` key of an entry row: the view and the row's tag and
@@ -363,7 +377,13 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
             .children(
                 items
                     .iter()
-                    .map(|i| div().flex().gap_1().child("•").child(render_node(i, d, cx)))
+                    .map(|i| {
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child("•")
+                            .child(div().flex_1().min_w_0().child(render_node(i, d, cx)))
+                    })
                     .collect::<Vec<_>>(),
             )
             .into_any_element(),
@@ -494,25 +514,30 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
             let open = !detail.is_empty() && d.expanded.contains(&key);
             let color = theme::tone(tone);
             d.entries += 1;
+            let wrap = d.wrap;
             let mut row = div()
                 .id(SharedString::from(format!(
                     "entry-{}-{}",
                     d.view, d.entries
                 )))
                 .flex()
-                .items_center()
+                .when(wrap, |r| r.items_start())
+                .when(!wrap, |r| r.items_center())
                 .gap_2()
                 .px_1()
                 .rounded_sm()
                 .text_xs()
-                .child(
-                    div()
-                        .w(px(52.))
-                        .flex_none()
-                        .text_color(theme::accent())
-                        .truncate()
-                        .child(marker.clone()),
-                )
+                // The marker gutter, unless wrapped rows have no marker.
+                .when(!wrap || !marker.is_empty(), |r| {
+                    r.child(
+                        div()
+                            .w(px(52.))
+                            .flex_none()
+                            .text_color(theme::accent())
+                            .truncate()
+                            .child(marker.clone()),
+                    )
+                })
                 .child(div().flex_none().w(px(f32::from((*indent).min(3)) * 14.)))
                 .child(
                     div()
@@ -524,7 +549,13 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
                         .text_color(color)
                         .child(tag.clone()),
                 )
-                .child(div().flex_1().min_w_0().truncate().child(text.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .when(!wrap, |t| t.truncate())
+                        .child(text.clone()),
+                )
                 .when(!meta.is_empty(), |r| {
                     r.child(
                         div()
@@ -564,6 +595,23 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
                 })
                 .into_any_element()
         }
+        Node::Badges { items } => div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(items.iter().map(|b| {
+                let color = theme::tone(&b.tone);
+                div()
+                    .px_2()
+                    .py_px()
+                    .rounded_full()
+                    .text_xs()
+                    .border_1()
+                    .border_color(color)
+                    .text_color(color)
+                    .child(b.label.clone())
+            }))
+            .into_any_element(),
         Node::Toolbar { items } => {
             let mut chips = Vec::with_capacity(items.len());
             for item in items {

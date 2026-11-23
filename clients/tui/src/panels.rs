@@ -255,6 +255,17 @@ fn node(
             }
             out.push(Line::from(spans));
         }
+        Node::Badges { items } => {
+            let mut spans = vec![Span::raw(pad.clone())];
+            for b in items {
+                spans.push(Span::styled(
+                    format!("[{}]", b.label),
+                    Style::new().fg(tone_color(&b.tone)).bold(),
+                ));
+                spans.push(Span::raw(" "));
+            }
+            out.push(Line::from(spans));
+        }
         Node::Toolbar { items } => {
             let mut spans = vec![Span::raw(pad.clone())];
             for item in items {
@@ -290,6 +301,8 @@ fn tone_color(tone: &str) -> Color {
         "tool" => Color::Yellow,
         "subagent" => Color::LightCyan,
         "error" => Color::Red,
+        "ok" => Color::Green,
+        "warn" => Color::Yellow,
         _ => Color::DarkGray,
     }
 }

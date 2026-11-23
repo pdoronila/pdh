@@ -16,6 +16,8 @@ pub struct GuiState {
     pub sidebar_width: f32,
     pub panels_open: bool,
     pub panels_width: f32,
+    /// The Tasks panel's width (the `global` view, dragged).
+    pub global_width: f32,
     pub last_session: Option<String>,
     /// Most recent first.
     pub recent_workspaces: Vec<PathBuf>,
@@ -46,6 +48,7 @@ impl Default for GuiState {
             sidebar_width: 260.,
             panels_open: true,
             panels_width: 360.,
+            global_width: 420.,
             last_session: None,
             recent_workspaces: Vec::new(),
             last_profile: None,
@@ -90,6 +93,7 @@ impl GuiState {
     pub fn clamp(&mut self) {
         self.sidebar_width = self.sidebar_width.clamp(180., 480.);
         self.panels_width = self.panels_width.clamp(240., 720.);
+        self.global_width = self.global_width.clamp(300., 900.);
     }
 }
 

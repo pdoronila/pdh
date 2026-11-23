@@ -1,0 +1,25 @@
+# Software factory: per-repo checks and a reviewer before a task merges (ADR 0026)
+#
+# Turn it on for new sessions in Settings → Plugins (patches), or in a
+# session with /patch factory. A repo opts in with .pdh/project.toml:
+#
+#   [checks]
+#   build = [["cargo", "build", "--workspace"]]
+#   test  = [["cargo", "nextest", "run", "--workspace"]]
+#   lint  = [["cargo", "clippy", "--workspace", "--", "-D", "warnings"]]
+#   [review]                 # a reviewer session; approve, changes or block
+#
+# Merge (or Check) on a task then runs the checks in its worktree, the eval
+# gate if the repo has one, and the review; a failure stops the merge with
+# the reason. Repos without the file merge as before.
+
+# The task list with its gate (adds it to profiles that don't have it).
+[[plugin]]
+slot = "tasks"
+native = "tasks"
+config = { factory = true }
+
+# sessions@1: lets the merge gate start the reviewer and wait for it.
+[[plugin]]
+slot = "sessions"
+native = "sessions"

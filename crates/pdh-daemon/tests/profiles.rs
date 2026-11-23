@@ -167,7 +167,12 @@ fn the_shipped_patches_compose_onto_the_shipped_profiles() {
             "{}",
             mcp.display()
         );
-        for native in ["creator", "selfhost"] {
+        assert_eq!(
+            c.profile.entry("tasks").unwrap().config["factory"],
+            true,
+            "the factory patch turns the gate on"
+        );
+        for native in ["creator", "selfhost", "sessions"] {
             assert_eq!(
                 c.profile.entry(native).unwrap().native.as_deref(),
                 Some(native)

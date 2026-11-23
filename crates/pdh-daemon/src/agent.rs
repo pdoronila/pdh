@@ -101,9 +101,14 @@ pub fn locate(name: &str, home: &Path, workspace: Option<&Path>) -> Result<PathB
     if as_path.extension().is_some() || as_path.components().count() > 1 {
         return Ok(as_path);
     }
-    dirs(home, workspace)
-        .into_iter()
+    // Then the factory's agents (ADR 0026), kept out of the picker.
+    let dirs = dirs(home, workspace);
+    dirs.iter()
         .map(|d| d.join(format!("{name}.toml")))
+        .chain(
+            dirs.iter()
+                .map(|d| d.join("factory").join(format!("{name}.toml"))),
+        )
         .find(|p| p.is_file())
         .ok_or_else(|| {
             err(format!(
