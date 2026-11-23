@@ -804,8 +804,12 @@ impl Shared {
                 self.put(&mut task)?;
                 return Err(why);
             }
-            task.status = Status::Done;
         }
+        // The merge owns the task from here: a redraw meanwhile (which marks
+        // tasks merged by other means) leaves a merging task alone.
+        task.status = Status::Merging;
+        task.note = Some("merging…".into());
+        self.put(&mut task)?;
         let outcome = {
             let t = task.clone();
             tokio::task::spawn_blocking(move || merge(&t))
