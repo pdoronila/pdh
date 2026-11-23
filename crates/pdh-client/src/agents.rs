@@ -135,14 +135,16 @@ fn row(
     })
 }
 
-/// "42s", "3m", "1h 5m", "2d 2h": how long ago `since` was.
+/// "42s", "3m", "1h 5m", "2d 2h", "2w 3d": how long ago `since` was.
+/// Weeks start at 14 days, so "13d 5h" is followed by "2w 0d".
 pub fn age(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let s = (now - since).num_seconds().max(0);
     match s {
         0..60 => format!("{s}s"),
         60..3600 => format!("{}m", s / 60),
         3600..86400 => format!("{}h {}m", s / 3600, (s % 3600) / 60),
-        _ => format!("{}d {}h", s / 86400, (s % 86400) / 3600),
+        86400..1_209_600 => format!("{}d {}h", s / 86400, (s % 86400) / 3600),
+        _ => format!("{}w {}d", s / 604_800, (s % 604_800) / 86400),
     }
 }
 
@@ -238,5 +240,17 @@ mod tests {
         assert_eq!(ago(Duration::hours(23) + Duration::minutes(59)), "23h 59m");
         assert_eq!(ago(Duration::hours(24)), "1d 0h");
         assert_eq!(ago(Duration::hours(50)), "2d 2h");
+    }
+
+    #[test]
+    fn age_shows_weeks_from_fourteen_days() {
+        let now = DateTime::parse_from_rfc3339("2026-11-22T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ago = |d: Duration| age(now - d, now);
+        assert_eq!(ago(Duration::days(13)), "13d 0h");
+        assert_eq!(ago(Duration::days(14) - Duration::seconds(1)), "13d 23h");
+        assert_eq!(ago(Duration::days(14)), "2w 0d");
+        assert_eq!(ago(Duration::days(20)), "2w 6d");
     }
 }
