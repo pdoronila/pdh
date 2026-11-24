@@ -10,6 +10,8 @@
   GET  /jina/<url>          a Jina Reader stand-in: Markdown for <url>
   POST /tavily/search       always 429 (rate limited)
   POST /exa/search          two results and a cost
+  POST /firecrawl/search    Firecrawl keyless search — structured JSON, two results
+                            (also at /firecrawl/v2/search, the path the plugin uses)
 """
 
 import json
@@ -64,6 +66,17 @@ class Handler(BaseHTTPRequestHandler):
                     {"title": "ratatui examples", "url": "https://ratatui.rs/examples/widgets/tabs/", "text": "Tabs example."},
                 ],
                 "costDollars": {"total": 0.005},
+            }
+            return self.reply(200, json.dumps(body), "application/json")
+        if self.path in ("/firecrawl/search", "/firecrawl/v2/search"):
+            body = {
+                "success": True,
+                "data": {"web": [
+                    {"url": "https://fake.example/ratatui/tabs", "title": "Tabs in ratatui (fake)", "description": "A widget that displays tabs.", "position": 1},
+                    {"url": "https://fake.example/ratatui/examples", "title": "ratatui example (fake)", "description": "Tab example.", "position": 2},
+                ]},
+                "creditsUsed": 2,
+                "id": "fake-id",
             }
             return self.reply(200, json.dumps(body), "application/json")
         self.reply(404, "{}", "application/json")

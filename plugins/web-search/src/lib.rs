@@ -1,9 +1,11 @@
 //! `web.search {query, max?}`: web search results from the first provider
-//! that answers, in configured order: Tavily (primary), then Exa.
+//! that answers, in configured order: Tavily (primary), then Exa, then
+//! Firecrawl (last; it works without a key on its keyless tier, and sends
+//! `FIRECRAWL_API_KEY` for higher limits when granted).
 //!
-//! A provider without a granted key, or one that errors (HTTP 429 rate
-//! limit, 402/432/433 out of credits, anything else), falls through to the
-//! next. Every answered search emits `web.credits {provider, credits,
+//! A provider without a granted key (Tavily, Exa), or one that errors (HTTP
+//! 429 rate limit, 402/432/433 out of credits, anything else), falls through
+//! to the next. Every answered search emits `web.credits {provider, credits,
 //! cost_dollars?}` for the cost panel. The spec is marked untrusted.
 
 pub mod providers;
@@ -59,7 +61,7 @@ mod plugin {
                     .filter_map(|p| p.as_str().map(str::to_owned))
                     .collect()
             })
-            .unwrap_or_else(|| vec!["tavily".into(), "exa".into()]);
+            .unwrap_or_else(|| vec!["tavily".into(), "exa".into(), "firecrawl".into()]);
         let mut tried = Vec::new();
         for p in &order {
             let Some(req) =
