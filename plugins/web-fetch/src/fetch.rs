@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use serde_json::Value;
 use web_core::{
     UrlPolicy, check_url, effective_max_tokens, estimate_tokens, redact_url, redirect_message,
-    truncate,
+    slice_tokens, truncate,
 };
 
 use crate::cache::{Cache, CachedPage, Clock};
@@ -101,6 +101,41 @@ pub fn parse_input(input: &Value, settings: &Settings) -> Result<Request, String
     Ok(Request {
         url,
         prompt,
+        max_tokens,
+    })
+}
+
+/// A validated `web.fetch_range` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeRequest {
+    pub url: String,
+    pub offset: u64,
+    pub max_tokens: Option<u64>,
+}
+
+/// The least a range read returns, so every read moves forward.
+pub const MIN_RANGE_TOKENS: u64 = 16;
+
+pub fn parse_range_input(input: &Value, settings: &Settings) -> Result<RangeRequest, String> {
+    let url = input["url"]
+        .as_str()
+        .ok_or("web.fetch_range needs `url`")?
+        .to_owned();
+    let url = check_url(&url, &settings.policy)?;
+    let offset = input["offset"]
+        .as_u64()
+        .ok_or("web.fetch_range needs `offset`: a non-negative integer token offset")?;
+    let max_tokens = match &input["max_tokens"] {
+        Value::Null => None,
+        v => Some(
+            v.as_u64()
+                .filter(|n| *n > 0)
+                .ok_or("`max_tokens` must be a positive integer")?,
+        ),
+    };
+    Ok(RangeRequest {
+        url,
+        offset,
         max_tokens,
     })
 }
@@ -274,6 +309,78 @@ pub async fn run<F: Fetcher, C: Clock>(
         },
         &cut.text,
     );
+    (Ok(text), events)
+}
+
+/// Runs one `web.fetch_range {url, offset, max_tokens?}`: a slice of the
+/// page from the cache (no request), or, when the entry expired or was never
+/// made, through the chain again (`cache: miss`). Offsets are token offsets
+/// into the full Markdown, as the omission marker of `web.fetch` reports.
+pub async fn run_range<F: Fetcher, C: Clock>(
+    req: &RangeRequest,
+    settings: &Settings,
+    window: Option<u64>,
+    fetchers: &[F],
+    cache: &RefCell<Cache<C>>,
+) -> (Result<String, String>, Vec<Event>) {
+    let mut events = Vec::new();
+    let max = effective_max_tokens(
+        req.max_tokens,
+        window,
+        settings.default_window,
+        settings.max_raw_tokens,
+    )
+    .max(MIN_RANGE_TOKENS);
+    let (page, method, hit) = match get_page(&req.url, fetchers, cache, &mut events).await {
+        Ok(Got::Page { page, method, hit }) => (page, method, hit),
+        Ok(Got::Answer(text)) => return (Ok(text), events),
+        Err(e) => return (Err(e), events),
+    };
+    let tokens = estimate_tokens(&page.markdown);
+    let (slice, next) = slice_tokens(&page.markdown, req.offset, max);
+    let done = |truncated| Event::Done {
+        method: method.clone(),
+        mode: "range",
+        cache_hit: hit,
+        tokens,
+        truncated,
+        chunks: None,
+        extractor: None,
+    };
+    if slice.is_empty() {
+        events.push(done(false));
+        return (
+            Err(format!(
+                "offset {} is past the end of the page ({tokens} tokens); read from an offset below {tokens}",
+                req.offset
+            )),
+            events,
+        );
+    }
+    events.push(done(next.is_some()));
+    let mut text = format!("url: {}\n", redact_url(&req.url));
+    text.push_str(&format!("final_url: {}\n", redact_url(&page.final_url)));
+    if let Some(t) = page.title.as_deref().filter(|t| !t.is_empty()) {
+        text.push_str(&format!(
+            "title: {}\n",
+            t.split_whitespace().collect::<Vec<_>>().join(" ")
+        ));
+    }
+    text.push_str(&format!(
+        "method: {method}\nmode: range\ntokens: {tokens}\noffset: {}\n",
+        req.offset
+    ));
+    match next {
+        Some(n) => text.push_str(&format!("next: {n}\n")),
+        None => text.push_str("next: end\n"),
+    }
+    text.push_str(if hit {
+        "cache: hit\n"
+    } else {
+        "cache: miss (the page was fetched again)\n"
+    });
+    text.push_str("---\n");
+    text.push_str(&slice);
     (Ok(text), events)
 }
 
@@ -666,6 +773,241 @@ mod tests {
         let (again, _) = block_on(run(&r, &settings(), None, &f, &c));
         assert!(again.is_ok());
         assert_eq!(*f[0].0.borrow(), 2);
+    }
+
+    struct Counting(RefCell<u32>, String);
+    impl Fetcher for Counting {
+        fn name(&self) -> &str {
+            "local"
+        }
+        async fn fetch(&self, _: &str) -> Result<Fetched, FetchFail> {
+            *self.0.borrow_mut() += 1;
+            Ok(page(&self.1))
+        }
+    }
+
+    fn long_page() -> String {
+        (0..2000)
+            .map(|i| format!("line {i:04} of the page text\n"))
+            .collect()
+    }
+
+    fn range(url: &str, offset: u64, max_tokens: Option<u64>) -> RangeRequest {
+        RangeRequest {
+            url: url.into(),
+            offset,
+            max_tokens,
+        }
+    }
+
+    fn header_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+        let head = text.split_once("\n---\n")?.0;
+        head.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(": "))
+    }
+
+    #[test]
+    fn range_input_is_validated() {
+        let s = settings();
+        let ok = parse_range_input(
+            &json!({ "url": "https://docs.rs/x", "offset": 10, "max_tokens": 50 }),
+            &s,
+        )
+        .expect("ok");
+        assert_eq!((ok.offset, ok.max_tokens), (10, Some(50)));
+        for bad in [
+            json!({ "offset": 1 }),
+            json!({ "url": "https://a.org" }),
+            json!({ "url": "https://a.org", "offset": -1 }),
+            json!({ "url": "https://a.org", "offset": "3" }),
+            json!({ "url": "https://a.org", "offset": 1, "max_tokens": 0 }),
+            json!({ "url": "http://127.0.0.1/", "offset": 1 }),
+        ] {
+            assert!(parse_range_input(&bad, &s).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_range_read_comes_from_the_cache_without_a_request() {
+        let clock = Fake::default();
+        let c = cache(&clock);
+        let f = [Counting(RefCell::new(0), long_page())];
+        let mut r = req("https://e.com/long");
+        r.max_tokens = Some(300);
+        let (raw, _) = block_on(run(&r, &settings(), None, &f, &c));
+        let raw = raw.expect("raw");
+        assert_eq!(*f[0].0.borrow(), 1);
+        let from: u64 = raw
+            .split("omitted: tokens ")
+            .nth(1)
+            .and_then(|s| s.split("..").next())
+            .and_then(|s| s.parse().ok())
+            .expect("omitted from");
+        let (res, events) = block_on(run_range(
+            &range("https://e.com/long", from, Some(100)),
+            &settings(),
+            None,
+            &f,
+            &c,
+        ));
+        let text = res.expect("range");
+        assert_eq!(*f[0].0.borrow(), 1, "no second request");
+        assert_eq!(header_value(&text, "mode"), Some("range"));
+        assert_eq!(
+            header_value(&text, "offset"),
+            Some(from.to_string().as_str())
+        );
+        assert_eq!(header_value(&text, "cache"), Some("hit"));
+        assert!(header_value(&text, "next").is_some_and(|n| n != "end"));
+        assert!(header_value(&text, "tokens").is_some());
+        assert_eq!(events.len(), 1, "a hit makes no attempt events");
+        assert!(matches!(
+            &events[0],
+            Event::Done {
+                mode: "range",
+                cache_hit: true,
+                truncated: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn an_expired_or_missing_page_is_fetched_again_and_says_so() {
+        let clock = Fake::default();
+        let c = cache(&clock);
+        let f = [Counting(RefCell::new(0), long_page())];
+        let ask = || {
+            block_on(run_range(
+                &range("https://e.com/long", 100, Some(50)),
+                &settings(),
+                None,
+                &f,
+                &c,
+            ))
+        };
+        // Nothing cached yet: fetched through the chain.
+        let (res, events) = ask();
+        let text = res.expect("miss");
+        assert_eq!(*f[0].0.borrow(), 1);
+        assert_eq!(
+            header_value(&text, "cache"),
+            Some("miss (the page was fetched again)")
+        );
+        assert!(matches!(&events[0], Event::Attempt(a) if a.ok));
+        assert!(matches!(
+            events.last(),
+            Some(Event::Done {
+                mode: "range",
+                cache_hit: false,
+                ..
+            })
+        ));
+        // Cached now.
+        let (res, _) = ask();
+        assert!(res.expect("hit").contains("cache: hit\n"));
+        assert_eq!(*f[0].0.borrow(), 1);
+        // Expired: fetched again.
+        clock.0.set(Duration::from_secs(16 * 60).as_millis() as u64);
+        let (res, events) = ask();
+        assert!(res.expect("expired").contains("cache: miss"));
+        assert_eq!(*f[0].0.borrow(), 2);
+        assert!(events.iter().any(|e| matches!(e, Event::Attempt(_))));
+    }
+
+    #[test]
+    fn an_offset_past_the_end_says_how_long_the_page_is() {
+        let clock = Fake::default();
+        let c = cache(&clock);
+        let f = [Counting(RefCell::new(0), "short page".into())];
+        let (res, events) = block_on(run_range(
+            &range("https://e.com/s", 5_000, None),
+            &settings(),
+            None,
+            &f,
+            &c,
+        ));
+        let err = res.expect_err("past end");
+        assert!(
+            err.starts_with("offset 5000 is past the end of the page (3 tokens)"),
+            "{err}"
+        );
+        assert!(matches!(
+            events.last(),
+            Some(Event::Done { mode: "range", .. })
+        ));
+    }
+
+    #[test]
+    fn range_reads_chain_from_the_truncation_marker_to_the_end() {
+        let clock = Fake::default();
+        let c = cache(&clock);
+        let text = long_page();
+        let f = [Counting(RefCell::new(0), text.clone())];
+        let mut r = req("https://e.com/long");
+        r.max_tokens = Some(300);
+        let (raw, _) = block_on(run(&r, &settings(), None, &f, &c));
+        let raw = raw.expect("raw");
+        assert!(raw.contains("Call web.fetch_range(url, offset) to read more.]"));
+        let mut offset: u64 = raw
+            .split("omitted: tokens ")
+            .nth(1)
+            .and_then(|s| s.split("..").next())
+            .and_then(|s| s.parse().ok())
+            .expect("omitted from");
+        // Stitch the reads together (each may repeat a few characters of the
+        // last, never skips any): they must rebuild the page from the
+        // offset to its end, and the marker's `from` must lie in the head.
+        let start0 = web_core::chars_for_tokens(offset) as usize;
+        let chars: Vec<char> = text.chars().collect();
+        let mut rebuilt: Vec<char> = Vec::new();
+        let mut covered = start0;
+        let mut reads = 0;
+        loop {
+            let (res, _) = block_on(run_range(
+                &range("https://e.com/long", offset, Some(400)),
+                &settings(),
+                None,
+                &f,
+                &c,
+            ));
+            let out = res.expect("range");
+            reads += 1;
+            let body: Vec<char> = out
+                .split_once("\n---\n")
+                .expect("header")
+                .1
+                .chars()
+                .collect();
+            let start = web_core::chars_for_tokens(offset) as usize;
+            assert!(
+                start <= covered,
+                "gap: read starts at {start}, covered {covered}"
+            );
+            rebuilt.extend(&body[covered - start..]);
+            covered = start + body.len();
+            match header_value(&out, "next").expect("next") {
+                "end" => break,
+                n => {
+                    let n: u64 = n.parse().expect("number");
+                    assert!(n > offset);
+                    offset = n;
+                }
+            }
+            assert!(reads < 100);
+        }
+        assert!(reads > 1);
+        assert_eq!(
+            rebuilt,
+            chars[start0..],
+            "the reads rebuild the omitted part and the tail"
+        );
+        // The head shown before the marker ends where the reads begin.
+        let body = raw.split_once("\n---\n").expect("header").1;
+        let head = body.split("\n\n[...").next().expect("head");
+        assert!(text.starts_with(head.trim_end()));
+        assert!(head.trim_end().chars().count() >= start0.saturating_sub(3));
+        assert_eq!(*f[0].0.borrow(), 1, "the whole walk used one fetch");
     }
 
     #[test]

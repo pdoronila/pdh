@@ -125,6 +125,54 @@ impl FetchFail {
     }
 }
 
+impl FetchFail {
+    /// The failure for the error text of a `web-fetcher@1` provider
+    /// (`rate limited (HTTP 429)`, `out of credits (HTTP 432)`,
+    /// `no API key granted`, `HTTP 500: ...`, `timeout after 20s`, ...).
+    pub fn from_service(error: &str) -> Self {
+        let e = error.to_ascii_lowercase();
+        let msg: String = error.chars().take(200).collect();
+        if e.contains("no api key") || e.contains("credit") {
+            return Self::new(FailClass::Unavailable, msg);
+        }
+        if let Some(status) = e
+            .split_once("http ")
+            .and_then(|(_, rest)| {
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                digits.parse::<u16>().ok()
+            })
+            .filter(|s| (100..=599).contains(s))
+        {
+            return Self::status(status, 0);
+        }
+        if e.contains("rate limit") {
+            return Self::status(429, 0);
+        }
+        if e.starts_with("timeout") {
+            return Self::new(FailClass::Timeout, msg);
+        }
+        Self::new(FailClass::Network, msg)
+    }
+}
+
+/// A `web-fetcher@1` answer as a page of `url`.
+pub fn page_from_service(
+    url: &str,
+    answer: &web_core::FetcherResponse,
+    bytes: u64,
+) -> Result<Fetched, FetchFail> {
+    if answer.markdown.trim().is_empty() {
+        return Err(FetchFail::new(FailClass::Network, "empty response"));
+    }
+    Ok(Fetched::Page(Page {
+        final_url: url.to_owned(),
+        title: answer.title.clone().filter(|t| !t.trim().is_empty()),
+        markdown: answer.markdown.clone(),
+        status: answer.status.or(Some(200)),
+        bytes,
+    }))
+}
+
 /// One way of getting a page.
 #[allow(async_fn_in_trait)]
 pub trait Fetcher {
@@ -250,6 +298,48 @@ pub(crate) mod tests {
             status: Some(200),
             bytes: md.len() as u64,
         })
+    }
+
+    #[test]
+    fn provider_errors_are_classified_for_the_chain() {
+        let class = |e: &str| FetchFail::from_service(e).class;
+        assert_eq!(class("no API key granted"), FailClass::Unavailable);
+        assert_eq!(class("out of credits (HTTP 432)"), FailClass::Unavailable);
+        assert_eq!(class("rate limited (HTTP 429)"), FailClass::Blocked);
+        assert_eq!(class("HTTP 500: boom"), FailClass::Server);
+        assert_eq!(class("HTTP 404: x"), FailClass::NotFound);
+        assert_eq!(class("timeout after 20s"), FailClass::Timeout);
+        assert_eq!(class("host not found"), FailClass::Network);
+        assert_eq!(FetchFail::from_service("HTTP 503: x").status, Some(503));
+        assert!(FetchFail::from_service(&"x".repeat(999)).message.len() <= 200);
+        // Every class the chain can see falls through or stops as designed.
+        assert!(FetchFail::from_service("HTTP 500").class.falls_through());
+        assert!(!FetchFail::from_service("HTTP 404").class.falls_through());
+    }
+
+    #[test]
+    fn service_answers_become_pages() {
+        let ok = web_core::FetcherResponse {
+            markdown: "# Hi".into(),
+            title: Some("T".into()),
+            status: None,
+        };
+        let Ok(Fetched::Page(p)) = page_from_service("https://e.com/x", &ok, 4) else {
+            panic!("page")
+        };
+        assert_eq!(
+            (p.final_url.as_str(), p.status, p.title.as_deref()),
+            ("https://e.com/x", Some(200), Some("T"))
+        );
+        let empty = web_core::FetcherResponse {
+            markdown: "  \n".into(),
+            title: None,
+            status: None,
+        };
+        assert_eq!(
+            page_from_service("u", &empty, 0).unwrap_err().message,
+            "empty response"
+        );
     }
 
     #[test]

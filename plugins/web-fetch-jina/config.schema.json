@@ -1,0 +1,9 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "key_env": { "type": "string", "description": "Environment variable holding the API key (default JINA_API_KEY). Optional: Jina Reader works without a key at lower limits. The profile must grant it in `env`." },
+    "base_url": { "type": "string", "description": "Default https://r.jina.ai/ (the page URL is appended)" }
+  }
+}

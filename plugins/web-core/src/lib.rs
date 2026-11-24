@@ -3,6 +3,8 @@
 //!
 //! - [`SearchRequest`] / [`SearchResponse`]: the `web-search-provider@1`
 //!   contract (`search`).
+//! - [`FetcherRequest`] / [`FetcherResponse`]: the `web-fetcher@1` contract
+//!   (`fetch`).
 //! - [`filter_results`]: allow/deny domain matching.
 //! - [`format_results`]: the compact text the model reads.
 //! - [`ErrorClass`]: the short class word a failure is reported with.
@@ -51,6 +53,24 @@ pub struct SearchResponse {
     pub credits: f64,
     #[serde(default)]
     pub cost_dollars: Option<f64>,
+}
+
+/// `web-fetcher@1` `fetch` arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetcherRequest {
+    pub url: String,
+}
+
+/// `web-fetcher@1` `fetch` answer. Failures are `Err(text)` with a class word
+/// ([`status_error`]: `rate limited`, `out of credits`, `no API key granted`,
+/// `HTTP <n>`, `timeout`, `empty response`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetcherResponse {
+    pub markdown: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub status: Option<u16>,
 }
 
 /// Collapses whitespace and cuts to [`SNIPPET_MAX`] characters (with `…`).

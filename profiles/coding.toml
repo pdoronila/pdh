@@ -10,9 +10,10 @@
 #
 # Keys come from `pdh auth add <provider>` (the OS keychain) or your shell,
 # never this file. Optional ones:
-#   TAVILY_API_KEY / EXA_API_KEY        web.search (Tavily first, then Exa)
+#   TAVILY_API_KEY / EXA_API_KEY        web.search (Tavily first, then Exa, then Firecrawl)
 #   JINA_API_KEY / FIRECRAWL_API_KEY    web.fetch fallbacks for hard pages
-# Patches: profiles/patches/rust-hooks.toml (cargo check after Rust edits),
+# Patches: profiles/patches/web.toml (the web entries below, explained),
+#          profiles/patches/rust-hooks.toml (cargo check after Rust edits),
 #          profiles/patches/mcp-github.toml (GitHub tools over MCP),
 #          profiles/patches/sandbox-apple.toml (commands in a container).
 
@@ -112,17 +113,36 @@ wasm = "../plugins-dist/tool-git"
 slot = "shell"
 wasm = "../plugins-dist/tool-shell"
 
+# Web research (ADR 0028). The same entries are in profiles/patches/web.toml,
+# which explains the config; a profile cannot include a patch, so they are
+# repeated here. web.fetch / web.fetch_range hold no key: page readers are
+# separate plugins in the web-fetcher@1 collection, tried in `fetchers` order
+# after the built-in `local` fetch.
 [[plugin]]
 slot = "web-fetch"
 wasm = "../plugins-dist/web-fetch"
-env = ["JINA_API_KEY", "FIRECRAWL_API_KEY"]
+config = { fetchers = ["local", "jina", "firecrawl"] }
 
-# web.search asks the web-search-provider@1 collection below, in this order
-# (ADR 0028); each provider holds one key and reaches one host.
+[[plugin]]
+slot = "web-fetch-jina"
+wasm = "../plugins-dist/web-fetch-jina"
+as = "web-fetcher@1"
+env = ["JINA_API_KEY"]
+config = { key_env = "JINA_API_KEY" }
+
+[[plugin]]
+slot = "web-fetch-firecrawl"
+wasm = "../plugins-dist/web-fetch-firecrawl"
+as = "web-fetcher@1"
+env = ["FIRECRAWL_API_KEY"]
+config = { key_env = "FIRECRAWL_API_KEY" }
+
+# web.search asks the web-search-provider@1 collection below, in this order;
+# each provider holds one key and reaches one host.
 [[plugin]]
 slot = "web-search"
 wasm = "../plugins-dist/web-search"
-config = { providers = ["tavily", "exa"] }
+config = { providers = ["tavily", "exa", "firecrawl"] }
 
 [[plugin]]
 slot = "web-search-tavily"
@@ -137,6 +157,14 @@ wasm = "../plugins-dist/web-search-exa"
 as = "web-search-provider@1"
 env = ["EXA_API_KEY"]
 config = { key_env = "EXA_API_KEY" }
+
+# Firecrawl search has a keyless tier; FIRECRAWL_API_KEY raises its limits.
+[[plugin]]
+slot = "web-search-firecrawl"
+wasm = "../plugins-dist/web-search-firecrawl"
+as = "web-search-provider@1"
+env = ["FIRECRAWL_API_KEY"]
+config = { key_env = "FIRECRAWL_API_KEY" }
 
 [[plugin]]
 slot = "agents"

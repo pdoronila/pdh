@@ -801,6 +801,7 @@ async fn the_coding_profile_boots_with_every_tool() {
         "fs.read",
         "shell.exec",
         "web.fetch",
+        "web.fetch_range",
         "web.search",
         "agent.run",
         "load_skill",

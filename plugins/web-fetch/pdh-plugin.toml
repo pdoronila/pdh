@@ -8,18 +8,19 @@ world = "tool-plugin"
 # web.fetch asks session-store and model-catalog (both optional) for the
 # model's context window, to size the default token budget. Extract mode
 # (`prompt`) calls model@1 (the router) with a `route` to a cheap model.
+# `fetchers` names beyond `local` are looked up in web-fetcher@1.
 [services]
 provide = ["tool@1"]
-optional = ["session-store@1", "model-catalog@1", "model@1"]
+optional = ["session-store@1", "model-catalog@1", "model@1", "web-fetcher@1"]
 
 [capabilities]
-# Any web page, plus the reader services. `net_public_only`: the host
+# Any web page. Reader services (jina, firecrawl) are separate plugins in the
+# web-fetcher@1 collection: this plugin holds no key. `net_public_only`: the host
 # refuses private, loopback and link-local addresses (SSRF guard, ADR 0028),
 # whatever the name resolves to. A profile lifts it for this plugin with
 # `private_net = true` (tests, intranets).
 net = ["*:443", "*:80", "localhost:*", "127.0.0.1:*"]
 net_public_only = true
-env = ["JINA_API_KEY", "FIRECRAWL_API_KEY"]
 
 [limits]
 # The page cache (32 MB) and a 10 MB page's DOM live here; parsing a big page

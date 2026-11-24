@@ -1,0 +1,19 @@
+[plugin]
+id = "pdh.web.fetch.firecrawl"
+version = "0.1.0"
+kind = "wasm"
+artifact = "web_fetch_firecrawl.wasm"
+world = "service-plugin"
+
+# One fetcher in the web-fetcher@1 collection (ADR 0028): Firecrawl /v2/scrape.
+# One key, one API host, at most 2 requests at once (the plan's limit).
+[services]
+provide = ["web-fetcher@1"]
+
+[capabilities]
+net = ["api.firecrawl.dev:443", "localhost:*", "127.0.0.1:*"]
+# A ceiling: the profile grants the one variable `key_env` names.
+env = ["*_API_KEY"]
+
+[config]
+schema = "config.schema.json"

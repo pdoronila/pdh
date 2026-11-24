@@ -3,7 +3,7 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "fetchers": { "type": "array", "items": { "enum": ["local", "jina", "firecrawl"] }, "description": "Tried in order (default local, jina, firecrawl). Phase d moves jina and firecrawl into their own plugins." },
+    "fetchers": { "type": "array", "items": { "type": "string" }, "description": "Tried in order (default local, jina, firecrawl). `local` is built in; any other name is a provider in the web-fetcher@1 collection (plugins web-fetch-jina, web-fetch-firecrawl), matched by its info name. A name with no provider mounted is skipped." },
     "allowed_domains": { "type": "array", "items": { "type": "string" }, "description": "Only these domains and their subdomains may be fetched (default: any)" },
     "blocked_domains": { "type": "array", "items": { "type": "string" }, "description": "Never fetch these domains or their subdomains (wins over allowed_domains)" },
     "default_window": { "type": "integer", "minimum": 1000, "description": "Context window assumed when the model catalog does not know the session's model (default 32,000); the default max_tokens is a quarter of the window" },
@@ -11,7 +11,7 @@
     "user_agent": { "type": "string", "description": "User-Agent header (default: a browser-like string naming PDH-fetch)" },
     "timeout_s": { "type": "integer", "minimum": 1, "maximum": 300, "description": "Connect, first-byte, between-bytes and overall body timeout per request (default 20)" },
     "max_bytes": { "type": "integer", "minimum": 1024, "description": "Largest page body read (default 10 MiB)" },
-    "tokenize_url": { "type": "string", "description": "Reserved: a local tokenizer endpoint for exact token counts. Not used yet; the estimate is chars/3.5." },
+    "tokenize_url": { "type": "string", "description": "Reserved, not used: a local tokenizer endpoint for exact token counts. Offsets are char-based (chars/3.5), so exact counts would need a second mapping." },
     "allow_local": { "type": "boolean", "description": "Skip this plugin's early 'local address' error for localhost/private URLs (default false). The host's net_public_only check still applies unless the profile grants private_net = true." },
     "extractor": {
       "type": "object",
@@ -26,8 +26,6 @@
         "reserve_tokens": { "type": "integer", "minimum": 100, "description": "Tokens kept free in each call for the answer and prompt (default 1,500)" },
         "overlap_tokens": { "type": "integer", "minimum": 0, "description": "Overlap between parts (default 100)" }
       }
-    },
-    "jina_base": { "type": "string", "description": "Default https://r.jina.ai/" },
-    "firecrawl_base": { "type": "string", "description": "Default https://api.firecrawl.dev" }
+    }
   }
 }

@@ -1802,6 +1802,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-fetch-firecrawl"
+version = "0.1.0"
+dependencies = [
+ "pdh-guest",
+ "serde_json",
+ "web-core",
+ "wit-bindgen",
+]
+
+[[package]]
+name = "web-fetch-jina"
+version = "0.1.0"
+dependencies = [
+ "pdh-guest",
+ "serde_json",
+ "web-core",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "web-search"
 version = "0.1.0"
 dependencies = [

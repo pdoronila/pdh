@@ -1,0 +1,88 @@
+# Web research (docs/adr/0028): web.search, web.fetch and web.fetch_range, each
+# provider and page reader its own plugin holding at most one key and reaching
+# at most one API host. The `coding` profile already has these entries (a
+# profile cannot include a patch, so they are repeated there); use this patch
+# on a profile without them, e.g.
+#   pdh run --profile minimal --patch profiles/patches/web.toml ...
+# or to change the config in one place (a patch entry replaces the entry of
+# the same slot). Keys come from `pdh auth add` or your shell, never this file;
+# an entry's `env` names the one variable that plugin may read.
+
+# ---- web.search -------------------------------------------------------------
+# Tries the providers in `providers` order and falls through on any error.
+# A provider named here but not mounted is skipped.
+[[plugin]]
+slot = "web-search"
+wasm = "../../plugins-dist/web-search"
+config = { providers = ["tavily", "exa", "firecrawl"] }
+# allowed_domains / blocked_domains are per call (tool arguments), not config.
+
+[[plugin]]
+slot = "web-search-tavily"
+wasm = "../../plugins-dist/web-search-tavily"
+as = "web-search-provider@1"
+env = ["TAVILY_API_KEY"]
+config = { key_env = "TAVILY_API_KEY" }              # base_url = "..." overrides the API address
+
+[[plugin]]
+slot = "web-search-exa"
+wasm = "../../plugins-dist/web-search-exa"
+as = "web-search-provider@1"
+env = ["EXA_API_KEY"]
+config = { key_env = "EXA_API_KEY" }
+
+# Firecrawl search has a keyless tier; a key only raises its limits.
+[[plugin]]
+slot = "web-search-firecrawl"
+wasm = "../../plugins-dist/web-search-firecrawl"
+as = "web-search-provider@1"
+env = ["FIRECRAWL_API_KEY"]
+config = { key_env = "FIRECRAWL_API_KEY" }
+
+# ---- web.fetch / web.fetch_range --------------------------------------------
+# Fetches a page as Markdown (readability + HTML-to-Markdown in the plugin),
+# cuts it to a token budget keeping its start and end, caches it for 15
+# minutes (web.fetch_range reads the rest from the cache), and, with `prompt`,
+# has a cheap model answer from the page instead of returning it.
+#
+#   fetchers          tried in order; `local` is built in, any other name is a
+#                     web-fetcher@1 plugin below (matched by its name). A name
+#                     with no plugin mounted is skipped with a note.
+#   allowed_domains / blocked_domains   subdomains match; blocked wins
+#   default_window    context window assumed when the model catalog doesn't
+#                     know the session's model (default 32000); the default
+#                     max_tokens is a quarter of it, at most max_raw_tokens
+#   max_raw_tokens    cap on tokens returned (default 50000)
+#   timeout_s, max_bytes, user_agent
+#   allow_local       silences only this plugin's early "local address" error;
+#                     the host still refuses private addresses (net_public_only)
+#                     unless this entry also says `private_net = true`
+#   extractor         extract mode (web.fetch with `prompt`):
+#       models         router route, default ["local"]: a provider slot named
+#                      `local` (e.g. a llama.cpp server added in Settings); with
+#                      none mounted the session's own model answers
+#       params         merged into the request, e.g.
+#                      { chat_template_kwargs = { enable_thinking = false } }
+#       context_window, max_chunks, reserve_tokens, overlap_tokens
+# The plugin has no API keys.
+[[plugin]]
+slot = "web-fetch"
+wasm = "../../plugins-dist/web-fetch"
+config = { fetchers = ["local", "jina", "firecrawl"] }
+# config = { fetchers = ["local"], extractor = { models = ["local"], params = { chat_template_kwargs = { enable_thinking = false } } } }
+
+# Page readers for pages the local fetch can't get (robots.txt, 403, JavaScript
+# apps). Each: one key, one API host.
+[[plugin]]
+slot = "web-fetch-jina"
+wasm = "../../plugins-dist/web-fetch-jina"
+as = "web-fetcher@1"
+env = ["JINA_API_KEY"]                               # optional: Jina works without a key at lower limits
+config = { key_env = "JINA_API_KEY" }                # base_url = "..." overrides https://r.jina.ai/
+
+[[plugin]]
+slot = "web-fetch-firecrawl"
+wasm = "../../plugins-dist/web-fetch-firecrawl"
+as = "web-fetcher@1"
+env = ["FIRECRAWL_API_KEY"]                          # required; at most 2 requests at once
+config = { key_env = "FIRECRAWL_API_KEY" }           # base_url = "..." overrides https://api.firecrawl.dev

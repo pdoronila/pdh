@@ -16,8 +16,8 @@ Status: accepted (2026-11-24). Builds on ADR 0010 (item 14). Implemented in phas
   - has `net` only to its own API host plus `localhost` and `127.0.0.1` for tests;
   - takes a base URL override in config.
 - **`web-core`** (`plugins/web-core`, an rlib, no manifest, so `just plugins` skips it): the pure code the plugins share. Domain allow/deny matching, output formatting, the provider and fetcher contract types, the token estimate (phase c). It is unit-tested on the host target.
-- **`web-fetch`** (tool plugin: `web.fetch` in phase b, `web.fetch_range` in c, extract mode in e) uses `web-fetcher@1` for hard pages from phase d; until then the jina and firecrawl fetchers are still inside it.
-- **`web-fetch-jina`, `web-fetch-firecrawl`** (service plugins, phase d) provide `web-fetcher@1`, each with one key and one host, like the search providers.
+- **`web-fetch`** (tool plugin: `web.fetch` in phase b, extract mode in c, `web.fetch_range` in d) holds no key. It uses `web-fetcher@1` for hard pages (phase d2).
+- **`web-fetch-jina`, `web-fetch-firecrawl`** (service plugins, phase d2) provide `web-fetcher@1`, each with one key and one host, like the search providers.
 
 ### 2. The two service contracts (JSON methods, `service.call`)
 - **`web-search-provider@1`**
@@ -25,11 +25,11 @@ Status: accepted (2026-11-24). Builds on ADR 0010 (item 14). Implemented in phas
   - `search {query, max_results, allowed_domains, blocked_domains}` → `{provider, results: [{title, url, snippet}], credits, cost_dollars}`.
   - A provider passes domain filters to its API where the API supports them. It always strips full page text: `snippet` is at most 300 characters, whitespace-collapsed.
   - Failure is `Err(text)` with a class word in it: `rate limited`, `out of credits`, `no API key granted`, or `HTTP <n>`.
-- **`web-fetcher@1`** (phase d2)
-  - `info {}` → `{name}`.
-  - `fetch {url, max_bytes}` → `{url, final_url, title?, markdown, credits?, cost_dollars?}`.
-  - The same error classes.
-- **Order** comes from the tool's config (`providers = ["tavily", "exa"]`). Names are matched against each provider's `info` name, found with `call_service_all` and called with `call_service_at`, as the router does for models. A name with no provider mounted is skipped; a mounted provider not named is not used. The manifest lists the service as `optional`, so the tool still mounts without one and says why a search failed.
+- **`web-fetcher@1`** (phase d2, a collection registered in `pdh-native` beside `web-search-provider@1`)
+  - `info {}` → `{name}` (`"jina"`, `"firecrawl"`).
+  - `fetch {url}` → `{markdown, title?, status?}`. (Decided in d2, simpler than the first sketch `{url, max_bytes}` → `{url, final_url, title?, markdown, credits?, cost_dollars?}`: a reader renders one URL, so `final_url` is the request's; the provider owns its size cap, 10 MB, and timeout, 30 s.)
+  - Failure is `Err(text)` with a class word, as for search: `rate limited (HTTP 429)`, `out of credits (HTTP 432)`, `no API key granted`, `HTTP <n>: ...`, `timeout after <n>s`, `empty response`. `web-fetch` maps the text to a fetch failure class (`FetchFail::from_service`): `no API key` and `credit` → `unavailable`, `HTTP <n>` → that status's class, `rate limit` → 429, `timeout` → `timeout`, anything else → `network`; so every class falls through except a 404/410 or other 4xx.
+- **Order** comes from the tool's config (`providers = ["tavily", "exa"]`; for fetch, `fetchers = ["local", "jina", "firecrawl"]`, with `local` built in). Names are matched against each provider's `info` name, found with `call_service_all` and called with `call_service_at`, as the router does for models. A name with no provider mounted is skipped; a mounted provider not named is not used. The manifest lists the service as `optional`, so the tool still mounts without one and says why a search failed.
 
 ### 3. `web.search` (phase a)
 - **Input:** `{query, max_results (default 5, max 10), allowed_domains?, blocked_domains?}`. An empty query, or a `max_results` outside 1..=10, is an error that names the field.
@@ -77,11 +77,12 @@ Status: accepted (2026-11-24). Builds on ADR 0010 (item 14). Implemented in phas
 - **Truncation** (`web_core::truncate`): a page over `max_tokens` keeps its start (two thirds of the budget) and its end (the rest), snapped to line boundaries where one is near, with this exact marker between them (N is the omitted token count): `[... N tokens omitted. Call web.fetch_range(url, offset) to read more.]`
 - **Offset semantics (for `web.fetch_range`, phase d):** `offset` is a **token offset into the full Markdown**: character index = `floor(offset * 3.5)`. The answer header reports the omitted region as `omitted: tokens <from>..<to>`; `from` is rounded down, so a read starting at `from` repeats at most a few characters and never skips any. `slice_tokens(text, offset, max_tokens)` implements the read.
 - **Default budget:** `max_tokens` = 25% of the context window, capped by config `max_raw_tokens` (50,000). The window is the catalog's `context_window` for the session's last model (`session-store@1` `view` → `last_response`, then `model-catalog@1` `get`, as the compactor does), else config `default_window` (32,000). An explicit `max_tokens` is capped by `max_raw_tokens` too.
-- **`tokenize_url`** (a local tokenizer endpoint for exact counts) is **accepted in config but not used yet**: exact counts don't fit char-based offsets without a second mapping, so it waits for phase d (`web.fetch_range`).
+- **`tokenize_url`** (a local tokenizer endpoint for exact counts) is **accepted in config but not used**: exact counts don't fit char-based offsets without a second mapping, and `web.fetch_range` (phase d) uses the estimate throughout so its offsets agree with the marker. It stays reserved.
 
 ### 8. Fetch, extraction and cache (phase b: raw mode; c: extract; d, d2: the rest)
 - **`web.fetch {url, prompt?, max_tokens?}`** fetches, converts to Markdown and returns it within `max_tokens`. **`prompt`** selects extract mode (below).
-- **`web.fetch_range {url, start, end}`** (phase d) returns a slice of the cached Markdown; see decision 7 for offsets.
+- **`web.fetch_range {url, offset, max_tokens?}`** (phase d, done) returns a slice of the cached Markdown starting at token `offset` (decision 7), at most `max_tokens` (default as raw mode: a quarter of the window, capped by `max_raw_tokens`; never under 16, so every read moves forward). The answer has the usual header (`url`, `final_url`, `title`, `method`, `mode: range`, `tokens` of the whole page, `offset`, `next: <offset>` or `next: end`, `cache: hit` or `cache: miss (the page was fetched again)`), then `---` and the slice; the registry wraps it as untrusted. **`next` is rounded down** like the marker's `from`, so chained reads may repeat up to three characters and never skip any (`slice_tokens` is tested to rebuild a page exactly from chained reads). It reads the plugin's cache with no request; if the entry expired or never existed, it goes through the normal chain and the event says `cache: miss`. An offset at or past the end is an error that gives the page's length in tokens. Event: `web.fetch.done {mode: "range", cache, tokens, truncated}` (`truncated` means more follows). The earlier sketch `{url, start, end}` is replaced.
+- **Fetchers as plugins (phase d2, done).** `web-fetch` has a `Fetcher` for each name in `fetchers`: `local` is built in; any other name is found among the `web-fetcher@1` providers by its `info` name (`call_service_all`, called with `call_service_at`). A name with no provider mounted is not an error: it is one `web.fetch.attempt` with `error_class: unavailable` and a short note in the final error (`jina: not installed (no web-fetch-jina plugin mounted)`). `web-fetch` has no `env` in its manifest; `web-fetch-jina` (`JINA_API_KEY`, optional; `net` to `r.jina.ai:443`) and `web-fetch-firecrawl` (`FIRECRAWL_API_KEY`, required; `net` to `api.firecrawl.dev:443`; at most 2 requests at once) each have `net` for their own host plus `localhost` and `127.0.0.1`, a `key_env` and a `base_url` in config. They are not `net_public_only` (their one host is fixed in the manifest). Keys are in request headers only and never in answers, errors, events or the log (the daemon test greps the log for the key).
 - **The answer** starts with a header, then `---`, then the content: `url`, `final_url`, `title`, `method` (the fetcher), `mode: raw`, `tokens` (of the whole page), `truncated`, `omitted: tokens a..b` (when truncated) and `cache: hit` (when served from the cache). URLs in the header and in events have no user name or password, and credential-looking query values are hidden.
 - **Local fetch:** real browser-like `User-Agent` that names `PDH-fetch` (config `user_agent`), 20 s timeouts (`timeout_s`), 10 MB cap (`max_bytes`), `Accept` preferring Markdown. robots.txt is honoured (a disallowed page falls to the next fetcher).
   - **Redirects** are followed by the plugin, up to 5, only on the **same host** (compared in lowercase; scheme and port may change, so `http` → `https` on the same host counts). A redirect to another host is the answer: `Redirected to <new_url>; call web.fetch again with that URL.` The model decides.
@@ -96,7 +97,7 @@ Status: accepted (2026-11-24). Builds on ADR 0010 (item 14). Implemented in phas
   - A readability pass drops the page's `<h1>` when it repeats the title; the title is in the header.
 - **Events, caused by the tool call:** `web.fetch.attempt {fetcher, ok, status, error_class, latency_ms, bytes}` per fetcher tried and `web.fetch.done {method, mode, cache: hit|miss, tokens, truncated}`. `mode` is `raw` (or `redirect`). Error classes: `robots`, `blocked`, `server_error`, `js_shell`, `timeout`, `network`, `too_large`, `unavailable`, `not_found`, `client_error`, `unsupported`, `denied`.
 - **Structure:** the logic (conversion, truncation, cache, redirects, the fetcher chain over a `Fetcher` trait, the local fetcher over an `Http` trait) is plain Rust in `web-core` and `web-fetch`, unit-tested on the host target with mocks and the pages in `fixtures/web/pages/`. Tests against the real web are behind the cargo feature `live-web` (off by default).
-- **Config (`config.schema.json`):** `fetchers`, `allowed_domains`, `blocked_domains`, `default_window`, `max_raw_tokens`, `user_agent`, `timeout_s`, `max_bytes`, `tokenize_url` (reserved), `allow_local`, and until phase d `jina_base` and `firecrawl_base`. The old `providers` and `max_chars` are gone (`fetchers` replaces `providers`).
+- **Config (`config.schema.json`):** `fetchers`, `allowed_domains`, `blocked_domains`, `default_window`, `max_raw_tokens`, `user_agent`, `timeout_s`, `max_bytes`, `tokenize_url` (reserved), `allow_local`, `extractor`. `jina_base` and `firecrawl_base` moved to the fetcher plugins' `base_url`. The old `providers` and `max_chars` are gone (`fetchers` replaces `providers`).
 
 ### 8a. Extract mode (phase c, done)
 - **Call:** `web.fetch {url, prompt}` fetches exactly as raw mode does (same fetchers, same cache, so a raw read and an extract of one URL cost one fetch), then calls `model@1 complete` with `route` = config `extractor.models` (default `["local"]`), `params` = `{temperature: 0.2, ...extractor.params}` (the openai-compatible provider merges request params over its config's, so `chat_template_kwargs` can switch thinking off for a local server), `purpose` `web.extract` and no tools. Without a `local` provider the session's model answers; the answer's `routed` names the model for the header.
@@ -107,9 +108,10 @@ Status: accepted (2026-11-24). Builds on ADR 0010 (item 14). Implemented in phas
 - **Events:** `web.fetch.done {method, mode: "extract", cache, tokens, truncated, chunks, extractor}` and `web.extract {model, calls, in_tokens, out_tokens}`; never page text. Model calls appear as `model.request`/`model.response`/`model.cost` with purpose `web.extract`.
 - **Structure:** prompt building, chunking, merging and answer classification are in `plugins/web-fetch/src/extract.rs` over an `Extractor` trait (one `model@1` request in, one reply out), tested on the host with a mock; `fetch::run_extract` does the fetch and header.
 
-### 9. One profile patch (phase f)
-- **`profiles/patches/web.toml`** gathers the web plugin entries (`web-search`, the provider slots with `as = "web-search-provider@1"` and their `env`, `web-fetch`, fetchers), so `coding` stays short and a user turns the whole set on or off together (`/patch web`).
-- **Until then** (phase a) the entries live in `profiles/coding.toml` next to the old ones.
+### 9. One profile patch (phase f, done)
+- **`profiles/patches/web.toml`** gathers the web plugin entries (`web-search`, the four-slot provider set with `as = "web-search-provider@1"` and their `env`, `web-fetch`, `web-fetch-jina`, `web-fetch-firecrawl` as `web-fetcher@1`), with comments that explain every config key (fetchers, domains, budgets, extractor, `private_net`, key variables, `base_url`).
+- **`coding` still carries the same entries.** A profile can `extends` another profile but cannot include a patch, and the coding tests (and users) expect `web.*` there, so the entries are repeated in `coding.toml` and `web.toml` is the documented, standalone patch for profiles without them (`minimal`, custom ones) and for changing the config in one place. A daemon test composes the patch onto `minimal` and checks every entry equals `coding`'s (config, `env`, `as`), so the two cannot drift. Consequence: `/patch web` does not switch web research off in `coding` (the entries come from the profile); drop the entries from a profile to do that.
+- `coding` now also mounts the keyless `web-search-firecrawl` provider (`providers = ["tavily", "exa", "firecrawl"]`), which the old single plugin had as its last tier.
 
 ## Phases
 | Phase | Delivers | Status |
@@ -118,9 +120,9 @@ Status: accepted (2026-11-24). Builds on ADR 0010 (item 14). Implemented in phas
 | a | Search split: `web-core`, `web-search`, `web-search-tavily`, `-exa`, `-firecrawl`; events; compact output; tests and fixtures | done |
 | b | `net_public_only` and `private_net` in `HttpGate`, pinned connect, injectable resolver; `web.fetch` raw mode: token estimate and truncation, readability and Markdown conversion, URL policy, redirect rule, cache, events; guest timeouts | done |
 | c | Router `route` and `purpose`; `purpose` on `model.response` and its readers; extract mode (`prompt`) with chunking, map/reduce, events | done |
-| d | `web.fetch_range`; `tokenize_url`; cache keyed and served by range | later |
-| d2 | `web-fetcher@1`, `web-fetch-jina`, `web-fetch-firecrawl` | later |
-| f | `profiles/patches/web.toml`; readability crates | later |
+| d | `web.fetch_range` (token offsets, served from the cache, re-fetch on expiry); chained reads tested; `tokenize_url` stays reserved | done |
+| d2 | `web-fetcher@1` collection, `web-fetch-jina`, `web-fetch-firecrawl`; `web-fetch` holds no key; missing providers skipped with a note | done |
+| f | `profiles/patches/web.toml` (readability crates landed in phase b) | done |
 
 ## Consequences
 - **Good:**
@@ -132,5 +134,6 @@ Status: accepted (2026-11-24). Builds on ADR 0010 (item 14). Implemented in phas
   - more plugins to mount (four for search: the tool and three providers);
   - a provider that isn't named in `providers` is silently unused;
   - a service call per provider tried.
+- **Phase d/d2 changes for profiles:** `web-fetch` config `jina_base` and `firecrawl_base` are gone (set `base_url` on `web-fetch-jina` / `web-fetch-firecrawl`); `web-fetch` takes no `env` (a profile that grants it `JINA_API_KEY` or `FIRECRAWL_API_KEY` now fails the manifest ceiling check: move the grant to the fetcher plugin); a profile that names `jina` or `firecrawl` in `fetchers` must mount those plugins `as = "web-fetcher@1"`, else they are skipped.
 - **Profile change:** `web-search` no longer takes `tavily_base` and `exa_base`; those move to the provider plugins' config. Profiles that name them must change. `coding.toml` is updated in phase a.
 - **Phase b changes for profiles:** `web-fetch` config `providers` is now `fetchers` and `max_chars` is gone (`max_tokens`, `max_raw_tokens`); the plugin's manifest has `net_public_only`, so a profile that fetches from a private address adds `private_net = true` to the entry. The tool's output is now text with a header, not JSON.

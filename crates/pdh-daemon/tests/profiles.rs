@@ -301,3 +301,62 @@ fn profiles_extend_and_codemax_plans_on_opus() {
         assert!(err.contains(says), "{file}: {err}");
     }
 }
+
+/// The web patch (ADR 0028) is the documented, standalone form of the web
+/// entries `coding` carries (a profile cannot include a patch): same slots,
+/// plugins, env grants and config, so the two cannot drift. `web-fetch` holds
+/// no key anywhere.
+#[test]
+fn the_web_patch_matches_the_web_entries_of_coding() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let home = TempDir::new().unwrap();
+    let patch = root.join("profiles/patches/web.toml");
+    let coding = compose(&root.join("profiles/coding.toml"), home.path(), &[]).unwrap();
+    let minimal = compose(
+        &root.join("profiles/minimal.toml"),
+        home.path(),
+        std::slice::from_ref(&patch),
+    )
+    .unwrap();
+    let slots = [
+        "web-search",
+        "web-search-tavily",
+        "web-search-exa",
+        "web-search-firecrawl",
+        "web-fetch",
+        "web-fetch-jina",
+        "web-fetch-firecrawl",
+    ];
+    for slot in slots {
+        let (a, b) = (
+            coding.profile.entry(slot).unwrap(),
+            minimal.profile.entry(slot).unwrap(),
+        );
+        assert_eq!(
+            (&a.config, &a.env, &a.provide_as, a.private_net),
+            (&b.config, &b.env, &b.provide_as, b.private_net),
+            "{slot}"
+        );
+        assert_eq!(
+            a.wasm.as_ref().and_then(|p| p.file_name()),
+            b.wasm.as_ref().and_then(|p| p.file_name()),
+            "{slot}"
+        );
+    }
+    for fetcher in ["web-fetch-jina", "web-fetch-firecrawl"] {
+        assert_eq!(
+            coding.profile.entry(fetcher).unwrap().provide_as.as_deref(),
+            Some("web-fetcher@1")
+        );
+    }
+    assert!(coding.profile.entry("web-fetch").unwrap().env.is_empty());
+    // And the plugin's manifest has no env ceiling at all.
+    let manifest = std::fs::read_to_string(root.join("plugins/web-fetch/pdh-plugin.toml")).unwrap();
+    assert!(
+        !manifest.lines().any(|l| l.trim_start().starts_with("env")),
+        "web-fetch must hold no key"
+    );
+}

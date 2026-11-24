@@ -413,9 +413,11 @@ pub mod tests {
     use crate::chain::tests::block_on;
 
     /// Answers each call from a closure over the request, and records them.
+    type Answer = Box<dyn Fn(usize, &Value) -> Result<String, String>>;
+
     pub struct Mock {
         pub seen: RefCell<Vec<Value>>,
-        answer: Box<dyn Fn(usize, &Value) -> Result<String, String>>,
+        answer: Answer,
     }
 
     impl Mock {
@@ -758,6 +760,6 @@ pub mod tests {
         assert_eq!(r.routed.as_deref(), Some("local/qwen"));
         assert_eq!((r.input_tokens, r.output_tokens), (5, 1));
         assert_eq!(Reply::from_response(&json!({ "text": "x" })).routed, None);
-        assert_eq!(failure_message("x").contains("raw mode"), true);
+        assert!(failure_message("x").contains("raw mode"));
     }
 }

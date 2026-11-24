@@ -1,0 +1,21 @@
+[plugin]
+id = "pdh.web.fetch.jina"
+version = "0.1.0"
+kind = "wasm"
+artifact = "web_fetch_jina.wasm"
+world = "service-plugin"
+
+# One fetcher in the web-fetcher@1 collection (ADR 0028): Jina Reader renders
+# the page and answers Markdown. One optional key, one API host. `web-fetch`
+# calls it when `fetchers` names "jina"; nothing else does.
+[services]
+provide = ["web-fetcher@1"]
+
+[capabilities]
+net = ["r.jina.ai:443", "localhost:*", "127.0.0.1:*"]
+# A ceiling: the profile grants the one variable `key_env` names. Jina works
+# without a key (lower limits).
+env = ["*_API_KEY"]
+
+[config]
+schema = "config.schema.json"

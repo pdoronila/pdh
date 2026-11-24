@@ -103,15 +103,17 @@ pub fn truncate(text: &str, max_tokens: u64) -> Truncated {
 /// (`web.fetch_range`). Returns the slice and the offset after it, if any
 /// text remains.
 pub fn slice_tokens(text: &str, offset: u64, max_tokens: u64) -> (String, Option<u64>) {
-    let start = chars_for_tokens(offset) as usize;
-    let len = chars_for_tokens(max_tokens) as usize;
+    let start = usize::try_from(chars_for_tokens(offset)).unwrap_or(usize::MAX);
+    let len = usize::try_from(chars_for_tokens(max_tokens)).unwrap_or(usize::MAX);
     let chars: Vec<char> = text.chars().collect();
     if start >= chars.len() {
         return (String::new(), None);
     }
-    let end = (start + len).min(chars.len());
+    let end = start.saturating_add(len).min(chars.len());
     let slice: String = chars[start..end].iter().collect();
-    let next = (end < chars.len()).then(|| tokens_for_chars(end as u64));
+    // Rounded down, like `omitted: from`: the next read may repeat a few
+    // characters but never skips any. It always moves forward.
+    let next = (end < chars.len()).then(|| (end as u64 * 2 / 7).max(offset + 1));
     (slice, next)
 }
 
@@ -378,6 +380,36 @@ mod tests {
         );
         assert!(next.is_some_and(|n| n > from));
         assert_eq!(slice_tokens(&text, u64::MAX / 8, 10), (String::new(), None));
+    }
+
+    #[test]
+    fn chained_reads_cover_the_whole_text_without_gaps() {
+        let text: String = (0..300).map(|i| format!("é{i} word\n")).collect();
+        let chars: Vec<char> = text.chars().collect();
+        let (mut offset, mut got, mut reads) = (0, 0usize, 0);
+        loop {
+            let (slice, next) = slice_tokens(&text, offset, 16);
+            let start = chars_for_tokens(offset) as usize;
+            // The read starts at or before where the last one ended: no gap.
+            assert!(start <= got, "gap at {start} after {got}");
+            assert_eq!(
+                slice,
+                chars[start..start + slice.chars().count()]
+                    .iter()
+                    .collect::<String>()
+            );
+            got = start + slice.chars().count();
+            reads += 1;
+            match next {
+                Some(n) => {
+                    assert!(n > offset);
+                    offset = n;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(got, chars.len());
+        assert!(reads > 10);
     }
 
     #[test]

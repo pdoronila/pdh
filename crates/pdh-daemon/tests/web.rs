@@ -55,7 +55,9 @@ async fn search_then_fetch_with_fallbacks() {
             call("web.fetch", json!({ "url": format!("{base}/forbidden") }))
         ] },
         { "tool_calls": [
-            call("web.fetch", json!({ "url": format!("{base}/docs") }))
+            call("web.fetch", json!({ "url": format!("{base}/docs") })),
+            call("web.fetch_range", json!({ "url": format!("{base}/big"), "offset": 100, "max_tokens": 200 })),
+            call("web.fetch_range", json!({ "url": format!("{base}/big"), "offset": 900000 }))
         ] },
         { "text": "Use Tabs::new and select(i)." }
     ] });
@@ -74,7 +76,13 @@ async fn search_then_fetch_with_fallbacks() {
 slot = "web-fetch"
 wasm = "{d}/web-fetch"
 private_net = true
-config = {{ allow_local = true, fetchers = ["local", "jina"], jina_base = "{base}/jina/" }}
+config = {{ allow_local = true, fetchers = ["local", "jina"] }}
+
+[[plugin]]
+slot = "web-fetch-jina"
+wasm = "{d}/web-fetch-jina"
+as = "web-fetcher@1"
+config = {{ base_url = "{base}/jina/" }}
 
 [[plugin]]
 slot = "web-search"
@@ -263,6 +271,50 @@ wasm = "{d}/cost-panel"
             && big.contains("Line 1199"),
         "{big}"
     );
+    // web.fetch_range reads the rest of /big from the cache: no second request.
+    let ranged = |offset: u64| -> &Value {
+        let id = events
+            .iter()
+            .find(|e| {
+                e.topic == "tool.call.requested"
+                    && e.payload["name"] == "web.fetch_range"
+                    && e.payload["input"]["offset"] == offset
+            })
+            .map(|e| e.payload["call_id"].clone())
+            .unwrap_or_else(|| panic!("no web.fetch_range at {offset}"));
+        done.iter()
+            .copied()
+            .find(|d| d["call_id"] == id)
+            .unwrap_or_else(|| panic!("no result for range {offset}"))
+    };
+    let slice = ranged(100);
+    assert_eq!(slice["status"], "ok", "{slice}");
+    assert_eq!(slice["untrusted"], true);
+    let slice = untrusted_text(slice);
+    let (header, body) = slice.split_once("\n---\n").unwrap();
+    for line in ["mode: range", "offset: 100", "cache: hit", "method: local"] {
+        assert!(header.contains(line), "{line} in {header}");
+    }
+    assert!(
+        header.contains("\nnext: ") && !header.contains("next: end"),
+        "{header}"
+    );
+    assert!(body.contains("Line "), "{body}");
+    let past = ranged(900_000);
+    assert_eq!(past["status"], "error", "{past}");
+    assert!(
+        past.to_string().contains("past the end of the page"),
+        "{past}"
+    );
+    let hits = std::fs::read_to_string(dir.path().join("port.hits")).unwrap();
+    assert_eq!(
+        hits.lines().filter(|l| *l == "GET /big").count(),
+        1,
+        "range reads made no request: {hits}"
+    );
+    assert!(events.iter().any(|e| e.topic == "web.fetch.done"
+        && e.payload["mode"] == "range"
+        && e.payload["cache"] == "hit"));
     // Events: one attempt per fetcher tried, then done; no credentials.
     let attempts: Vec<(&str, bool, &str)> = events
         .iter()
@@ -313,7 +365,7 @@ wasm = "{d}/cost-panel"
         .iter()
         .filter(|e| e.topic == "tool.call.finished")
         .filter_map(|e| e.payload["output"].as_str())
-        .filter(|o| o.contains("final_url:") && o.contains("cache: hit"))
+        .filter(|o| o.contains("mode: raw") && o.contains("cache: hit"))
         .count();
     assert_eq!(second, 1);
 
@@ -744,4 +796,154 @@ async fn extract_mode_says_when_the_page_does_not_have_it() {
     let (header, answer) = text.split_once("\n---\n").unwrap();
     assert!(header.contains("mode: extract"), "{header}");
     assert_eq!(answer, "NOT FOUND ON PAGE");
+}
+
+/// One turn on the fake web: the mock profile plus `plugins` (TOML), the
+/// agent calling `calls` in one batch. Returns the log's events and raw text.
+async fn web_turn(
+    dir: &TempDir,
+    base: &str,
+    calls: Vec<Value>,
+    plugins: &str,
+    env: &[(&str, &str)],
+) -> (Vec<pdh_kernel::Event>, String) {
+    let ws = workspace("sample-repo");
+    let script = json!({ "responses": [{ "tool_calls": calls }, { "text": "done" }] });
+    std::fs::write(ws.path().join(".pdh/web.json"), script.to_string()).unwrap();
+    let d = dist().display().to_string();
+    let profile = std::fs::read_to_string(mock_profile(dir.path()))
+        .unwrap()
+        .replace(".pdh/mock-fix.json", ".pdh/web.json")
+        .replace(
+            r#"{ tool = "fs.*", action = "allow" }"#,
+            r#"{ tool = "fs.*", action = "allow" }, { tool = "web.*", action = "allow" }"#,
+        );
+    let plugins = plugins.replace("{d}", &d).replace("{base}", base);
+    let path = dir.path().join("web-turn.toml");
+    std::fs::write(&path, format!("{profile}\n{plugins}\n")).unwrap();
+    let log = dir.path().join("s.jsonl");
+    let session = Session::start(SessionOptions {
+        profile: path,
+        workspace: ws.path().to_owned(),
+        log_path: log.clone(),
+        resume: false,
+        approvals: Approvals::Always(true),
+        transcript: None,
+        redaction_key: Some([1; 32]),
+        replay: None,
+        session_id: None,
+        env: env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+        layers: None,
+    })
+    .await
+    .unwrap();
+    session.run_turn("Fetch").await.unwrap();
+    session.shutdown().await.unwrap();
+    (
+        events_hydrated(&log),
+        std::fs::read_to_string(&log).unwrap(),
+    )
+}
+
+const FETCH_PLUGINS: &str = r#"
+[[plugin]]
+slot = "web-fetch"
+wasm = "{d}/web-fetch"
+private_net = true
+config = { allow_local = true, fetchers = ["local", "jina", "firecrawl"] }
+
+[[plugin]]
+slot = "web-fetch-firecrawl"
+wasm = "{d}/web-fetch-firecrawl"
+as = "web-fetcher@1"
+env = ["FIRECRAWL_API_KEY"]
+config = { key_env = "FIRECRAWL_API_KEY", base_url = "{base}/fcfetch" }
+"#;
+
+/// A robots-blocked page: `jina` is named but its plugin is not mounted, so it
+/// is skipped with a note and the firecrawl plugin answers. The key reaches
+/// the API (it answers 401 without it) and nothing else: not events, not the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_fetcher_is_skipped_and_firecrawl_answers_with_its_key() {
+    let dir = TempDir::new().unwrap();
+    let (_web, base) = fake_web(&dir);
+    let key = ["fc", "test", "key"].join("-");
+    let page = json!({ "url": format!("{base}/blocked/page") });
+    let (events, raw) = web_turn(
+        &dir,
+        &base,
+        vec![json!({ "name": "web.fetch", "input": page })],
+        FETCH_PLUGINS,
+        &[("FIRECRAWL_API_KEY", &key)],
+    )
+    .await;
+    let done = events
+        .iter()
+        .find(|e| e.topic == "tool.call.finished")
+        .unwrap();
+    assert_eq!(done.payload["status"], "ok", "{}", done.payload);
+    let text = untrusted_text(&done.payload);
+    assert!(text.contains("method: firecrawl"), "{text}");
+    assert!(text.contains("Firecrawl read"), "{text}");
+    assert!(text.contains("title: Scraped"), "{text}");
+    let attempts: Vec<(&str, bool, &str)> = events
+        .iter()
+        .filter(|e| e.topic == "web.fetch.attempt")
+        .map(|e| {
+            (
+                e.payload["fetcher"].as_str().unwrap(),
+                e.payload["ok"].as_bool().unwrap(),
+                e.payload["error_class"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        attempts,
+        [
+            ("local", false, "robots"),
+            ("jina", false, "unavailable"),
+            ("firecrawl", true, "")
+        ]
+    );
+    // No key in any event or the raw log (web-fetch itself holds none).
+    assert!(!raw.contains(&key), "the API key reached the log");
+    assert!(!raw.contains("Bearer "));
+}
+
+/// Without a key, firecrawl says so (and the page error lists why each
+/// fetcher failed); web-fetch itself is never granted the key variable.
+#[tokio::test(flavor = "multi_thread")]
+async fn firecrawl_without_a_key_is_unavailable() {
+    let dir = TempDir::new().unwrap();
+    let (_web, base) = fake_web(&dir);
+    let page = json!({ "url": format!("{base}/blocked/page") });
+    let (events, _) = web_turn(
+        &dir,
+        &base,
+        vec![json!({ "name": "web.fetch", "input": page })],
+        FETCH_PLUGINS,
+        &[],
+    )
+    .await;
+    let done = events
+        .iter()
+        .find(|e| e.topic == "tool.call.finished")
+        .unwrap();
+    assert_eq!(done.payload["status"], "error", "{}", done.payload);
+    let text = done.payload.to_string();
+    for want in [
+        "local: robots.txt",
+        "jina: not installed",
+        "firecrawl: no API key granted",
+    ] {
+        assert!(text.contains(want), "{want} in {text}");
+    }
+    let hits = std::fs::read_to_string(dir.path().join("port.hits")).unwrap();
+    assert!(
+        !hits.contains("fcfetch"),
+        "no request without a key: {hits}"
+    );
 }
