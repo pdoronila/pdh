@@ -114,16 +114,18 @@ rollback rev="" *args="":
 daemon-status:
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo build -q -p pdh-daemon --bin pdh
+    [ -x ./target/debug/pdh ] || cargo build -q -p pdh-daemon --bin pdh
     ./target/debug/pdh daemon info | jq '{pid, binary, started, sessions, upgraded_from: .upgraded_from.pid}'
     echo "--- upgrades ({{pdh_home}}/upgrades.log)"
     tail -5 "{{pdh_home}}/upgrades.log" 2>/dev/null || echo "(none yet)"
     echo "--- gated builds ({{pdh_home}}/builds)"
     ls -t "{{pdh_home}}/builds" 2>/dev/null | head -8
 
+# Stopping needs no new code, so the binary you have does it: a build first
+# could queue for minutes behind an agent's cargo on the shared build cache.
 [doc("Stop the running daemon (waits for it to exit; the next client starts a new one)")]
 daemon-stop:
-    cargo build -q -p pdh-daemon --bin pdh
+    [ -x ./target/debug/pdh ] || cargo build -q -p pdh-daemon --bin pdh
     ./target/debug/pdh daemon stop
 
 alias stop := daemon-stop
