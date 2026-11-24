@@ -77,9 +77,23 @@ impl SecretStore for Keychain {
         }
     }
     fn set(&self, name: &str, value: &str) -> Result<()> {
-        self.entry(name)?
-            .set_password(value)
-            .map_err(|e| CredentialsError::Store(e.to_string()))
+        let entry = self.entry(name)?;
+        let Err(first) = entry.set_password(value) else {
+            return Ok(());
+        };
+        // An item this build can't update (one an older build or another
+        // tool made shows up as "already exists"): replace it.
+        if !first.to_string().contains("already exists") {
+            return Err(CredentialsError::Store(first.to_string()));
+        }
+        let _ = entry.delete_credential();
+        entry.set_password(value).map_err(|_| {
+            CredentialsError::Store(format!(
+                "{name} is already in your login keychain and this build can't replace it. \
+                 Delete it (Keychain Access: the item `{SERVICE}` / `{name}`, or \
+                 `security delete-generic-password -s {SERVICE} -a {name}`), then save again"
+            ))
+        })
     }
     fn delete(&self, name: &str) -> Result<bool> {
         match self.entry(name)?.delete_credential() {
@@ -163,6 +177,11 @@ pub const PRESETS: &[Preset] = &[
         provider: "bedrock-session-token",
         env: "AWS_SESSION_TOKEN",
         help: "AWS Bedrock: session token (temporary credentials only)",
+    },
+    Preset {
+        provider: "local",
+        env: "LOCAL_API_KEY",
+        help: "your local model server's key (when it runs with api-key on)",
     },
     Preset {
         provider: "openai",

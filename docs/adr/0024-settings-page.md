@@ -47,6 +47,12 @@ Setting PDH up meant editing TOML and running commands: `pdh auth add`, `claude`
    - **Keys:** while the page is open, the window's single-key shortcuts are off.
    - **TUI:** `/settings` shows a one-line summary.
 
+8. **A local model** (2026-11-23): a "Local model (OpenAI-compatible)" provider card.
+   - **Its fields:** server address (default `http://127.0.0.1:8080/v1`), model id (the Models button lists what the server has), context window, and an optional key (`LOCAL_API_KEY`, in the keychain).
+   - **Where they're kept:** `[local]` in `settings.toml`. From it, the settings layer adds a `local` provider slot (`model-openai-compat`) to every new session, plus the model's catalog entry with its context window, so compaction plans for it.
+   - **A partial save** keeps the other fields.
+   - **Config for a built-in slot that isn't there yet** (the catalog's) is merged when compose adds that slot.
+   - **Network:** `model-openai-compat` may also reach private network addresses (`192.168.*`, `10.*`, `172.*`, `*.local`), for a model server on another machine.
 7. **Models** (ADR 0025): a Models section, with each provider's (and Claude Code's) **Models** button. They add `settings.models` and `settings.pick`, and `models` plus `[codemax]` in `settings.toml`.
 
 ## Consequences

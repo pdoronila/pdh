@@ -23,3 +23,8 @@ config = { factory = true }
 [[plugin]]
 slot = "sessions"
 native = "sessions"
+
+# Pipelines (ADR 0027): pipeline.run / /pipeline / the Pipelines tab.
+[[plugin]]
+slot = "pipeline"
+native = "pipeline"

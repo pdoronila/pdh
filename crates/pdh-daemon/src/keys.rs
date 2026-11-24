@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 mod sigv4;
 
 /// The providers Settings can test, with the key each needs.
-pub const PROVIDERS: [(&str, &str, &str); 5] = [
+pub const PROVIDERS: [(&str, &str, &str); 6] = [
+    ("local", "Local model (OpenAI-compatible)", "LOCAL_API_KEY"),
     ("openrouter", "OpenRouter", "OPENROUTER_API_KEY"),
     ("commandcode", "Command Code", "COMMAND_CODE_API_KEY"),
     ("bedrock", "AWS Bedrock", "AWS_ACCESS_KEY_ID"),
@@ -35,6 +36,8 @@ pub struct Endpoints {
     pub anthropic: Option<String>,
     /// `https://bedrock.<region>.amazonaws.com` by default.
     pub bedrock: Option<String>,
+    /// The local model server (Settings → Local model).
+    pub local: Option<String>,
 }
 
 /// Lists `provider`'s models with its stored key: `{ok, count, sample}` or
@@ -117,6 +120,18 @@ pub async fn list(
             }
         }
         "bedrock" => bedrock(&client, &key, aws, at.bedrock.as_deref()).await,
+        // A local server: its key is optional (`api-key=off`).
+        "local" => {
+            let base = at
+                .local
+                .as_deref()
+                .unwrap_or(crate::user_settings::LOCAL_URL);
+            let info =
+                json!({ "provider": "local", "plugin": "model-openai-compat", "base_url": base });
+            crate::catalog::fetch(&client, &info, key("LOCAL_API_KEY"))
+                .await
+                .map(|m| m.into_iter().map(|m| m.model).collect())
+        }
         other => Err(format!("no model list for {other}")),
     }
 }
@@ -250,6 +265,23 @@ mod tests {
             req
         });
         (format!("http://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn a_local_server_lists_its_models_without_a_key() {
+        let (base, _) = serve(r#"{"data":[{"id":"inkling-2-mini"}]}"#, "get /models").await;
+        let at = Endpoints {
+            local: Some(base),
+            ..Default::default()
+        };
+        let got = list(
+            "local",
+            |_| None,
+            &crate::user_settings::Aws::default(),
+            &at,
+        )
+        .await;
+        assert_eq!(got.unwrap(), ["inkling-2-mini"]);
     }
 
     #[tokio::test]

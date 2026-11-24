@@ -623,10 +623,11 @@ async fn daemon(args: &[String]) -> Result<()> {
                         !stat.is_empty() && !stat.starts_with('Z')
                     })
             };
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            // Generous: closing many sessions on a busy machine takes a while.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             while alive() {
                 if std::time::Instant::now() > deadline {
-                    bail!("pid {} is still shutting down after 30s", info.pid);
+                    bail!("pid {} is still shutting down after 60s", info.pid);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }

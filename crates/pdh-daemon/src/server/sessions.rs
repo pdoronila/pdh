@@ -46,6 +46,9 @@ pub struct Running {
     queue: Mutex<super::queue::Queue>,
     /// Steers sent during the running turn.
     steers: Mutex<Vec<super::queue::Steer>>,
+    /// A mode set for every session while this one was mid-turn: applied
+    /// when the turn ends (with `$PDH_HOME`).
+    pending_mode: Mutex<Option<(String, PathBuf)>>,
 }
 
 impl Running {
@@ -219,7 +222,41 @@ impl Running {
             }
             // Let go of this (finishing) task, so a submit from now on
             // starts a turn instead of steering into this one.
-            None => *slot = None,
+            None => {
+                *slot = None;
+                let pending = self
+                    .pending_mode
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some((mode, home)) = pending {
+                    let me = Arc::clone(self);
+                    tokio::spawn(async move { me.set_mode(&home, &mode).await });
+                }
+            }
+        }
+    }
+
+    /// Switches to `mode` (ask or auto) now, or when the running turn ends.
+    /// A session in plan mode keeps it: plans are per session.
+    pub async fn set_mode(self: &Arc<Self>, home: &Path, mode: &str) {
+        let current = crate::settings::Settings::load(&self.dir).map(|s| s.mode);
+        if current.as_deref() == Some("plan") || current.as_deref() == Some(mode) {
+            return;
+        }
+        if self.turn_running() {
+            *self
+                .pending_mode
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some((mode.to_owned(), home.to_owned()));
+            return;
+        }
+        let change = crate::settings::Change {
+            mode: Some(mode.to_owned()),
+            ..Default::default()
+        };
+        if let Err(error) = self.configure(home, change).await {
+            tracing::warn!(%error, session = self.id, "setting the mode for every session");
         }
     }
 
@@ -524,6 +561,53 @@ impl DaemonOrchestrator {
     }
 }
 
+impl DaemonOrchestrator {
+    /// Waits until session `id` has started turn `n` and no turn is running,
+    /// then answers that turn's end from its log: `{status, text, error?}`.
+    /// Checked often, not only on events: a turn's tail (after its last
+    /// event) still counts as running.
+    async fn wait_for_turn(
+        &self,
+        id: &str,
+        n: u64,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        let s = self.sessions()?;
+        uuid_of(id).map_err(|e| e.message)?;
+        let running = s.running(id).await.map_err(|e| e.message)?;
+        let mut events = running
+            .session
+            .kernel()
+            .subscribe("session.*", 1 << 10)
+            .map_err(|e| e.to_string())?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if running.turns.load(Ordering::SeqCst) >= n && !running.turn_running() {
+                let log = read_events(&s.sessions_dir().join(id).join("session.jsonl"), 0)
+                    .map_err(|e| e.to_string())?;
+                let last = last_turns(&log, 1).pop().unwrap_or(Value::Null);
+                let ended = last["ended"].as_str().unwrap_or("finished");
+                let mut out = json!({ "status": if ended == "finished" && last.get("error").is_none() { "finished" } else { "failed" },
+                                      "text": last["answered"].as_str().unwrap_or_default() });
+                if let Some(e) = last.get("error") {
+                    out["error"] = e.clone();
+                }
+                return Ok(out);
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Ok(json!({ "status": "timeout" }));
+            }
+            // An event, or a look again soon.
+            let _ = tokio::time::timeout(
+                left.min(std::time::Duration::from_millis(250)),
+                events.recv(),
+            )
+            .await;
+        }
+    }
+}
+
 /// The end of the next turn in `events`: `{status, text, error?}`.
 async fn turn_end(events: &mut pdh_kernel::Subscription) -> Value {
     let mut text = String::new();
@@ -578,17 +662,23 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
                         .ok_or(e)
                 })
                 .map_err(|e| e.to_string())?;
+            let parent = spec
+                .child
+                .then(|| json!({ "session": from, "via": "sessions@1" }));
             let created = s
-                .create(proto::SessionCreate {
-                    profile,
-                    workspace: spec.workspace.clone(),
-                    env: Default::default(),
-                    title: spec.title.clone(),
-                    patches: Vec::new(),
-                    safe: false,
-                    agent: spec.agent.clone(),
-                    codemax: None,
-                })
+                .create_child(
+                    proto::SessionCreate {
+                        profile,
+                        workspace: spec.workspace.clone(),
+                        env: Default::default(),
+                        title: spec.title.clone(),
+                        patches: Vec::new(),
+                        safe: false,
+                        agent: spec.agent.clone(),
+                        codemax: None,
+                    },
+                    parent,
+                )
                 .await
                 .map_err(|e| e.to_string())?;
             let id = created.session_id;
@@ -625,7 +715,8 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
         id: &str,
         text: String,
         steer: bool,
-    ) -> pdh_kernel::BoxFuture<'_, Result<String, String>> {
+        notify: bool,
+    ) -> pdh_kernel::BoxFuture<'_, Result<(String, u64), String>> {
         let (from, id) = (from.to_owned(), id.to_owned());
         Box::pin(async move {
             let s = self.sessions()?;
@@ -634,7 +725,9 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
                 .resume(&id, Default::default())
                 .await
                 .map_err(|e| e.to_string())?;
-            s.watch(&running, &from);
+            if notify {
+                s.watch(&running, &from);
+            }
             let when = if steer {
                 proto::When::Steer
             } else {
@@ -643,14 +736,37 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
             let out = running
                 .submit(text, Vec::new(), Some(when))
                 .map_err(|e| e.message)?;
+            // A queued message runs as the turn after the running one.
             Ok(if out.steered {
-                "steered"
+                ("steered".to_owned(), out.turn)
             } else if out.queued.is_some() {
-                "queued"
+                ("queued".to_owned(), out.turn + 1)
             } else {
-                "started"
-            }
-            .to_owned())
+                ("started".to_owned(), out.turn)
+            })
+        })
+    }
+
+    fn command(
+        &self,
+        id: &str,
+        plugin: &str,
+        command: &str,
+        args: Value,
+    ) -> pdh_kernel::BoxFuture<'_, Result<Value, String>> {
+        let (id, plugin, command) = (id.to_owned(), plugin.to_owned(), command.to_owned());
+        Box::pin(async move {
+            let s = self.sessions()?;
+            uuid_of(&id).map_err(|e| e.message)?;
+            let (running, _) = s
+                .resume(&id, Default::default())
+                .await
+                .map_err(|e| e.to_string())?;
+            running
+                .session
+                .ui_command(&plugin, &command, args)
+                .await
+                .map_err(|e| e.to_string())
         })
     }
 
@@ -666,9 +782,13 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
         &self,
         id: &str,
         timeout: std::time::Duration,
+        turn: Option<u64>,
     ) -> pdh_kernel::BoxFuture<'_, Result<Value, String>> {
         let id = id.to_owned();
         Box::pin(async move {
+            if let Some(n) = turn {
+                return self.wait_for_turn(&id, n, timeout).await;
+            }
             let first = self
                 .first
                 .lock()
@@ -781,6 +901,11 @@ impl Sessions {
     fn dir(&self, id: &str) -> Result<PathBuf, proto::RpcError> {
         uuid_of(id)?;
         Ok(self.sessions_dir().join(id))
+    }
+
+    /// Every loaded session.
+    pub async fn loaded(&self) -> Vec<Arc<Running>> {
+        self.running.lock().await.values().cloned().collect()
     }
 
     pub async fn get(&self, id: &str) -> Option<Arc<Running>> {
@@ -1016,6 +1141,15 @@ impl Sessions {
     }
 
     pub async fn create(&self, req: proto::SessionCreate) -> Result<proto::Created, DaemonError> {
+        self.create_child(req, None).await
+    }
+
+    /// [`Self::create`], as `parent`'s child (`{session, ...}`) when given.
+    pub async fn create_child(
+        &self,
+        req: proto::SessionCreate,
+        parent: Option<Value>,
+    ) -> Result<proto::Created, DaemonError> {
         let id = SessionId::new();
         let dir = self.sessions_dir().join(id.0.to_string());
         std::fs::create_dir_all(&dir)
@@ -1048,7 +1182,15 @@ impl Sessions {
             ),
             patches,
             agent: req.agent.clone(),
-            mode: if codemax { "plan" } else { "ask" }.into(),
+            // Codemax starts in plan mode; otherwise the mode set for every
+            // session (the header's ask / auto), else ask.
+            mode: if codemax {
+                "plan".to_owned()
+            } else {
+                user.default_mode
+                    .clone()
+                    .unwrap_or_else(|| "ask".to_owned())
+            },
             safe,
             codemax,
         };
@@ -1090,7 +1232,7 @@ impl Sessions {
         }
         let layers = Some(serde_json::to_value(&built.layers).unwrap_or(Value::Null));
         let running = self
-            .start(id, &dir, &req.workspace, false, req.env, layers)
+            .start_linked(id, &dir, &req.workspace, false, req.env, layers, parent)
             .await?;
         running
             .session
@@ -1247,6 +1389,7 @@ impl Sessions {
             turns: AtomicU64::new(turns),
             queue: Mutex::new(queue),
             steers: Mutex::new(Vec::new()),
+            pending_mode: Mutex::new(None),
         });
         self.running.lock().await.insert(key, Arc::clone(&r));
         Ok(r)

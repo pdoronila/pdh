@@ -40,20 +40,39 @@ pub trait Orchestrator: Send + Sync {
     /// Starts a session in `workspace` on `task`; its id.
     fn start(&self, from: &str, spec: Start) -> BoxFuture<'_, Result<String, String>>;
     /// Hands `text` to session `id`: `"started"` (a new turn), `"queued"`
-    /// or `"steered"`.
+    /// or `"steered"`, and the turn it runs in (1-based).
     fn send(
         &self,
         from: &str,
         id: &str,
         text: String,
         steer: bool,
-    ) -> BoxFuture<'_, Result<String, String>>;
+        notify: bool,
+    ) -> BoxFuture<'_, Result<(String, u64), String>>;
     /// The last `turns` turns of session `id`: `[{asked, answered}]`.
     fn read(&self, id: &str, turns: usize) -> Result<Value, String>;
     /// Waits for session `id`'s turn to end (the first one, for a session
     /// started with `notify: false`): `{status: finished|failed|timeout|idle,
     /// text, error?}`.
-    fn wait(&self, id: &str, timeout: std::time::Duration) -> BoxFuture<'_, Result<Value, String>>;
+    /// With `turn`, waits for that turn (from `send`) to be over instead.
+    fn wait(
+        &self,
+        id: &str,
+        timeout: std::time::Duration,
+        turn: Option<u64>,
+    ) -> BoxFuture<'_, Result<Value, String>>;
+    /// A UI plugin's command in session `id`, as its panel's button would
+    /// run it (a plugin acting on a run another session hosts). Not a tool.
+    fn command(
+        &self,
+        id: &str,
+        plugin: &str,
+        command: &str,
+        args: Value,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        let _ = (id, plugin, command, args);
+        Box::pin(async { Err("not available here".to_owned()) })
+    }
 }
 
 /// `sessions.start`'s input.
@@ -68,6 +87,9 @@ pub struct Start {
     /// Push the session's answers back to the caller as turns (the main
     /// session's way); `false` for a plugin that `wait`s instead.
     pub notify: bool,
+    /// Started as the caller's child: it nests under the caller in the
+    /// sidebar, and its approvals show there (pipeline stages, reviews).
+    pub child: bool,
 }
 
 fn svc(name: &str) -> ServiceName {
@@ -184,6 +206,7 @@ impl Tools {
                             profile: text("profile"),
                             agent: text("agent"),
                             notify: input["notify"] != false,
+                            child: input["child"] == true,
                         },
                     )
                     .await?;
@@ -202,13 +225,19 @@ impl Tools {
                 let body = text("text")
                     .filter(|t| !t.trim().is_empty())
                     .ok_or("needs `text`")?;
-                let how = daemon
-                    .send(&self.session, &id, body, input["when"] == "steer")
+                let (how, turn) = daemon
+                    .send(
+                        &self.session,
+                        &id,
+                        body,
+                        input["when"] == "steer",
+                        input["notify"] != false,
+                    )
                     .await?;
                 let _ = self
                     .ctx
                     .emit("orchestrator.delegated", json!({ "id": id, "how": how }));
-                Ok(json!({ "id": id, "how": how }))
+                Ok(json!({ "id": id, "how": how, "turn": turn }))
             }
             "sessions.read" => {
                 let id = text("id").ok_or("needs `id`")?;
@@ -218,7 +247,13 @@ impl Tools {
             "sessions.wait" => {
                 let id = text("id").ok_or("needs `id`")?;
                 let secs = input["timeout_s"].as_u64().unwrap_or(600).clamp(1, 3600);
-                daemon.wait(&id, std::time::Duration::from_secs(secs)).await
+                daemon
+                    .wait(
+                        &id,
+                        std::time::Duration::from_secs(secs),
+                        input["turn"].as_u64(),
+                    )
+                    .await
             }
             other => Err(format!("unknown tool {other}")),
         }
@@ -296,6 +331,21 @@ impl ServiceObj for SessionsService {
         args: Value,
     ) -> BoxFuture<'a, Result<Value, ServiceError>> {
         Box::pin(async move {
+            if method == "command" {
+                let daemon = self.0.daemon.as_ref().ok_or_else(|| {
+                    ServiceError::Failed("sessions@1 needs the daemon".to_owned())
+                })?;
+                let text = |k: &str| args[k].as_str().unwrap_or_default().to_owned();
+                return daemon
+                    .command(
+                        &text("id"),
+                        &text("plugin"),
+                        &text("command"),
+                        args["args"].clone(),
+                    )
+                    .await
+                    .map_err(ServiceError::Failed);
+            }
             if !matches!(method, "list" | "start" | "send" | "read" | "wait") {
                 return Err(ServiceError::UnknownMethod(method.to_owned()));
             }

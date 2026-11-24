@@ -110,7 +110,9 @@ fn pdh_run_cli_works_end_to_end() {
     let ws = workspace("sample-repo");
     let session_dir = TempDir::new().unwrap();
     let profile = mock_profile(session_dir.path());
+    // Its own home: never your ~/.pdh settings (a local model, its key).
     let out = Command::new(env!("CARGO_BIN_EXE_pdh"))
+        .env("PDH_HOME", session_dir.path().join("home"))
         .args(["run", "--yes", "--profile"])
         .arg(&profile)
         .arg("--workspace")

@@ -32,6 +32,10 @@ pub const BUDGET_KEYS: [&str; 4] = ["daily_budget", "session_budget", "budget", 
 pub struct UserSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_profile: Option<String>,
+    /// The mode new sessions start in, and open ones switch to (ask or
+    /// auto; ADR 0027): the header's mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_mode: Option<String>,
     /// Patch names (or paths) every new session starts with.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub patches: Vec<String>,
@@ -45,6 +49,10 @@ pub struct UserSettings {
     pub models: Vec<String>,
     #[serde(skip_serializing_if = "Codemax::is_empty")]
     pub codemax: Codemax,
+    /// A model server of your own (OpenAI-compatible): Settings → Local
+    /// model.
+    #[serde(skip_serializing_if = "Local::is_empty")]
+    pub local: Local,
     #[serde(rename = "plugin", skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PatchEntry>,
 }
@@ -59,6 +67,27 @@ pub struct Codemax {
     pub plan: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub implement: Option<String>,
+}
+
+/// The local server's address when none is set.
+pub const LOCAL_URL: &str = "http://127.0.0.1:8080/v1";
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Local {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Tokens of context it serves (what compaction plans for).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+}
+
+impl Local {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 pub const PLAN_MODEL: &str = "claude-plan/claude-opus-5-5";
@@ -147,6 +176,46 @@ impl UserSettings {
         self.patches.retain(|p| p != name);
         if on {
             self.patches.push(name.to_owned());
+        }
+    }
+
+    /// Sets the local model server and rebuilds what it adds to every
+    /// session: a `local` provider slot (the OpenAI-compatible plugin at
+    /// `plugin`) and its catalog entry (the context window). Without a
+    /// model there is no provider. The model is ticked for the pickers when
+    /// any are ticked.
+    pub fn set_local(&mut self, local: Local, plugin: &Path) {
+        self.plugins
+            .retain(|p| p.slot != "local" && p.slot != "catalog");
+        let old = self.local.model.clone();
+        self.local = local;
+        if let Some(m) = old {
+            self.models.retain(|x| *x != format!("local/{m}"));
+        }
+        let (Some(model), base) = (self.local.model.clone(), self.local.base_url.clone()) else {
+            return;
+        };
+        let base = base.unwrap_or_else(|| LOCAL_URL.to_owned());
+        self.plugins.push(PatchEntry {
+            slot: "local".into(),
+            wasm: Some(plugin.to_path_buf()),
+            provide_as: Some("model-provider@1".into()),
+            env: Some(vec!["LOCAL_API_KEY".into()]),
+            config: Some(serde_json::json!({ "base_url": base, "model": model, "api_key_env": "LOCAL_API_KEY" })),
+            ..PatchEntry::default()
+        });
+        let mut entry = serde_json::json!({ "provider": "local", "model": model, "tools": true,
+                                            "input": 0.0, "output": 0.0 });
+        if let Some(c) = self.local.context_window {
+            entry["context_window"] = serde_json::json!(c);
+        }
+        self.plugins.push(PatchEntry {
+            slot: "catalog".into(),
+            config: Some(serde_json::json!({ "models": [entry] })),
+            ..PatchEntry::default()
+        });
+        if !self.models.is_empty() {
+            self.models.push(format!("local/{model}"));
         }
     }
 
@@ -266,5 +335,51 @@ mod tests {
         assert!(s.models.is_empty());
         assert!(s.plugins.is_empty(), "{:?}", s.plugins);
         assert!(s.patches.is_empty());
+    }
+
+    #[test]
+    fn a_local_model_adds_its_provider_and_context_window() {
+        let mut s = UserSettings {
+            models: vec!["commandcode/x".into()],
+            ..UserSettings::default()
+        };
+        let plugin = Path::new("/pdh/plugins-dist/model-openai-compat");
+        s.set_local(
+            Local {
+                base_url: Some("http://192.168.1.227:8080/v1".into()),
+                model: Some("inkling-2-mini".into()),
+                context_window: Some(128_000),
+            },
+            plugin,
+        );
+        let local = s.plugins.iter().find(|p| p.slot == "local").unwrap();
+        assert_eq!(local.wasm.as_deref(), Some(plugin));
+        assert_eq!(local.provide_as.as_deref(), Some("model-provider@1"));
+        assert_eq!(
+            local.config.as_ref().unwrap()["base_url"],
+            "http://192.168.1.227:8080/v1"
+        );
+        let catalog = s.plugins.iter().find(|p| p.slot == "catalog").unwrap();
+        assert_eq!(
+            catalog.config.as_ref().unwrap()["models"][0]["context_window"],
+            128_000
+        );
+        assert!(
+            s.models.contains(&"local/inkling-2-mini".to_owned()),
+            "ticked for the pickers"
+        );
+        // Round trip, then no model: no provider, and its tick goes.
+        let dir = tempfile::tempdir().unwrap();
+        s.save(dir.path()).unwrap();
+        assert_eq!(UserSettings::load(dir.path()).unwrap(), s);
+        s.set_local(
+            Local {
+                model: None,
+                ..s.local.clone()
+            },
+            plugin,
+        );
+        assert!(s.plugins.is_empty());
+        assert_eq!(s.models, ["commandcode/x"]);
     }
 }

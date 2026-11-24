@@ -368,3 +368,128 @@ async fn codemax_routes_by_mode_and_pickers_show_ticked_models() {
         .rposition(|e| e.topic == "model.selected" && e.payload["cleared"] == true);
     assert!(cleared.is_some_and(|c| c > picked), "the pick is cleared");
 }
+
+/// The header's mode (ADR 0027): set for every session, open idle ones
+/// switch and new ones start in it; plan is per session and refused here.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_default_mode_applies_to_open_and_new_sessions() {
+    let home = TempDir::new().unwrap();
+    let ws = workspace("sample-repo");
+    let socket = home.path().join("d.sock");
+    let daemon = Daemon::serve(ServeOptions {
+        config: DaemonConfig {
+            home: home.path().to_owned(),
+            token: TOKEN.to_owned(),
+            redaction_key: Some([9; 32]),
+            safe: false,
+            credentials: None,
+        },
+        socket: Some(socket.clone()),
+        websocket: false,
+        write_runtime_info: false,
+    })
+    .await
+    .unwrap();
+    let (client, _notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
+    let create = || proto::SessionCreate {
+        profile: mock_profile(home.path()),
+        workspace: ws.path().to_owned(),
+        env: Default::default(),
+        title: None,
+        patches: Vec::new(),
+        safe: false,
+        agent: None,
+        codemax: None,
+    };
+    let mode = |id: String| {
+        let client = &client;
+        async move {
+            client
+                .call(proto::SessionSettings { session_id: id })
+                .await
+                .unwrap()["mode"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let open = client.call(create()).await.unwrap().session_id;
+    assert_eq!(mode(open.clone()).await, "ask");
+    let answer = client
+        .call(proto::SettingsGeneral {
+            general: json!({ "default_mode": "auto" }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(answer, json!({ "default_mode": "auto" }), "a short answer");
+    assert_eq!(mode(open).await, "auto", "an open session switched");
+    let new = client.call(create()).await.unwrap().session_id;
+    assert_eq!(mode(new).await, "auto", "a new one starts in it");
+    let plan = client
+        .call(proto::SettingsGeneral {
+            general: json!({ "default_mode": "plan" }),
+        })
+        .await;
+    assert!(plan.is_err(), "plan is per session");
+    daemon.shutdown().await;
+}
+
+/// A local model server (Settings → Local model): saving it adds a `local`
+/// provider to every new session's profile, with its context window in the
+/// catalog; a later save of one field keeps the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_model_server_becomes_a_provider_for_new_sessions() {
+    let home = TempDir::new().unwrap();
+    let socket = home.path().join("d.sock");
+    let daemon = Daemon::serve(ServeOptions {
+        config: DaemonConfig {
+            home: home.path().to_owned(),
+            token: TOKEN.to_owned(),
+            redaction_key: Some([9; 32]),
+            safe: false,
+            credentials: None,
+        },
+        socket: Some(socket.clone()),
+        websocket: false,
+        write_runtime_info: false,
+    })
+    .await
+    .unwrap();
+    let (client, _notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
+    client
+        .call(proto::SettingsGeneral {
+            general: json!({ "local": { "base_url": "http://192.168.1.227:8080/v1",
+                                        "model": "inkling-2-mini", "context_window": "128,000" } }),
+        })
+        .await
+        .unwrap();
+    let page = client
+        .call(proto::SettingsGeneral {
+            general: json!({ "local": { "model": "inkling-2-mini" } }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        page["general"]["local"]["base_url"], "http://192.168.1.227:8080/v1",
+        "kept"
+    );
+    assert_eq!(page["general"]["local"]["context_window"], 128_000);
+    let composed = pdh_daemon::profile::compose(
+        &common::repo_root().join("profiles/coding.toml"),
+        home.path(),
+        &[],
+    )
+    .unwrap();
+    let local = composed.profile.entry("local").expect("the local provider");
+    assert_eq!(local.config["model"], "inkling-2-mini");
+    assert_eq!(local.config["base_url"], "http://192.168.1.227:8080/v1");
+    let catalog = composed.profile.entry("catalog").expect("the catalog");
+    let models = catalog.config["models"].as_array().unwrap();
+    assert!(
+        models
+            .iter()
+            .any(|m| m["provider"] == "local" && m["context_window"] == 128_000),
+        "{models:?}"
+    );
+    daemon.shutdown().await;
+}

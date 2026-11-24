@@ -47,6 +47,9 @@ pub enum Cmd {
     SettingsTest(String),
     /// `daemon.info` again (opening the connection light's popover).
     DaemonInfo,
+    /// The header's mode for every session (ask or auto): the default for
+    /// new ones; open ones switch when idle.
+    DefaultMode(String),
     /// Stops the daemon; the bridge reconnects, which starts a new one.
     RestartDaemon,
     /// A provider's whole model list (`models:<provider>` result).
@@ -586,6 +589,19 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                     let _ = up.send(Update::SettingsResult(key, v));
                 }
                 Err(e) => note(format!("The test failed: {}", reason(&e))),
+            }
+        }
+        Cmd::DefaultMode(mode) => {
+            if let Err(e) = client
+                .call(proto::SettingsGeneral {
+                    general: serde_json::json!({ "default_mode": mode }),
+                })
+                .await
+            {
+                note(format!(
+                    "Setting the mode for every session failed: {}",
+                    reason(&e)
+                ));
             }
         }
         Cmd::DaemonInfo => {

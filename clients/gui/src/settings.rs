@@ -59,6 +59,28 @@ fn provider_fields(id: &str) -> Vec<(&'static str, &'static str, bool)> {
             ("aws.region", "Region (e.g. us-east-1)", false),
             ("aws.profile", "or an AWS profile from ~/.aws", false),
         ],
+        "local" => vec![
+            (
+                "local.base_url",
+                "Server address (e.g. http://127.0.0.1:8080/v1, or another machine's)",
+                false,
+            ),
+            (
+                "local.model",
+                "Model id (Models lists what the server has)",
+                false,
+            ),
+            (
+                "local.context_window",
+                "Context window in tokens (e.g. 128000)",
+                false,
+            ),
+            (
+                "LOCAL_API_KEY",
+                "API key (if the server asks for one)",
+                true,
+            ),
+        ],
         "openrouter" => vec![("OPENROUTER_API_KEY", "API key", true)],
         "commandcode" => vec![("COMMAND_CODE_API_KEY", "Provider API key", true)],
         "anthropic" => vec![("ANTHROPIC_API_KEY", "Console API key", true)],
@@ -292,9 +314,10 @@ impl Root {
                     name: key.into(),
                     value: Some(value),
                 }));
-            } else if let Some(k) = key.strip_prefix("aws.") {
-                let aws = general.entry("aws").or_insert_with(|| json!({}));
-                aws[k] = json!(value);
+            } else if let Some((table, k)) = key.split_once('.') {
+                // `aws.region`, `local.base_url`, …: general settings.
+                let t = general.entry(table).or_insert_with(|| json!({}));
+                t[k] = json!(value);
             }
         }
         if !general.is_empty() {
@@ -558,8 +581,12 @@ impl Root {
                 provider_envs.push(key.to_owned());
                 let field = self.field(&format!("{id}:{key}"), label, secret, cx);
                 let current = key
-                    .strip_prefix("aws.")
-                    .and_then(|k| page["general"]["aws"][k].as_str())
+                    .split_once('.')
+                    .and_then(|(t, k)| match &page["general"][t][k] {
+                        Value::String(v) => Some(v.clone()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
                     .map(|v| format!("now: {v}"));
                 c = c.child(
                     div()

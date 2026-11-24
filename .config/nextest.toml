@@ -10,7 +10,8 @@ max-threads = 2
 [[profile.default.overrides]]
 filter = 'binary(eval) | binary(self_hosting) | test(the_eval_gate_blocks_a_promote) | test(creator_builds_trials_promotes)'
 test-group = 'eval-suite'
-slow-timeout = { period = "60s", terminate-after = 6 }
+# 1 to 4 minutes alone; past 6 when the machine is busy with other work too.
+slow-timeout = { period = "60s", terminate-after = 10 }
 
 # Apple's container runtime times out its XPC calls (create, stop, exec) when
 # several VMs boot at once on a busy machine. Run the tests that use it one at
@@ -23,6 +24,13 @@ max-threads = 1
 filter = 'test(apple_sandbox_end_to_end) | test(apple_containers_meet_the_contract)'
 test-group = 'apple-containers'
 retries = 1
+
+# Pipeline tests drive five or more agent sessions and a daemon restart each:
+# 30s alone, three minutes and more beside the eval suite. They stay in the
+# daemon-sessions group below (only the timeout is set here).
+[[profile.default.overrides]]
+filter = 'binary(pipeline)'
+slow-timeout = { period = "60s", terminate-after = 6 }
 
 # Every other daemon integration test boots a daemon, compiles WASM plugins
 # and drives agent sessions. Ten at once load a 10-core machine to 40+ and

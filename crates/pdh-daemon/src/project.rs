@@ -246,7 +246,7 @@ pub async fn review(
         .call(
             "start",
             json!({ "workspace": of.worktree, "task": prompt, "title": format!("Review: {}", of.title),
-                    "agent": agent, "profile": review.profile, "notify": false }),
+                    "agent": agent, "profile": review.profile, "notify": false, "child": true }),
         )
         .await
         .map_err(|e| format!("the review could not start: {e}"))?;

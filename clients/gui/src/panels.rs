@@ -59,6 +59,7 @@ impl Root {
             view: format!("{plugin}/{view}"),
             entries: 0,
             wrap,
+            inputs: &self.form_inputs,
         };
         Some(render_node(tree, &mut draw, cx))
     }
@@ -185,24 +186,34 @@ impl Root {
         (bar.into_any_element(), chosen)
     }
 
-    /// Header buttons for `global` views (the task list, ADR 0022): the
-    /// view's title, which carries its count ("Tasks 3").
+    /// The `global` views (the task list, ADR 0022; pipelines, ADR
+    /// 0027), the task list first.
+    pub(crate) fn global_views(&self) -> Vec<(String, String, String)> {
+        let mut views = self.region_views(Region::Global);
+        views.sort_by_key(|(p, _, _)| p != "pdh.tasks");
+        views
+    }
+
+    /// The header button for the `global` panel: its views' titles, which
+    /// carry their counts ("Tasks 3 · Pipelines 1").
     pub(crate) fn global_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        self.region_views(Region::Global)
-            .into_iter()
-            .take(1)
-            .map(|(_, _, title)| {
-                let busy = title.chars().any(|c| c.is_ascii_digit());
-                button("toggle-global", &format!("☑ {title}"), theme::accent())
-                    .debug_selector(|| "toggle-global".into())
-                    .when(!self.global_open && !busy, |b| b.text_color(theme::dim()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.global_open = !this.global_open;
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            })
-            .collect()
+        let views = self.global_views();
+        if views.is_empty() {
+            return Vec::new();
+        }
+        let titles: Vec<&str> = views.iter().map(|(_, _, t)| t.as_str()).collect();
+        let label = titles.join(" · ");
+        let busy = label.chars().any(|c| c.is_ascii_digit());
+        vec![
+            button("toggle-global", &format!("☑ {label}"), theme::accent())
+                .debug_selector(|| "toggle-global".into())
+                .when(!self.global_open && !busy, |b| b.text_color(theme::dim()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.global_open = !this.global_open;
+                    cx.notify();
+                }))
+                .into_any_element(),
+        ]
     }
 
     /// The `global` view beside the chat, when its button is on.
@@ -210,7 +221,9 @@ impl Root {
         if !self.global_open {
             return None;
         }
-        let (plugin, view, _) = self.region_views(Region::Global).into_iter().next()?;
+        let views = self.global_views();
+        let (bar, chosen) = self.tabs(Region::Global, &views, cx);
+        let (plugin, view) = chosen?;
         Some(
             div()
                 .id("global-panel")
@@ -226,6 +239,7 @@ impl Root {
                 .bg(theme::bg())
                 .border_l_1()
                 .border_color(theme::border())
+                .when(views.len() > 1, |d| d.child(bar))
                 .children(self.view_body_with(&plugin, &view, true, cx))
                 .into_any_element(),
         )
@@ -314,6 +328,10 @@ pub struct Draw<'a> {
     /// Wrap entry rows instead of cutting them to one line (the Tasks
     /// panel); log-like views keep one line per row.
     pub wrap: bool,
+    /// Form fields' inputs (`Root::form_inputs`).
+    pub inputs: &'a std::cell::RefCell<
+        std::collections::HashMap<String, gpui::Entity<crate::input::TextInput>>,
+    >,
 }
 
 /// The `Root::expanded` key of an entry row: the view and the row's tag and
@@ -428,11 +446,85 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
             .child(div().text_color(theme::dim()).child(stream.clone()))
             .child(strip_ansi(text))
             .into_any_element(),
-        Node::Button { label, .. }
-        | Node::Form {
-            submit_label: label,
-            ..
+        Node::Form {
+            fields,
+            submit,
+            submit_label,
         } => {
+            let i = d.index;
+            d.index += 1;
+            let action = d.actions.get(i).cloned();
+            // One text field per form field, kept across redraws.
+            let mut inputs = Vec::new();
+            for f in fields {
+                let key = format!("{}/{}", d.view, f.name);
+                let entity = d
+                    .inputs
+                    .borrow_mut()
+                    .entry(key)
+                    .or_insert_with(|| {
+                        cx.new(|cx| {
+                            let mut t = crate::input::TextInput::new(&f.label, false, cx);
+                            t.set_text(&f.value, cx);
+                            t
+                        })
+                    })
+                    .clone();
+                inputs.push((f.clone(), entity));
+            }
+            let mut col = div().flex().flex_col().gap_2();
+            for (f, entity) in &inputs {
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_px()
+                        .child(div().text_xs().text_color(theme::dim()).child(
+                            if f.label.is_empty() {
+                                f.name.clone()
+                            } else {
+                                f.label.clone()
+                            },
+                        ))
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme::border())
+                                .bg(theme::bg())
+                                .child(entity.clone()),
+                        ),
+                );
+            }
+            let mut el = button(&format!("action-{i}"), submit_label, theme::accent())
+                .debug_selector(move || format!("action-{i}"));
+            if let Some(mut action) = action {
+                action.command = submit.clone();
+                el = el.on_click(cx.listener(move |this, _e, _w, cx| {
+                    // What was typed, then fields that started empty clear.
+                    let mut args = serde_json::Map::new();
+                    for (f, entity) in &inputs {
+                        args.insert(
+                            f.name.clone(),
+                            serde_json::Value::String(entity.read(cx).text().to_owned()),
+                        );
+                    }
+                    let mut a = action.clone();
+                    a.args = serde_json::Value::Object(args);
+                    this.run_action(&a);
+                    for (f, entity) in &inputs {
+                        if f.value.is_empty() {
+                            entity.update(cx, |t, cx| t.set_text("", cx));
+                        }
+                    }
+                    cx.notify();
+                }));
+            }
+            col.child(div().flex().child(el)).into_any_element()
+        }
+        Node::Button { label, .. } => {
             let i = d.index;
             d.index += 1;
             let action = d.actions.get(i).cloned();

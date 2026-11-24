@@ -43,8 +43,20 @@ fn parts(host: &NativeHost) -> Result<Arc<SessionParts>, String> {
         .ok_or_else(|| "this plugin needs a daemon session".to_owned())
 }
 
-fn factories() -> [Factory; 7] {
+fn factories() -> [Factory; 8] {
     [
+        Factory {
+            name: "pipeline",
+            build: |host, _, config| {
+                Ok(Arc::new(crate::pipeline::PipelinePlugin::new(
+                    host.session_id.clone(),
+                    host.workspace.clone(),
+                    host.home_for(config),
+                    host.log_path.clone(),
+                    config,
+                )))
+            },
+        },
         Factory {
             name: "sessions",
             build: |host, _, _| {
@@ -169,6 +181,7 @@ mod tests {
             "tasks",
             "orchestrator",
             "sessions",
+            "pipeline",
         ] {
             assert_eq!(names.iter().filter(|n| **n == name).count(), 1, "{name}");
         }

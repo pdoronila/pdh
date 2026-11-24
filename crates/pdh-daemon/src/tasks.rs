@@ -168,7 +168,13 @@ impl Store {
         let now = Utc::now();
         task.created.get_or_insert(now);
         task.updated = Some(now);
-        let tmp = self.dir.join(format!(".{}.tmp", task.id));
+        // Its own temp file: two writers of one task (a handler and a
+        // gate) must not rename each other's away.
+        let tmp = self.dir.join(format!(
+            ".{}.{}.tmp",
+            task.id,
+            uuid::Uuid::now_v7().simple()
+        ));
         let text = serde_json::to_string_pretty(task).map_err(|e| e.to_string())?;
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
@@ -501,16 +507,53 @@ fn fingerprint(t: &Task) -> Option<Value> {
     Some(json!({ "commit": commit, "project": project }))
 }
 
-/// Whether the last passing check still holds (same commit, same project
-/// file), from what the task recorded (no git call: the card draws often).
+/// Which of the factory's gates to run.
+#[derive(Debug, Clone, Copy)]
+pub struct Which {
+    pub checks: bool,
+    pub eval: bool,
+    pub review: bool,
+}
+
+impl Which {
+    /// Check: the checks and the review (not the eval gate, which builds).
+    pub const CHECK: Self = Self {
+        checks: true,
+        eval: false,
+        review: true,
+    };
+}
+
+/// The parts (`checks`, `review`) a recorded pass covers, if it is for
+/// `now` (the same commit and project file).
+fn covered<'a>(passed: Option<&'a Value>, now: Option<&Value>) -> Vec<&'a str> {
+    match (passed, now) {
+        (Some(p), Some(n)) if p["commit"] == n["commit"] && p["project"] == n["project"] => {
+            p["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the last passes still cover everything the project asks for
+/// (same commit, same project file), from what the task recorded (no git
+/// call: the card draws often).
 fn still_passes(t: &Task) -> bool {
-    let (Some(passed), Some(repo)) = (&t.passed, &t.repo) else {
+    let (Some(passed), Some(repo), Some(commit)) = (&t.passed, &t.repo, &t.commit) else {
         return false;
     };
-    let project = crate::eval::file_hash(&repo.join(crate::project::FILE));
-    t.commit.is_some()
-        && passed["commit"].as_str() == t.commit.as_deref()
-        && passed["project"].as_str() == project.as_deref()
+    let Ok(Some(project)) = crate::project::Project::load(repo) else {
+        return false;
+    };
+    let now = json!({ "commit": commit, "project": crate::eval::file_hash(&repo.join(crate::project::FILE)) });
+    let parts = covered(Some(passed), Some(&now));
+    (project.checks.is_none() || parts.contains(&"checks"))
+        && (project.review.is_none() || parts.contains(&"review"))
 }
 
 /// Whether the factory gates this task's repo.
@@ -659,6 +702,7 @@ impl TasksPlugin {
             manifest: Manifest::new(ID, env!("CARGO_PKG_VERSION"))
                 .provides(svc("tool@1"))
                 .provides(svc("ui@1"))
+                .provides(svc("tasks@1"))
                 .optionally(svc("sessions@1")),
             session,
             workspace,
@@ -726,6 +770,7 @@ impl Plugin for TasksPlugin {
         })?;
         ctx.provide(svc("tool@1"), Arc::new(Tools(Arc::clone(&shared))))?;
         ctx.provide(svc("ui@1"), Arc::new(Ui(Arc::clone(&shared))))?;
+        ctx.provide(svc("tasks@1"), Arc::new(TasksService(Arc::clone(&shared))))?;
         // Redraw when any session changes a task (a short debounce: one
         // write is a temp file and a rename).
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -839,7 +884,12 @@ impl Shared {
         }) else {
             return;
         };
-        let checkout = checkout_of(&self.workspace);
+        // The repo the work merges into: the event's (a pipeline on another
+        // repo), else this session's.
+        let checkout = match (p["repo"].as_str(), p["base"].as_str()) {
+            (Some(repo), Some(base)) => Some((PathBuf::from(repo), base.to_owned())),
+            _ => checkout_of(&self.workspace),
+        };
         let mut task = Task {
             id,
             title: p["task"]
@@ -900,7 +950,7 @@ impl Shared {
 
     /// Runs the factory's checks and review on a task without merging
     /// (the **Check** button, `task.check`).
-    async fn check(self: &Arc<Self>, id: &str) -> Result<String, String> {
+    async fn check(self: &Arc<Self>, id: &str, which: Which) -> Result<String, String> {
         let mut task = self.store.get(id).ok_or_else(|| format!("no task {id}"))?;
         if !task.mergeable() {
             return Err(format!(
@@ -926,24 +976,50 @@ impl Shared {
             return Err(why);
         }
         let before = fingerprint(&task);
-        self.gates(&mut task, false).await?;
+        let ran = self.gates(&mut task, which).await?;
         task.status = Status::Done;
         task.note = None;
-        // Recorded only if nothing moved while it ran.
-        task.passed = before.filter(|b| Some(b) == fingerprint(&task).as_ref());
-        if let Some(c) = task.passed.as_ref().and_then(|p| p["commit"].as_str()) {
-            task.commit = Some(c.to_owned());
-        }
+        self.record_pass(&mut task, before, &ran);
         self.put(&mut task)?;
-        Ok("checks and review passed: Merge reuses them".into())
+        Ok(format!("{} passed: Merge reuses them", ran.join(" and ")))
     }
 
-    /// The factory's gates (ADR 0026): the project's checks, then (when
-    /// `eval`) the eval gate, then the review. Leaves the task Done with
-    /// the reason when one fails.
-    async fn gates(self: &Arc<Self>, task: &mut Task, eval: bool) -> Result<(), String> {
+    /// Records the parts that passed for `before` (the fingerprint when
+    /// they started), if nothing moved meanwhile; adds to an earlier pass
+    /// of the same commit and project file.
+    fn record_pass(&self, task: &mut Task, before: Option<Value>, ran: &[&str]) {
+        let Some(before) = before.filter(|b| Some(b) == fingerprint(task).as_ref()) else {
+            return;
+        };
+        let mut parts: Vec<String> = covered(task.passed.as_ref(), Some(&before))
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for p in ran {
+            if !parts.iter().any(|x| x == p) {
+                parts.push((*p).to_owned());
+            }
+        }
+        if let Some(c) = before["commit"].as_str() {
+            task.commit = Some(c.to_owned());
+        }
+        task.passed = Some(
+            json!({ "commit": before["commit"], "project": before["project"], "parts": parts }),
+        );
+    }
+
+    /// The factory's gates (ADR 0026), those `which` asks for: the
+    /// project's checks, the eval gate, then the review. Answers the parts
+    /// that ran (`checks`, `review`). Leaves the task Done with the reason
+    /// when one fails.
+    async fn gates(
+        self: &Arc<Self>,
+        task: &mut Task,
+        which: Which,
+    ) -> Result<Vec<&'static str>, String> {
+        let mut ran = Vec::new();
         let (Some(repo), Some(wt)) = (task.repo.clone(), task.worktree.clone()) else {
-            return Ok(());
+            return Ok(ran);
         };
         let project = if self.factory {
             match crate::project::Project::load(&repo) {
@@ -953,16 +1029,22 @@ impl Shared {
         } else {
             None
         };
-        if let Some(checks) = project.as_ref().and_then(|p| p.checks.clone()) {
+        if which.checks
+            && let Some(checks) = project.as_ref().and_then(|p| p.checks.clone())
+        {
             self.run_checks(task, &wt, &checks).await?;
+            ran.push("checks");
         }
-        if eval {
+        if which.eval {
             self.eval_gate(task).await?;
         }
-        if let Some(review) = project.as_ref().and_then(|p| p.review.clone()) {
+        if which.review
+            && let Some(review) = project.as_ref().and_then(|p| p.review.clone())
+        {
             self.review(task, &repo, &wt, &review).await?;
+            ran.push("review");
         }
-        Ok(())
+        Ok(ran)
     }
 
     /// Sets the task back to Done with `why`, and fails with it.
@@ -1092,19 +1174,20 @@ impl Shared {
                 task.status
             ));
         }
+        // Parts that passed for this commit under this project file (a
+        // Check, a pipeline's check and review stages) are not run again;
+        // the eval gate, which Check doesn't run, always is.
         let now = fingerprint(&task);
-        let reuse = self.factory && now.is_some() && task.passed.is_some() && task.passed == now;
-        if reuse {
-            // A passing Check of this commit under this project file:
-            // only the eval gate (which Check doesn't run) is left.
-            self.eval_gate(&mut task).await?;
-        } else {
-            self.gates(&mut task, true).await?;
-            // Kept if the merge itself fails (conflicts): the next try
-            // reuses the checks and review.
-            if self.factory {
-                task.passed = now.filter(|b| Some(b) == fingerprint(&task).as_ref());
-            }
+        let done = covered(task.passed.as_ref(), now.as_ref());
+        let which = Which {
+            checks: !done.contains(&"checks"),
+            eval: true,
+            review: !done.contains(&"review"),
+        };
+        let ran = self.gates(&mut task, which).await?;
+        // Kept if the merge itself fails (conflicts): the next try reuses them.
+        if self.factory {
+            self.record_pass(&mut task, now, &ran);
         }
         self.merge_now(id, task).await
     }
@@ -1302,7 +1385,7 @@ impl Tools {
             }
             "task.check" => {
                 let id = input["id"].as_str().ok_or("needs `id`")?;
-                s.check(id).await.map(|said| json!({ "id": id, "result": said }))
+                s.check(id, Which::CHECK).await.map(|said| json!({ "id": id, "result": said }))
             }
             other => Err(format!("unknown tool {other}")),
         }
@@ -1362,7 +1445,7 @@ impl Ui {
                 let shared = Arc::clone(s);
                 let id = task.id.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = shared.check(&id).await {
+                    if let Err(error) = shared.check(&id, Which::CHECK).await {
                         tracing::info!(%error, id, "tasks: checks did not pass");
                     }
                 });
@@ -1418,6 +1501,68 @@ impl ServiceObj for Ui {
                     };
                     Ok(json!({ "result": result }))
                 }
+                other => Err(ServiceError::UnknownMethod(other.to_owned())),
+            }
+        })
+    }
+}
+
+/// `tasks@1` (ADR 0027): the factory's gates for a pipeline, the same as
+/// the buttons. `check {id, only?: checks|review|all}` answers `{passed,
+/// said | why, checks, review}`; `merge {id}` `{merged, said | why}`;
+/// `get {id}` the task.
+struct TasksService(Arc<Shared>);
+
+impl ServiceObj for TasksService {
+    fn call<'a>(
+        &'a self,
+        method: &'a str,
+        args: Value,
+    ) -> BoxFuture<'a, Result<Value, ServiceError>> {
+        Box::pin(async move {
+            let s = &self.0;
+            let id = args["id"].as_str().unwrap_or_default().to_owned();
+            let task = |s: &Shared| s.store.get(&id);
+            match method {
+                "get" => Ok(json!(task(s))),
+                "check" => {
+                    let which = match args["only"].as_str() {
+                        Some("checks") => Which {
+                            checks: true,
+                            eval: false,
+                            review: false,
+                        },
+                        Some("review") => Which {
+                            checks: false,
+                            eval: false,
+                            review: true,
+                        },
+                        _ => Which::CHECK,
+                    };
+                    // Nothing configured is nothing to fail (said, not hidden).
+                    let configured = task(s)
+                        .and_then(|t| t.repo)
+                        .and_then(|r| crate::project::Project::load(&r).ok().flatten());
+                    if !s.factory || configured.is_none() {
+                        return Ok(json!({ "passed": true, "skipped":
+                            format!("nothing to run: the factory is off or the repo has no {}", crate::project::FILE) }));
+                    }
+                    let out = s.check(&id, which).await;
+                    let t = task(s);
+                    let (checks, review) = t.map_or((None, None), |t| (t.checks, t.review));
+                    Ok(match out {
+                        Ok(said) => {
+                            json!({ "passed": true, "said": said, "checks": checks, "review": review })
+                        }
+                        Err(why) => {
+                            json!({ "passed": false, "why": why, "checks": checks, "review": review })
+                        }
+                    })
+                }
+                "merge" => Ok(match s.merge(&id).await {
+                    Ok(said) => json!({ "merged": true, "said": said }),
+                    Err(why) => json!({ "merged": false, "why": why }),
+                }),
                 other => Err(ServiceError::UnknownMethod(other.to_owned())),
             }
         })

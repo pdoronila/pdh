@@ -106,7 +106,8 @@ impl Sessions {
                          "plan": s.codemax.plan_model(),
                          "implement": s.codemax.implement_model() },
             "general": { "default_profile": s.default_profile.clone().unwrap_or_else(|| "coding".into()),
-                         "profiles": profiles, "aws": s.aws, "clis": s.clis },
+                         "default_mode": s.default_mode.clone().unwrap_or_else(|| "ask".into()),
+                         "profiles": profiles, "aws": s.aws, "clis": s.clis, "local": s.local },
             "file": crate::user_settings::path(home),
         }))
     }
@@ -173,6 +174,23 @@ impl Sessions {
         if let Some(p) = general.get("default_profile") {
             s.default_profile = text(p);
         }
+        // The header's mode for every session: the default for new ones,
+        // and every loaded one switches (now, or when its turn ends).
+        let mut apply_mode = None;
+        if let Some(m) = general.get("default_mode") {
+            match text(m).as_deref() {
+                Some(mode @ ("ask" | "auto")) => {
+                    s.default_mode = Some(mode.to_owned());
+                    apply_mode = Some(mode.to_owned());
+                }
+                None => s.default_mode = None,
+                Some(other) => {
+                    return Err(DaemonError::Profile(format!(
+                        "default_mode is ask or auto, not {other:?} (plan is per session)"
+                    )));
+                }
+            }
+        }
         if let Some(aws) = general.get("aws") {
             if let Some(r) = aws.get("region") {
                 s.aws.region = text(r);
@@ -192,6 +210,25 @@ impl Sessions {
                 s.codemax.implement = text(m);
             }
         }
+        if let Some(l) = general.get("local") {
+            // Fields left out keep what was saved; an empty one clears it.
+            let mut local = s.local.clone();
+            if let Some(v) = l.get("base_url") {
+                local.base_url = text(v);
+            }
+            if let Some(v) = l.get("model") {
+                local.model = text(v);
+            }
+            if let Some(v) = l.get("context_window") {
+                local.context_window = v.as_u64().or_else(|| {
+                    v.as_str()
+                        .and_then(|c| c.trim().replace(['_', ','], "").parse().ok())
+                });
+            }
+            let plugin = std::path::absolute("plugins-dist/model-openai-compat")
+                .map_err(|e| DaemonError::Profile(e.to_string()))?;
+            s.set_local(local, &plugin);
+        }
         if let Some(clis) = general.get("clis").and_then(Value::as_object) {
             for (name, cmd) in clis {
                 let cmd: Vec<String> = match cmd {
@@ -210,6 +247,16 @@ impl Sessions {
             }
         }
         s.save(&self.config.home)?;
+        if let Some(mode) = apply_mode {
+            for running in self.loaded().await {
+                running.set_mode(&self.config.home, &mode).await;
+            }
+            // Only the mode (the header's Shift-Tab): a short answer, not
+            // the whole page (which probes every CLI).
+            if general.as_object().is_some_and(|o| o.len() == 1) {
+                return Ok(json!({ "default_mode": mode }));
+            }
+        }
         self.settings_get().await
     }
 
@@ -229,7 +276,10 @@ impl Sessions {
             provider,
             |name| self.key(name),
             &s.aws,
-            &crate::keys::Endpoints::default(),
+            &crate::keys::Endpoints {
+                local: s.local.base_url.clone(),
+                ..Default::default()
+            },
         )
         .await;
         Ok(models_page(provider, listed, &s))
@@ -248,7 +298,10 @@ impl Sessions {
             provider,
             |name| self.key(name),
             &s.aws,
-            &crate::keys::Endpoints::default(),
+            &crate::keys::Endpoints {
+                local: s.local.base_url.clone(),
+                ..Default::default()
+            },
         )
         .await)
     }

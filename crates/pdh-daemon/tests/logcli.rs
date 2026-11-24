@@ -139,7 +139,11 @@ fn stats_json_matches_the_text_numbers() {
         let n = turn["turn"].as_u64().unwrap();
         assert_eq!(
             label,
-            if n == 0 { "boot".into() } else { format!("turn {n}") }
+            if n == 0 {
+                "boot".into()
+            } else {
+                format!("turn {n}")
+            }
         );
         let from_json: Vec<u64> = ROW.iter().map(|k| turn[k].as_u64().unwrap()).collect();
         assert_eq!(row_numbers(line), from_json, "{line}");

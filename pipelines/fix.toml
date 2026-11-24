@@ -1,0 +1,30 @@
+# One change, start to merge (ADR 0027): implement in a worktree, check and
+# review (looping back with the findings), then merge. No spec, no plan, no
+# approval stage: the repo's checks and the reviewer are the gate.
+
+[pipeline]
+description = "One change: implement → check → review → merge"
+input = "the change to make"
+limits = { stages = 10, fan_out = 1, minutes = 120 }
+
+[[stage]]
+id = "implement"
+kind = "implement"
+prompt = """
+{{input}}
+
+Make the change with tests, run the repo's checks you can, and commit."""
+
+[[stage]]
+id = "check"
+kind = "check"
+on_fail = { goto = "implement", max = 2, say = "These checks failed. Fix them and commit:\n{{stages.check.failed}}" }
+
+[[stage]]
+id = "review"
+kind = "review"
+on_fail = { goto = "implement", max = 2, say = "A reviewer found these problems. Fix them and commit:\n{{stages.review.findings}}" }
+
+[[stage]]
+id = "merge"
+kind = "merge"

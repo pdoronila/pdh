@@ -2,7 +2,9 @@
 
 Status: draft (2026-11-22). A plan, not a decision. Each workstream gets an ADR when it starts.
 
-Progress: phase 1 (step A plus `sessions@1`) is built (ADR 0026): the `factory` patch, `.pdh/project.toml` checks and a reviewer before a task merges.
+Progress:
+- **Phase 1** (step A plus `sessions@1`) is built (ADR 0026): the `factory` patch, `.pdh/project.toml` checks, and a reviewer before a task merges.
+- **Phase 2** (step B) is built (ADR 0027): pipelines as TOML or inline, with loops, fan-out, gates and resume after a restart, started by `pipeline.run`, `/pipeline` or the Pipelines tab.
 
 ## Where PDH is
 

@@ -328,6 +328,8 @@ pub struct Root {
     pub(crate) daemon_open: bool,
     /// Expanded tool calls and thinking rows.
     pub(crate) expanded: BTreeSet<String>,
+    /// A view form's text fields, by `plugin/view/field`, kept across redraws.
+    pub(crate) form_inputs: std::cell::RefCell<HashMap<String, Entity<crate::input::TextInput>>>,
     pub(crate) agent: HashMap<String, String>,
     pub(crate) model: HashMap<String, String>,
     /// Each session's settings (mode, patches), from its events.
@@ -505,6 +507,7 @@ impl Root {
             daemon_open: false,
             drag_from: (0., 0.),
             expanded: BTreeSet::new(),
+            form_inputs: Default::default(),
             agent: HashMap::new(),
             model: HashMap::new(),
             settings: HashMap::new(),
@@ -1389,6 +1392,12 @@ impl Root {
         };
         let next = sessions::next_mode(self.mode()).to_owned();
         self.status = format!("mode → {next}");
+        // Ask and auto are for every session (open ones switch when idle,
+        // new ones start in it); plan is this session's alone.
+        if next != "plan" {
+            self.status = format!("mode → {next} for every session");
+            self.send(Cmd::DefaultMode(next.clone()));
+        }
         self.send(Cmd::Configure {
             session,
             mode: Some(next),
@@ -4066,6 +4075,107 @@ mod tests {
         cx.run_until_parked();
         assert!(renders(cx) > before, "a chat event repaints the chat");
     }
+    #[gpui::test]
+    fn a_view_form_draws_its_fields_and_submits_what_was_typed(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.current = Some("s".into());
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    event(
+                        1,
+                        "ui.view.updated",
+                        json!({ "plugin": "pdh.tasks", "view": "tasks", "region": "global", "title": "Tasks",
+                                "tree": { "type": "form", "submit": "run", "submit_label": "Run",
+                                    "fields": [{ "name": "pipeline", "label": "Pipeline", "value": "fix" },
+                                               { "name": "input", "label": "Input", "value": "" }] } }),
+                    ),
+                ),
+                cx,
+            );
+            root.global_open = true;
+        });
+        paint(cx);
+        let typed = h.root.read_with(cx, |r, _| r.form_inputs.borrow().len());
+        assert_eq!(typed, 2, "a text field per form field");
+        h.root.update(cx, |root, cx| {
+            let input = root
+                .form_inputs
+                .borrow()
+                .get("pdh.tasks/tasks/input")
+                .cloned()
+                .unwrap();
+            input.update(cx, |t, cx| t.set_text("make b good", cx));
+        });
+        h.sent();
+        let run = cx.debug_bounds("action-0").expect("the Run button");
+        cx.simulate_click(run.center(), Modifiers::none());
+        assert!(h.sent().iter().any(|c| matches!(c,
+            Cmd::UiCommand { command, args, .. }
+                if command == "run" && args["pipeline"] == "fix" && args["input"] == "make b good")));
+        let cleared = h.root.read_with(cx, |r, cx| {
+            r.form_inputs
+                .borrow()
+                .get("pdh.tasks/tasks/input")
+                .unwrap()
+                .read(cx)
+                .text()
+                .to_owned()
+        });
+        assert_eq!(
+            cleared, "",
+            "a field that started empty clears after submitting"
+        );
+    }
+
+    #[gpui::test]
+    fn tasks_and_pipelines_share_one_panel_and_shift_tab_sets_every_sessions_mode(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut h, cx) = open(cx);
+        let view = |plugin: &str, view: &str, title: &str, text: &str| {
+            json!({ "plugin": plugin, "view": view, "region": "global", "title": title,
+                    "tree": { "type": "panel", "title": title, "children": [{ "type": "text", "text": text }] } })
+        };
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.current = Some("s".into());
+            for (n, v) in [
+                view("pdh.pipeline", "pipelines", "Pipelines 1", "a run"),
+                view("pdh.tasks", "tasks", "Tasks 2", "a task"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                root.apply(
+                    Update::Event("s".into(), event(n as u64 + 1, "ui.view.updated", v)),
+                    cx,
+                );
+            }
+        });
+        paint(cx);
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r
+                .global_views()
+                .into_iter()
+                .map(|v| v.2)
+                .collect::<Vec<_>>()),
+            ["Tasks 2", "Pipelines 1"],
+            "one button and panel, Tasks first"
+        );
+        let toggle = cx.debug_bounds("toggle-global").expect("the one button");
+        cx.simulate_click(toggle.center(), Modifiers::none());
+        paint(cx);
+        assert!(cx.debug_bounds("global-panel").is_some());
+        // Shift-Tab to auto: for every session.
+        h.sent();
+        h.root.update(cx, |root, _| root.cycle_mode());
+        let sent = h.sent();
+        assert!(sent.contains(&Cmd::DefaultMode("auto".into())), "{sent:?}");
+    }
+
     #[gpui::test]
     fn the_tasks_button_opens_the_global_view_and_its_buttons_act(cx: &mut TestAppContext) {
         let (mut h, cx) = open(cx);

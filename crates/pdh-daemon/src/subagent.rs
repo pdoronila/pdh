@@ -456,9 +456,6 @@ impl Service {
     }
 
     async fn run_one(&self, t: Task, call_id: String, cause: Option<u64>) -> Value {
-        // UUIDv7 starts with the time; the random tail tells tasks apart.
-        let uuid = pdh_log::SessionId::new().0.simple().to_string();
-        let short = uuid[uuid.len() - 8..].to_owned();
         let mut branch = None;
         let mut workspace = self.parent.workspace.clone();
         if let Worktree::Existing(path) = &t.worktree {
@@ -477,61 +474,25 @@ impl Service {
             }
         }
         if t.worktree == Worktree::New {
-            let repo_name = self
-                .parent
-                .workspace
-                .file_name()
-                .map_or_else(|| "checkout".into(), |n| n.to_string_lossy().into_owned());
-            let dir = self
-                .parent
-                .home
-                .join("worktrees")
-                .join(&short)
-                .join(repo_name);
-            let name = format!("pdh/sub-{short}");
-            let (ws, d, n) = (self.parent.workspace.clone(), dir.clone(), name.clone());
             let target = self
                 .parent
                 .env
                 .get("CARGO_TARGET_DIR")
                 .cloned()
                 .or_else(|| std::env::var("CARGO_TARGET_DIR").ok());
-            let made = blocking(move || {
-                // Concurrent `git worktree add`s on one repository race on
-                // `.git/worktrees/` ("failed to read .../commondir"): one at
-                // a time.
-                let _one_at_a_time = WORKTREE_ADD
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let root = d.parent().unwrap_or(Path::new("."));
-                std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
-                if let Some(worktrees) = root.parent() {
-                    remove_shared_cargo_config(worktrees);
+            let (repo, home) = (self.parent.workspace.clone(), self.parent.home.clone());
+            match blocking(move || new_worktree(&repo, &home, target))
+                .await
+                .and_then(|r| r)
+            {
+                Ok((dir, name)) => {
+                    workspace = dir;
+                    branch = Some(name);
                 }
-                git(
-                    &ws,
-                    &[
-                        "worktree",
-                        "add",
-                        "-q",
-                        "-b",
-                        &n,
-                        &d.to_string_lossy(),
-                        "HEAD",
-                    ],
-                )?;
-                if let Err(error) = worktree_cargo_config(&ws, &d, target) {
-                    tracing::warn!(%error, "subagent: sharing the cargo build dir");
+                Err(e) => {
+                    return json!({ "task": t.task, "status": "error", "error": format!("creating a worktree: {e}") });
                 }
-                Ok::<_, String>(())
-            })
-            .await
-            .and_then(|r| r);
-            if let Err(e) = made {
-                return json!({ "task": t.task, "status": "error", "error": format!("creating a worktree: {e}") });
             }
-            workspace = dir;
-            branch = Some(name);
         }
         let profile = match self.child_profile(&t) {
             Ok(p) => p,
@@ -606,41 +567,7 @@ impl Service {
             );
             let start = start.clone();
             if let Ok(Ok((c, f))) =
-                blocking(move || -> Result<(Option<String>, Vec<String>), String> {
-                    let changed = git(&ws, &["status", "--porcelain"])?;
-                    let since_start =
-                        |ws: &std::path::Path| -> Result<(Option<String>, Vec<String>), String> {
-                            let head = git(ws, &["rev-parse", "HEAD"])?;
-                            let Some(start) = start.as_deref().filter(|s| *s != head) else {
-                                return Ok((None, Vec::new()));
-                            };
-                            let files =
-                                git(ws, &["diff", "--name-only", &format!("{start}..HEAD")])?
-                                    .lines()
-                                    .map(str::to_owned)
-                                    .collect();
-                            Ok((Some(head), files))
-                        };
-                    if changed.lines().all(|l| l.len() <= 3) {
-                        return since_start(&ws);
-                    }
-                    git(&ws, &["add", "-A"])?;
-                    git(
-                        &ws,
-                        &[
-                            "-c",
-                            "user.name=PDH subagent",
-                            "-c",
-                            "user.email=pdh@localhost",
-                            "commit",
-                            "-q",
-                            "-m",
-                            &msg,
-                        ],
-                    )?;
-                    since_start(&ws)
-                })
-                .await
+                blocking(move || commit_since(&ws, start.as_deref(), &msg)).await
             {
                 commit = c;
                 files = f;
@@ -658,6 +585,87 @@ impl Service {
         json!({ "task": t.task, "status": status, "summary": summary, "child_session": id,
                 "agent": agent, "workspace": workspace, "branch": branch, "commit": commit, "files": files, "tokens": tokens, "dollars": dollars })
     }
+}
+
+/// A new worktree of `repo` for one piece of work: `$PDH_HOME/worktrees/
+/// <id>/<repo name>` on branch `pdh/sub-<id>`, from HEAD, sharing the
+/// cargo build dir. Blocking.
+pub(crate) fn new_worktree(
+    repo: &Path,
+    home: &Path,
+    target: Option<String>,
+) -> Result<(PathBuf, String), String> {
+    // UUIDv7 starts with the time; the random tail tells worktrees apart.
+    let uuid = pdh_log::SessionId::new().0.simple().to_string();
+    let short = uuid[uuid.len() - 8..].to_owned();
+    let repo_name = repo
+        .file_name()
+        .map_or_else(|| "checkout".into(), |n| n.to_string_lossy().into_owned());
+    let dir = home.join("worktrees").join(&short).join(repo_name);
+    let name = format!("pdh/sub-{short}");
+    // Concurrent `git worktree add`s on one repository race on
+    // `.git/worktrees/` ("failed to read .../commondir"): one at a time.
+    let _one_at_a_time = WORKTREE_ADD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = dir.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    if let Some(worktrees) = root.parent() {
+        remove_shared_cargo_config(worktrees);
+    }
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            &name,
+            &dir.to_string_lossy(),
+            "HEAD",
+        ],
+    )?;
+    if let Err(error) = worktree_cargo_config(repo, &dir, target) {
+        tracing::warn!(%error, "subagent: sharing the cargo build dir");
+    }
+    Ok((dir, name))
+}
+
+/// Commits what is left uncommitted in `ws` (as `msg`), then reports the
+/// branch's head and the files changed since `start`: `(None, [])` when
+/// nothing changed. Blocking.
+pub(crate) fn commit_since(
+    ws: &Path,
+    start: Option<&str>,
+    msg: &str,
+) -> Result<(Option<String>, Vec<String>), String> {
+    let changed = git(ws, &["status", "--porcelain"])?;
+    // `git` trims its output, so " M b" comes back as "M b": anything is a change.
+    if !changed.trim().is_empty() {
+        git(ws, &["add", "-A"])?;
+        git(
+            ws,
+            &[
+                "-c",
+                "user.name=PDH subagent",
+                "-c",
+                "user.email=pdh@localhost",
+                "commit",
+                "-q",
+                "-m",
+                msg,
+            ],
+        )?;
+    }
+    let head = git(ws, &["rev-parse", "HEAD"])?;
+    let Some(start) = start.filter(|s| *s != head) else {
+        return Ok((None, Vec::new()));
+    };
+    let files = git(ws, &["diff", "--name-only", &format!("{start}..HEAD")])?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    Ok((Some(head), files))
 }
 
 /// Runs one turn, cancelling it if the model calls pass `max_tokens`.

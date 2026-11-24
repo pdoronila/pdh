@@ -493,6 +493,9 @@ pub fn compose_with(
     // before `--patch` files.
     let settings_file = crate::user_settings::path(home);
     let mut switched_off: Vec<String> = Vec::new();
+    // Settings' config for a built-in slot that isn't there yet (the
+    // catalog's entry for a local model): merged when it is added below.
+    let mut for_built_ins: Vec<(String, Value)> = Vec::new();
     let mut files: Vec<PathBuf> = files.collect();
     let cli_patches = files.split_off(usize::from(home_patch(home).is_file() && !safe));
     for file in files {
@@ -512,10 +515,23 @@ pub fn compose_with(
             hash: hash(&text),
         });
         switched_off = settings.disabled();
+        let (later, now): (Vec<PatchEntry>, Vec<PatchEntry>) =
+            settings.plugins.into_iter().partition(|p| {
+                !p.remove
+                    && p.wasm.is_none()
+                    && p.process.is_none()
+                    && p.native.is_none()
+                    && out.entry(&p.slot).is_none()
+                    && BUILT_IN_WASM.iter().any(|(slot, _, _)| *slot == p.slot)
+            });
+        for_built_ins = later
+            .into_iter()
+            .filter_map(|p| p.config.map(|c| (p.slot, c)))
+            .collect();
         apply(
             &mut out,
             Patch {
-                plugins: settings.plugins,
+                plugins: now,
                 redaction: Redaction::default(),
             },
         );
@@ -553,12 +569,16 @@ pub fn compose_with(
             continue;
         }
         if out.entry(slot).is_none() && dist.is_absolute() {
+            let mut config = empty_object();
+            for (_, c) in for_built_ins.iter().filter(|(s, _)| s == slot) {
+                merge(&mut config, c.clone());
+            }
             out.plugins.push(Entry {
                 slot: slot.into(),
                 wasm: Some(dist.join(plugin)),
                 process: None,
                 native: None,
-                config: empty_object(),
+                config,
                 env: Vec::new(),
                 provide_as: None,
                 dirs: Vec::new(),

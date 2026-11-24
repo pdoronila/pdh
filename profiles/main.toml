@@ -29,6 +29,10 @@ default = "deny"
 rules = [
   # Handing out and following work.
   { tool = "sessions.*", action = "allow" },
+  # Pipelines (ADR 0027): starting and following them; runs stop at their own gates.
+  { tool = "pipeline.list", action = "allow" },
+  { tool = "pipeline.status", action = "allow" },
+  { tool = "pipeline.run", action = "allow" },
   { tool = "task.list", action = "allow" },
   # Reading and looking things up.
   { tool = "fs.read", action = "allow" },
