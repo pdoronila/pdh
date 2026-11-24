@@ -15,6 +15,7 @@ Status: accepted (2026-11-22).
 3. **What becomes a task:**
    - **Subagents:** `subagent.started` → pending (id `sub-<id>` from the branch; repo and base branch from the parent's checkout). `subagent.finished` → done or failed, with commit, files and summary.
    - **The agent's own work:** `task.add {title}` / `task.done {id, summary, failed}` / `task.list`, allowed by policy.
+   - **`task.list` is per session:** it lists the tasks this session added and its subagents' (those it started, or the one it is). Other sessions' tasks come only with `all: true`, each marked with its session and a note that they aren't this session's to continue. Without this, a model saw another session's pending task as its own work and took it up (a session on a local model, 2026-11-24).
    - **Old work:** on mount, `pdh/sub-*` worktrees under `$PDH_HOME/worktrees` that no task knows are imported (done, or merged if already in base).
 4. **Merge** is a button (a human click) or `task.merge` (guarded: a human always approves).
    - **Refusals:** a worktree with uncommitted changes; a main checkout on another branch than the task's base; uncommitted work in the checkout that touches the files the merge changes.

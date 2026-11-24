@@ -680,6 +680,41 @@ fn task_card(t: &Task, factory: bool) -> Value {
     json!({ "type": "panel", "title": t.title, "children": lines })
 }
 
+/// `task.list` for `session`. Every session shares the task folder, but
+/// only its own tasks (added there, or a subagent it started or is) are its
+/// work. Other sessions' tasks are listed only with `all`, marked with their
+/// session, so a model doesn't take up a task that belongs to another one.
+fn list(tasks: Vec<Task>, session: &str, all: bool) -> Value {
+    let (mine, others): (Vec<Task>, Vec<Task>) = tasks
+        .into_iter()
+        .partition(|t| t.session == session || t.child_session.as_deref() == Some(session));
+    let row = |t: &Task| {
+        json!({ "id": t.id, "title": t.title, "status": t.status, "kind": t.kind, "branch": t.branch,
+                "worktree": t.worktree, "files": t.files.len(), "ready_to_merge": t.mergeable(), "note": t.note })
+    };
+    let mut out = json!({ "tasks": mine.iter().map(row).collect::<Vec<_>>() });
+    if all {
+        let rows: Vec<Value> = others
+            .iter()
+            .map(|t| {
+                let mut r = row(t);
+                r["session"] = json!(t.session);
+                r
+            })
+            .collect();
+        out["other_sessions"] = json!(rows);
+        out["note"] = json!(
+            "other_sessions are other sessions' work: not yours to continue unless the user asks."
+        );
+    } else if !others.is_empty() {
+        out["note"] = json!(format!(
+            "{} task(s) of other sessions are not shown (all: true lists them).",
+            others.len()
+        ));
+    }
+    out
+}
+
 /// Why a task can't be checked or merged (`what`) now.
 fn not_ready(t: &Task, what: &str) -> String {
     let short = |s: &str| s.chars().take(8).collect::<String>();
@@ -1372,8 +1407,9 @@ fn specs() -> Value {
           "input_schema": { "type": "object", "properties": { "title": { "type": "string" } }, "required": ["title"] } },
         { "name": "task.done", "description": "Mark a task you added as done (or failed), with a one-line summary.",
           "input_schema": { "type": "object", "properties": { "id": { "type": "string" }, "summary": { "type": "string" }, "failed": { "type": "boolean" } }, "required": ["id"] } },
-        { "name": "task.list", "description": "The task list: every task with its status, branch and files. Done subagent branches wait for a merge.",
-          "input_schema": { "type": "object", "properties": {} } },
+        { "name": "task.list", "description": "Your task list: the tasks this session added and its subagents' work, with status, branch and files. Done subagent branches wait for a merge. `all: true` adds other sessions' tasks, marked with their session: those are not yours to continue unless the user asks.",
+          "input_schema": { "type": "object", "properties": {
+              "all": { "type": "boolean", "description": "Also list other sessions' tasks (default false)." } } } },
         { "name": "task.merge", "description": "Merge a done task's branch into the main checkout's branch (fast-forward, or a merge commit when there are no conflicts), then remove its worktree and branch. In a repo with an eval gate the gate runs first. A human must approve.",
           "input_schema": id, "requires_approval": true },
         { "name": "task.discard", "description": "Delete a task's worktree and branch, dropping work that was not merged. A human must approve.",
@@ -1388,7 +1424,10 @@ impl Tools {
         let s = &self.0;
         match name {
             "task.add" => {
-                let title = input["title"].as_str().filter(|t| !t.trim().is_empty()).ok_or("needs `title`")?;
+                let title = input["title"]
+                    .as_str()
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or("needs `title`")?;
                 let mut task = Task {
                     id: format!("t-{}", &uuid::Uuid::now_v7().simple().to_string()[20..]),
                     title: title.trim().chars().take(120).collect(),
@@ -1401,20 +1440,23 @@ impl Tools {
             }
             "task.done" => {
                 let mut task = s.task(input)?;
-                task.status = if input["failed"] == true { Status::Failed } else { Status::Done };
+                task.status = if input["failed"] == true {
+                    Status::Failed
+                } else {
+                    Status::Done
+                };
                 if let Some(summary) = input["summary"].as_str() {
                     task.summary = summary.to_owned();
                 }
                 s.put(&mut task)?;
                 Ok(json!({ "id": task.id, "status": task.status }))
             }
-            "task.list" => Ok(json!(s.store.all().iter().map(|t| json!({
-                "id": t.id, "title": t.title, "status": t.status, "kind": t.kind, "branch": t.branch,
-                "worktree": t.worktree, "files": t.files.len(), "ready_to_merge": t.mergeable(), "note": t.note,
-            })).collect::<Vec<_>>())),
+            "task.list" => Ok(list(s.store.all(), &s.session, input["all"] == true)),
             "task.merge" => {
                 let id = input["id"].as_str().ok_or("needs `id`")?;
-                s.merge(id).await.map(|said| json!({ "id": id, "result": said }))
+                s.merge(id)
+                    .await
+                    .map(|said| json!({ "id": id, "result": said }))
             }
             "task.discard" => {
                 let mut task = s.task(input)?;
@@ -1423,7 +1465,9 @@ impl Tools {
             }
             "task.check" => {
                 let id = input["id"].as_str().ok_or("needs `id`")?;
-                s.check(id, Which::CHECK).await.map(|said| json!({ "id": id, "result": said }))
+                s.check(id, Which::CHECK)
+                    .await
+                    .map(|said| json!({ "id": id, "result": said }))
             }
             other => Err(format!("unknown tool {other}")),
         }
@@ -1778,6 +1822,51 @@ mod tests {
         let u = r.sub("ee55", "echo b3>b");
         sh(&r.repo, "git checkout -q -- b && git switch -q -c other");
         assert!(matches!(merge(&u), Err(MergeError::Refused(m)) if m.contains("on other")));
+    }
+
+    #[test]
+    fn task_list_shows_this_sessions_work_and_others_only_when_asked() {
+        let task = |id: &str, session: &str, child: Option<&str>| Task {
+            id: id.into(),
+            title: id.into(),
+            session: session.into(),
+            child_session: child.map(str::to_owned),
+            ..Task::default()
+        };
+        let tasks = || {
+            vec![
+                task("t-mine", "s1", None),
+                task("sub-started-here", "s1", Some("c1")),
+                task("sub-i-am", "s0", Some("s1")),
+                task("sub-theirs", "s2", Some("c2")),
+            ]
+        };
+        let ids = |v: &Value| -> Vec<String> {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let out = list(tasks(), "s1", false);
+        assert_eq!(
+            ids(&out["tasks"]),
+            ["t-mine", "sub-started-here", "sub-i-am"]
+        );
+        assert!(out.get("other_sessions").is_none());
+        assert_eq!(
+            out["note"],
+            "1 task(s) of other sessions are not shown (all: true lists them)."
+        );
+        let out = list(tasks(), "s1", true);
+        assert_eq!(ids(&out["other_sessions"]), ["sub-theirs"]);
+        assert_eq!(out["other_sessions"][0]["session"], "s2");
+        assert!(out["note"].as_str().unwrap().contains("not yours"));
+        assert!(
+            list(vec![task("a", "s1", None)], "s1", false)
+                .get("note")
+                .is_none()
+        );
     }
 
     #[test]

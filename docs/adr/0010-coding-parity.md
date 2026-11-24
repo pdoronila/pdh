@@ -56,6 +56,7 @@ Outside content (pages, search results, MCP output) must reach the model as data
 10. **The loop asks `compactor@1.maybe_compact` before each model request.** The service is optional; the loop runs without one.
     - **Trigger:** a strategy compacts above `threshold × context_window` tokens (defaults 0.75 and 128,000; Phase 9's model catalog will supply the window). The token count is the larger of the last `model.response` input tokens and a chars/4 estimate.
     - **The cut** keeps the last `keep_turns` user turns. Within one long turn, it keeps the last `keep_messages` messages and cuts before an assistant message, so tool calls and results stay paired. Long single-turn tasks therefore compact too.
+    - **The current request is pinned by code.** When the cut falls inside the current turn, the compactor appends the turn's opening user message verbatim under the summary ("The user's current request"), and carries it forward from an earlier summary on the next compaction. The summarizer is asked to quote it too, but a smaller model didn't: its summary named a task it had come across as the request, and the session lost what the user asked for (2026-11-24).
     - **Strategies** are separate native plugins for the same slot, which makes them swappable:
       - `summarize` asks `model@1` (`purpose: "compaction"` in the request);
       - `truncate` drops the old messages with a note, carrying earlier notes forward.

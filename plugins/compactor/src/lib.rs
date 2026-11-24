@@ -16,6 +16,12 @@
 //! - `summarize` (default) asks `model@1` for a summary;
 //! - `truncate` drops the old messages with a one-line note.
 //!
+//! The user's current request is never left to the summarizer: when the cut
+//! falls inside the current turn (so its opening message is compacted), the
+//! compactor appends that message verbatim to the summary, and carries it
+//! forward from an earlier summary on the next compaction. A model that
+//! summarizes loosely can't swap the request for its own plans.
+//!
 //! The plugin keeps no state: the view and the last response's size come
 //! from `session-store@1` on every call.
 
@@ -88,15 +94,80 @@ pub fn estimate(messages: &[Value]) -> u64 {
     chars / 4 + images * IMAGE_TOKENS
 }
 
+/// A user message that opens a turn (not tool results).
+fn is_turn_start(m: &Value) -> bool {
+    m["role"] == "user"
+        && m["content"]
+            .as_array()
+            .is_some_and(|c| c.iter().all(|b| b["type"] != "tool_result"))
+}
+
+/// What a user message says, text blocks joined.
+fn text_of(m: &Value) -> String {
+    m["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Heads the user's request appended to a summary.
+pub const PINNED: &str = "## The user's current request (verbatim)";
+
+/// Under [`PINNED`], before the request.
+const PIN_NOTE: &str = "This is what the user asked for in this turn; it comes first, whatever the summary above says you were doing.";
+
+/// The longest request pinned (characters).
+const PIN_MAX: usize = 6000;
+
+/// The request to pin under the summary: the current turn's opening
+/// message when the cut compacts it (`kept` opens no turn), else nothing.
+/// Found in `old`, or in an earlier summary's pinned request.
+pub fn pinned_request(old: &[Value], kept: &[Value]) -> Option<String> {
+    if kept.iter().any(is_turn_start) {
+        return None;
+    }
+    let opening = old
+        .iter()
+        .rev()
+        .find(|m| is_turn_start(m) && !text_of(m).starts_with(SUMMARY_HEAD))
+        .map(text_of);
+    let text = opening.or_else(|| {
+        let prev = previous_summary(old)?;
+        let (_, pinned) = prev.split_once(PINNED)?;
+        let pinned = pinned.trim();
+        Some(
+            pinned
+                .strip_prefix(PIN_NOTE)
+                .unwrap_or(pinned)
+                .trim()
+                .to_owned(),
+        )
+    })?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.chars().take(PIN_MAX).collect())
+}
+
+/// `summary` without the pinned request that ends it.
+pub fn without_pinned(summary: &str) -> &str {
+    summary.split(PINNED).next().unwrap_or_default().trim_end()
+}
+
+/// `summary` with the pinned request (if any) under it; a pinned block the
+/// summarizer copied from an earlier summary is replaced, not repeated.
+pub fn with_pinned(summary: &str, pinned: Option<&str>) -> String {
+    let body = without_pinned(summary);
+    match pinned {
+        Some(request) => format!("{body}\n\n{PINNED}\n{PIN_NOTE}\n\n{request}"),
+        None => body.to_owned(),
+    }
+}
+
 /// Where to cut: the index of the first kept message, or `None` if there is
 /// nothing worth compacting.
 pub fn cut_point(messages: &[Value], keep_turns: usize, keep_messages: usize) -> Option<usize> {
-    let is_turn_start = |m: &Value| {
-        m["role"] == "user"
-            && m["content"]
-                .as_array()
-                .is_some_and(|c| c.iter().all(|b| b["type"] != "tool_result"))
-    };
     let turns: Vec<usize> = (0..messages.len())
         .filter(|&i| is_turn_start(&messages[i]))
         .collect();
@@ -156,10 +227,13 @@ pub fn render(messages: &[Value]) -> String {
     out
 }
 
+/// How the session store opens a summary message.
+const SUMMARY_HEAD: &str = "[Summary of the earlier conversation";
+
 /// The body of an earlier compaction's summary, if `old` starts with one.
 pub fn previous_summary(old: &[Value]) -> Option<String> {
     let text = old.first()?["content"][0]["text"].as_str()?;
-    let body = text.strip_prefix("[Summary of the earlier conversation")?;
+    let body = text.strip_prefix(SUMMARY_HEAD)?;
     Some(body.split_once('\n').map_or("", |(_, b)| b).to_owned())
 }
 
@@ -173,8 +247,9 @@ pub fn truncate_note(old: &[Value]) -> String {
         count("assistant"),
         count("tool")
     );
+    // The pinned request ends a summary; it is pinned again after this.
     match previous_summary(old) {
-        Some(prev) => format!("{prev}\n{note}"),
+        Some(prev) => format!("{}\n{note}", without_pinned(&prev)),
         None => note,
     }
 }
@@ -182,7 +257,10 @@ pub fn truncate_note(old: &[Value]) -> String {
 const SUMMARIZE: &str = "Summarize the conversation below for an agent that will continue it \
 without seeing the original. Keep: the user's requests (quote the latest one verbatim), \
 decisions made, files read or changed and what changed, commands run and their outcomes, \
-errors still open, and what remains to do. Be concrete and brief; no preamble.";
+errors still open, and what remains to do toward the user's request. Things the agent \
+came across along the way (other tasks, other sessions' work) are not requests: never \
+describe them, or the agent's own plans, as what the user asked for. Be concrete and \
+brief; no preamble.";
 
 async fn call(service: &str, method: &str, args: Value) -> Result<Value, String> {
     let out = host::call_service(service.into(), method.into(), args.to_string()).await?;
@@ -253,6 +331,7 @@ async fn maybe_compact(settings: &Settings, force: bool) -> Result<Value, String
             (text, "summarize")
         }
     };
+    let summary = with_pinned(&summary, pinned_request(old, &messages[cut..]).as_deref());
     let tokens_after = estimate(&messages[cut..]) + summary.len() as u64 / 4;
     host::emit(
         "context.compacted",
@@ -310,6 +389,97 @@ mod tests {
     }
     fn tool() -> Value {
         json!({ "role": "tool", "content": [{ "type": "tool_result", "call_id": "c", "output": "o" }] })
+    }
+
+    #[test]
+    fn a_long_turn_keeps_its_request_verbatim_through_every_compaction() {
+        // One long turn: the request is in the compacted part.
+        let mut turn = vec![
+            user("earlier question"),
+            assistant(),
+            user("write the plan as a markdown file"),
+        ];
+        for _ in 0..6 {
+            turn.extend([assistant(), tool()]);
+        }
+        let cut = cut_point(&turn, 2, 6).unwrap();
+        let (old, kept) = turn.split_at(cut);
+        let pinned = pinned_request(old, kept);
+        assert_eq!(pinned.as_deref(), Some("write the plan as a markdown file"));
+        // The summarizer swapped in its own plan; the request stays on top
+        // of what the agent reads next.
+        let summary = with_pinned(
+            "**Current request:** look at the pending worktree",
+            pinned.as_deref(),
+        );
+        assert!(
+            summary.ends_with(&format!("{PIN_NOTE}\n\nwrite the plan as a markdown file")),
+            "{summary}"
+        );
+
+        // The next compaction sees only the summary: the request carries
+        // forward once, not twice, whatever the summarizer copied.
+        let mut next = vec![user(&format!("{SUMMARY_HEAD}, compacted]\n{summary}"))];
+        for _ in 0..6 {
+            next.extend([assistant(), tool()]);
+        }
+        let cut = cut_point(&next, 2, 6).unwrap();
+        let (old, kept) = next.split_at(cut);
+        let again = pinned_request(old, kept);
+        assert_eq!(again.as_deref(), Some("write the plan as a markdown file"));
+        let resummarized = with_pinned(&summary, again.as_deref());
+        assert_eq!(resummarized.matches(PINNED).count(), 1, "{resummarized}");
+        assert_eq!(resummarized.matches(PIN_NOTE).count(), 1);
+    }
+
+    #[test]
+    fn truncate_notes_keep_counting_under_a_pinned_request() {
+        let mut turn = vec![user("read it eight times")];
+        for _ in 0..4 {
+            turn.extend([assistant(), tool()]);
+        }
+        let first = with_pinned(&truncate_note(&turn[..3]), Some("read it eight times"));
+        let mut next = vec![user(&format!("{SUMMARY_HEAD}, compacted]\n{first}"))];
+        next.extend([assistant(), tool(), assistant()]);
+        let second = with_pinned(
+            &truncate_note(&next[..3]),
+            pinned_request(&next[..3], &next[3..]).as_deref(),
+        );
+        assert_eq!(second.matches("(Dropped").count(), 2, "{second}");
+        assert!(second.ends_with("\n\nread it eight times"), "{second}");
+        assert_eq!(second.matches(PINNED).count(), 1);
+    }
+
+    #[test]
+    fn a_cut_between_turns_pins_nothing() {
+        let turns = [
+            user("a"),
+            assistant(),
+            tool(),
+            user("b"),
+            assistant(),
+            user("c"),
+            assistant(),
+        ];
+        let cut = cut_point(&turns, 2, 6).unwrap();
+        let (old, kept) = turns.split_at(cut);
+        assert_eq!(
+            pinned_request(old, kept),
+            None,
+            "the request is still in view"
+        );
+        assert_eq!(with_pinned("summary", None), "summary");
+        // A long request is capped.
+        let long = vec![
+            user(&"x".repeat(PIN_MAX + 10)),
+            assistant(),
+            tool(),
+            assistant(),
+        ];
+        assert_eq!(
+            pinned_request(&long[..1], &long[1..]).unwrap().len(),
+            PIN_MAX
+        );
     }
 
     #[test]
