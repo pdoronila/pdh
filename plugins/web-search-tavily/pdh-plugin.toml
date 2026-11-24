@@ -1,0 +1,19 @@
+[plugin]
+id = "pdh.web.search.tavily"
+version = "0.1.0"
+kind = "wasm"
+artifact = "web_search_tavily.wasm"
+world = "service-plugin"
+
+# One provider in the web-search-provider@1 collection (ADR 0028): one key,
+# one API host. `web-search` calls it; nothing else does.
+[services]
+provide = ["web-search-provider@1"]
+
+[capabilities]
+net = ["api.tavily.com:443", "localhost:*", "127.0.0.1:*"]
+# A ceiling: the profile grants the one variable `key_env` names.
+env = ["*_API_KEY"]
+
+[config]
+schema = "config.schema.json"

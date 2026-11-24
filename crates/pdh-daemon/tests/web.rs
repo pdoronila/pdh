@@ -23,6 +23,18 @@ impl Drop for Killed {
     }
 }
 
+/// The text inside the `<untrusted>` wrapper of a finished tool call.
+fn untrusted_text(done: &Value) -> String {
+    let text = done["output"].as_str().unwrap();
+    text.split_once('\n')
+        .unwrap()
+        .1
+        .rsplit_once("\n</untrusted>")
+        .unwrap()
+        .0
+        .to_owned()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn search_then_fetch_with_fallbacks() {
     let dir = TempDir::new().unwrap();
@@ -75,8 +87,21 @@ config = {{ allow_local = true, providers = ["local", "jina"], jina_base = "{bas
 [[plugin]]
 slot = "web-search"
 wasm = "{d}/web-search"
-env = ["TAVILY_API_KEY", "EXA_API_KEY"]
-config = {{ tavily_base = "{base}/tavily", exa_base = "{base}/exa" }}
+config = {{ providers = ["tavily", "exa"] }}
+
+[[plugin]]
+slot = "web-search-tavily"
+wasm = "{d}/web-search-tavily"
+as = "web-search-provider@1"
+env = ["TAVILY_API_KEY"]
+config = {{ base_url = "{base}/tavily" }}
+
+[[plugin]]
+slot = "web-search-exa"
+wasm = "{d}/web-search-exa"
+as = "web-search-provider@1"
+env = ["EXA_API_KEY"]
+config = {{ base_url = "{base}/exa" }}
 
 [[plugin]]
 slot = "cost"
@@ -141,15 +166,35 @@ wasm = "{d}/cost-panel"
             .unwrap()
             .starts_with("<untrusted source=\"web.search\">")
     );
-    let search = inner(0);
-    assert_eq!(search["provider"], "exa");
+    let search = untrusted_text(done[0]);
     assert!(
-        search["tried"][0]["error"]
-            .as_str()
-            .unwrap()
-            .contains("429")
+        search.starts_with("[1] Tabs in ratatui\n    https://docs.rs/ratatui/latest/ratatui/widgets/struct.Tabs.html\n    A widget that displays a horizontal set of Tabs.\n"),
+        "{search}"
     );
-    assert_eq!(search["results"][0]["title"], "Tabs in ratatui");
+    assert!(search.contains("[2] ratatui examples"), "{search}");
+    // Tavily is rate limited, then Exa answers: one attempt event each, with
+    // a class and no key.
+    let attempts: Vec<(&str, bool, &str)> = events
+        .iter()
+        .filter(|e| e.topic == "web.search.attempt")
+        .map(|e| {
+            (
+                e.payload["provider"].as_str().unwrap(),
+                e.payload["ok"].as_bool().unwrap(),
+                e.payload["error_class"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        attempts,
+        [("tavily", false, "rate_limited"), ("exa", true, "")]
+    );
+    assert!(
+        events
+            .iter()
+            .filter(|e| e.topic == "web.search.attempt")
+            .all(|e| e.payload["latency_ms"].is_u64())
+    );
     let credits = events.iter().find(|e| e.topic == "web.credits").unwrap();
     assert_eq!(
         (
@@ -279,7 +324,13 @@ async fn keyless_firecrawl_search() {
 [[plugin]]
 slot = "web-search"
 wasm = "{d}/web-search"
-config = {{ providers = ["firecrawl"], firecrawl_base = "{base}/firecrawl" }}
+config = {{ providers = ["firecrawl"] }}
+
+[[plugin]]
+slot = "web-search-firecrawl"
+wasm = "{d}/web-search-firecrawl"
+as = "web-search-provider@1"
+config = {{ base_url = "{base}/firecrawl" }}
 "#
     );
     let profile_path = dir.path().join("web.toml");
@@ -316,26 +367,16 @@ config = {{ providers = ["firecrawl"], firecrawl_base = "{base}/firecrawl" }}
     );
     let text = done["output"].as_str().unwrap();
     assert!(text.starts_with("<untrusted source=\"web.search\">"));
-    let body = text
-        .split_once('\n')
-        .unwrap()
-        .1
-        .rsplit_once("\n</untrusted>")
-        .unwrap()
-        .0;
-    let search: Value = serde_json::from_str(body).unwrap();
-    assert_eq!(search["provider"], "firecrawl");
-    assert_eq!(search["results"][0]["title"], "Tabs in ratatui (fake)");
     assert_eq!(
-        search["results"][0]["snippet"],
-        "A widget that displays tabs."
+        untrusted_text(done),
+        "[1] Tabs in ratatui (fake)\n    https://fake.example/ratatui/tabs\n    A widget that displays tabs.\n\n[2] ratatui example (fake)\n    https://fake.example/ratatui/examples\n    Tab example.\n"
     );
-    assert!(
-        search["tried"]
-            .as_array()
-            .is_none_or(|t| t.iter().all(|e| e["provider"] == "firecrawl")),
-        "{search}"
-    );
+    let attempts: Vec<_> = events
+        .iter()
+        .filter(|e| e.topic == "web.search.attempt")
+        .collect();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].payload["provider"], "firecrawl");
     let credits = events.iter().find(|e| e.topic == "web.credits").unwrap();
     assert_eq!(credits.payload["provider"], "firecrawl");
     assert_eq!(credits.payload["credits"].as_f64(), Some(2.0));

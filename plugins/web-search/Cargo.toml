@@ -9,7 +9,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 serde_json.workspace = true
+web-core = { path = "../web-core" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-pdh-guest.workspace = true
 wit-bindgen.workspace = true

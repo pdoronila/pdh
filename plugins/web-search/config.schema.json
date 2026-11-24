@@ -3,9 +3,10 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "providers": { "type": "array", "items": { "enum": ["tavily", "exa", "firecrawl"] }, "description": "Tried in order (default tavily, exa, firecrawl)" },
-    "tavily_base": { "type": "string", "description": "Default https://api.tavily.com" },
-    "exa_base": { "type": "string", "description": "Default https://api.exa.ai" },
-    "firecrawl_base": { "type": "string", "description": "Default https://api.firecrawl.dev" }
+    "providers": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Provider names tried in order, matched against each web-search-provider@1's name (default tavily, exa, firecrawl). A name with no mounted provider is skipped."
+    }
   }
 }

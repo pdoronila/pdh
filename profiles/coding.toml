@@ -117,10 +117,26 @@ slot = "web-fetch"
 wasm = "../plugins-dist/web-fetch"
 env = ["JINA_API_KEY", "FIRECRAWL_API_KEY"]
 
+# web.search asks the web-search-provider@1 collection below, in this order
+# (ADR 0028); each provider holds one key and reaches one host.
 [[plugin]]
 slot = "web-search"
 wasm = "../plugins-dist/web-search"
-env = ["TAVILY_API_KEY", "EXA_API_KEY"]
+config = { providers = ["tavily", "exa"] }
+
+[[plugin]]
+slot = "web-search-tavily"
+wasm = "../plugins-dist/web-search-tavily"
+as = "web-search-provider@1"
+env = ["TAVILY_API_KEY"]
+config = { key_env = "TAVILY_API_KEY" }
+
+[[plugin]]
+slot = "web-search-exa"
+wasm = "../plugins-dist/web-search-exa"
+as = "web-search-provider@1"
+env = ["EXA_API_KEY"]
+config = { key_env = "EXA_API_KEY" }
 
 [[plugin]]
 slot = "agents"

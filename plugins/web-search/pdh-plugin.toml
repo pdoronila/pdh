@@ -5,12 +5,9 @@ kind = "wasm"
 artifact = "web_search.wasm"
 world = "tool-plugin"
 
+# web.search asks the web-search-provider@1 collection (web-search-tavily,
+# -exa, -firecrawl: ADR 0028), in the order `providers` names. This plugin
+# holds no key and has no network access of its own.
 [services]
 provide = ["tool@1"]
-
-[capabilities]
-net = ["api.tavily.com:443", "api.exa.ai:443", "api.firecrawl.dev:443", "localhost:*", "127.0.0.1:*"]
-env = ["TAVILY_API_KEY", "EXA_API_KEY", "FIRECRAWL_API_KEY"]
-
-[config]
-schema = "config.schema.json"
+optional = ["web-search-provider@1"]

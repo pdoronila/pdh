@@ -1,0 +1,9 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "key_env": { "type": "string", "description": "Environment variable holding the API key (default FIRECRAWL_API_KEY). The profile must grant it in `env`." },
+    "base_url": { "type": "string", "description": "Default https://api.firecrawl.dev" }
+  }
+}

@@ -168,6 +168,8 @@ pub fn collections() -> Vec<ServiceName> {
         svc("prompt-section@1"),
         svc("skill@1"),
         svc("model-provider@1"),
+        // Web search backends, one plugin per provider (ADR 0028).
+        svc("web-search-provider@1"),
         // Composer commands: commands-core and any plugin's own
         // (`/pipeline`), ADR 0014.
         svc("command@1"),

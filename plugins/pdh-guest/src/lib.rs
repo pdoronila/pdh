@@ -84,6 +84,30 @@ pub mod http {
         request(Method::Post, url, headers, Some(body)).await
     }
 
+    /// POSTs a JSON `body` and reads the answer (at most `cap` bytes) as JSON:
+    /// `(status, body)`. A body that isn't JSON comes back as a string of its
+    /// first 300 characters.
+    pub async fn post_json(
+        url: &str,
+        headers: &[(String, String)],
+        body: &serde_json::Value,
+        cap: usize,
+    ) -> Result<(u16, serde_json::Value), String> {
+        let mut r = post(url, headers, body.to_string().into_bytes()).await?;
+        let status = r.status;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = r.chunk().await {
+            bytes.extend(chunk);
+            if bytes.len() > cap {
+                break;
+            }
+        }
+        let v = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            serde_json::Value::String(String::from_utf8_lossy(&bytes).chars().take(300).collect())
+        });
+        Ok((status, v))
+    }
+
     /// GETs `url`; returns as soon as the response head arrives.
     pub async fn get(url: &str, headers: &[(String, String)]) -> Result<Streaming, String> {
         request(Method::Get, url, headers, None).await
