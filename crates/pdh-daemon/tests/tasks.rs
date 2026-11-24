@@ -164,7 +164,14 @@ async fn an_old_worktree_is_imported_merged_from_its_button_and_seen_everywhere(
         })
         .await
         .unwrap();
-    assert!(out.is_null(), "{out}");
+    // It answers at once that it started (the gates run in the background).
+    assert!(
+        out["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("Checking and merging `sub-ab12cd34`"),
+        "{out}"
+    );
     let events = until(&mut notices, view_with("Merged · 1")).await;
     let merged = events
         .iter()
@@ -184,6 +191,23 @@ async fn an_old_worktree_is_imported_merged_from_its_button_and_seen_everywhere(
         .output()
         .unwrap();
     assert!(branches.stdout.is_empty(), "and its branch");
+
+    // A click that can't start says why, rather than nothing.
+    for command in ["merge", "check"] {
+        let out = client
+            .call(proto::UiCommand {
+                session_id: id.clone(),
+                plugin: "pdh.tasks".into(),
+                command: command.into(),
+                args: json!({ "id": "sub-ab12cd34" }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            out["note"], "`sub-ab12cd34` is already merged.",
+            "{command}: {out}"
+        );
+    }
 
     // A second session reads the same list.
     let other = session(&client, &profile, &repo).await;

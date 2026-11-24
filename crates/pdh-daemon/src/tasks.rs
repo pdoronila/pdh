@@ -680,6 +680,24 @@ fn task_card(t: &Task, factory: bool) -> Value {
     json!({ "type": "panel", "title": t.title, "children": lines })
 }
 
+/// Why a task can't be checked or merged (`what`) now.
+fn not_ready(t: &Task, what: &str) -> String {
+    let short = |s: &str| s.chars().take(8).collect::<String>();
+    match t.status {
+        Status::Pending => format!(
+            "`{}` is still running (session {}): {what} it when it finishes.",
+            t.id,
+            short(t.child_session.as_deref().unwrap_or(&t.session))
+        ),
+        Status::Merging => format!("`{}` is already being checked or merged.", t.id),
+        Status::Merged => format!("`{}` is already merged.", t.id),
+        Status::Done if t.files.is_empty() => {
+            format!("`{}` changed no files: there is nothing to {what}.", t.id)
+        }
+        other => format!("`{}` has nothing to {what} ({other:?}).", t.id),
+    }
+}
+
 /// How many tasks want attention: running, or done and waiting to merge.
 pub fn attention(tasks: &[Task]) -> usize {
     tasks
@@ -941,6 +959,18 @@ impl Shared {
         }
     }
 
+    /// A button's check or merge that stopped on an error before it said
+    /// why on the card: the card says it, and offers the buttons again.
+    fn stopped(&self, id: &str, why: String) {
+        if let Some(mut t) = self.store.get(id).filter(|t| t.status == Status::Merging) {
+            t.status = Status::Done;
+            t.note = Some(why);
+            if let Err(error) = self.put(&mut t) {
+                tracing::warn!(%error, id, "tasks: could not record why it stopped");
+            }
+        }
+    }
+
     fn task(&self, input: &Value) -> Result<Task, String> {
         let id = input["id"]
             .as_str()
@@ -951,13 +981,16 @@ impl Shared {
     /// Runs the factory's checks and review on a task without merging
     /// (the **Check** button, `task.check`).
     async fn check(self: &Arc<Self>, id: &str, which: Which) -> Result<String, String> {
-        let mut task = self.store.get(id).ok_or_else(|| format!("no task {id}"))?;
+        let task = self.store.get(id).ok_or_else(|| format!("no task {id}"))?;
         if !task.mergeable() {
-            return Err(format!(
-                "task {id} has nothing to check ({:?})",
-                task.status
-            ));
+            return Err(not_ready(&task, "check"));
         }
+        self.check_task(task, which).await
+    }
+
+    /// [`Self::check`] on a task already found mergeable (the button marks
+    /// it started first).
+    async fn check_task(self: &Arc<Self>, mut task: Task, which: Which) -> Result<String, String> {
         // Say why nothing would run, rather than "passed".
         let why = if !self.factory {
             Some("the factory is off in this session: turn it on with /patch factory".to_owned())
@@ -971,6 +1004,7 @@ impl Shared {
             None
         };
         if let Some(why) = why {
+            task.status = Status::Done;
             task.note = Some(why.clone());
             self.put(&mut task)?;
             return Err(why);
@@ -1167,13 +1201,17 @@ impl Shared {
     /// Merges a task, after the factory's gates and the eval gate when its
     /// repo has them. Returns what to tell the person or model.
     async fn merge(self: &Arc<Self>, id: &str) -> Result<String, String> {
-        let mut task = self.store.get(id).ok_or_else(|| format!("no task {id}"))?;
+        let task = self.store.get(id).ok_or_else(|| format!("no task {id}"))?;
         if !task.mergeable() {
-            return Err(format!(
-                "task {id} has nothing to merge ({:?})",
-                task.status
-            ));
+            return Err(not_ready(&task, "merge"));
         }
+        self.merge_task(task).await
+    }
+
+    /// [`Self::merge`] on a task already found mergeable.
+    async fn merge_task(self: &Arc<Self>, mut task: Task) -> Result<String, String> {
+        let id = task.id.clone();
+        let id = id.as_str();
         // Parts that passed for this commit under this project file (a
         // Check, a pipeline's check and review stages) are not run again;
         // the eval gate, which Check doesn't run, always is.
@@ -1429,27 +1467,38 @@ impl Ui {
         }
         let mut task = s.task(args)?;
         match name {
-            "merge" => {
-                // The gate can take minutes: run it in the background; the
-                // view shows the task as merging, then merged or why not.
-                let shared = Arc::clone(s);
-                let id = task.id.clone();
+            // The gates can take minutes, so they run in the background. The
+            // click answers at once: why it can't start (and the card is
+            // redrawn, in case it was out of date), or that it started, with
+            // the card showing each step, then merged or why not.
+            "merge" | "check" => {
+                if !task.mergeable() {
+                    s.publish();
+                    return Err(not_ready(&task, name));
+                }
+                task.status = Status::Merging;
+                task.note = Some(format!("{name}: starting…"));
+                s.put(&mut task)?;
+                let said = if name == "merge" {
+                    "Checking and merging"
+                } else {
+                    "Checking"
+                };
+                let note = format!("{said} `{}`: the Tasks panel shows each step.", task.id);
+                let (shared, name) = (Arc::clone(s), name.to_owned());
                 tokio::spawn(async move {
-                    if let Err(error) = shared.merge(&id).await {
-                        tracing::info!(%error, id, "tasks: not merged");
+                    let id = task.id.clone();
+                    let out = if name == "merge" {
+                        shared.merge_task(task).await
+                    } else {
+                        shared.check_task(task, Which::CHECK).await
+                    };
+                    if let Err(why) = out {
+                        tracing::info!(%why, id, "tasks: {name} stopped");
+                        shared.stopped(&id, why);
                     }
                 });
-                Ok(Value::Null)
-            }
-            "check" => {
-                let shared = Arc::clone(s);
-                let id = task.id.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = shared.check(&id, Which::CHECK).await {
-                        tracing::info!(%error, id, "tasks: checks did not pass");
-                    }
-                });
-                Ok(Value::Null)
+                Ok(json!({ "note": note }))
             }
             // Unmerged work asks once; a clean-up of nothing to lose does not.
             "discard"
