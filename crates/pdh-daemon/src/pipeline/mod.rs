@@ -22,6 +22,8 @@
 
 pub mod def;
 mod run;
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

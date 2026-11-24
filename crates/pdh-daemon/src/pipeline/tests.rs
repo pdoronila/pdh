@@ -1,0 +1,788 @@
+//! The fold, and the engine driving runs against fake `sessions@1`,
+//! `tasks@1` and `tool-registry@1` in a real kernel: no daemon, no model.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use pdh_kernel::{
+    BoxError, BoxFuture, Context, Kernel, KernelBuilder, Manifest, Plugin, ServiceError, ServiceObj,
+};
+use serde_json::{Value, json};
+
+use super::def::Def;
+use super::{PipelinePlugin, Runs, svc};
+
+// ---- the fold --------------------------------------------------------------
+
+fn def(v: Value) -> Def {
+    Def::from_value(&v).unwrap()
+}
+
+fn two_agents() -> Def {
+    def(json!({ "stage": [
+        { "id": "write", "kind": "agent", "prompt": "write {{input}}" },
+        { "id": "judge", "kind": "agent", "prompt": "judge", "output": "json",
+          "on_fail": { "goto": "write", "max": 2, "say": "again" } },
+    ] }))
+}
+
+#[test]
+fn the_fold_follows_a_run_through_loops_retry_and_its_end() {
+    let mut runs = Runs::default();
+    let mut apply = |topic: &str, p: Value| runs.apply(topic, &p, "t");
+    let d = serde_json::to_value(two_agents()).unwrap();
+    // Events for a run nobody started, or a start with a bad definition,
+    // change nothing.
+    apply(
+        "pipeline.stage.started",
+        json!({ "run": "ghost", "stage": "write" }),
+    );
+    apply(
+        "pipeline.run.started",
+        json!({ "run": "bad", "def": { "stage": 3 } }),
+    );
+    apply(
+        "pipeline.run.started",
+        json!({ "run": "r1", "name": "two", "def": d, "input": "x", "repo": "/r", "base": "main", "depth": 0 }),
+    );
+    apply(
+        "pipeline.stage.started",
+        json!({ "run": "r1", "stage": "write", "session": "s1" }),
+    );
+    apply(
+        "pipeline.stage.finished",
+        json!({ "run": "r1", "stage": "write", "status": "ok", "result": { "text": "w" } }),
+    );
+    apply(
+        "pipeline.stage.started",
+        json!({ "run": "r1", "stage": "judge", "session": "s2" }),
+    );
+    apply(
+        "pipeline.stage.finished",
+        json!({ "run": "r1", "stage": "judge", "status": "failed", "reason": "no json" }),
+    );
+    apply(
+        "pipeline.stage.retry",
+        json!({ "run": "r1", "stage": "judge", "attempt": 1 }),
+    );
+    apply(
+        "pipeline.stage.reset",
+        json!({ "run": "r1", "stages": ["judge"] }),
+    );
+    drop(apply);
+    assert!(!runs.0.contains_key("ghost") && !runs.0.contains_key("bad"));
+    let r = &runs.0["r1"];
+    assert_eq!(
+        (r.status.as_str(), r.depth, r.base.as_str()),
+        ("running", 0, "main")
+    );
+    assert_eq!(r.attempts[&("judge".to_owned(), None)], 1);
+    assert!(r.stage("judge", None).is_none(), "a reset stage is gone");
+    let w = r.stage("write", None).unwrap();
+    assert_eq!(
+        (w.status.as_str(), w.session.as_deref()),
+        ("ok", Some("s1"))
+    );
+    assert_eq!(r.context(None)["stages"]["write"]["text"], "w");
+
+    // It fails; a retry resumes one stage, resets another, clears attempts.
+    let mut apply = |topic: &str, p: Value| runs.apply(topic, &p, "t");
+    apply(
+        "pipeline.stage.started",
+        json!({ "run": "r1", "stage": "judge", "session": "s3" }),
+    );
+    apply(
+        "pipeline.stage.finished",
+        json!({ "run": "r1", "stage": "judge", "status": "failed", "reason": "no json" }),
+    );
+    apply(
+        "pipeline.stage.finished",
+        json!({ "run": "r1", "stage": "write", "status": "failed", "reason": "broke" }),
+    );
+    apply(
+        "pipeline.stage.retry",
+        json!({ "run": "r1", "stage": "judge" }),
+    );
+    apply(
+        "pipeline.run.finished",
+        json!({ "run": "r1", "status": "failed", "reason": "judge: no json" }),
+    );
+    drop(apply);
+    let r = &runs.0["r1"];
+    assert_eq!(
+        (r.status.as_str(), r.reason.as_deref()),
+        ("failed", Some("judge: no json"))
+    );
+    runs.apply(
+        "pipeline.run.retried",
+        &json!({ "run": "r1", "resume": [{ "stage": "judge", "item": null }],
+                 "reset": [{ "stage": "write", "item": null }] }),
+        "t",
+    );
+    let r = &runs.0["r1"];
+    assert_eq!((r.status.as_str(), r.reason.as_deref()), ("running", None));
+    assert!(r.attempts.is_empty());
+    assert!(r.stage("write", None).is_none());
+    let j = r.stage("judge", None).unwrap();
+    assert_eq!(
+        (j.status.as_str(), j.session.as_deref()),
+        ("retry", Some("s3"))
+    );
+
+    runs.apply(
+        "pipeline.run.cancelled",
+        &json!({ "run": "r1", "reason": "cancelled" }),
+        "t",
+    );
+    assert_eq!(runs.0["r1"].status, "cancelled");
+
+    // Fan-out items are stages of their own.
+    runs.apply(
+        "pipeline.stage.started",
+        &json!({ "run": "r1", "stage": "write", "item": 1, "session": "a" }),
+        "t",
+    );
+    runs.apply(
+        "pipeline.stage.started",
+        &json!({ "run": "r1", "stage": "write", "item": 0, "session": "b" }),
+        "t",
+    );
+    let r = &runs.0["r1"];
+    assert_eq!(
+        r.stage("write", Some(1)).unwrap().session.as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        r.stage("write", Some(0)).unwrap().session.as_deref(),
+        Some("b")
+    );
+}
+
+// ---- fakes -----------------------------------------------------------------
+
+/// What a fake session's turn ends with.
+#[derive(Clone)]
+enum Turn {
+    Answer(String),
+    Fail(String),
+}
+
+#[derive(Default)]
+struct FakeSession {
+    stage: String,
+    turns: Vec<Turn>,
+    /// The task, then every message sent to it.
+    said: Vec<String>,
+}
+
+/// What a script is told about a turn: the stage, its turn count over all
+/// of that stage's sessions (1-based), and the turn's number in its session.
+type Script = dyn Fn(&str, usize, usize) -> Turn + Send + Sync;
+
+/// `sessions@1` answering from a script.
+struct Sessions {
+    script: Box<Script>,
+    all: Mutex<Vec<(String, FakeSession)>>,
+}
+
+impl Sessions {
+    fn new(script: impl Fn(&str, usize, usize) -> Turn + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            script: Box::new(script),
+            all: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// A session that already exists (as after a restart).
+    fn add(&self, id: &str, stage: &str, turns: Vec<Turn>) {
+        self.all.lock().unwrap().push((
+            id.to_owned(),
+            FakeSession {
+                stage: stage.to_owned(),
+                turns,
+                said: Vec::new(),
+            },
+        ));
+    }
+
+    /// A turn you took in that session yourself.
+    fn push(&self, id: &str, turn: Turn) {
+        let mut all = self.all.lock().unwrap();
+        all.iter_mut()
+            .find(|(i, _)| i == id)
+            .unwrap()
+            .1
+            .turns
+            .push(turn);
+    }
+
+    /// `(session, stage, what it was told)`, in start order.
+    fn log(&self) -> Vec<(String, String, Vec<String>)> {
+        self.all
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, s)| (id.clone(), s.stage.clone(), s.said.clone()))
+            .collect()
+    }
+
+    fn turn_json(t: Option<&Turn>) -> Value {
+        match t {
+            Some(Turn::Answer(text)) => json!({ "status": "finished", "text": text }),
+            Some(Turn::Fail(e)) => json!({ "status": "failed", "error": e }),
+            None => json!({ "status": "idle" }),
+        }
+    }
+
+    fn handle(&self, method: &str, a: &Value) -> Value {
+        let mut all = self.all.lock().unwrap();
+        let id = a["id"].as_str().unwrap_or_default().to_owned();
+        if method == "start" {
+            assert_eq!(a["child"], true, "stage sessions are children");
+            assert_eq!(a["notify"], false);
+            let stage = a["title"]
+                .as_str()
+                .unwrap()
+                .rsplit(": ")
+                .next()
+                .unwrap()
+                .to_owned();
+            let id = format!("s{}", all.len() + 1);
+            let first = (self.script)(&stage, stage_turns(&all, &stage) + 1, 1);
+            all.push((
+                id.clone(),
+                FakeSession {
+                    stage,
+                    turns: vec![first],
+                    said: vec![a["task"].as_str().unwrap_or_default().to_owned()],
+                },
+            ));
+            return json!({ "id": id });
+        }
+        let stage = all
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, s)| s.stage.clone())
+            .expect("a known session");
+        let nth = stage_turns(&all, &stage) + 1;
+        let s = &mut all
+            .iter_mut()
+            .find(|(i, _)| *i == id)
+            .expect("a known session")
+            .1;
+        match method {
+            "send" => {
+                s.said
+                    .push(a["text"].as_str().unwrap_or_default().to_owned());
+                let n = s.turns.len() + 1;
+                s.turns.push((self.script)(&stage, nth, n));
+                json!({ "turn": n })
+            }
+            "wait" => match a["turn"].as_u64() {
+                Some(n) => Self::turn_json(s.turns.get(n as usize - 1)),
+                None => Self::turn_json(s.turns.last()),
+            },
+            "read" => {
+                let (ended, answered) = match s.turns.last() {
+                    Some(Turn::Answer(t)) => ("finished", json!(t)),
+                    Some(Turn::Fail(_)) => ("failed", Value::Null),
+                    None => ("none", Value::Null),
+                };
+                json!([{ "ended": ended, "answered": answered }])
+            }
+            other => panic!("sessions@1.{other}"),
+        }
+    }
+}
+
+fn stage_turns(all: &[(String, FakeSession)], stage: &str) -> usize {
+    all.iter()
+        .filter(|(_, s)| s.stage == stage)
+        .map(|(_, s)| s.turns.len())
+        .sum()
+}
+
+/// `tool-registry@1.ask`: approves or not, and remembers what it was asked.
+struct Registry {
+    approve: bool,
+    asked: Mutex<Vec<Value>>,
+}
+
+type Handler = dyn Fn(&str, &Value) -> Value + Send + Sync;
+
+/// One fake service object, by closure.
+struct Fake(Box<Handler>);
+
+impl ServiceObj for Fake {
+    fn call<'a>(
+        &'a self,
+        method: &'a str,
+        args: Value,
+    ) -> BoxFuture<'a, Result<Value, ServiceError>> {
+        let out = (self.0)(method, &args);
+        Box::pin(async move { Ok(out) })
+    }
+}
+
+/// A plugin that provides the fakes, and keeps its context so a test can
+/// reach the pipeline's tools.
+struct Rig {
+    manifest: Manifest,
+    sessions: Arc<Sessions>,
+    registry: Arc<Registry>,
+    ctx: OnceLock<Context>,
+}
+
+impl Plugin for Rig {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+    fn apply(&self, ctx: &Context) -> Result<(), BoxError> {
+        let s = Arc::clone(&self.sessions);
+        ctx.provide(
+            svc("sessions@1"),
+            Arc::new(Fake(Box::new(move |m, a| s.handle(m, a)))),
+        )?;
+        let r = Arc::clone(&self.registry);
+        ctx.provide(
+            svc("tool-registry@1"),
+            Arc::new(Fake(Box::new(move |m, a| {
+                assert_eq!(m, "ask");
+                assert_eq!(a["guarded"], true, "a gate is a guarded approval");
+                r.asked.lock().unwrap().push(a.clone());
+                json!({ "approved": r.approve })
+            }))),
+        )?;
+        ctx.provide(svc("tasks@1"), Arc::new(Fake(Box::new(|_, _| Value::Null))))?;
+        let _ = self.ctx.set(ctx.clone());
+        Ok(())
+    }
+}
+
+struct World {
+    _dir: tempfile::TempDir,
+    repo: PathBuf,
+    home: PathBuf,
+    log: PathBuf,
+    kernel: Kernel,
+    rig: Arc<Rig>,
+}
+
+fn git_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let ok = std::process::Command::new("sh")
+        .args(["-c", "git init -q -b main && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init"])
+        .current_dir(dir)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok, "git init");
+}
+
+impl World {
+    /// A kernel with the fakes and the pipeline plugin, on a fresh log or
+    /// (`resume`) the one at `dir`.
+    async fn new(
+        dir: tempfile::TempDir,
+        resume: bool,
+        sessions: Arc<Sessions>,
+        approve: bool,
+    ) -> Self {
+        let repo = dir.path().join("repo");
+        let home = dir.path().join("home");
+        let log = dir.path().join("session.jsonl");
+        if !resume {
+            git_repo(&repo);
+        }
+        let mut builder = KernelBuilder::new(&log).resume(resume);
+        for c in pdh_native::collections() {
+            builder = builder.collection(c);
+        }
+        let kernel = builder.start().unwrap();
+        let rig = Arc::new(Rig {
+            manifest: Manifest::new("test.rig", "0")
+                .provides(svc("sessions@1"))
+                .provides(svc("tool-registry@1"))
+                .provides(svc("tasks@1"))
+                .optionally(svc("tool@1")),
+            sessions,
+            registry: Arc::new(Registry {
+                approve,
+                asked: Mutex::new(Vec::new()),
+            }),
+            ctx: OnceLock::new(),
+        });
+        kernel
+            .mount(Arc::clone(&rig) as Arc<dyn Plugin>)
+            .await
+            .unwrap();
+        let plugin = PipelinePlugin::new(
+            "host".into(),
+            repo.clone(),
+            home.clone(),
+            log.clone(),
+            &json!({}),
+        );
+        kernel.mount(Arc::new(plugin)).await.unwrap();
+        kernel.settle().await.unwrap();
+        Self {
+            _dir: dir,
+            repo,
+            home,
+            log,
+            kernel,
+            rig,
+        }
+    }
+
+    async fn tool(&self, name: &str, input: Value) -> Value {
+        let ctx = self.rig.ctx.get().unwrap();
+        for t in ctx.inject_all(&svc("tool@1")).unwrap() {
+            let specs = t.call("specs", Value::Null).await.unwrap();
+            if specs.as_array().unwrap().iter().any(|s| s["name"] == name) {
+                let out = t
+                    .call("invoke", json!({ "name": name, "input": input }))
+                    .await
+                    .unwrap();
+                return out["result"].clone();
+            }
+        }
+        panic!("no tool {name}");
+    }
+
+    async fn run(&self, d: Value, input: &str) -> String {
+        let out = self
+            .tool(
+                "pipeline.run",
+                json!({ "definition": d, "input": input, "repo": self.repo }),
+            )
+            .await;
+        assert_eq!(out["status"], "ok", "{out}");
+        out["output"]["run"].as_str().unwrap().to_owned()
+    }
+
+    /// The run's status once it stops running.
+    async fn ended(&self, run: &str) -> Value {
+        for _ in 0..200 {
+            let s = self.tool("pipeline.status", json!({ "run": run })).await["output"].clone();
+            if s["status"] != "running" {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("{run} still running");
+    }
+
+    fn topics(&self) -> Vec<String> {
+        self.kernel.flush_log().unwrap();
+        crate::server::sessions::read_events(&self.log, 0)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.topic)
+            .filter(|t| t.starts_with("pipeline.") && t != "pipeline.view")
+            .collect()
+    }
+}
+
+/// A script by `(stage, its nth turn over all its sessions) → answer`; a
+/// turn it has no line for fails.
+fn answers(
+    map: &'static [(&'static str, usize, &'static str)],
+) -> impl Fn(&str, usize, usize) -> Turn + Send + Sync {
+    move |stage, n, _| {
+        map.iter()
+            .find(|(s, i, _)| *s == stage && *i == n)
+            .map_or_else(
+                || Turn::Fail(format!("no script for {stage} #{n}")),
+                |(_, _, t)| Turn::Answer((*t).to_owned()),
+            )
+    }
+}
+
+// ---- the driver ------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stages_run_in_order_with_templates_conditions_and_a_gate() {
+    let sessions = Sessions::new(answers(&[
+        (
+            "plan",
+            1,
+            "the plan\n```json\n{\"size\": \"small\", \"step\": \"rename\"}\n```",
+        ),
+        ("do", 1, "renamed"),
+    ]));
+    let w = World::new(
+        tempfile::tempdir().unwrap(),
+        false,
+        Arc::clone(&sessions),
+        true,
+    )
+    .await;
+    let run = w
+        .run(
+            json!({ "stage": [
+                { "id": "plan", "kind": "agent", "prompt": "plan {{input}}", "output": "json" },
+                { "id": "big", "kind": "agent", "prompt": "never", "when": "stages.plan.json.size == 'large'" },
+                { "id": "ok", "kind": "gate" },
+                { "id": "do", "kind": "agent", "prompt": "do {{stages.plan.json.step}}" },
+            ] }),
+            "the issue",
+        )
+        .await;
+    let s = w.ended(&run).await;
+    assert_eq!(s["status"], "ok", "{s}");
+
+    let log = sessions.log();
+    let told: Vec<(&str, &str)> = log
+        .iter()
+        .map(|(_, st, said)| (st.as_str(), said[0].as_str()))
+        .collect();
+    assert_eq!(
+        told,
+        [("plan", "plan the issue"), ("do", "do rename")],
+        "`big` was skipped"
+    );
+    let asked = w.rig.registry.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["call_id"], format!("pipeline:{run}:ok:0"));
+    assert!(
+        asked[0]["reason"].as_str().unwrap().contains("Done: plan"),
+        "{}",
+        asked[0]["reason"]
+    );
+
+    assert_eq!(
+        w.topics(),
+        [
+            "pipeline.run.started",
+            "pipeline.stage.started",  // plan
+            "pipeline.stage.finished", // plan
+            "pipeline.stage.finished", // big: skipped
+            "pipeline.gate.waiting",
+            "pipeline.gate.resolved",
+            "pipeline.stage.finished", // ok
+            "pipeline.stage.started",  // do
+            "pipeline.stage.finished",
+            "pipeline.run.finished",
+        ]
+    );
+    // Other sessions' views see the run.
+    let shared: Value = serde_json::from_str(
+        &std::fs::read_to_string(w.home.join("pipeline-runs").join(format!("{run}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        (shared["status"].as_str(), shared["session"].as_str()),
+        (Some("ok"), Some("host"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_gate_fails_the_run() {
+    let sessions = Sessions::new(answers(&[]));
+    let w = World::new(tempfile::tempdir().unwrap(), false, sessions, false).await;
+    let run = w
+        .run(json!({ "stage": [{ "id": "ok", "kind": "gate" }] }), "x")
+        .await;
+    let s = w.ended(&run).await;
+    assert_eq!(s["status"], "failed");
+    assert!(
+        s["reason"].as_str().unwrap().contains("not approved"),
+        "{s}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_stage_loops_back_to_an_earlier_session_then_gives_up() {
+    // `judge` wants JSON. Its first answer has none, so `write` is told why
+    // (in its own session), and `judge` runs again in a new session.
+    let sessions = Sessions::new(answers(&[
+        ("write", 1, "draft"),
+        ("judge", 1, "looks fine"),
+        ("write", 2, "draft two"),
+        ("judge", 2, "```json\n{\"ok\": true}\n```"),
+        // The second run: no JSON either time, and one loop allowed.
+        ("write", 3, "d3"),
+        ("judge", 3, "no json"),
+        ("write", 4, "d4"),
+        ("judge", 4, "still none"),
+    ]));
+    let w = World::new(
+        tempfile::tempdir().unwrap(),
+        false,
+        Arc::clone(&sessions),
+        true,
+    )
+    .await;
+    let d = json!({ "stage": [
+        { "id": "write", "kind": "agent", "prompt": "write {{input}}" },
+        { "id": "judge", "kind": "agent", "prompt": "judge {{stages.write.text}}", "output": "json",
+          "on_fail": { "goto": "write", "max": 1, "say": "fix: {{stages.judge.text}}" } },
+    ] });
+    let run = w.run(d.clone(), "it").await;
+    let s = w.ended(&run).await;
+    assert_eq!(s["status"], "ok", "{s}");
+    let shape = |from: usize| -> Vec<(String, Vec<String>)> {
+        sessions
+            .log()
+            .into_iter()
+            .skip(from)
+            .map(|(_, st, said)| (st, said))
+            .collect()
+    };
+    let told = |st: &str, said: &[&str]| {
+        (
+            st.to_owned(),
+            said.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        shape(0),
+        [
+            told("write", &["write it", "fix: looks fine"]),
+            told("judge", &["judge draft"]),
+            told("judge", &["judge draft two"]),
+        ]
+    );
+    let topics = w.topics();
+    assert!(
+        topics.contains(&"pipeline.stage.retry".to_owned())
+            && topics.contains(&"pipeline.stage.reset".to_owned())
+    );
+
+    let run = w.run(d, "that").await;
+    let s = w.ended(&run).await;
+    assert_eq!(s["status"], "failed");
+    assert!(
+        s["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("judge: the answer has no fenced JSON"),
+        "{s}"
+    );
+    assert_eq!(
+        shape(3),
+        [
+            told("write", &["write that", "fix: no json"]),
+            told("judge", &["judge d3"]),
+            told("judge", &["judge d4"]),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_uses_the_answer_you_got_since_or_asks_the_session_to_carry_on() {
+    // `write`'s turn breaks (a model error): the run fails.
+    let sessions = Sessions::new(|stage, _, turn| match (stage, turn) {
+        ("write", 1) => Turn::Fail("overloaded".into()),
+        ("write", _) => Turn::Answer("carried on".into()),
+        (_, _) => Turn::Answer("judged".into()),
+    });
+    let w = World::new(
+        tempfile::tempdir().unwrap(),
+        false,
+        Arc::clone(&sessions),
+        true,
+    )
+    .await;
+    let d = json!({ "stage": [
+        { "id": "write", "kind": "agent", "prompt": "write" },
+        { "id": "judge", "kind": "agent", "prompt": "judge {{stages.write.text}}" },
+    ] });
+    let run = w.run(d.clone(), "x").await;
+    let s = w.ended(&run).await;
+    assert_eq!(s["status"], "failed");
+    assert!(s["reason"].as_str().unwrap().contains("overloaded"), "{s}");
+
+    // Retry with nothing new in the session: it is asked to carry on, in
+    // the same session, and the run goes on with that answer.
+    let out = w.tool("pipeline.retry", json!({ "run": run })).await;
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(w.ended(&run).await["status"], "ok");
+    let log = sessions.log();
+    assert_eq!(log.len(), 2, "no new session for `write`");
+    assert_eq!(log[0].1, "write");
+    assert!(log[0].2[1].contains("Carry on"), "{:?}", log[0].2);
+    assert_eq!(log[1].2[0], "judge carried on");
+
+    // A finished run can't be retried.
+    let out = w.tool("pipeline.retry", json!({ "run": run })).await;
+    assert_eq!(out["status"], "error");
+
+    // Second run: the turn breaks, then you carry on in that session
+    // yourself; retry takes that answer and sends nothing.
+    let run = w.run(d, "y").await;
+    assert_eq!(w.ended(&run).await["status"], "failed");
+    let write = sessions.log()[2].0.clone();
+    sessions.push(&write, Turn::Answer("fixed by hand".into()));
+    w.tool("pipeline.retry", json!({ "run": run })).await;
+    assert_eq!(w.ended(&run).await["status"], "ok");
+    let log = sessions.log();
+    assert_eq!(log[2].2.len(), 1, "nothing sent to {write}: {:?}", log[2].2);
+    assert_eq!(log[3].2[0], "judge fixed by hand");
+    let retried = w
+        .topics()
+        .iter()
+        .filter(|t| *t == "pipeline.run.retried")
+        .count();
+    assert_eq!(retried, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_a_run_resumes_where_its_log_ends() {
+    // The first daemon logged `write` done and `judge` under way in s9.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    git_repo(&repo);
+    let log = dir.path().join("session.jsonl");
+    let d = def(json!({ "stage": [
+        { "id": "write", "kind": "agent", "prompt": "write" },
+        { "id": "judge", "kind": "agent", "prompt": "judge" },
+        { "id": "done", "kind": "agent", "prompt": "done {{stages.judge.text}}" },
+    ] }));
+    {
+        let k = KernelBuilder::new(&log).start().unwrap();
+        for (topic, p) in [
+            (
+                "pipeline.run.started",
+                json!({ "run": "r-old", "name": "inline", "def": serde_json::to_value(&d).unwrap(),
+                        "input": "x", "repo": repo, "base": "main", "depth": 0 }),
+            ),
+            (
+                "pipeline.stage.started",
+                json!({ "run": "r-old", "stage": "write", "session": "s8" }),
+            ),
+            (
+                "pipeline.stage.finished",
+                json!({ "run": "r-old", "stage": "write", "status": "ok", "result": { "text": "w", "session": "s8" } }),
+            ),
+            (
+                "pipeline.stage.started",
+                json!({ "run": "r-old", "stage": "judge", "session": "s9" }),
+            ),
+        ] {
+            k.emit(topic, p).unwrap();
+        }
+        k.flush_log().unwrap();
+        k.shutdown().await.unwrap();
+    }
+    let sessions = Sessions::new(answers(&[("done", 1, "all done")]));
+    sessions.add(
+        "s9",
+        "judge",
+        vec![Turn::Answer("judged while you were away".into())],
+    );
+    let w = World::new(dir, true, Arc::clone(&sessions), true).await;
+    let s = w.ended("r-old").await;
+    assert_eq!(s["status"], "ok", "{s}");
+    let log = sessions.log();
+    // `write` did not run again, `judge` was waited on (not restarted),
+    // and `done` got its answer.
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0].2, Vec::<String>::new(), "nothing sent to s9");
+    assert_eq!(
+        (log[1].1.as_str(), log[1].2[0].as_str()),
+        ("done", "done judged while you were away")
+    );
+}
