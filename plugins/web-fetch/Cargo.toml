@@ -7,10 +7,17 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Tests against the real web (off by default): cargo test --features live-web
+live-web = ["dep:ureq"]
+
 [dependencies]
+ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }
+dom_smoothie = "0.20"
 htmd = "0.5"
 serde_json.workspace = true
 texting_robots = "0.2"
+web-core = { path = "../web-core" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 pdh-guest.workspace = true

@@ -483,6 +483,9 @@ impl Running {
                 dirs: current.as_ref().map(|c| c.dirs.clone()).unwrap_or_default(),
                 data: current.as_ref().and_then(|c| c.data.clone()),
                 env: current.map(|c| c.env).unwrap_or_default(),
+                // A new source is a different plugin: it does not inherit the
+                // old one's grant to reach private addresses.
+                private_net: false,
             },
             (None, Some(current)) => current,
             (None, None) => {

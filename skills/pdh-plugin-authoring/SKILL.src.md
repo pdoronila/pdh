@@ -39,6 +39,9 @@ fs = []                      # "workspace:ro" | "workspace:rw"  (the workspace a
                              # "dirs:ro": folders the profile grants in the slot's `dirs`, at /dirs/0, /dirs/1, ...
                              # "data:rw": the plugin's own folder at /data ($PDH_HOME/data/<id>, or the slot's `data`)
 net = []                     # "host:port", "*" for any; also gates outgoing HTTP
+net_public_only = false      # true: the host also refuses loopback/private/link-local addresses (SSRF guard, ADR 0028);
+                             # judged on the resolved address, which the host then connects to. The profile entry's
+                             # `private_net = true` lifts it for one plugin
 env = []                     # globs of env var names the profile may grant
 exec = false                 # may call exec@* / sandbox@* services
 log = false                  # may read the session's events (host.read-log)

@@ -1,18 +1,30 @@
 [plugin]
 id = "pdh.web.fetch"
-version = "0.1.0"
+version = "0.2.0"
 kind = "wasm"
 artifact = "web_fetch.wasm"
 world = "tool-plugin"
 
+# web.fetch asks session-store and model-catalog (both optional) for the
+# model's context window, to size the default token budget.
 [services]
 provide = ["tool@1"]
+optional = ["session-store@1", "model-catalog@1"]
 
 [capabilities]
-# Any web page, plus the reader services. Local addresses are refused for
-# the page itself unless config allow_local = true (tests, intranets).
+# Any web page, plus the reader services. `net_public_only`: the host
+# refuses private, loopback and link-local addresses (SSRF guard, ADR 0028),
+# whatever the name resolves to. A profile lifts it for this plugin with
+# `private_net = true` (tests, intranets).
 net = ["*:443", "*:80", "localhost:*", "127.0.0.1:*"]
+net_public_only = true
 env = ["JINA_API_KEY", "FIRECRAWL_API_KEY"]
+
+[limits]
+# The page cache (32 MB) and a 10 MB page's DOM live here; parsing a big page
+# takes fuel.
+memory_mb = 256
+fuel = 50_000_000_000
 
 [config]
 schema = "config.schema.json"

@@ -6,6 +6,12 @@
 //! - [`filter_results`]: allow/deny domain matching.
 //! - [`format_results`]: the compact text the model reads.
 //! - [`ErrorClass`]: the short class word a failure is reported with.
+//! - [`fetch`]: token estimate, truncation, URL policy and redirect rules for
+//!   `web.fetch`.
+
+mod fetch;
+
+pub use fetch::*;
 
 use serde::{Deserialize, Serialize};
 

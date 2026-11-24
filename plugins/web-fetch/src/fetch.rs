@@ -1,0 +1,551 @@
+//! `web.fetch` end to end, without WASM: settings, cache, fetcher chain,
+//! truncation and the answer's metadata header. The plugin glue supplies the
+//! fetchers and emits the events this returns.
+
+use std::cell::RefCell;
+
+use serde_json::Value;
+use web_core::{
+    UrlPolicy, check_url, effective_max_tokens, estimate_tokens, redact_url, redirect_message,
+    truncate,
+};
+
+use crate::cache::{Cache, CachedPage, Clock};
+use crate::chain::{self, Attempt, Fetched, Fetcher};
+
+pub const DEFAULT_WINDOW: u64 = 32_000;
+pub const MAX_RAW_TOKENS: u64 = 50_000;
+pub const TIMEOUT_S: u64 = 20;
+pub const MAX_BYTES: usize = 10 * 1024 * 1024;
+/// A browser-like User-Agent (some sites refuse anything else) that still
+/// names this client, which is what robots.txt rules are matched against.
+pub const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 PDH-fetch/0.1";
+/// Tried in this order when the config has no `fetchers`.
+pub const DEFAULT_FETCHERS: [&str; 3] = ["local", "jina", "firecrawl"];
+
+/// The plugin's config, with defaults.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub fetchers: Vec<String>,
+    pub policy: UrlPolicy,
+    pub default_window: u64,
+    pub max_raw_tokens: u64,
+    pub user_agent: String,
+    pub timeout_s: u64,
+    pub max_bytes: usize,
+}
+
+impl Settings {
+    pub fn from_config(config: &Value) -> Self {
+        let list = |key: &str| -> Option<Vec<String>> {
+            config[key].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+        };
+        let num =
+            |key: &str, default: u64| config[key].as_u64().filter(|n| *n > 0).unwrap_or(default);
+        Self {
+            fetchers: list("fetchers")
+                .unwrap_or_else(|| DEFAULT_FETCHERS.iter().map(|s| (*s).to_owned()).collect()),
+            policy: UrlPolicy {
+                allowed_domains: list("allowed_domains").unwrap_or_default(),
+                blocked_domains: list("blocked_domains").unwrap_or_default(),
+                reject_local: !config["allow_local"].as_bool().unwrap_or(false),
+            },
+            default_window: num("default_window", DEFAULT_WINDOW),
+            max_raw_tokens: num("max_raw_tokens", MAX_RAW_TOKENS),
+            user_agent: config["user_agent"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(USER_AGENT)
+                .to_owned(),
+            timeout_s: num("timeout_s", TIMEOUT_S),
+            max_bytes: usize::try_from(num("max_bytes", MAX_BYTES as u64)).unwrap_or(MAX_BYTES),
+        }
+    }
+}
+
+/// A validated tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub url: String,
+    pub prompt: Option<String>,
+    pub max_tokens: Option<u64>,
+}
+
+pub fn parse_input(input: &Value, settings: &Settings) -> Result<Request, String> {
+    let url = input["url"]
+        .as_str()
+        .ok_or("web.fetch needs `url`")?
+        .to_owned();
+    let url = check_url(&url, &settings.policy)?;
+    let prompt = match &input["prompt"] {
+        Value::Null => None,
+        Value::String(p) if p.trim().is_empty() => None,
+        Value::String(p) => Some(p.trim().to_owned()),
+        _ => return Err("`prompt` must be a string".into()),
+    };
+    let max_tokens = match &input["max_tokens"] {
+        Value::Null => None,
+        v => Some(
+            v.as_u64()
+                .filter(|n| *n > 0)
+                .ok_or("`max_tokens` must be a positive integer")?,
+        ),
+    };
+    Ok(Request {
+        url,
+        prompt,
+        max_tokens,
+    })
+}
+
+/// The error when a call asks for extraction.
+pub const EXTRACT_UNAVAILABLE: &str = "extract mode (`prompt`) is not available yet; call web.fetch without `prompt` and read the page, or use max_tokens";
+
+/// Events a call produces, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Attempt(Attempt),
+    Done {
+        method: String,
+        mode: &'static str,
+        cache_hit: bool,
+        tokens: u64,
+        truncated: bool,
+    },
+}
+
+/// The answer's metadata header, then the content.
+pub struct Meta<'a> {
+    pub url: &'a str,
+    pub final_url: &'a str,
+    pub title: Option<&'a str>,
+    pub method: &'a str,
+    pub tokens: u64,
+    pub truncated: bool,
+    pub omitted: Option<(u64, u64)>,
+    pub cache_hit: bool,
+}
+
+pub fn render(meta: &Meta<'_>, content: &str) -> String {
+    let mut out = format!("url: {}\n", redact_url(meta.url));
+    out.push_str(&format!("final_url: {}\n", redact_url(meta.final_url)));
+    if let Some(t) = meta.title.filter(|t| !t.is_empty()) {
+        out.push_str(&format!(
+            "title: {}\n",
+            t.split_whitespace().collect::<Vec<_>>().join(" ")
+        ));
+    }
+    out.push_str(&format!("method: {}\nmode: raw\n", meta.method));
+    out.push_str(&format!("tokens: {}\n", meta.tokens));
+    out.push_str(&format!("truncated: {}\n", meta.truncated));
+    if let Some((from, to)) = meta.omitted {
+        out.push_str(&format!("omitted: tokens {from}..{to}\n"));
+    }
+    if meta.cache_hit {
+        out.push_str("cache: hit\n");
+    }
+    out.push_str("---\n");
+    out.push_str(content);
+    out
+}
+
+/// Runs one `web.fetch`: cache, then the chain. `window` is the model's
+/// context window, if known (used only when the call has no `max_tokens`).
+/// The cache is borrowed only between awaits, so calls running side by side
+/// share it safely.
+pub async fn run<F: Fetcher, C: Clock>(
+    req: &Request,
+    settings: &Settings,
+    window: Option<u64>,
+    fetchers: &[F],
+    cache: &RefCell<Cache<C>>,
+) -> (Result<String, String>, Vec<Event>) {
+    let mut events = Vec::new();
+    if req.prompt.is_some() {
+        return (Err(EXTRACT_UNAVAILABLE.into()), events);
+    }
+    let max = effective_max_tokens(
+        req.max_tokens,
+        window,
+        settings.default_window,
+        settings.max_raw_tokens,
+    );
+    let cached = cache.borrow_mut().get(&req.url);
+    let (page, method, hit) = match cached {
+        Some(p) => {
+            let method = p.method.clone();
+            (p, method, true)
+        }
+        None => {
+            let (result, attempts) = chain::run(fetchers, &req.url).await;
+            events.extend(attempts.into_iter().map(Event::Attempt));
+            let delivered = match result {
+                Ok(d) => d,
+                Err(e) => return (Err(e), events),
+            };
+            match delivered.fetched {
+                Fetched::Redirect { url, .. } => {
+                    events.push(Event::Done {
+                        method: delivered.method,
+                        mode: "redirect",
+                        cache_hit: false,
+                        tokens: 0,
+                        truncated: false,
+                    });
+                    return (Ok(redirect_message(&url)), events);
+                }
+                Fetched::Page(p) => {
+                    let page = CachedPage {
+                        final_url: p.final_url,
+                        title: p.title,
+                        method: delivered.method.clone(),
+                        markdown: p.markdown,
+                    };
+                    let mut store = cache.borrow_mut();
+                    store.put(&req.url, page.clone());
+                    if page.final_url != req.url {
+                        store.put(&page.final_url, page.clone());
+                    }
+                    (page, delivered.method, false)
+                }
+            }
+        }
+    };
+    let cut = truncate(&page.markdown, max);
+    let tokens = estimate_tokens(&page.markdown);
+    events.push(Event::Done {
+        method: method.clone(),
+        mode: "raw",
+        cache_hit: hit,
+        tokens,
+        truncated: cut.truncated,
+    });
+    let text = render(
+        &Meta {
+            url: &req.url,
+            final_url: &page.final_url,
+            title: page.title.as_deref(),
+            method: &method,
+            tokens,
+            truncated: cut.truncated,
+            omitted: cut.omitted,
+            cache_hit: hit,
+        },
+        &cut.text,
+    );
+    (Ok(text), events)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::chain::tests::{Mock, block_on, page};
+    use crate::chain::{FailClass, FetchFail};
+
+    #[derive(Clone, Default)]
+    struct Fake(Rc<Cell<u64>>);
+    impl Clock for Fake {
+        fn now_ms(&self) -> u64 {
+            self.0.get()
+        }
+    }
+
+    fn cache(clock: &Fake) -> RefCell<Cache<Fake>> {
+        RefCell::new(Cache::new(clock.clone(), crate::cache::TTL, 8, 1 << 20))
+    }
+
+    fn settings() -> Settings {
+        Settings::from_config(&json!({}))
+    }
+
+    fn req(url: &str) -> Request {
+        Request {
+            url: url.into(),
+            prompt: None,
+            max_tokens: None,
+        }
+    }
+
+    #[test]
+    fn config_defaults_and_overrides() {
+        let s = settings();
+        assert_eq!(s.fetchers, ["local", "jina", "firecrawl"]);
+        assert_eq!(
+            (s.default_window, s.max_raw_tokens, s.timeout_s, s.max_bytes),
+            (32_000, 50_000, 20, 10 << 20)
+        );
+        assert!(s.policy.reject_local && s.user_agent.contains("PDH-fetch"));
+        let s = Settings::from_config(&json!({
+            "fetchers": ["local"], "allowed_domains": ["docs.rs"], "blocked_domains": ["x.com"],
+            "default_window": 8000, "max_raw_tokens": 4000, "user_agent": "Bot/1",
+            "timeout_s": 5, "max_bytes": 1000, "allow_local": true }));
+        assert_eq!(s.fetchers, ["local"]);
+        assert_eq!(s.policy.allowed_domains, ["docs.rs"]);
+        assert!(!s.policy.reject_local);
+        assert_eq!(
+            (s.default_window, s.max_raw_tokens, s.max_bytes),
+            (8000, 4000, 1000)
+        );
+    }
+
+    #[test]
+    fn input_is_validated() {
+        let s = settings();
+        let ok = parse_input(
+            &json!({ "url": "https://docs.rs/x", "max_tokens": 100 }),
+            &s,
+        )
+        .expect("ok");
+        assert_eq!(
+            (ok.url.as_str(), ok.max_tokens, ok.prompt),
+            ("https://docs.rs/x", Some(100), None)
+        );
+        assert!(parse_input(&json!({}), &s).unwrap_err().contains("`url`"));
+        assert!(parse_input(&json!({ "url": "ftp://x/y" }), &s).is_err());
+        assert!(
+            parse_input(&json!({ "url": "http://127.0.0.1/" }), &s)
+                .unwrap_err()
+                .starts_with("blocked: ")
+        );
+        assert!(parse_input(&json!({ "url": "https://a.org", "max_tokens": 0 }), &s).is_err());
+        assert!(parse_input(&json!({ "url": "https://a.org", "prompt": 3 }), &s).is_err());
+        let p =
+            parse_input(&json!({ "url": "https://a.org", "prompt": " why? " }), &s).expect("ok");
+        assert_eq!(p.prompt.as_deref(), Some("why?"));
+    }
+
+    #[test]
+    fn a_prompt_is_not_available_yet() {
+        let clock = Fake::default();
+        let c = cache(&clock);
+        let mut r = req("https://e.com/");
+        r.prompt = Some("what?".into());
+        let fetchers = [Mock("local", Ok(page("x")))];
+        let (res, events) = block_on(run(&r, &settings(), None, &fetchers, &c));
+        assert!(res.expect_err("unavailable").contains("not available yet"));
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn output_has_a_header_then_the_content() {
+        let clock = Fake::default();
+        let c = cache(&clock);
+        let fetchers = [Mock("local", Ok(page("# Hello\n\nworld")))];
+        let (res, events) = block_on(run(
+            &req("https://user:pw@e.com/p?token=abc"),
+            &settings(),
+            None,
+            &fetchers,
+            &c,
+        ));
+        assert_eq!(
+            res.expect("ok"),
+            "url: https://e.com/p?token=…\nfinal_url: https://e.com/\ntitle: T\nmethod: local\nmode: raw\ntokens: 4\ntruncated: false\n---\n# Hello\n\nworld"
+        );
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[0], Event::Attempt(a) if a.ok && a.fetcher == "local"));
+        assert_eq!(
+            events[1],
+            Event::Done {
+                method: "local".into(),
+                mode: "raw",
+                cache_hit: false,
+                tokens: 4,
+                truncated: false
+            }
+        );
+    }
+
+    #[test]
+    fn long_pages_are_truncated_to_the_budget() {
+        let clock = Fake::default();
+        let c = cache(&clock);
+        let long: String = (0..2000)
+            .map(|i| format!("line {i:04} of the page text\n"))
+            .collect();
+        let fetchers = [Mock("local", Ok(page(&long)))];
+        let mut r = req("https://e.com/long");
+        r.max_tokens = Some(300);
+        let (res, events) = block_on(run(&r, &settings(), None, &fetchers, &c));
+        let text = res.expect("ok");
+        assert!(text.contains("truncated: true\nomitted: tokens "), "{text}");
+        assert!(text.contains("tokens omitted. Call web.fetch_range(url, offset) to read more.]"));
+        assert!(text.contains("line 0000") && text.contains("line 1999"));
+        let total = estimate_tokens(&long);
+        assert!(text.contains(&format!("tokens: {total}\n")));
+        assert!(
+            matches!(events.last(), Some(Event::Done { truncated: true, tokens, .. }) if *tokens == total)
+        );
+    }
+
+    #[test]
+    fn the_default_budget_follows_the_window() {
+        let clock = Fake::default();
+        let long = "word ".repeat(40_000); // ~57k tokens
+        let fetchers = [Mock("local", Ok(page(&long)))];
+        let get = |window: Option<u64>| {
+            let c = cache(&clock);
+            let (res, _) = block_on(run(
+                &req("https://e.com/w"),
+                &settings(),
+                window,
+                &fetchers,
+                &c,
+            ));
+            let text = res.expect("ok");
+            estimate_tokens(text.split_once("---\n").expect("header").1)
+        };
+        // 25% of an 8k window is 2k tokens; the default window (32k) gives 8k.
+        assert!(get(Some(8_000)) <= 2_100);
+        let default = get(None);
+        assert!((7_900..=8_100).contains(&default), "{default}");
+        // A huge window is capped by max_raw_tokens (50k).
+        assert!(get(Some(1_000_000)) <= 50_100);
+    }
+
+    #[test]
+    fn a_second_fetch_is_served_from_the_cache_until_it_expires() {
+        let clock = Fake::default();
+        let c = cache(&clock);
+        struct Counting(RefCell<u32>);
+        impl Fetcher for Counting {
+            fn name(&self) -> &str {
+                "local"
+            }
+            async fn fetch(&self, _: &str) -> Result<Fetched, FetchFail> {
+                *self.0.borrow_mut() += 1;
+                Ok(page("cached text"))
+            }
+        }
+        let f = [Counting(RefCell::new(0))];
+        let r = req("https://e.com/");
+        let (a, ev_a) = block_on(run(&r, &settings(), None, &f, &c));
+        let (b, ev_b) = block_on(run(&r, &settings(), None, &f, &c));
+        assert_eq!(*f[0].0.borrow(), 1);
+        assert!(!a.expect("a").contains("cache: hit"));
+        assert!(b.expect("b").contains("cache: hit\n---\ncached text"));
+        assert!(matches!(
+            ev_a.last(),
+            Some(Event::Done {
+                cache_hit: false,
+                ..
+            })
+        ));
+        assert_eq!(ev_b.len(), 1, "a hit makes no attempt events");
+        assert!(matches!(
+            ev_b[0],
+            Event::Done {
+                cache_hit: true,
+                ..
+            }
+        ));
+        // The same page is also found under its final URL.
+        assert!(c.borrow_mut().get("https://e.com/").is_some());
+        clock.0.set(Duration::from_secs(16 * 60).as_millis() as u64);
+        let (again, _) = block_on(run(&r, &settings(), None, &f, &c));
+        assert!(again.is_ok());
+        assert_eq!(*f[0].0.borrow(), 2);
+    }
+
+    #[test]
+    fn the_chain_falls_back_and_reports_every_attempt() {
+        let clock = Fake::default();
+        let c = cache(&clock);
+        let fetchers = [
+            Mock(
+                "local",
+                Err(FetchFail::new(FailClass::JsShell, "needs JavaScript")),
+            ),
+            Mock("jina", Ok(page("# Rendered"))),
+        ];
+        let (res, events) = block_on(run(
+            &req("https://e.com/app"),
+            &settings(),
+            None,
+            &fetchers,
+            &c,
+        ));
+        assert!(res.expect("ok").contains("method: jina"));
+        let attempts: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Attempt(a) => Some((a.fetcher.as_str(), a.ok, a.error_class)),
+                Event::Done { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            attempts,
+            [("local", false, Some("js_shell")), ("jina", true, None)]
+        );
+        let forbidden = [
+            Mock("local", Err(FetchFail::status(403, 12))),
+            Mock("jina", Ok(page("ok"))),
+        ];
+        let (res, _) = block_on(run(
+            &req("https://e.com/403"),
+            &settings(),
+            None,
+            &forbidden,
+            &cache(&clock),
+        ));
+        assert!(res.expect("ok").contains("method: jina"));
+    }
+
+    #[test]
+    fn a_cross_host_redirect_is_the_answer_and_is_not_cached() {
+        let clock = Fake::default();
+        let c = cache(&clock);
+        let fetchers = [Mock(
+            "local",
+            Ok(Fetched::Redirect {
+                url: "https://other.org/x?a=1".into(),
+                status: 301,
+            }),
+        )];
+        let (res, events) = block_on(run(
+            &req("https://e.com/"),
+            &settings(),
+            None,
+            &fetchers,
+            &c,
+        ));
+        assert_eq!(
+            res.expect("ok"),
+            "Redirected to https://other.org/x?a=1; call web.fetch again with that URL."
+        );
+        assert!(matches!(
+            events.last(),
+            Some(Event::Done {
+                mode: "redirect",
+                ..
+            })
+        ));
+        assert!(c.borrow().is_empty());
+    }
+
+    #[test]
+    fn failures_are_short_and_actionable() {
+        let clock = Fake::default();
+        let c = cache(&clock);
+        let fetchers = [Mock("local", Err(FetchFail::status(404, 0)))];
+        let (res, events) = block_on(run(
+            &req("https://e.com/x"),
+            &settings(),
+            None,
+            &fetchers,
+            &c,
+        ));
+        assert_eq!(res.expect_err("404"), "HTTP 404: not found");
+        assert_eq!(events.len(), 1);
+    }
+}

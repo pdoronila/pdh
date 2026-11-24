@@ -16,7 +16,7 @@ Status: accepted (2026-11-24). Builds on ADR 0010 (item 14). Implemented in phas
   - has `net` only to its own API host plus `localhost` and `127.0.0.1` for tests;
   - takes a base URL override in config.
 - **`web-core`** (`plugins/web-core`, an rlib, no manifest, so `just plugins` skips it): the pure code the plugins share. Domain allow/deny matching, output formatting, the provider and fetcher contract types, the token estimate (phase c). It is unit-tested on the host target.
-- **`web-fetch`** (tool plugin: `web.fetch`, `web.fetch_range`; phases c–e) uses `web-fetcher@1` for hard pages.
+- **`web-fetch`** (tool plugin: `web.fetch` in phase b, `web.fetch_range` in c, extract mode in e) uses `web-fetcher@1` for hard pages from phase d; until then the jina and firecrawl fetchers are still inside it.
 - **`web-fetch-jina`, `web-fetch-firecrawl`** (service plugins, phase d) provide `web-fetcher@1`, each with one key and one host, like the search providers.
 
 ### 2. The two service contracts (JSON methods, `service.call`)
@@ -48,37 +48,54 @@ Status: accepted (2026-11-24). Builds on ADR 0010 (item 14). Implemented in phas
 ### 4. Events
 - **`web.credits {provider, credits, cost_dollars?}`** is kept as it is: the cost panel's "Search credits" row reads it. Emitted by `web-search` for the provider that answered.
 - **`web.search.attempt {provider, ok, error_class, latency_ms}`**, one per provider tried, caused by the tool call. They never carry keys, headers or request bodies.
-- Phase c/d adds `web.fetch.attempt {fetcher, ok, error_class, latency_ms}`, `web.fetch.cache {hit, bytes}` and `web.extract {model, in_tokens, out_tokens}`.
+- **`web.fetch.attempt {fetcher, ok, status, error_class, latency_ms, bytes}`** and **`web.fetch.done {method, mode, cache, tokens, truncated}`** (phase b; see decision 8) replace the earlier sketch of `web.fetch.cache`. Phase e adds `web.extract {model, in_tokens, out_tokens}`.
 
-### 5. SSRF: `net_public_only` in the host's HTTP gate (phase b)
+### 5. SSRF: `net_public_only` in the host's HTTP gate (phase b, done)
 - **The check is in `pdh-wasm-host`'s `HttpGate`, not in a plugin.** A plugin can't be trusted to resolve names the same way the connect does.
-- **A plugin with `net_public_only` is checked like this:**
-  - the host resolves the authority itself;
-  - it refuses a request if any resolved address is loopback, private (RFC 1918), link-local (including `169.254.169.254` and the metadata names), CGNAT `100.64.0.0/10`, unique-local `fc00::/7`, unspecified, multicast, broadcast, or a v4-mapped IPv6 address whose v4 part is any of those;
-  - it **connects to the address it checked**, not to the name again, so DNS rebinding can't swap the answer;
-  - it applies the same check to each redirect hop.
-- **`private_net = true`** on a profile's `[[plugin]]` entry switches the check off for that plugin (a user fetching from their own network on purpose). It is off by default and shown in the plugin's details.
-- **The resolver is injectable**, so tests prove the refusals with a fake resolver and no real DNS.
-- **The existing `allow_local` config in `web-fetch`** (used by the fixture web server) becomes `private_net = true` in the test profile.
+- **Manifest:** `[capabilities] net_public_only = true` (default false; it narrows `net`, never widens it). The host's `Grants` carries it as `net_public_only`.
+- **Profile:** `private_net = true` on a `[[plugin]]` entry (or a patch entry) lifts it for that plugin. It is a **host grant**: it is read from the profile entry, never from the plugin's config. It is off by default, is not inherited when `plugin.load` swaps a slot's source, and a manifest without `net_public_only` ignores it.
+- **What `HttpGate::send_request` does for a plugin with `net_public_only`:**
+  1. matches the authority against `net` as before;
+  2. resolves the host itself through a `Resolver` (the default `SystemResolver` runs `getaddrinfo` on a blocking thread through `tokio::net::lookup_host`; `LoadOptions::resolver` injects another, which is how the tests run with no DNS). An IP literal skips the resolver;
+  3. **refuses if any resolved address is not public** (`ssrf::is_public`): loopback, RFC 1918 private, link-local (so `169.254.169.254`), CGNAT `100.64.0.0/10`, unique-local `fc00::/7` (so `fd00:ec2::254`), IPv6 link-local and deprecated site-local, unspecified, multicast, broadcast, documentation (`192.0.2/24`, `198.51.100/24`, `203.0.113/24`, `2001:db8::/32`), benchmarking `198.18/15`, reserved `240/4`, `0.0.0.0/8`, the IETF block `192.0.0.0/24`, and any IPv6 address that embeds an IPv4 one (v4-mapped `::ffff:a.b.c.d`, v4-compatible `::a.b.c.d`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) whose IPv4 part is any of those;
+  4. answers a refusal with `blocked: address is private`, which the guest surfaces as the error text; an unresolvable name is `host not found`;
+  5. **connects to an address it checked** with its own HTTP/1 client (`ssrf::send_pinned`: `hyper` over `tokio` + `rustls`, the same stack and roots as `wasmtime_wasi_http::default_send_request`), not to the name again.
+- **What is pinned, precisely.** The TCP connection is made to a `SocketAddr` taken from the checked list, so a second DNS answer (rebinding) cannot reach the socket. The URL's authority stays as it was, so the `Host` header and the TLS server name (SNI and certificate verification) are the original ones, and a TLS certificate must still match the name. `wasmtime_wasi_http::default_send_request` cannot do this (it connects with `TcpStream::connect(authority)`, resolving again; rewriting the URI to the IP would break SNI and `Host`), which is why the pinned path has its own connect. Nothing is left unpinned for a `net_public_only` plugin. A plugin *without* it still goes through `default_send_request` (re-resolves, no address check): that is the previous behaviour, unchanged.
+- **Redirects.** The host never follows redirects: a guest sends one request per hop, so every hop goes through the same check. `web-fetch` follows only same-host redirects itself (decision 8).
+- **Not covered:** the connect timeout applies to the whole address list, not per address; there is no IPv6/IPv4 racing ("happy eyeballs"); a proxy configured in the environment is ignored; raw sockets are covered by `socket_addr_check` and `net` only, not by this guard.
+- **Guest side:** `pdh_guest::http::get_with`/`post_with` take `Timeouts {connect, first_byte, between_bytes, deadline}`, pass the first three to the host as WASI `request-options` and check `deadline` between body chunks, so a slow page fails with `timeout after 20s`; a body that ends before its `content-length` is an error too. `describe` turns wasi errors into short text (`host not found`, `connection refused`, and the host's `blocked: ...`).
+- **The old `allow_local` config in `web-fetch`** only silences the plugin's early "local address" error (it saves a round trip and names the problem). Reaching a private address needs the profile's `private_net = true`. The daemon's web test sets both, and has a second test that proves the host refuses loopback without the grant.
 
 ### 6. The router takes a route and a purpose (phase e)
 - **Why:** the extractor (decision 8) calls a model, and it should use a cheap local model, not the agent's turn model.
 - **`route`** in a `model@1` `complete` request (`"local/<model>"`, or `"<provider>/<model>"`) names the candidate directly. It replaces the agent's model list for that call; fallback and budgets still apply.
 - **`purpose`** (`"turn"` by default, `"extract"`, `"summarize"`) is passed through and recorded on `model.routed` and `model.cost`. `session-store` ignores responses whose purpose is not `turn`, so an extractor call never lands in the conversation.
 
-### 7. Token estimate (phase c)
-- **`tokens = ceil(chars / 3.5)`** in `web-core`. It is a budget guard, not an accounting figure.
-- **Optional `tokenize_url`** in config: when set (a local server with a tokenizer endpoint), the plugin asks it for an exact count and falls back to the estimate on any error.
-- Tool outputs carry the estimate so the model can choose `web.fetch_range`.
+### 7. Token estimate and truncation (phase b, done)
+- **`tokens = ceil(chars / 3.5)`** in `web-core` (`estimate_tokens`). It is a budget guard, not an accounting figure.
+- **Truncation** (`web_core::truncate`): a page over `max_tokens` keeps its start (two thirds of the budget) and its end (the rest), snapped to line boundaries where one is near, with this exact marker between them (N is the omitted token count): `[... N tokens omitted. Call web.fetch_range(url, offset) to read more.]`
+- **Offset semantics (for `web.fetch_range`, phase c):** `offset` is a **token offset into the full Markdown**: character index = `floor(offset * 3.5)`. The answer header reports the omitted region as `omitted: tokens <from>..<to>`; `from` is rounded down, so a read starting at `from` repeats at most a few characters and never skips any. `slice_tokens(text, offset, max_tokens)` implements the read.
+- **Default budget:** `max_tokens` = 25% of the context window, capped by config `max_raw_tokens` (50,000). The window is the catalog's `context_window` for the session's last model (`session-store@1` `view` → `last_response`, then `model-catalog@1` `get`, as the compactor does), else config `default_window` (32,000). An explicit `max_tokens` is capped by `max_raw_tokens` too.
+- **`tokenize_url`** (a local tokenizer endpoint for exact counts) is **accepted in config but not used yet**: exact counts don't fit char-based offsets without a second mapping, so it waits for phase c (`web.fetch_range`).
 
-### 8. Fetch, extraction and cache (phases c–e)
-- **`web.fetch {url, prompt?, max_tokens?}`** fetches, converts to Markdown, and either returns it (within `max_tokens`) or, with a `prompt`, has the extractor model (decision 6) answer from the page.
-- **`web.fetch_range {url, start, end}`** returns a slice of the cached Markdown by line or character range, so a long page is read in parts without fetching again.
-- **Cache:** in memory, LRU, **15 minute TTL**, caps on entries and on total bytes. The plugin's `memory_mb` is **256** to hold it. Keyed by final URL. A fetch that returns a cache hit says so and costs no credits. The cache is lost on reload; nothing depends on it.
-- **Crates:**
-  - `dom_smoothie` for readability extraction, **if it builds for `wasm32-wasip3`**. If it doesn't, the local path falls back to the current hand-written extraction and the ADR is amended.
-  - `htmd` for HTML to Markdown (MIT/Apache).
+### 8. Fetch, extraction and cache (phase b: raw mode; c–e: the rest)
+- **`web.fetch {url, prompt?, max_tokens?}`** fetches, converts to Markdown and returns it within `max_tokens`. **`prompt`** (extract mode, phase e) is in the schema but answers `extract mode (`prompt`) is not available yet` in phase b.
+- **`web.fetch_range {url, start, end}`** (phase c) returns a slice of the cached Markdown; see decision 7 for offsets.
+- **The answer** starts with a header, then `---`, then the content: `url`, `final_url`, `title`, `method` (the fetcher), `mode: raw`, `tokens` (of the whole page), `truncated`, `omitted: tokens a..b` (when truncated) and `cache: hit` (when served from the cache). URLs in the header and in events have no user name or password, and credential-looking query values are hidden.
+- **Local fetch:** real browser-like `User-Agent` that names `PDH-fetch` (config `user_agent`), 20 s timeouts (`timeout_s`), 10 MB cap (`max_bytes`), `Accept` preferring Markdown. robots.txt is honoured (a disallowed page falls to the next fetcher).
+  - **Redirects** are followed by the plugin, up to 5, only on the **same host** (compared in lowercase; scheme and port may change, so `http` → `https` on the same host counts). A redirect to another host is the answer: `Redirected to <new_url>; call web.fetch again with that URL.` The model decides.
+  - **Fall through** to the next fetcher on a network error or timeout, 401/403/429, 5xx, robots.txt, a body over the cap, or a JavaScript shell (almost no text). **Stop** with the error on 404/410/other 4xx, an unsupported content type, or a URL refused by policy. If all fall, one line lists each: `could not fetch the page: local: robots.txt disallows ...; jina: HTTP 500`.
+  - **Content types:** HTML → readability → Markdown; `text/*`, JSON, XML pass unchanged; a PDF is refused with a TODO message (`PDF pages are not supported yet (TODO)`); anything else is `unsupported content type <x>`.
+- **URL policy** (`web_core::check_url`): http(s) only, no user name or password, `blocked_domains` always wins, `allowed_domains` limits (subdomains match), and an early `blocked: <host> is a local address` for localhost, `*.local`, `*.internal` and private literals unless `allow_local`.
+- **Cache:** in memory in the plugin, LRU, **15 minute TTL**, at most 64 entries and 32 MB, holding the full Markdown and metadata under the requested and the final URL. A hit makes no network request. The cache is borrowed only between awaits, so calls running side by side share it. The plugin's `memory_mb` is **256**. The cache is lost on reload; nothing depends on it. The clock is injectable (`Clock`) for tests.
+- **Crates (decided in phase b):**
+  - **`dom_smoothie` 0.20 (MIT) for readability: used.** It builds for the plugin target (`wasm32-wasip2` with the `wasip3` bindings), adds about 1 MB to the artifact, and on the fixture pages removes navigation, sidebars, footers, cookie banners and scripts. Pages it cannot make an article of (or under 60 words, where it tends to keep the menu) fall back to the whole page through `htmd` with the chrome tags skipped (`nav`, `header`, `footer`, `aside`, `form`, scripts, styles, ...); there is no hand-written class/id stripper, because readability already scores by them. Class names are kept (`keep_classes`) so code language hints survive; `lang-x` and `highlight-source-x` are rewritten to `language-x`.
+  - **`htmd` 0.5 (Apache-2.0) for HTML → Markdown: used.** It keeps headings, lists, links, inline code, tables (as GFM tables) and fenced code blocks with `language-*` tags.
   - **`html2md` is rejected: GPL-3.0.** The workspace is `MIT OR Apache-2.0`.
+  - A readability pass drops the page's `<h1>` when it repeats the title; the title is in the header.
+- **Events, caused by the tool call:** `web.fetch.attempt {fetcher, ok, status, error_class, latency_ms, bytes}` per fetcher tried and `web.fetch.done {method, mode, cache: hit|miss, tokens, truncated}`. `mode` is `raw` (or `redirect`). Error classes: `robots`, `blocked`, `server_error`, `js_shell`, `timeout`, `network`, `too_large`, `unavailable`, `not_found`, `client_error`, `unsupported`, `denied`.
+- **Structure:** the logic (conversion, truncation, cache, redirects, the fetcher chain over a `Fetcher` trait, the local fetcher over an `Http` trait) is plain Rust in `web-core` and `web-fetch`, unit-tested on the host target with mocks and the pages in `fixtures/web/pages/`. Tests against the real web are behind the cargo feature `live-web` (off by default).
+- **Config (`config.schema.json`):** `fetchers`, `allowed_domains`, `blocked_domains`, `default_window`, `max_raw_tokens`, `user_agent`, `timeout_s`, `max_bytes`, `tokenize_url` (reserved), `allow_local`, and until phase d `jina_base` and `firecrawl_base`. The old `providers` and `max_chars` are gone (`fetchers` replaces `providers`).
 
 ### 9. One profile patch (phase f)
 - **`profiles/patches/web.toml`** gathers the web plugin entries (`web-search`, the provider slots with `as = "web-search-provider@1"` and their `env`, `web-fetch`, fetchers), so `coding` stays short and a user turns the whole set on or off together (`/patch web`).
@@ -89,8 +106,8 @@ Status: accepted (2026-11-24). Builds on ADR 0010 (item 14). Implemented in phas
 | --- | --- | --- |
 | 0 | This ADR | done |
 | a | Search split: `web-core`, `web-search`, `web-search-tavily`, `-exa`, `-firecrawl`; events; compact output; tests and fixtures | done |
-| b | `net_public_only` and `private_net` in `HttpGate`; injectable resolver | later |
-| c | `web-fetch` rewrite: token estimate, `web.fetch_range`, cache | later |
+| b | `net_public_only` and `private_net` in `HttpGate`, pinned connect, injectable resolver; `web.fetch` raw mode: token estimate and truncation, readability and Markdown conversion, URL policy, redirect rule, cache, events; guest timeouts | done |
+| c | `web.fetch_range`; `tokenize_url`; cache keyed and served by range | later |
 | d | `web-fetcher@1`, `web-fetch-jina`, `web-fetch-firecrawl` | later |
 | e | Router `route` and `purpose`; extractor | later |
 | f | `profiles/patches/web.toml`; readability crates | later |
@@ -106,3 +123,4 @@ Status: accepted (2026-11-24). Builds on ADR 0010 (item 14). Implemented in phas
   - a provider that isn't named in `providers` is silently unused;
   - a service call per provider tried.
 - **Profile change:** `web-search` no longer takes `tavily_base` and `exa_base`; those move to the provider plugins' config. Profiles that name them must change. `coding.toml` is updated in phase a.
+- **Phase b changes for profiles:** `web-fetch` config `providers` is now `fetchers` and `max_chars` is gone (`max_tokens`, `max_raw_tokens`); the plugin's manifest has `net_public_only`, so a profile that fetches from a private address adds `private_net = true` to the entry. The tool's output is now text with a header, not JSON.

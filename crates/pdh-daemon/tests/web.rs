@@ -38,24 +38,7 @@ fn untrusted_text(done: &Value) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn search_then_fetch_with_fallbacks() {
     let dir = TempDir::new().unwrap();
-    let port_file = dir.path().join("port");
-    let _web = Killed(
-        Command::new("python3")
-            .arg(repo_root().join("fixtures/web/fake_web.py"))
-            .arg(&port_file)
-            .spawn()
-            .unwrap(),
-    );
-    for _ in 0..100 {
-        if port_file.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let base = format!(
-        "http://127.0.0.1:{}",
-        std::fs::read_to_string(&port_file).unwrap()
-    );
+    let (_web, base) = fake_web(&dir);
 
     let ws = workspace("sample-repo");
     let call = |name: &str, input: Value| json!({ "name": name, "input": input });
@@ -64,7 +47,16 @@ async fn search_then_fetch_with_fallbacks() {
             call("web.search", json!({ "query": "ratatui tabs" })),
             call("web.fetch", json!({ "url": format!("{base}/docs") })),
             call("web.fetch", json!({ "url": format!("{base}/blocked/page") })),
-            call("web.fetch", json!({ "url": format!("{base}/js") }))
+            call("web.fetch", json!({ "url": format!("{base}/js") })),
+            call("web.fetch", json!({ "url": format!("{base}/redirect-same") })),
+            call("web.fetch", json!({ "url": format!("{base}/redirect-cross") })),
+            call("web.fetch", json!({ "url": format!("{base}/big"), "max_tokens": 400 })),
+            call("web.fetch", json!({ "url": format!("{base}/image.png") })),
+            call("web.fetch", json!({ "url": format!("{base}/forbidden") })),
+            call("web.fetch", json!({ "url": format!("{base}/docs"), "prompt": "what?" }))
+        ] },
+        { "tool_calls": [
+            call("web.fetch", json!({ "url": format!("{base}/docs") }))
         ] },
         { "text": "Use Tabs::new and select(i)." }
     ] });
@@ -82,7 +74,8 @@ async fn search_then_fetch_with_fallbacks() {
 [[plugin]]
 slot = "web-fetch"
 wasm = "{d}/web-fetch"
-config = {{ allow_local = true, providers = ["local", "jina"], jina_base = "{base}/jina/" }}
+private_net = true
+config = {{ allow_local = true, fetchers = ["local", "jina"], jina_base = "{base}/jina/" }}
 
 [[plugin]]
 slot = "web-search"
@@ -143,16 +136,26 @@ wasm = "{d}/cost-panel"
         .filter(|e| e.topic == "tool.call.finished")
         .map(|e| &e.payload)
         .collect();
-    let inner = |i: usize| -> Value {
-        let text = done[i]["output"].as_str().unwrap();
-        let body = text
-            .split_once('\n')
-            .unwrap()
-            .1
-            .rsplit_once("\n</untrusted>")
-            .unwrap()
-            .0;
-        serde_json::from_str(body).unwrap()
+    // A fetch result by the URL path it asked for (calls may finish in any order).
+    let fetched = |path: &str| -> &Value {
+        let requests: Vec<&Value> = events
+            .iter()
+            .filter(|e| e.topic == "tool.call.requested" && e.payload["name"] == "web.fetch")
+            .map(|e| &e.payload)
+            .collect();
+        let id = requests
+            .iter()
+            .find(|r| {
+                r["input"]["url"]
+                    .as_str()
+                    .is_some_and(|u| u.ends_with(path))
+            })
+            .map(|r| r["call_id"].clone())
+            .unwrap_or_else(|| panic!("no web.fetch for {path}"));
+        done.iter()
+            .copied()
+            .find(|d| !id.is_null() && d["call_id"] == id)
+            .unwrap_or_else(|| panic!("no result for {path}"))
     };
 
     // Search: Tavily is rate limited, Exa answers; credits are recorded.
@@ -204,33 +207,125 @@ wasm = "{d}/cost-panel"
         (Some("exa"), Some(0.005))
     );
 
-    // Fetch: local converts HTML to Markdown.
-    let docs = inner(1);
-    assert_eq!(docs["provider"], "local", "{docs}");
-    let md = docs["content"].as_str().unwrap();
+    // Fetch: local reads the page, strips the chrome and starts with a header.
+    let docs = fetched("/docs");
+    assert_eq!(docs["status"], "ok", "{docs}");
+    let docs = untrusted_text(docs);
+    let (header, md) = docs
+        .split_once("\n---\n")
+        .unwrap_or_else(|| panic!("no header: {docs}"));
     assert!(
-        md.contains("# Tabs") && md.contains("`Tabs::new(titles)`"),
+        header.starts_with(&format!("url: {base}/docs\nfinal_url: {base}/docs\n")),
+        "{header}"
+    );
+    for line in [
+        "title: Tabs",
+        "method: local",
+        "mode: raw",
+        "truncated: false",
+    ] {
+        assert!(header.contains(line), "{line} in {header}");
+    }
+    assert!(
+        md.contains("`Tabs::new(titles)`") && md.contains("# Tabs"),
         "{md}"
     );
     assert!(!md.contains("track()") && !md.contains("Home | API"));
     // robots.txt blocks local; the reader is next.
-    let blocked = inner(2);
-    assert_eq!(blocked["provider"], "jina");
-    assert!(
-        blocked["tried"][0]["error"]
-            .as_str()
-            .unwrap()
-            .contains("robots.txt")
-    );
+    let blocked = untrusted_text(fetched("/blocked/page"));
+    assert!(blocked.contains("method: jina"), "{blocked}");
+    assert!(blocked.contains("Content of"), "{blocked}");
     // A JavaScript shell falls through too.
-    let js = inner(3);
-    assert_eq!(js["provider"], "jina");
+    assert!(untrusted_text(fetched("/js")).contains("method: jina"));
+    // A 403 falls through; a binary does not.
+    assert!(untrusted_text(fetched("/forbidden")).contains("method: jina"));
+    let image = fetched("/image.png");
+    assert_eq!(image["status"], "error", "{image}");
     assert!(
-        js["tried"][0]["error"]
-            .as_str()
-            .unwrap()
-            .contains("JavaScript")
+        image
+            .to_string()
+            .contains("unsupported content type image/png"),
+        "{image}"
     );
+    // Same-host redirects are followed; another host is reported.
+    let same = untrusted_text(fetched("/redirect-same"));
+    assert!(same.contains(&format!("final_url: {base}/docs")), "{same}");
+    let port = base.rsplit(':').next().unwrap();
+    assert_eq!(
+        untrusted_text(fetched("/redirect-cross")),
+        format!("Redirected to http://localhost:{port}/docs; call web.fetch again with that URL.")
+    );
+    // A long page keeps its start and its end.
+    let big = untrusted_text(fetched("/big"));
+    assert!(big.contains("truncated: true"), "{big}");
+    assert!(
+        big.contains("tokens omitted. Call web.fetch_range(url, offset) to read more.]")
+            && big.contains("Line 0000")
+            && big.contains("Line 1199"),
+        "{big}"
+    );
+    // Extract mode is not there yet.
+    let prompt = events
+        .iter()
+        .find(|e| {
+            e.topic == "tool.call.finished" && e.payload.to_string().contains("not available yet")
+        })
+        .expect("extract mode error");
+    assert_eq!(prompt.payload["status"], "error");
+
+    // Events: one attempt per fetcher tried, then done; no credentials.
+    let attempts: Vec<(&str, bool, &str)> = events
+        .iter()
+        .filter(|e| e.topic == "web.fetch.attempt")
+        .map(|e| {
+            (
+                e.payload["fetcher"].as_str().unwrap(),
+                e.payload["ok"].as_bool().unwrap(),
+                e.payload["error_class"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    for want in [
+        ("local", false, "robots"),
+        ("local", false, "js_shell"),
+        ("local", false, "blocked"),
+        ("local", false, "unsupported"),
+        ("jina", true, ""),
+        ("local", true, ""),
+    ] {
+        assert!(attempts.contains(&want), "{want:?} in {attempts:?}");
+    }
+    assert!(
+        events
+            .iter()
+            .filter(|e| e.topic == "web.fetch.attempt")
+            .all(|e| e.payload["latency_ms"].is_u64() && e.payload["bytes"].is_u64())
+    );
+    let dones: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.topic == "web.fetch.done")
+        .map(|e| &e.payload)
+        .collect();
+    assert!(
+        dones
+            .iter()
+            .any(|d| d["cache"] == "hit" && d["method"] == "local"),
+        "{dones:?}"
+    );
+    assert!(dones.iter().any(|d| d["mode"] == "redirect"));
+    assert!(
+        dones
+            .iter()
+            .any(|d| d["truncated"] == true && d["mode"] == "raw" && d["cache"] == "miss")
+    );
+    // The second /docs fetch was a cache hit and says so.
+    let second = events
+        .iter()
+        .filter(|e| e.topic == "tool.call.finished")
+        .filter_map(|e| e.payload["output"].as_str())
+        .filter(|o| o.contains("final_url:") && o.contains("cache: hit"))
+        .count();
+    assert_eq!(second, 1);
 
     // The injected instruction is data inside a tool result, never prompt text.
     let last = events
@@ -385,4 +480,69 @@ config = {{ base_url = "{base}/firecrawl" }}
     let raw = std::fs::read_to_string(&log).unwrap();
     assert!(!raw.contains("Bearer "));
     assert!(!raw.contains("FIRECRAWL_API_KEY="));
+}
+
+/// Without `private_net`, the host refuses a loopback address even though the
+/// plugin's own early check is off (`allow_local`): the guard is in the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn fetch_refuses_private_addresses_unless_the_profile_grants_them() {
+    let dir = TempDir::new().unwrap();
+    let (_web, base) = fake_web(&dir);
+    let ws = workspace("sample-repo");
+    let script = json!({ "responses": [
+        { "tool_calls": [
+            { "name": "web.fetch", "input": { "url": format!("{base}/docs") } }
+        ] },
+        { "text": "Blocked." }
+    ] });
+    std::fs::write(ws.path().join(".pdh/web.json"), script.to_string()).unwrap();
+    let d = dist().display().to_string();
+    let profile = std::fs::read_to_string(mock_profile(dir.path()))
+        .unwrap()
+        .replace(".pdh/mock-fix.json", ".pdh/web.json")
+        .replace(
+            r#"{ tool = "fs.*", action = "allow" }"#,
+            r#"{ tool = "fs.*", action = "allow" }, { tool = "web.*", action = "allow" }"#,
+        );
+    let profile = format!(
+        r#"{profile}
+[[plugin]]
+slot = "web-fetch"
+wasm = "{d}/web-fetch"
+config = {{ allow_local = true, fetchers = ["local"] }}
+"#
+    );
+    let profile_path = dir.path().join("web.toml");
+    std::fs::write(&profile_path, profile).unwrap();
+    let log = dir.path().join("s.jsonl");
+    let session = Session::start(SessionOptions {
+        profile: profile_path,
+        workspace: ws.path().to_owned(),
+        log_path: log.clone(),
+        resume: false,
+        approvals: Approvals::Always(true),
+        transcript: None,
+        redaction_key: Some([1; 32]),
+        replay: None,
+        session_id: None,
+        env: Default::default(),
+        layers: None,
+    })
+    .await
+    .unwrap();
+    session.run_turn("Fetch the page").await.unwrap();
+    session.shutdown().await.unwrap();
+    let events = events_hydrated(&log);
+    let done = events
+        .iter()
+        .find(|e| e.topic == "tool.call.finished")
+        .unwrap();
+    assert_eq!(done.payload["status"], "error", "{}", done.payload);
+    assert!(
+        done.payload
+            .to_string()
+            .contains("blocked: address is private"),
+        "{}",
+        done.payload
+    );
 }

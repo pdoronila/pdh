@@ -9,9 +9,45 @@
 //!   workspace, accepting absolute paths inside it.
 
 pub mod http {
-    use wasip3::http::types::{ErrorCode, Fields, Method, Request, Response, Scheme};
+    use std::time::{Duration, Instant};
+
+    use wasip3::http::types::{
+        ErrorCode, Fields, Method, Request, RequestOptions, Response, Scheme,
+    };
     use wasip3::wit_bindgen::rt::async_support::StreamReader;
     use wasip3::{wit_future, wit_stream};
+
+    /// Timeouts for one request: connecting, the first byte of the response,
+    /// and the gap between body chunks (the host enforces these), plus an
+    /// overall `deadline` for reading the body (checked between chunks).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Timeouts {
+        pub connect: Duration,
+        pub first_byte: Duration,
+        pub between_bytes: Duration,
+        pub deadline: Duration,
+    }
+
+    impl Timeouts {
+        /// The same limit for every phase.
+        pub fn all(limit: Duration) -> Self {
+            Self {
+                connect: limit,
+                first_byte: limit,
+                between_bytes: limit,
+                deadline: limit,
+            }
+        }
+    }
+
+    /// Why reading a body stopped short.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ReadError {
+        /// More than the cap.
+        TooLarge,
+        /// `timeout after 20s`, or the connection closing early.
+        Failed(String),
+    }
 
     /// A response whose body is still streaming in.
     pub struct Streaming {
@@ -20,6 +56,8 @@ pub mod http {
         pub headers: Vec<(String, String)>,
         body: StreamReader<u8>,
         done: bool,
+        /// Overall limit for the body, with the seconds it was set to.
+        deadline: Option<(Instant, u64)>,
     }
 
     impl Streaming {
@@ -36,6 +74,32 @@ pub mod http {
                     self.done = true;
                     (!buf.is_empty()).then_some(buf)
                 }
+            }
+        }
+
+        /// The whole body, at most `max` bytes. Fails on a body over the cap, on
+        /// the overall deadline (`timeout after 20s`) and when the body ends
+        /// before its `content-length` (a stall the host cut off).
+        pub async fn read_capped(&mut self, max: usize) -> Result<Vec<u8>, ReadError> {
+            let mut all = Vec::new();
+            while let Some(chunk) = self.chunk().await {
+                all.extend(chunk);
+                if all.len() > max {
+                    return Err(ReadError::TooLarge);
+                }
+                if let Some((deadline, secs)) = self.deadline
+                    && Instant::now() >= deadline
+                {
+                    return Err(ReadError::Failed(format!("timeout after {secs}s")));
+                }
+            }
+            let expected =
+                header(&self.headers, "content-length").and_then(|v| v.parse::<usize>().ok());
+            match (expected, self.deadline) {
+                (Some(n), Some((_, secs))) if all.len() < n => Err(ReadError::Failed(format!(
+                    "connection ended early or timeout after {secs}s"
+                ))),
+                _ => Ok(all),
             }
         }
 
@@ -71,8 +135,26 @@ pub mod http {
         Ok((scheme, authority.to_owned(), path.to_owned()))
     }
 
-    fn describe(e: ErrorCode) -> String {
-        format!("{e:?}")
+    /// A short, readable error. `secs` is the timeout the request ran with.
+    fn describe(e: ErrorCode, secs: Option<u64>) -> String {
+        let timeout = |secs: Option<u64>| match secs {
+            Some(s) => format!("timeout after {s}s"),
+            None => "timeout".to_owned(),
+        };
+        match e {
+            ErrorCode::ConnectionTimeout
+            | ErrorCode::ConnectionReadTimeout
+            | ErrorCode::ConnectionWriteTimeout
+            | ErrorCode::HttpResponseTimeout
+            | ErrorCode::DnsTimeout => timeout(secs),
+            ErrorCode::DnsError(_) | ErrorCode::DestinationNotFound => "host not found".to_owned(),
+            ErrorCode::ConnectionRefused => "connection refused".to_owned(),
+            ErrorCode::InternalError(Some(message)) => message,
+            ErrorCode::HttpRequestDenied => {
+                "blocked: request denied by the plugin's net grant".to_owned()
+            }
+            other => format!("{other:?}"),
+        }
     }
 
     /// POSTs `body` and returns as soon as the response head arrives.
@@ -81,7 +163,7 @@ pub mod http {
         headers: &[(String, String)],
         body: Vec<u8>,
     ) -> Result<Streaming, String> {
-        request(Method::Post, url, headers, Some(body)).await
+        request(Method::Post, url, headers, Some(body), None).await
     }
 
     /// POSTs a JSON `body` and reads the answer (at most `cap` bytes) as JSON:
@@ -108,9 +190,28 @@ pub mod http {
         Ok((status, v))
     }
 
+    /// [`post`] with timeouts.
+    pub async fn post_with(
+        url: &str,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+        timeouts: Timeouts,
+    ) -> Result<Streaming, String> {
+        request(Method::Post, url, headers, Some(body), Some(timeouts)).await
+    }
+
     /// GETs `url`; returns as soon as the response head arrives.
     pub async fn get(url: &str, headers: &[(String, String)]) -> Result<Streaming, String> {
-        request(Method::Get, url, headers, None).await
+        request(Method::Get, url, headers, None, None).await
+    }
+
+    /// [`get`] with timeouts (`timeout after 20s` on failure).
+    pub async fn get_with(
+        url: &str,
+        headers: &[(String, String)],
+        timeouts: Timeouts,
+    ) -> Result<Streaming, String> {
+        request(Method::Get, url, headers, None, Some(timeouts)).await
     }
 
     /// The first value of response header `name` (lowercase).
@@ -126,8 +227,20 @@ pub mod http {
         url: &str,
         headers: &[(String, String)],
         body: Option<Vec<u8>>,
+        timeouts: Option<Timeouts>,
     ) -> Result<Streaming, String> {
         let (scheme, authority, path) = split(url)?;
+        let secs = timeouts.map(|t| t.deadline.as_secs());
+        let options = timeouts.map(|t| {
+            let options = RequestOptions::new();
+            // A host that cannot honour a timeout still answers; the deadline
+            // on the body read stays.
+            let nanos = |d: Duration| Some(u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+            let _ = options.set_connect_timeout(nanos(t.connect));
+            let _ = options.set_first_byte_timeout(nanos(t.first_byte));
+            let _ = options.set_between_bytes_timeout(nanos(t.between_bytes));
+            options
+        });
         let entries: Vec<(String, Vec<u8>)> = headers
             .iter()
             .map(|(k, v)| (k.to_ascii_lowercase(), v.clone().into_bytes()))
@@ -142,7 +255,7 @@ pub mod http {
             }
             None => (None, None),
         };
-        let (request, _sent) = Request::new(fields, body_rx, trailers_rx, None);
+        let (request, _sent) = Request::new(fields, body_rx, trailers_rx, options);
         request
             .set_method(&method)
             .map_err(|()| "bad method".to_owned())?;
@@ -164,7 +277,7 @@ pub mod http {
         });
         let response = wasip3::http::client::send(request)
             .await
-            .map_err(describe)?;
+            .map_err(|e| describe(e, secs))?;
         let status = response.get_status_code();
         let headers = response
             .get_headers()
@@ -184,6 +297,7 @@ pub mod http {
             headers,
             body,
             done: false,
+            deadline: timeouts.map(|t| (Instant::now() + t.deadline, t.deadline.as_secs())),
         })
     }
 }

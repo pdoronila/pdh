@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Parsing arguments in Rust and Python</title></head>
+<body>
+<header><nav><a href="/">Home</a> <a href="/about">About</a></nav></header>
+<main>
+<article>
+<h1>Parsing arguments in Rust and Python</h1>
+<p class="byline">By Ada Example, 2026-01-02</p>
+<p>Every command line tool starts by turning a list of strings into something meaningful. This post shows the same small program written twice, once in Rust with a derive macro and once in Python with the standard library, so that the shape of each approach is easy to compare side by side.</p>
+<h2>Rust</h2>
+<p>With <code>clap</code>, a struct describes the arguments and the derive macro does the parsing:</p>
+<pre><code class="language-rust">use clap::Parser;
+
+#[derive(Parser)]
+struct Args {
+    /// Name of the person to greet
+    name: String,
+}
+
+fn main() {
+    let args = Args::parse();
+    println!("Hello, {}!", args.name);
+}
+</code></pre>
+<h2>Python</h2>
+<p>The standard library offers <code>argparse</code>, which builds the parser by calls instead of a type:</p>
+<pre class="highlight"><code class="lang-python">import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("name")
+args = parser.parse_args()
+print(f"Hello, {args.name}!")
+</code></pre>
+<p>Both programs print the same greeting. The Rust version checks the types at compile time, while the Python version reports a usage error at run time when the argument is missing.</p>
+<h2>Shell</h2>
+<pre><code class="language-bash">$ ./greet Ada
+Hello, Ada!
+</code></pre>
+<p>Run the program with <code>--help</code> to see the generated usage text in either language; both libraries build it from the same description of the arguments.</p>
+</article>
+</main>
+<footer><p>BLOG_FOOTER Subscribe to the newsletter.</p></footer>
+</body>
+</html>
