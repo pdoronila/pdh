@@ -69,6 +69,7 @@ The kernel stays unchanged at 1,914 lines.
    - **Found in:** `$PDH_HOME/agents`, `<workspace>/agents`, `<workspace>/.pdh/agents` and `./agents`, or by path.
    - **Applying it** is a layer over the session's base profile (`profile.base.toml`): router models, agent and budget; the registry's new `tools` allowlist (other tools are neither offered nor dispatched: "not available to this agent"); prompt-base's persona and a new `instructions` section; policy rules ahead of the profile's; the loop's `max_steps`.
    - **Switching** happens between turns, reloading only the changed slots, so history is kept. Switches log `agent.switched`, and `session.started` names the agent.
+   - **Children inherit the picked model.** A model picked in a session (`session.model`, `/model`, the picker) is a `model.selected` event, not part of the profile. A child session starts with the same pick: an `agent.run` subagent, and a `sessions@1` child such as a pipeline stage or a review. The exception is a child whose task names a profile, or an agent with `models` of its own: that agent's models are what it is for.
 9. **Protocol:** `agent.list`, `session.agent`, `model.list` (catalog entries for the session's providers, optionally refreshed), `session.model`, and `session.create {agent}`.
    - **TUI:** `/agent [name]`, `/agents`, `/model [provider/model]` and `/models`, with the agent and last routed model in the status bar.
    - **`pdh run --agent <name>`** applies an agent from the start.

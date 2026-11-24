@@ -485,7 +485,17 @@ impl Connection {
                 )
             }
             Call::UiCommand(req) => {
-                let running = s.running(&req.session_id).await?;
+                // A button in a session the daemon hasn't loaded (a finished
+                // subagent's, after a restart): load it, as attaching does.
+                let running = match s.get(&req.session_id).await {
+                    Some(r) => r,
+                    None => {
+                        s.resume(&req.session_id, Default::default())
+                            .await
+                            .map_err(failed)?
+                            .0
+                    }
+                };
                 running
                     .session
                     .ui_command(&req.plugin, &req.command, req.args)

@@ -781,3 +781,59 @@ async fn the_coding_profile_boots_with_every_tool() {
         "skills index and marker note"
     );
 }
+
+/// A subagent runs on the model its parent picked (`/model`, the picker)
+/// unless its task names a profile or an agent with models of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagent_inherits_the_model_its_parent_picked() {
+    let ws = rust_ws();
+    let home = TempDir::new().unwrap();
+    // The child replays the same script: its agent.run is refused (children
+    // have no subagent tool), then it answers.
+    let script = json!({ "responses": [
+        { "tool_calls": [{ "name": "agent.run", "input": { "tasks": [{ "task": "look around" }] } }] },
+        { "text": "done" }
+    ] });
+    std::fs::write(ws.path().join(".pdh/inherit.json"), script.to_string()).unwrap();
+    let extra = format!(
+        "[[plugin]]\nslot = \"subagent\"\nnative = \"subagent\"\nconfig = {{ home = \"{}\" }}\n",
+        home.path().display()
+    );
+    let session_dir = TempDir::new().unwrap();
+    let log_path = session_dir.path().join("session.jsonl");
+    let session = Session::start(SessionOptions {
+        profile: profile(session_dir.path(), ".pdh/inherit.json", &extra),
+        workspace: ws.path().to_owned(),
+        log_path: log_path.clone(),
+        resume: false,
+        approvals: Approvals::Always(true),
+        transcript: None,
+        redaction_key: Some([1; 32]),
+        replay: None,
+        session_id: None,
+        env: Default::default(),
+        layers: None,
+    })
+    .await
+    .unwrap();
+    session
+        .select_model("local", Some("Inkling 2 Mini"))
+        .unwrap();
+    session.run_turn("Delegate").await.unwrap();
+    session.shutdown().await.unwrap();
+    let events = events(&log_path);
+    let r = &finished(&events)[0]["output"]["results"][0];
+    let child = common::events(
+        &home
+            .path()
+            .join("sessions")
+            .join(r["child_session"].as_str().unwrap())
+            .join("session.jsonl"),
+    );
+    let picked = child
+        .iter()
+        .find(|e| e.topic == "model.selected")
+        .expect("the child starts on the parent's model");
+    assert_eq!(picked.payload["provider"], "local");
+    assert_eq!(picked.payload["model"], "Inkling 2 Mini");
+}

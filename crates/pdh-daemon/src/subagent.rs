@@ -409,7 +409,11 @@ fn existing_worktree(repo: &Path, path: &str) -> Result<(PathBuf, String), Strin
 
 impl Service {
     /// The child's profile: the task's, or the parent's without `subagent`.
-    fn child_profile(&self, t: &Task) -> Result<Profile, String> {
+    /// The child's profile, and whether it runs on the parent's picked
+    /// model: yes, unless the task names a profile or an agent with models
+    /// of its own.
+    fn child_profile(&self, t: &Task) -> Result<(Profile, bool), String> {
+        let mut inherit = t.profile.is_none();
         let mut profile = match &t.profile {
             Some(p) => {
                 let path = Path::new(p);
@@ -442,6 +446,7 @@ impl Service {
                 .map_err(|e| e.to_string())?;
             let agent = crate::agent::load(&path).map_err(|e| e.to_string())?;
             crate::agent::apply(&mut profile, &agent).map_err(|e| e.to_string())?;
+            inherit &= agent.models.is_empty();
         }
         if let (Some(n), Some(entry)) = (
             t.max_steps,
@@ -452,7 +457,7 @@ impl Service {
             }
             entry.config["max_steps"] = json!(n);
         }
-        Ok(profile)
+        Ok((profile, inherit))
     }
 
     async fn run_one(&self, t: Task, call_id: String, cause: Option<u64>) -> Value {
@@ -494,7 +499,7 @@ impl Service {
                 }
             }
         }
-        let profile = match self.child_profile(&t) {
+        let (profile, inherit) = match self.child_profile(&t) {
             Ok(p) => p,
             Err(e) => {
                 return json!({ "task": t.task, "status": "error", "error": format!("child profile: {e}") });
@@ -514,6 +519,13 @@ impl Service {
                 return json!({ "task": t.task, "status": "error", "error": format!("starting the child: {e}") });
             }
         };
+        // The model you picked for this session goes to its subagents.
+        if inherit {
+            let parent_log = self.parent.profile_path.with_file_name("session.jsonl");
+            if let Err(error) = child.session.session().inherit_model(&parent_log) {
+                tracing::warn!(%error, "subagent: inheriting the model");
+            }
+        }
         let emit = |topic: &str, payload: Value| {
             let r = match cause {
                 Some(c) => self.ctx.emit_caused(topic, payload, c),

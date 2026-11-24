@@ -498,6 +498,24 @@ async fn inline_definitions_are_checked_and_a_run_can_be_cancelled() {
         attached.pending_approvals.is_empty(),
         "nothing left to approve"
     );
+    // A button in a session the daemon has closed (a finished subagent's,
+    // or any session after a restart) loads it first instead of failing.
+    client
+        .call(proto::SessionClose {
+            session_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    let out = client
+        .call(proto::UiCommand {
+            session_id: id.clone(),
+            plugin: "pdh.pipeline".into(),
+            command: "open".into(),
+            args: json!({ "session": id }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(out["action"]["kind"], "open-session", "{out}");
     daemon.shutdown().await;
 }
 

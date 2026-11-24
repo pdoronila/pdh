@@ -665,6 +665,14 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
             let parent = spec
                 .child
                 .then(|| json!({ "session": from, "via": "sessions@1" }));
+            // A child (a pipeline stage, a review) runs on the model its
+            // parent picked, unless its agent names models of its own.
+            let agent_models = spec.agent.as_deref().is_some_and(|a| {
+                crate::agent::locate(a, home, Some(&spec.workspace))
+                    .and_then(|p| crate::agent::load(&p))
+                    .is_ok_and(|a| !a.models.is_empty())
+            });
+            let inherit = spec.child && spec.profile.is_none() && !agent_models;
             let created = s
                 .create_child(
                     proto::SessionCreate {
@@ -684,6 +692,12 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
             let id = created.session_id;
             let _ = std::fs::write(s.sessions_dir().join(&id).join("delegated_by"), &from);
             let running = s.running(&id).await.map_err(|e| e.message)?;
+            if inherit {
+                running
+                    .session
+                    .inherit_model(&s.sessions_dir().join(&from).join("session.jsonl"))
+                    .map_err(|e| e.to_string())?;
+            }
             if spec.notify {
                 s.watch(&running, &from);
             } else {

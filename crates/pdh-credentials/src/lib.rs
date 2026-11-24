@@ -129,7 +129,10 @@ impl SecretStore for Keychain {
         Err(security::failed(name, "save", &out))
     }
     fn delete(&self, name: &str) -> Result<bool> {
-        let out = security::run(&["delete-generic-password", "-s", SERVICE, "-a", name], None)?;
+        let out = security::run(
+            &["delete-generic-password", "-s", SERVICE, "-a", name],
+            None,
+        )?;
         match out.code {
             0 => Ok(true),
             security::NOT_FOUND => Ok(false),

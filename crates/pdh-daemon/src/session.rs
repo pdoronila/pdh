@@ -591,6 +591,15 @@ impl Session {
         )?)
     }
 
+    /// Starts this session on the model `parent_log`'s session picked
+    /// (`/model`, the picker), if it picked one: a child inherits it.
+    pub fn inherit_model(&self, parent_log: &std::path::Path) -> Result<(), DaemonError> {
+        if let Some((provider, model)) = selected_model(parent_log) {
+            self.select_model(&provider, model.as_deref())?;
+        }
+        Ok(())
+    }
+
     /// Drops a model picked with [`Self::select_model`]: the router goes
     /// back to the profile's (or the mode's) models.
     pub fn clear_model(&self) -> Result<u64, DaemonError> {
@@ -1270,4 +1279,13 @@ impl pdh_creator::CreatorHost for CreatorBridge {
             Ok(Some(v))
         })
     }
+}
+
+/// The model a session's log says it picked (`model.selected`), unless
+/// that was cleared since: `(provider, model)`.
+pub fn selected_model(log: &std::path::Path) -> Option<(String, Option<String>)> {
+    let events = crate::server::sessions::read_events(log, 0).ok()?;
+    let last = events.iter().rev().find(|e| e.topic == "model.selected")?;
+    let provider = last.payload["provider"].as_str()?.to_owned();
+    Some((provider, last.payload["model"].as_str().map(str::to_owned)))
 }
