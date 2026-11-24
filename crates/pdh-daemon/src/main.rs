@@ -36,7 +36,7 @@ const LOG_USAGE: &str = "usage (<session> is a session dir, an id under $PDH_HOM
   pdh log tree   [<session>] [<call_id> | --turn <n>]
   pdh log list   [<session>] [--topic <glob>] [--plugin <id>] [--call-id <id>] [--since <seq>] [--limit <n>] [--json]
   pdh log search [<session>] <fts query> [--limit <n>]
-  pdh log stats  [<session>]
+  pdh log stats  [<session>] [--json]
   pdh log verify [<session>]
   pdh log export [<session>] [--otlp <url>]";
 
@@ -843,7 +843,15 @@ async fn log(args: &[String]) -> Result<()> {
                 }
             }
         }
-        "stats" => print!("{}", logcli::stats(&log, &logcli::read(&log)?)?),
+        "stats" => {
+            let events = logcli::read(&log)?;
+            if rest.iter().any(|a| a == "--json") {
+                let v = logcli::stats_json(&log, &events)?;
+                println!("{v}");
+            } else {
+                print!("{}", logcli::stats(&log, &events)?);
+            }
+        }
         "verify" => println!("{}", logcli::verify(&log)?),
         "export" => {
             let endpoint = flag("--otlp").unwrap_or_else(|| "http://localhost:4318".to_owned());

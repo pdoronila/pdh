@@ -368,43 +368,81 @@ fn render(
 
 /// Per-turn totals: events, log bytes, model calls/tokens/latency, tool calls.
 pub fn stats(log: &Path, events: &[Event]) -> Result<String, DaemonError> {
+    let counts = count(log, events)?;
+    let mut out = String::new();
+    for (turn, row) in &counts.turns {
+        let label = if *turn == 0 {
+            "boot".into()
+        } else {
+            format!("turn {turn}")
+        };
+        let _ = writeln!(out, "{label:<8} {row}");
+    }
+    let _ = writeln!(
+        out,
+        "{:<8} {}  blobs={}B",
+        "total", counts.total, counts.blob_bytes
+    );
+    Ok(out)
+}
+
+/// The same numbers as [`stats`], as JSON: `{"turns": [{"turn", ...}],
+/// "total": {..., "blob_bytes"}}`. The boot row is `"turn": 0`.
+pub fn stats_json(log: &Path, events: &[Event]) -> Result<Value, DaemonError> {
+    let counts = count(log, events)?;
+    let turns: Vec<Value> = counts
+        .turns
+        .iter()
+        .map(|(turn, row)| {
+            let mut v = row.to_json();
+            v["turn"] = (*turn as u64).into();
+            v
+        })
+        .collect();
+    let mut total = counts.total.to_json();
+    total["blob_bytes"] = counts.blob_bytes.into();
+    Ok(serde_json::json!({ "turns": turns, "total": total }))
+}
+
+/// What [`stats`] and [`stats_json`] both render.
+struct Counts {
+    /// `(turn, row)`, 0 = boot; rows with no events are left out.
+    turns: Vec<(usize, Totals)>,
+    total: Totals,
+    blob_bytes: u64,
+}
+
+fn count(log: &Path, events: &[Event]) -> Result<Counts, DaemonError> {
     let lines: Vec<usize> = std::fs::read_to_string(log)
         .map_err(|e| DaemonError::Profile(e.to_string()))?
         .lines()
         .map(|l| l.len() + 1)
         .collect();
-    let mut out = String::new();
+    let mut turns = Vec::new();
     let mut turn = 0usize;
     let mut row = Totals::default();
     let mut total = Totals::default();
-    let flush = |turn: usize, row: &Totals, out: &mut String| {
-        if row.events > 0 {
-            let _ = writeln!(
-                out,
-                "{:<8} {}",
-                if turn == 0 {
-                    "boot".into()
-                } else {
-                    format!("turn {turn}")
-                },
-                row
-            );
-        }
-    };
     for (i, e) in events.iter().enumerate() {
         if e.topic == "session.user" {
-            flush(turn, &row, &mut out);
-            row = Totals::default();
+            let done = std::mem::take(&mut row);
+            if done.events > 0 {
+                turns.push((turn, done));
+            }
             turn += 1;
         }
         let bytes = lines.get(i).copied().unwrap_or(0) as u64;
         row.add(e, bytes);
         total.add(e, bytes);
     }
-    flush(turn, &row, &mut out);
-    let blobs = dir_size(&log.parent().unwrap_or(Path::new(".")).join("blobs"));
-    let _ = writeln!(out, "{:<8} {}  blobs={}B", "total", total, blobs);
-    Ok(out)
+    if row.events > 0 {
+        turns.push((turn, row));
+    }
+    let blob_bytes = dir_size(&log.parent().unwrap_or(Path::new(".")).join("blobs"));
+    Ok(Counts {
+        turns,
+        total,
+        blob_bytes,
+    })
 }
 
 #[derive(Default)]
@@ -440,6 +478,20 @@ impl Totals {
             }
             _ => {}
         }
+    }
+
+    fn to_json(&self) -> Value {
+        serde_json::json!({
+            "events": self.events,
+            "log_bytes": self.bytes,
+            "chunks": self.chunks,
+            "model_calls": self.model_calls,
+            "tokens_in": self.tokens_in,
+            "tokens_out": self.tokens_out,
+            "model_ms": self.model_ms,
+            "tool_calls": self.tool_calls,
+            "tool_errors": self.tool_errors,
+        })
     }
 }
 

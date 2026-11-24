@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use pdh_daemon::logcli::{TreeRoot, read, stats, tree, verify};
+use pdh_daemon::logcli::{TreeRoot, read, stats, stats_json, tree, verify};
 
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -90,4 +90,65 @@ fn stats_and_verify_summarise_the_session() {
             .unwrap()
             .starts_with("ok: 109 events, 0 blob refs")
     );
+}
+
+/// The numbers in one `stats` text row, in order: events, log bytes, chunks,
+/// model calls, tokens in, tokens out, model ms, tool calls, tool errors
+/// (and blob bytes on the total row).
+fn row_numbers(line: &str) -> Vec<u64> {
+    let body = &line[line.find("events=").unwrap()..];
+    body.split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse().unwrap())
+        .collect()
+}
+
+#[test]
+fn stats_json_matches_the_text_numbers() {
+    let log = fixture();
+    let events = read(&log).unwrap();
+    let json = stats_json(&log, &events).unwrap();
+    let turns = json["turns"].as_array().unwrap();
+
+    let turn1 = turns.iter().find(|t| t["turn"] == 1).unwrap();
+    assert_eq!(turn1["events"], 87);
+    assert_eq!(turn1["model_calls"], 4);
+    assert_eq!(turn1["tokens_in"], 1027);
+    assert_eq!(turn1["tokens_out"], 36);
+    assert_eq!(turn1["tool_calls"], 3);
+    assert_eq!(turn1["tool_errors"], 0);
+    assert_eq!(json["total"]["events"], 109);
+
+    const ROW: [&str; 9] = [
+        "events",
+        "log_bytes",
+        "chunks",
+        "model_calls",
+        "tokens_in",
+        "tokens_out",
+        "model_ms",
+        "tool_calls",
+        "tool_errors",
+    ];
+    let text = stats(&log, &events).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let (total_line, turn_lines) = lines.split_last().unwrap();
+    assert_eq!(turns.len(), turn_lines.len(), "{text}");
+    for (line, turn) in turn_lines.iter().zip(turns) {
+        let label = line.split("events=").next().unwrap().trim();
+        let n = turn["turn"].as_u64().unwrap();
+        assert_eq!(
+            label,
+            if n == 0 { "boot".into() } else { format!("turn {n}") }
+        );
+        let from_json: Vec<u64> = ROW.iter().map(|k| turn[k].as_u64().unwrap()).collect();
+        assert_eq!(row_numbers(line), from_json, "{line}");
+    }
+    assert!(total_line.starts_with("total "), "{text}");
+    let mut from_json: Vec<u64> = ROW
+        .iter()
+        .map(|k| json["total"][k].as_u64().unwrap())
+        .collect();
+    from_json.push(json["total"]["blob_bytes"].as_u64().unwrap());
+    assert_eq!(row_numbers(total_line), from_json, "{total_line}");
 }
