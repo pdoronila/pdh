@@ -18,11 +18,12 @@ The kernel stays unchanged at 1,914 lines.
 ### Credentials
 
 1. **Secrets live in the OS keychain** (`pdh-credentials`, on `keyring-core`): the macOS Keychain, and Linux kernel keyutils so Linux builds without D-Bus.
+   - **macOS goes through `/usr/bin/security`** (as gh and go-keyring do), with the value passed on stdin, hex encoded, and a 20 s limit so an unanswered prompt is an error, not a hang. Items the pdh binary saved itself could be read only by that exact build, so every rebuild or self-upgrade lost access to them. Items `security` saves name that tool, which never changes. The trade-off: any program running as you can read pdh's keys through `security` without a prompt. Keys saved by an older build have to be saved again; the error says how.
    - **Keys** are the env var names profiles already grant (`ANTHROPIC_API_KEY`, …), so plugins and profiles are unchanged.
    - **Lookup order:** a session resolves a granted name from the client's env, then the keychain, then the process env.
    - **Redaction:** every resolved value goes to the redactor.
    - **`pdh auth add|remove|test|list`:** provider presets map provider names to env names. Values come from a hidden prompt or stdin, never argv, and are never printed. A names-only index lives in `$PDH_HOME/credentials.json`.
-   - **Tests never touch the real keychain:** a session gets a store only through `Links { credentials }`, which the daemon and `pdh run` set.
+   - **Tests never touch the real keychain** (one ignored test does, run by hand): a session gets a store only through `Links { credentials }`, which the daemon and `pdh run` set.
 2. **`credentials@1`** (built-in) offers:
    - `has {names}` (no values);
    - `aws {profile, region}`: temporary credentials from the AWS chain via `aws-config` (env, profile files, SSO cache, `credential_process`, IMDS), cached until near expiry and registered with the redactor.

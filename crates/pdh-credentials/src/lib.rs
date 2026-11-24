@@ -39,28 +39,33 @@ pub trait SecretStore: Send + Sync {
     fn delete(&self, name: &str) -> Result<bool>;
 }
 
-/// The OS keychain.
+/// The OS keychain. On macOS it goes through Apple's `/usr/bin/security`
+/// (as gh and go-keyring do): an item's access list then names that tool,
+/// which never changes, so pdh can read its keys after every rebuild and
+/// self-upgrade without a prompt. (Items made by the pdh binary itself
+/// were readable only by that exact build.) The trade-off: any program
+/// running as you can read them through `security` too.
 pub struct Keychain {
+    #[cfg(target_os = "linux")]
     store: Arc<keyring_core::CredentialStore>,
 }
 
 impl Keychain {
     pub fn new() -> Result<Self> {
         #[cfg(target_os = "macos")]
-        let store: Arc<keyring_core::CredentialStore> =
-            apple_native_keyring_store::keychain::Store::new()
-                .map_err(|e| CredentialsError::Store(e.to_string()))?;
+        return Ok(Self {});
         #[cfg(target_os = "linux")]
-        let store: Arc<keyring_core::CredentialStore> = linux_keyutils_keyring_store::Store::new()
-            .map_err(|e| CredentialsError::Store(e.to_string()))?;
+        return Ok(Self {
+            store: linux_keyutils_keyring_store::Store::new()
+                .map_err(|e| CredentialsError::Store(e.to_string()))?,
+        });
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         return Err(CredentialsError::Store(
             "no keychain support on this platform".into(),
         ));
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Ok(Self { store })
     }
 
+    #[cfg(target_os = "linux")]
     fn entry(&self, name: &str) -> Result<keyring_core::Entry> {
         self.store
             .build(SERVICE, name, None)
@@ -68,6 +73,7 @@ impl Keychain {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl SecretStore for Keychain {
     fn get(&self, name: &str) -> Result<Option<String>> {
         match self.entry(name)?.get_password() {
@@ -77,23 +83,9 @@ impl SecretStore for Keychain {
         }
     }
     fn set(&self, name: &str, value: &str) -> Result<()> {
-        let entry = self.entry(name)?;
-        let Err(first) = entry.set_password(value) else {
-            return Ok(());
-        };
-        // An item this build can't update (one an older build or another
-        // tool made shows up as "already exists"): replace it.
-        if !first.to_string().contains("already exists") {
-            return Err(CredentialsError::Store(first.to_string()));
-        }
-        let _ = entry.delete_credential();
-        entry.set_password(value).map_err(|_| {
-            CredentialsError::Store(format!(
-                "{name} is already in your login keychain and this build can't replace it. \
-                 Delete it (Keychain Access: the item `{SERVICE}` / `{name}`, or \
-                 `security delete-generic-password -s {SERVICE} -a {name}`), then save again"
-            ))
-        })
+        self.entry(name)?
+            .set_password(value)
+            .map_err(|e| CredentialsError::Store(e.to_string()))
     }
     fn delete(&self, name: &str) -> Result<bool> {
         match self.entry(name)?.delete_credential() {
@@ -101,6 +93,124 @@ impl SecretStore for Keychain {
             Err(keyring_core::Error::NoEntry) => Ok(false),
             Err(e) => Err(CredentialsError::Store(e.to_string())),
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SecretStore for Keychain {
+    fn get(&self, name: &str) -> Result<Option<String>> {
+        let out = security::run(
+            &["find-generic-password", "-s", SERVICE, "-a", name, "-w"],
+            None,
+        )?;
+        match out.code {
+            0 => Ok(Some(out.stdout.trim_end_matches('\n').to_owned())),
+            security::NOT_FOUND => Ok(None),
+            _ => Err(security::failed(name, "read", &out)),
+        }
+    }
+    fn set(&self, name: &str, value: &str) -> Result<()> {
+        // The value goes in through stdin (`security -i`), hex encoded, so
+        // it is never in a process's arguments and needs no quoting.
+        let hex: String = value.bytes().map(|b| format!("{b:02x}")).collect();
+        let line = format!("add-generic-password -U -s {SERVICE} -a {name} -X {hex}\n");
+        let out = security::run(&["-i"], Some(&line))?;
+        if out.code == 0 && !out.stderr.contains("error") {
+            return Ok(());
+        }
+        // An item an older pdh build made (only that build could update
+        // it): replace it.
+        if self.delete(name).is_ok() {
+            let again = security::run(&["-i"], Some(&line))?;
+            if again.code == 0 && !again.stderr.contains("error") {
+                return Ok(());
+            }
+        }
+        Err(security::failed(name, "save", &out))
+    }
+    fn delete(&self, name: &str) -> Result<bool> {
+        let out = security::run(&["delete-generic-password", "-s", SERVICE, "-a", name], None)?;
+        match out.code {
+            0 => Ok(true),
+            security::NOT_FOUND => Ok(false),
+            _ => Err(security::failed(name, "delete", &out)),
+        }
+    }
+}
+
+/// `/usr/bin/security`, never left waiting: a keychain prompt nobody
+/// answers ends in an error naming the item, not a hung daemon.
+#[cfg(target_os = "macos")]
+mod security {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::{CredentialsError, Result, SERVICE};
+
+    /// `errSecItemNotFound` as `security` exits with it.
+    pub const NOT_FOUND: i32 = 44;
+    const WAIT: Duration = Duration::from_secs(20);
+
+    pub struct Out {
+        pub code: i32,
+        pub stdout: String,
+        pub stderr: String,
+    }
+
+    pub fn failed(name: &str, what: &str, out: &Out) -> CredentialsError {
+        let why = if out.code == -1 {
+            "the keychain asked for permission and nobody answered".to_owned()
+        } else {
+            out.stderr.trim().to_owned()
+        };
+        CredentialsError::Store(format!(
+            "could not {what} {name} ({why}). An older pdh build may own the item: delete it \
+             (Keychain Access: `{SERVICE}` / `{name}`, or `security delete-generic-password -s {SERVICE} -a {name}`) \
+             and save the key again"
+        ))
+    }
+
+    pub fn run(args: &[&str], stdin: Option<&str>) -> Result<Out> {
+        let mut child = Command::new("/usr/bin/security")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| CredentialsError::Store(format!("running security: {e}")))?;
+        // Dropping stdin when done closes it, which ends `security -i`.
+        if let (Some(mut pipe), Some(text)) = (child.stdin.take(), stdin) {
+            let _ = pipe.write_all(text.as_bytes());
+        }
+        let deadline = Instant::now() + WAIT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                Err(e) => return Err(CredentialsError::Store(format!("security: {e}"))),
+            }
+        };
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        if let Some(mut o) = child.stdout.take() {
+            let _ = o.read_to_string(&mut stdout);
+        }
+        if let Some(mut e) = child.stderr.take() {
+            let _ = e.read_to_string(&mut stderr);
+        }
+        Ok(Out {
+            code: status.and_then(|s| s.code()).unwrap_or(-1),
+            stdout,
+            stderr,
+        })
     }
 }
 
@@ -374,6 +484,25 @@ fn source_chain(e: &dyn std::error::Error) -> String {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// The real login keychain: save, read back, replace, delete a
+    /// throwaway item. Run by hand (`--ignored`); CI has no keychain.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "uses your login keychain"]
+    fn the_macos_keychain_round_trips_through_security() {
+        let k = Keychain::new().unwrap();
+        let name = "PDH_SELFTEST_KEY";
+        let _ = k.delete(name);
+        assert_eq!(k.get(name).unwrap(), None);
+        let value = r#"fake key with spaces, "quotes" and \ backslash"#;
+        k.set(name, value).unwrap();
+        assert_eq!(k.get(name).unwrap().as_deref(), Some(value));
+        k.set(name, "second").unwrap();
+        assert_eq!(k.get(name).unwrap().as_deref(), Some("second"));
+        assert!(k.delete(name).unwrap());
+        assert!(!k.delete(name).unwrap());
+    }
 
     #[test]
     fn store_index_and_names() {

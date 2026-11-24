@@ -43,7 +43,9 @@ impl std::fmt::Debug for EnvVar {
 }
 
 /// One allowed destination. `None` fields match anything. `host` matches
-/// HTTP authorities by name; `ip` matches socket addresses.
+/// HTTP authorities by name; `ip` matches socket addresses. A `host` with
+/// `*` (`192.168.*`, `*.local`) is a pattern: it matches names, and IP
+/// addresses written out (`192.168.1.227`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetRule {
     pub host: Option<String>,
@@ -56,7 +58,7 @@ impl NetRule {
         let ip_ok = match (&self.host, self.ip) {
             (None, None) => true,
             (_, Some(ip)) => ip == addr.ip(),
-            (Some(_), None) => false,
+            (Some(p), None) => p.contains('*') && glob_match(p, &addr.ip().to_string()),
         };
         ip_ok && self.port.is_none_or(|p| p == addr.port())
     }
@@ -69,6 +71,7 @@ impl NetRule {
         let host_ok = match (&self.host, self.ip) {
             (None, None) => true,
             (Some(name), _) if *name == host => true,
+            (Some(p), None) if p.contains('*') => glob_match(p, &host),
             (_, Some(ip)) => host.parse::<IpAddr>().is_ok_and(|h| h == ip),
             _ => false,
         };
@@ -252,6 +255,13 @@ fn parse_net(entry: &str) -> Result<Vec<NetRule>, LoadError> {
     if host.is_empty() {
         return Err(bad());
     }
+    if host.contains('*') {
+        return Ok(vec![NetRule {
+            host: Some(host),
+            ip: None,
+            port,
+        }]);
+    }
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![NetRule {
             host: Some(host),
@@ -278,6 +288,21 @@ fn parse_net(entry: &str) -> Result<Vec<NetRule>, LoadError> {
 #[cfg(test)]
 mod tests {
     use super::glob_match;
+
+    #[test]
+    fn net_patterns_match_names_and_written_out_addresses() {
+        let rules = |e: &str| super::parse_net(e).unwrap();
+        let lan = &rules("192.168.*:*")[0];
+        assert!(lan.matches_authority("192.168.1.227", 8080));
+        assert!(lan.matches_addr("192.168.1.227:8080".parse().unwrap()));
+        assert!(!lan.matches_authority("10.0.0.1", 8080));
+        assert!(!lan.matches_addr("1.192.168.4:80".parse().unwrap()));
+        let local = &rules("*.local:*")[0];
+        assert!(local.matches_authority("basalt.local", 8080));
+        assert!(!local.matches_authority("basalt.example", 8080));
+        let exact = &rules("example.com:443")[0];
+        assert!(!exact.matches_authority("api.example.com", 443));
+    }
 
     #[test]
     fn globs() {
