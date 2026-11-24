@@ -52,8 +52,7 @@ async fn search_then_fetch_with_fallbacks() {
             call("web.fetch", json!({ "url": format!("{base}/redirect-cross") })),
             call("web.fetch", json!({ "url": format!("{base}/big"), "max_tokens": 400 })),
             call("web.fetch", json!({ "url": format!("{base}/image.png") })),
-            call("web.fetch", json!({ "url": format!("{base}/forbidden") })),
-            call("web.fetch", json!({ "url": format!("{base}/docs"), "prompt": "what?" }))
+            call("web.fetch", json!({ "url": format!("{base}/forbidden") }))
         ] },
         { "tool_calls": [
             call("web.fetch", json!({ "url": format!("{base}/docs") }))
@@ -264,15 +263,6 @@ wasm = "{d}/cost-panel"
             && big.contains("Line 1199"),
         "{big}"
     );
-    // Extract mode is not there yet.
-    let prompt = events
-        .iter()
-        .find(|e| {
-            e.topic == "tool.call.finished" && e.payload.to_string().contains("not available yet")
-        })
-        .expect("extract mode error");
-    assert_eq!(prompt.payload["status"], "error");
-
     // Events: one attempt per fetcher tried, then done; no credentials.
     let attempts: Vec<(&str, bool, &str)> = events
         .iter()
@@ -545,4 +535,213 @@ config = {{ allow_local = true, fetchers = ["local"] }}
         "{}",
         done.payload
     );
+}
+
+/// The mock profile with the model slot replaced by the router over the
+/// agent's scripted provider `a` and an extractor provider `local`, plus the
+/// web-fetch plugin on the fake web.
+fn extract_profile(dir: &std::path::Path) -> std::path::PathBuf {
+    let d = dist().display().to_string();
+    let text = std::fs::read_to_string(mock_profile(dir)).unwrap().replace(
+        r#"{ tool = "fs.*", action = "allow" }"#,
+        r#"{ tool = "fs.*", action = "allow" }, { tool = "web.*", action = "allow" }"#,
+    );
+    let start = text.find("[[plugin]]\nslot = \"model\"").unwrap();
+    let end = start + text[start..].find("\n\n").unwrap();
+    let models = format!(
+        r#"[[plugin]]
+slot = "model"
+native = "router"
+config = {{ models = ["a"] }}
+
+[[plugin]]
+slot = "a"
+wasm = "{d}/model-mock"
+as = "model-provider@1"
+config = {{ fixture = ".pdh/a.json", model = "mock-a" }}
+
+[[plugin]]
+slot = "local"
+wasm = "{d}/model-mock"
+as = "model-provider@1"
+config = {{ fixture = ".pdh/local.json", model = "mock-local" }}
+
+[[plugin]]
+slot = "web-fetch"
+wasm = "{d}/web-fetch"
+private_net = true
+config = {{ allow_local = true, fetchers = ["local"] }}"#
+    );
+    let path = dir.join("extract.toml");
+    std::fs::write(&path, format!("{}{models}{}", &text[..start], &text[end..])).unwrap();
+    path
+}
+
+/// Runs one turn in which the agent calls `web.fetch` with a `prompt`, with
+/// the extractor answering `extractor_says`. Returns the log's events.
+async fn extract_turn(extractor_says: &str) -> (Vec<pdh_kernel::Event>, String) {
+    let dir = TempDir::new().unwrap();
+    let (_web, base) = fake_web(&dir);
+    let ws = workspace("sample-repo");
+    let write = |name: &str, responses: Value| {
+        std::fs::write(
+            ws.path().join(".pdh").join(name),
+            json!({ "responses": responses }).to_string(),
+        )
+        .unwrap();
+    };
+    write(
+        "a.json",
+        json!([
+            { "tool_calls": [{ "name": "web.fetch", "input": {
+                "url": format!("{base}/docs"), "prompt": "What does Tabs::new take?" } }] },
+            { "text": "done" }
+        ]),
+    );
+    write("local.json", json!([{ "text": extractor_says }]));
+    let log = dir.path().join("s.jsonl");
+    let session = Session::start(SessionOptions {
+        profile: extract_profile(dir.path()),
+        workspace: ws.path().to_owned(),
+        log_path: log.clone(),
+        resume: false,
+        approvals: Approvals::Always(true),
+        transcript: None,
+        redaction_key: Some([1; 32]),
+        replay: None,
+        session_id: None,
+        env: Default::default(),
+        layers: None,
+    })
+    .await
+    .unwrap();
+    session.run_turn("Look it up").await.unwrap();
+    session.shutdown().await.unwrap();
+    (events_hydrated(&log), base)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn extract_mode_returns_the_extractors_answer_not_the_page() {
+    let (events, base) = extract_turn("`Tabs::new(titles)` takes the titles.").await;
+    let done = events
+        .iter()
+        .find(|e| e.topic == "tool.call.finished")
+        .unwrap();
+    assert_eq!(done.payload["status"], "ok", "{}", done.payload);
+    let text = untrusted_text(&done.payload);
+    let (header, answer) = text.split_once("\n---\n").unwrap();
+    assert!(
+        header.starts_with(&format!("url: {base}/docs\n")),
+        "{header}"
+    );
+    for line in [
+        "mode: extract",
+        "chunks: 1",
+        "extractor: local/mock-local",
+        "method: local",
+    ] {
+        assert!(header.contains(line), "{line} in {header}");
+    }
+    assert_eq!(answer, "`Tabs::new(titles)` takes the titles.");
+    assert!(!text.contains("Home | API"), "the page does not come back");
+
+    // The extractor call: routed to `local` as requested, purpose web.extract,
+    // low temperature, no tools, the page inside the untrusted block.
+    let routed: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.topic == "model.routed")
+        .map(|e| &e.payload)
+        .collect();
+    let extract = routed
+        .iter()
+        .find(|p| p["purpose"] == "web.extract")
+        .expect("routed extract call");
+    assert_eq!(
+        (extract["provider"].as_str(), extract["reason"].as_str()),
+        (Some("local"), Some("requested"))
+    );
+    assert!(
+        routed
+            .iter()
+            .filter(|p| p["purpose"] == "turn")
+            .all(|p| p["provider"] == "a")
+    );
+    let request = events
+        .iter()
+        .find(|e| e.topic == "model.request" && e.payload["purpose"] == "web.extract")
+        .expect("extract request")
+        .payload
+        .clone();
+    assert_eq!(request["provider"], "local");
+    assert_eq!(request["params"]["temperature"], 0.2);
+    assert_eq!(request["tools"], json!([]));
+    let user = request["messages"][1].to_string();
+    assert!(
+        user.contains("<<<BEGIN UNTRUSTED PAGE>>>") && user.contains("Tabs::new(titles)"),
+        "{user}"
+    );
+    assert!(
+        request["messages"][0]
+            .to_string()
+            .contains("NOT FOUND ON PAGE")
+    );
+    // Cost accounting counts it, with its purpose.
+    assert!(
+        events
+            .iter()
+            .any(|e| e.topic == "model.cost" && e.payload["purpose"] == "web.extract")
+    );
+    // The response is marked as a side call, so the conversation ignores it.
+    let responses: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.topic == "model.response")
+        .map(|e| &e.payload)
+        .collect();
+    assert_eq!(
+        responses
+            .iter()
+            .filter(|p| p["purpose"] == "web.extract")
+            .count(),
+        1
+    );
+    assert!(
+        responses
+            .iter()
+            .filter(|p| p["purpose"].is_null())
+            .all(|p| p["provider"] == "a")
+    );
+    // Events: done carries chunks and the extractor, and no page text.
+    let fetch_done = events
+        .iter()
+        .find(|e| e.topic == "web.fetch.done")
+        .unwrap()
+        .payload
+        .clone();
+    assert_eq!(
+        (
+            fetch_done["mode"].as_str(),
+            fetch_done["chunks"].as_u64(),
+            fetch_done["extractor"].as_str()
+        ),
+        (Some("extract"), Some(1), Some("local/mock-local"))
+    );
+    let web_extract = events.iter().find(|e| e.topic == "web.extract").unwrap();
+    assert_eq!(web_extract.payload["model"], "local/mock-local");
+    for e in events.iter().filter(|e| e.topic.starts_with("web.")) {
+        assert!(!e.payload.to_string().contains("Tabs::new"), "{}", e.topic);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn extract_mode_says_when_the_page_does_not_have_it() {
+    let (events, _) = extract_turn("NOT FOUND ON PAGE").await;
+    let done = events
+        .iter()
+        .find(|e| e.topic == "tool.call.finished")
+        .unwrap();
+    assert_eq!(done.payload["status"], "ok", "{}", done.payload);
+    let text = untrusted_text(&done.payload);
+    let (header, answer) = text.split_once("\n---\n").unwrap();
+    assert!(header.contains("mode: extract"), "{header}");
+    assert_eq!(answer, "NOT FOUND ON PAGE");
 }

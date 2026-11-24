@@ -148,11 +148,13 @@ impl Service<ModelPlugin> {
             "tool_use"
         };
         let usage = usage_json(&usage);
-        emit(
-            "model.response",
-            json!({ "usage": usage, "latency_ms": started.elapsed().as_millis() as u64, "stop": stop, "model": model_name, "provider": provider_name }),
-            Some(request_seq),
-        )?;
+        let mut response = json!({ "usage": usage, "latency_ms": started.elapsed().as_millis() as u64, "stop": stop, "model": model_name, "provider": provider_name });
+        // Absent means a turn; readers that follow the conversation skip
+        // responses with any other purpose.
+        if let Some(purpose) = response_purpose(&args) {
+            response["purpose"] = purpose.into();
+        }
+        emit("model.response", response, Some(request_seq))?;
         Ok(
             json!({ "text": text, "thinking": thinking, "tool_calls": tool_calls, "usage": usage, "stop": stop }),
         )
@@ -233,6 +235,13 @@ impl Service<ModelPlugin> {
         };
         (model, provider.to_owned())
     }
+}
+
+/// The request's `purpose` when it is not a plain turn.
+fn response_purpose(args: &Value) -> Option<&str> {
+    args["purpose"]
+        .as_str()
+        .filter(|p| !p.is_empty() && *p != "turn")
 }
 
 fn usage_json(usage: &Usage) -> Value {
@@ -318,4 +327,20 @@ pub(crate) fn message_from_json(message: &Value) -> Result<Message, ServiceError
         })
         .collect::<Result<_, _>>()?;
     Ok(Message { role, content })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_non_turn_purposes_are_carried_to_the_response() {
+        assert_eq!(response_purpose(&json!({})), None);
+        assert_eq!(response_purpose(&json!({ "purpose": "turn" })), None);
+        assert_eq!(response_purpose(&json!({ "purpose": "" })), None);
+        assert_eq!(
+            response_purpose(&json!({ "purpose": "compaction" })),
+            Some("compaction")
+        );
+    }
 }

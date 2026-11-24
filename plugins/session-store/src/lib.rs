@@ -70,6 +70,13 @@ pub struct View {
     busy: bool,
 }
 
+/// A `model.response` whose `purpose` is anything but a turn (absent = turn).
+fn is_side_call(payload: &Value) -> bool {
+    payload["purpose"]
+        .as_str()
+        .is_some_and(|p| !p.is_empty() && p != "turn")
+}
+
 impl View {
     /// Folds one event (`{seq, topic, payload}`), in log order.
     pub fn fold(&mut self, event: &Value) {
@@ -81,6 +88,9 @@ impl View {
                 self.last_response = None;
                 return;
             }
+            // Compaction, extraction and other side calls are not the
+            // conversation: they must not move its context-size reading.
+            "model.response" if is_side_call(p) => return,
             "model.response" => {
                 self.last_response = Some(json!({
                     "input_tokens": p["usage"]["input_tokens"],
@@ -487,6 +497,26 @@ mod tests {
         );
         assert_eq!(view.seqs, [1, 3, 4]);
         assert_eq!(view.last_response.unwrap()["input_tokens"], 900);
+    }
+
+    #[test]
+    fn side_call_responses_do_not_move_last_response() {
+        let resp = |seq, input, purpose: Option<&str>| {
+            let mut p =
+                json!({ "usage": { "input_tokens": input }, "provider": "p", "model": "m" });
+            if let Some(purpose) = purpose {
+                p["purpose"] = purpose.into();
+            }
+            ev(seq, "model.response", p)
+        };
+        let view = folded(&[
+            resp(1, 900, None),
+            resp(2, 50, Some("web.extract")),
+            resp(3, 40, Some("compaction")),
+        ]);
+        assert_eq!(view.last_response.unwrap()["input_tokens"], 900);
+        let view = folded(&[resp(1, 900, Some("web.extract")), resp(2, 70, Some("turn"))]);
+        assert_eq!(view.last_response.unwrap()["input_tokens"], 70);
     }
 
     #[test]

@@ -13,6 +13,20 @@
     "max_bytes": { "type": "integer", "minimum": 1024, "description": "Largest page body read (default 10 MiB)" },
     "tokenize_url": { "type": "string", "description": "Reserved: a local tokenizer endpoint for exact token counts. Not used yet; the estimate is chars/3.5." },
     "allow_local": { "type": "boolean", "description": "Skip this plugin's early 'local address' error for localhost/private URLs (default false). The host's net_public_only check still applies unless the profile grants private_net = true." },
+    "extractor": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Extract mode (web.fetch with `prompt`): a cheap model reads the page and answers.",
+      "properties": {
+        "models": { "type": "array", "items": { "type": "string" }, "description": "Router route for extractor calls: `local/<model>` or `local` (a provider slot named local). Default [\"local\"]. When no such provider is mounted the session's own model answers." },
+        "params": { "type": "object", "description": "Extra request params merged over the temperature, e.g. { \"chat_template_kwargs\": { \"enable_thinking\": false } } to switch thinking off on a local server" },
+        "temperature": { "type": "number", "minimum": 0, "description": "Default 0.2" },
+        "context_window": { "type": "integer", "minimum": 1000, "description": "The extractor's window in tokens (default: the model catalog's for the routed model, else 8,000). Pages that do not fit are cut into parts." },
+        "max_chunks": { "type": "integer", "minimum": 1, "description": "Most parts of a long page that are read (default 8); the answer says when coverage is partial" },
+        "reserve_tokens": { "type": "integer", "minimum": 100, "description": "Tokens kept free in each call for the answer and prompt (default 1,500)" },
+        "overlap_tokens": { "type": "integer", "minimum": 0, "description": "Overlap between parts (default 100)" }
+      }
+    },
     "jina_base": { "type": "string", "description": "Default https://r.jina.ai/" },
     "firecrawl_base": { "type": "string", "description": "Default https://api.firecrawl.dev" }
   }

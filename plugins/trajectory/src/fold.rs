@@ -233,12 +233,19 @@ impl Fold {
                         self.close_span(id, ts);
                     }
                 }
-                let u = &p["usage"];
-                self.response = Some((
-                    latency,
-                    u["input_tokens"].as_u64().unwrap_or(0),
-                    u["output_tokens"].as_u64().unwrap_or(0),
-                ));
+                // A side call (extraction, compaction) is not the reply the
+                // next assistant row reports.
+                let side = p["purpose"]
+                    .as_str()
+                    .is_some_and(|x| !x.is_empty() && x != "turn");
+                if !side {
+                    let u = &p["usage"];
+                    self.response = Some((
+                        latency,
+                        u["input_tokens"].as_u64().unwrap_or(0),
+                        u["output_tokens"].as_u64().unwrap_or(0),
+                    ));
+                }
             }
             "session.assistant" => {
                 let response = self.response.take();

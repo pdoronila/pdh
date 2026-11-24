@@ -25,6 +25,12 @@
 //!   "overloaded" is `overloaded`, 5xx/connect/timeout is `outage`: the
 //!   provider cools down (`cooldown_s`, or a `retry-after` in the error) and
 //!   the next model is tried. Other errors (a 400) fail the request.
+//! - **`route`** in a request (`["local/<model>", "local", ...]`) names
+//!   candidates tried first (reason `requested`), before the override and
+//!   the agent's list; unknown providers are skipped with a `failed` entry,
+//!   and cost, budgets and fallback apply as for any candidate. `purpose`
+//!   (default `turn`) goes to the provider and into `model.routed` and
+//!   `model.cost`.
 //! - **After each response** `model.cost {provider, model, agent, usage,
 //!   dollars}`, priced by `model-catalog@1` (null when unpriced).
 //! - **Budgets:** `budget` (this agent) and `session_budget` (the session,
@@ -345,6 +351,56 @@ async fn call_async(service: &str, method: &str, args: Value) -> Result<Value, S
     serde_json::from_str(&out).map_err(|e| e.to_string())
 }
 
+/// The candidate order for one request: `route` entries first (reason
+/// `requested`), then the overrides (a codemax handback, then the `/model`
+/// pick), then the agent's models (or every provider), with repeats dropped
+/// and cooling providers moved last.
+pub fn order_candidates(
+    route: &[String],
+    overrides: impl IntoIterator<Item = String>,
+    models: &[String],
+    providers: &[&str],
+    cooling: &HashMap<String, Instant>,
+    now: Instant,
+) -> Vec<(String, &'static str)> {
+    let mut candidates: Vec<(String, &'static str)> = Vec::new();
+    candidates.extend(route.iter().map(|r| (r.clone(), "requested")));
+    candidates.extend(overrides.into_iter().map(|s| (s, "override")));
+    if models.is_empty() {
+        candidates.extend(providers.iter().map(|p| ((*p).to_owned(), "preferred")));
+    } else {
+        candidates.extend(models.iter().map(|m| (m.clone(), "preferred")));
+    }
+    let mut seen = std::collections::HashSet::new();
+    candidates.retain(|(c, _)| seen.insert(c.clone()));
+    // Cooling providers go last rather than nowhere.
+    candidates.sort_by_key(|(c, _)| {
+        cooling
+            .get(c.split('/').next().unwrap_or_default())
+            .is_some_and(|t| *t > now)
+    });
+    candidates
+}
+
+/// `route` from a request: the strings in it.
+pub fn route_of(args: &Value) -> Vec<String> {
+    args["route"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.as_str().filter(|r| !r.is_empty()).map(str::to_owned))
+        .collect()
+}
+
+/// The request's purpose (`turn` when it names none).
+pub fn purpose_of(args: &Value) -> String {
+    args["purpose"]
+        .as_str()
+        .filter(|p| !p.is_empty())
+        .unwrap_or("turn")
+        .to_owned()
+}
+
 struct Router {
     settings: Settings,
 }
@@ -586,39 +642,24 @@ impl Router {
         v["dollars"].as_f64()
     }
 
-    /// The models to try, in order: the override, then the agent's list (or
-    /// every provider), cooling providers last.
-    fn candidates(&self, providers: &[Value]) -> Vec<(String, &'static str)> {
+    /// The models to try, in order: the caller's `route`, the codemax
+    /// handback, the `/model` override, then the agent's list (or every
+    /// provider), cooling providers last.
+    fn candidates(&self, providers: &[Value], route: &[String]) -> Vec<(String, &'static str)> {
         let (handback, selected, cooling) =
             with_state(|s| (s.handback.clone(), s.selected.clone(), s.cooling.clone()));
-        let mut candidates: Vec<(String, &'static str)> = Vec::new();
-        for s in handback.into_iter().chain(selected) {
-            if !candidates.iter().any(|(c, _)| *c == s) {
-                candidates.push((s, "override"));
-            }
-        }
-        if self.settings.models.is_empty() {
-            for info in providers {
-                if let Some(p) = info["provider"].as_str() {
-                    candidates.push((p.to_owned(), "preferred"));
-                }
-            }
-        } else {
-            candidates.extend(
-                self.settings
-                    .models
-                    .iter()
-                    .map(|m| (m.clone(), "preferred")),
-            );
-        }
-        let now = Instant::now();
-        // Cooling providers go last rather than nowhere.
-        candidates.sort_by_key(|(c, _)| {
-            cooling
-                .get(c.split('/').next().unwrap_or_default())
-                .is_some_and(|t| *t > now)
-        });
-        candidates
+        let names: Vec<&str> = providers
+            .iter()
+            .filter_map(|i| i["provider"].as_str())
+            .collect();
+        order_candidates(
+            route,
+            handback.into_iter().chain(selected),
+            &self.settings.models,
+            &names,
+            &cooling,
+            Instant::now(),
+        )
     }
 
     async fn complete(&self, args: Value) -> Result<Value, String> {
@@ -630,7 +671,9 @@ impl Router {
         }
         let mut failures: Vec<Value> = Vec::new();
         let mut fallback_cause: Option<String> = None;
-        for (attempt, (candidate, why)) in self.candidates(&providers).iter().enumerate() {
+        let purpose = purpose_of(&args);
+        let route = route_of(&args);
+        for (attempt, (candidate, why)) in self.candidates(&providers, &route).iter().enumerate() {
             let (provider, model) = match candidate.split_once('/') {
                 Some((p, m)) => (p.to_owned(), m.to_owned()),
                 None => (candidate.clone(), String::new()),
@@ -657,12 +700,17 @@ impl Router {
             let routed = emit(
                 "model.routed",
                 json!({ "provider": provider, "model": model, "agent": self.settings.agent, "attempt": attempt + 1,
-                        "reason": reason, "failed": failures }),
+                        "reason": reason, "purpose": purpose, "failed": failures }),
                 cause,
             )?;
             let mut request = args.clone();
             request["model"] = json!(model);
             request["cause"] = json!(routed);
+            request["purpose"] = json!(purpose);
+            if let Some(obj) = request.as_object_mut() {
+                // The route is the router's business, not the provider's.
+                obj.remove("route");
+            }
             let result = host::call_service_at(
                 "model-provider@1".to_owned(),
                 index as u32,
@@ -679,7 +727,7 @@ impl Router {
                     let cost = emit(
                         "model.cost",
                         json!({ "provider": provider, "model": model, "agent": self.settings.agent,
-                                "usage": usage, "dollars": dollars }),
+                                "purpose": purpose, "usage": usage, "dollars": dollars }),
                         Some(routed),
                     )?;
                     let day = self
@@ -691,6 +739,11 @@ impl Router {
                         .await?
                         .map(|v| totals(&v));
                     self.budget_status(cost, day)?;
+                    let mut response = response;
+                    // A caller that named a route learns which model answered.
+                    if !route.is_empty() && response.is_object() {
+                        response["routed"] = json!({ "provider": provider, "model": model });
+                    }
                     return Ok(response);
                 }
                 Err(msg) => {
@@ -781,6 +834,78 @@ mod tests {
         assert_eq!(b.over(25, 0.0).unwrap()["tokens"], 25);
         assert_eq!(human(10_000_000), "10.0M");
         assert_eq!(human(450_123), "450k");
+    }
+
+    #[test]
+    fn a_route_goes_first_and_repeats_are_dropped() {
+        let none = HashMap::new();
+        let got = order_candidates(
+            &["local/q".to_owned(), "a/x".to_owned()],
+            Some("b/y".to_owned()),
+            &["a/x".to_owned(), "c/z".to_owned()],
+            &[],
+            &none,
+            Instant::now(),
+        );
+        assert_eq!(
+            got,
+            [
+                ("local/q".to_owned(), "requested"),
+                ("a/x".to_owned(), "requested"),
+                ("b/y".to_owned(), "override"),
+                ("c/z".to_owned(), "preferred"),
+            ]
+        );
+        // No models: every provider; a cooling route entry still goes last.
+        let mut cooling = HashMap::new();
+        cooling.insert("local".to_owned(), Instant::now() + Duration::from_secs(30));
+        let got = order_candidates(
+            &["local".to_owned()],
+            None,
+            &[],
+            &["anthropic"],
+            &cooling,
+            Instant::now(),
+        );
+        assert_eq!(
+            got,
+            [
+                ("anthropic".to_owned(), "preferred"),
+                ("local".to_owned(), "requested")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_handback_goes_after_the_route_and_ahead_of_the_pick() {
+        let got = order_candidates(
+            &["local/q".to_owned()],
+            [Some("big/plan".to_owned()), Some("b/y".to_owned())]
+                .into_iter()
+                .flatten(),
+            &["c/z".to_owned()],
+            &[],
+            &HashMap::new(),
+            Instant::now(),
+        );
+        assert_eq!(
+            got,
+            [
+                ("local/q".to_owned(), "requested"),
+                ("big/plan".to_owned(), "override"),
+                ("b/y".to_owned(), "override"),
+                ("c/z".to_owned(), "preferred"),
+            ]
+        );
+    }
+
+    #[test]
+    fn route_and_purpose_come_from_the_request() {
+        let args = json!({ "route": ["local/q", "", 3, "local"], "purpose": "web.extract" });
+        assert_eq!(route_of(&args), ["local/q", "local"]);
+        assert_eq!(purpose_of(&args), "web.extract");
+        assert!(route_of(&json!({})).is_empty());
+        assert_eq!(purpose_of(&json!({})), "turn");
     }
 
     #[test]

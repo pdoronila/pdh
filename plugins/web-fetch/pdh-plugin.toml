@@ -6,10 +6,11 @@ artifact = "web_fetch.wasm"
 world = "tool-plugin"
 
 # web.fetch asks session-store and model-catalog (both optional) for the
-# model's context window, to size the default token budget.
+# model's context window, to size the default token budget. Extract mode
+# (`prompt`) calls model@1 (the router) with a `route` to a cheap model.
 [services]
 provide = ["tool@1"]
-optional = ["session-store@1", "model-catalog@1"]
+optional = ["session-store@1", "model-catalog@1", "model@1"]
 
 [capabilities]
 # Any web page, plus the reader services. `net_public_only`: the host

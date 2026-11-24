@@ -12,6 +12,7 @@ use web_core::{
 
 use crate::cache::{Cache, CachedPage, Clock};
 use crate::chain::{self, Attempt, Fetched, Fetcher};
+use crate::extract::{self, ExtractSettings, Extractor};
 
 pub const DEFAULT_WINDOW: u64 = 32_000;
 pub const MAX_RAW_TOKENS: u64 = 50_000;
@@ -24,7 +25,7 @@ pub const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Ap
 pub const DEFAULT_FETCHERS: [&str; 3] = ["local", "jina", "firecrawl"];
 
 /// The plugin's config, with defaults.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub fetchers: Vec<String>,
     pub policy: UrlPolicy,
@@ -33,6 +34,7 @@ pub struct Settings {
     pub user_agent: String,
     pub timeout_s: u64,
     pub max_bytes: usize,
+    pub extractor: ExtractSettings,
 }
 
 impl Settings {
@@ -63,6 +65,7 @@ impl Settings {
                 .to_owned(),
             timeout_s: num("timeout_s", TIMEOUT_S),
             max_bytes: usize::try_from(num("max_bytes", MAX_BYTES as u64)).unwrap_or(MAX_BYTES),
+            extractor: ExtractSettings::from_config(config),
         }
     }
 }
@@ -102,9 +105,6 @@ pub fn parse_input(input: &Value, settings: &Settings) -> Result<Request, String
     })
 }
 
-/// The error when a call asks for extraction.
-pub const EXTRACT_UNAVAILABLE: &str = "extract mode (`prompt`) is not available yet; call web.fetch without `prompt` and read the page, or use max_tokens";
-
 /// Events a call produces, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -115,6 +115,17 @@ pub enum Event {
         cache_hit: bool,
         tokens: u64,
         truncated: bool,
+        /// Extract mode: the parts of the page sent to the extractor.
+        chunks: Option<u64>,
+        /// Extract mode: the model that answered (`provider/model`).
+        extractor: Option<String>,
+    },
+    /// An extraction's model use (no page text).
+    Extract {
+        model: Option<String>,
+        calls: u64,
+        in_tokens: u64,
+        out_tokens: u64,
     },
 }
 
@@ -153,10 +164,73 @@ pub fn render(meta: &Meta<'_>, content: &str) -> String {
     out
 }
 
-/// Runs one `web.fetch`: cache, then the chain. `window` is the model's
+/// A page ready to use, or the answer to give instead (a redirect).
+enum Got {
+    Page {
+        page: CachedPage,
+        method: String,
+        hit: bool,
+    },
+    Answer(String),
+}
+
+/// The cache, then the chain; pushes the attempt events. Shared by raw and
+/// extract mode, so both read (and fill) the same cache. The cache is
+/// borrowed only between awaits, so calls running side by side share it.
+async fn get_page<F: Fetcher, C: Clock>(
+    url: &str,
+    fetchers: &[F],
+    cache: &RefCell<Cache<C>>,
+    events: &mut Vec<Event>,
+) -> Result<Got, String> {
+    let cached = cache.borrow_mut().get(url);
+    if let Some(page) = cached {
+        let method = page.method.clone();
+        return Ok(Got::Page {
+            page,
+            method,
+            hit: true,
+        });
+    }
+    let (result, attempts) = chain::run(fetchers, url).await;
+    events.extend(attempts.into_iter().map(Event::Attempt));
+    let delivered = result?;
+    match delivered.fetched {
+        Fetched::Redirect { url: to, .. } => {
+            events.push(Event::Done {
+                method: delivered.method,
+                mode: "redirect",
+                cache_hit: false,
+                tokens: 0,
+                truncated: false,
+                chunks: None,
+                extractor: None,
+            });
+            Ok(Got::Answer(redirect_message(&to)))
+        }
+        Fetched::Page(p) => {
+            let page = CachedPage {
+                final_url: p.final_url,
+                title: p.title,
+                method: delivered.method.clone(),
+                markdown: p.markdown,
+            };
+            let mut store = cache.borrow_mut();
+            store.put(url, page.clone());
+            if page.final_url != url {
+                store.put(&page.final_url, page.clone());
+            }
+            Ok(Got::Page {
+                page,
+                method: delivered.method,
+                hit: false,
+            })
+        }
+    }
+}
+
+/// Runs one raw `web.fetch`: cache, then the chain. `window` is the model's
 /// context window, if known (used only when the call has no `max_tokens`).
-/// The cache is borrowed only between awaits, so calls running side by side
-/// share it safely.
 pub async fn run<F: Fetcher, C: Clock>(
     req: &Request,
     settings: &Settings,
@@ -165,55 +239,16 @@ pub async fn run<F: Fetcher, C: Clock>(
     cache: &RefCell<Cache<C>>,
 ) -> (Result<String, String>, Vec<Event>) {
     let mut events = Vec::new();
-    if req.prompt.is_some() {
-        return (Err(EXTRACT_UNAVAILABLE.into()), events);
-    }
     let max = effective_max_tokens(
         req.max_tokens,
         window,
         settings.default_window,
         settings.max_raw_tokens,
     );
-    let cached = cache.borrow_mut().get(&req.url);
-    let (page, method, hit) = match cached {
-        Some(p) => {
-            let method = p.method.clone();
-            (p, method, true)
-        }
-        None => {
-            let (result, attempts) = chain::run(fetchers, &req.url).await;
-            events.extend(attempts.into_iter().map(Event::Attempt));
-            let delivered = match result {
-                Ok(d) => d,
-                Err(e) => return (Err(e), events),
-            };
-            match delivered.fetched {
-                Fetched::Redirect { url, .. } => {
-                    events.push(Event::Done {
-                        method: delivered.method,
-                        mode: "redirect",
-                        cache_hit: false,
-                        tokens: 0,
-                        truncated: false,
-                    });
-                    return (Ok(redirect_message(&url)), events);
-                }
-                Fetched::Page(p) => {
-                    let page = CachedPage {
-                        final_url: p.final_url,
-                        title: p.title,
-                        method: delivered.method.clone(),
-                        markdown: p.markdown,
-                    };
-                    let mut store = cache.borrow_mut();
-                    store.put(&req.url, page.clone());
-                    if page.final_url != req.url {
-                        store.put(&page.final_url, page.clone());
-                    }
-                    (page, delivered.method, false)
-                }
-            }
-        }
+    let (page, method, hit) = match get_page(&req.url, fetchers, cache, &mut events).await {
+        Ok(Got::Page { page, method, hit }) => (page, method, hit),
+        Ok(Got::Answer(text)) => return (Ok(text), events),
+        Err(e) => return (Err(e), events),
     };
     let cut = truncate(&page.markdown, max);
     let tokens = estimate_tokens(&page.markdown);
@@ -223,6 +258,8 @@ pub async fn run<F: Fetcher, C: Clock>(
         cache_hit: hit,
         tokens,
         truncated: cut.truncated,
+        chunks: None,
+        extractor: None,
     });
     let text = render(
         &Meta {
@@ -237,6 +274,83 @@ pub async fn run<F: Fetcher, C: Clock>(
         },
         &cut.text,
     );
+    (Ok(text), events)
+}
+
+/// Runs one extract-mode `web.fetch {url, prompt}`: the same fetch and
+/// cache, then the page goes to the extractor and only its answer comes
+/// back. `window` is the extractor's context window in tokens.
+pub async fn run_extract<F: Fetcher, C: Clock, E: Extractor>(
+    req: &Request,
+    prompt: &str,
+    settings: &Settings,
+    window: u64,
+    fetchers: &[F],
+    cache: &RefCell<Cache<C>>,
+    extractor: &E,
+) -> (Result<String, String>, Vec<Event>) {
+    let mut events = Vec::new();
+    let (page, method, hit) = match get_page(&req.url, fetchers, cache, &mut events).await {
+        Ok(Got::Page { page, method, hit }) => (page, method, hit),
+        Ok(Got::Answer(text)) => return (Ok(text), events),
+        Err(e) => return (Err(e), events),
+    };
+    let tokens = estimate_tokens(&page.markdown);
+    let out = match extract::run(
+        &page.markdown,
+        prompt,
+        &settings.extractor,
+        window,
+        extractor,
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(e) => return (Err(e), events),
+    };
+    events.push(Event::Extract {
+        model: out.extractor.clone(),
+        calls: out.calls,
+        in_tokens: out.input_tokens,
+        out_tokens: out.output_tokens,
+    });
+    events.push(Event::Done {
+        method: method.clone(),
+        mode: "extract",
+        cache_hit: hit,
+        tokens,
+        truncated: false,
+        chunks: Some(out.chunks_total),
+        extractor: out.extractor.clone(),
+    });
+    let mut text = format!("url: {}\n", redact_url(&req.url));
+    text.push_str(&format!("final_url: {}\n", redact_url(&page.final_url)));
+    if let Some(t) = page.title.as_deref().filter(|t| !t.is_empty()) {
+        text.push_str(&format!(
+            "title: {}\n",
+            t.split_whitespace().collect::<Vec<_>>().join(" ")
+        ));
+    }
+    text.push_str(&format!(
+        "method: {method}\nmode: extract\ntokens: {tokens}\n"
+    ));
+    if out.chunks_read < out.chunks_total {
+        text.push_str(&format!(
+            "chunks: {}/{}\n",
+            out.chunks_read, out.chunks_total
+        ));
+    } else {
+        text.push_str(&format!("chunks: {}\n", out.chunks_total));
+    }
+    text.push_str(&format!(
+        "extractor: {}\n",
+        out.extractor.as_deref().unwrap_or("model")
+    ));
+    if hit {
+        text.push_str("cache: hit\n");
+    }
+    text.push_str("---\n");
+    text.push_str(&out.text);
     (Ok(text), events)
 }
 
@@ -324,16 +438,111 @@ mod tests {
         assert_eq!(p.prompt.as_deref(), Some("why?"));
     }
 
+    fn ask(
+        r: &Request,
+        window: u64,
+        fetchers: &[Mock],
+        c: &RefCell<Cache<Fake>>,
+        ex: &crate::extract::tests::Mock,
+    ) -> (Result<String, String>, Vec<Event>) {
+        block_on(run_extract(
+            r,
+            "what?",
+            &settings(),
+            window,
+            fetchers,
+            c,
+            ex,
+        ))
+    }
+
     #[test]
-    fn a_prompt_is_not_available_yet() {
+    fn extract_mode_answers_with_a_header_and_no_page() {
         let clock = Fake::default();
         let c = cache(&clock);
-        let mut r = req("https://e.com/");
+        let fetchers = [Mock("local", Ok(page("# Hello\n\nthe secret is 7")))];
+        let ex = crate::extract::tests::Mock::saying("7");
+        let mut r = req("https://e.com/p");
         r.prompt = Some("what?".into());
-        let fetchers = [Mock("local", Ok(page("x")))];
-        let (res, events) = block_on(run(&r, &settings(), None, &fetchers, &c));
-        assert!(res.expect_err("unavailable").contains("not available yet"));
-        assert!(events.is_empty());
+        let (res, events) = ask(&r, 8000, &fetchers, &c, &ex);
+        assert_eq!(
+            res.expect("ok"),
+            "url: https://e.com/p\nfinal_url: https://e.com/\ntitle: T\nmethod: local\nmode: extract\ntokens: 7\nchunks: 1\nextractor: local/qwen\n---\n7"
+        );
+        assert!(matches!(&events[0], Event::Attempt(a) if a.ok));
+        assert!(matches!(
+            &events[1],
+            Event::Extract {
+                calls: 1,
+                in_tokens: 10,
+                out_tokens: 2,
+                ..
+            }
+        ));
+        assert_eq!(
+            events[2],
+            Event::Done {
+                method: "local".into(),
+                mode: "extract",
+                cache_hit: false,
+                tokens: 7,
+                truncated: false,
+                chunks: Some(1),
+                extractor: Some("local/qwen".into()),
+            }
+        );
+        // The raw mode shares the cache: it is a hit now, without a fetch.
+        let (raw, ev) = block_on(run(&r, &settings(), None, &fetchers, &c));
+        assert!(raw.expect("raw").contains("cache: hit"));
+        assert_eq!(ev.len(), 1);
+        // And extraction after raw is a hit too.
+        let (res, ev) = ask(&r, 8000, &fetchers, &c, &ex);
+        assert!(res.expect("ok").contains("cache: hit\n---\n"));
+        assert!(matches!(
+            &ev[1],
+            Event::Done {
+                cache_hit: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn extract_mode_reports_not_found_and_extractor_failures() {
+        let clock = Fake::default();
+        let fetchers = [Mock("local", Ok(page("nothing useful")))];
+        let r = req("https://e.com/p");
+        let ex = crate::extract::tests::Mock::saying("NOT FOUND ON PAGE");
+        let (res, _) = ask(&r, 8000, &fetchers, &cache(&clock), &ex);
+        assert!(res.expect("ok").ends_with("---\nNOT FOUND ON PAGE"));
+        let ex = crate::extract::tests::Mock::new(|_, _| Err("no local provider".into()));
+        let (res, events) = ask(&r, 8000, &fetchers, &cache(&clock), &ex);
+        let err = res.expect_err("fails");
+        assert!(
+            err.starts_with("extractor model unavailable: no local provider;"),
+            "{err}"
+        );
+        assert!(err.contains("without prompt"));
+        assert!(!events.iter().any(|e| matches!(e, Event::Done { .. })));
+    }
+
+    #[test]
+    fn extract_mode_on_a_redirect_answers_the_redirect() {
+        let clock = Fake::default();
+        let fetchers = [Mock(
+            "local",
+            Ok(Fetched::Redirect {
+                url: "https://other.org/".into(),
+                status: 301,
+            }),
+        )];
+        let ex = crate::extract::tests::Mock::saying("unused");
+        let (res, _) = ask(&req("https://e.com/"), 8000, &fetchers, &cache(&clock), &ex);
+        assert!(
+            res.expect("ok")
+                .starts_with("Redirected to https://other.org/")
+        );
+        assert!(ex.seen.borrow().is_empty());
     }
 
     #[test]
@@ -361,7 +570,9 @@ mod tests {
                 mode: "raw",
                 cache_hit: false,
                 tokens: 4,
-                truncated: false
+                truncated: false,
+                chunks: None,
+                extractor: None,
             }
         );
     }
@@ -480,7 +691,7 @@ mod tests {
             .iter()
             .filter_map(|e| match e {
                 Event::Attempt(a) => Some((a.fetcher.as_str(), a.ok, a.error_class)),
-                Event::Done { .. } => None,
+                Event::Done { .. } | Event::Extract { .. } => None,
             })
             .collect();
         assert_eq!(
