@@ -2,7 +2,6 @@
 //! cancellation and draining guest streams and futures.
 
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 
 use pdh_kernel::{BoxFuture, Context, ServiceError};
@@ -50,7 +49,11 @@ pub(crate) fn new_store(
             .filter(|w| !w.is_empty()),
         wasi,
         http: WasiHttpCtx::new(),
-        http_gate: HttpGate(Arc::new(loaded.grants.net.clone())),
+        http_gate: HttpGate::new(
+            loaded.grants.net.clone(),
+            loaded.grants.net_public_only,
+            loaded.options.resolver.clone(),
+        ),
         table: ResourceTable::new(),
         limits: StoreLimitsBuilder::new()
             .memory_size(loaded.memory_bytes)

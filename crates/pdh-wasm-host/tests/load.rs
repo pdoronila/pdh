@@ -161,6 +161,7 @@ fn capabilities_resolve_and_default_to_deny() {
         env: vec!["*_API_KEY".into()],
         exec: true,
         log: false,
+        ..Default::default()
     };
     let grants = Grants::resolve(
         &caps,

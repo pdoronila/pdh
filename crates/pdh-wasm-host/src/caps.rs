@@ -13,6 +13,9 @@ pub struct Grants {
     /// Host workspace preopened as `/workspace`, if granted.
     pub workspace: Option<(PathBuf, FsPerms)>,
     pub net: Vec<NetRule>,
+    /// Outgoing HTTP is refused to non-public addresses: the manifest's
+    /// `net_public_only`, unless the profile granted `private_net`.
+    pub net_public_only: bool,
     /// Environment variables passed to the guest (names only in `Debug`).
     pub env: Vec<EnvVar>,
     /// Allows calls to `exec@*` / `sandbox@*` services (see ADR 0003).
@@ -149,6 +152,7 @@ impl Grants {
         Ok(Self {
             workspace: grant_ws.map(|perms| (workspace.to_owned(), perms)),
             net,
+            net_public_only: caps.net_public_only,
             env: granted,
             exec: caps.exec,
             dirs: dirs.to_vec(),
@@ -176,6 +180,12 @@ impl Grants {
             }
             None => Ok(self),
         }
+    }
+
+    /// The profile's `private_net` grant: switches `net_public_only` off.
+    pub fn with_private_net(mut self, caps: &Capabilities, private_net: bool) -> Self {
+        self.net_public_only = caps.net_public_only && !private_net;
+        self
     }
 
     pub(crate) fn wasi_ctx(&self) -> Result<WasiCtx, LoadError> {

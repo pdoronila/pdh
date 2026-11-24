@@ -27,6 +27,7 @@ mod prompt;
 mod reload;
 mod runtime;
 mod service;
+mod ssrf;
 mod state;
 mod tool;
 mod ui;
@@ -40,3 +41,4 @@ pub use manifest::{
     Capabilities, EventsSection, Kind, Limits, PluginManifest, UiSection, ViewMeta, World,
 };
 pub use reload::Reloader;
+pub use ssrf::{ResolveFuture, Resolver, SharedResolver, SystemResolver, is_public};

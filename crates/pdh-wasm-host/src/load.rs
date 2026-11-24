@@ -86,6 +86,12 @@ pub struct LoadOptions {
     pub log: Option<SessionLog>,
     /// The session id guests see in `session-info`.
     pub session: Option<String>,
+    /// The profile's `private_net = true`: a plugin whose manifest says
+    /// `net_public_only` may reach private addresses anyway (ADR 0028).
+    pub private_net: bool,
+    /// Resolves names for `net_public_only` checks; the system resolver when
+    /// `None`. Tests inject their own.
+    pub resolver: Option<crate::ssrf::SharedResolver>,
 }
 
 impl From<Value> for LoadOptions {
@@ -183,7 +189,8 @@ impl WasmHost {
             &options.env_values,
             &options.dirs,
         )?
-        .with_data(&file.capabilities, options.data.as_deref())?;
+        .with_data(&file.capabilities, options.data.as_deref())?
+        .with_private_net(&file.capabilities, options.private_net);
         if let Some(schema) = &file.config.schema {
             validate_config(&dir.join(schema), &options.config)?;
         }

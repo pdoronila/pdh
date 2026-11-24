@@ -127,6 +127,12 @@ pub struct Capabilities {
     /// `host:port` entries; `*` matches any host or port.
     #[serde(default)]
     pub net: Vec<String>,
+    /// With `net`, outgoing HTTP is also refused to any address that is not
+    /// public (loopback, private, link-local, metadata, ...), judged on the
+    /// addresses the host resolves and connects to (ADR 0028). A profile
+    /// lifts it for one plugin with `private_net = true`.
+    #[serde(default)]
+    pub net_public_only: bool,
     /// Ceiling of env var name globs (`*` wildcard) a profile may grant.
     #[serde(default)]
     pub env: Vec<String>,

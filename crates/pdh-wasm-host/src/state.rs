@@ -15,6 +15,7 @@ use wasmtime_wasi_http::{
 };
 
 use crate::caps::NetRule;
+use crate::ssrf::{self, Resolver, SharedResolver, SystemResolver};
 
 /// Per-store data for one plugin instance. Guest calls to `pdh:core/host`
 /// land here and go through the plugin's kernel [`Context`].
@@ -58,8 +59,27 @@ impl WasiHttpView for HostState {
 }
 
 /// Lets outgoing HTTP through only to authorities the manifest's `net`
-/// capability lists.
-pub(crate) struct HttpGate(pub(crate) Arc<Vec<NetRule>>);
+/// capability lists and, with `net_public_only`, only to public addresses
+/// (see [`crate::ssrf`]).
+pub(crate) struct HttpGate {
+    rules: Arc<Vec<NetRule>>,
+    public_only: bool,
+    resolver: Arc<dyn Resolver>,
+}
+
+impl HttpGate {
+    pub(crate) fn new(
+        rules: Vec<NetRule>,
+        public_only: bool,
+        resolver: Option<SharedResolver>,
+    ) -> Self {
+        Self {
+            rules: Arc::new(rules),
+            public_only,
+            resolver: resolver.map_or_else(|| Arc::new(SystemResolver) as _, |r| r.0),
+        }
+    }
+}
 
 type SendResult = Box<
     dyn Future<
@@ -84,12 +104,30 @@ impl WasiHttpHooks for HttpGate {
         let uri = request.uri();
         let https = uri.scheme_str() == Some("https");
         let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
-        let allowed = uri
-            .host()
-            .is_some_and(|host| self.0.iter().any(|rule| rule.matches_authority(host, port)));
+        let allowed = uri.host().is_some_and(|host| {
+            self.rules
+                .iter()
+                .any(|rule| rule.matches_authority(host, port))
+        });
         if !allowed {
             tracing::warn!(uri = %uri, "outgoing HTTP denied by capabilities");
             return Box::new(async { Err(HttpError::HttpRequestDenied) });
+        }
+        if self.public_only {
+            // Resolve and check here, then connect to the address checked.
+            let host = uri.host().unwrap_or_default().to_owned();
+            let resolver = self.resolver.clone();
+            return Box::new(async move {
+                let addrs = ssrf::check(resolver.as_ref(), &host, port).await?;
+                let (response, io) =
+                    unpanic("HTTP client", ssrf::send_pinned(request, options, addrs)).await?;
+                let response = response.map(http_body_util_boxed);
+                let io = unpanic("HTTP connection", io);
+                Ok((
+                    response,
+                    Box::new(io) as Box<dyn Future<Output = Result<(), HttpError>> + Send>,
+                ))
+            });
         }
         Box::new(async move {
             // A panic in the HTTP stack (e.g. TLS setup) becomes an error the
@@ -355,5 +393,109 @@ mod tests {
             }
             other => panic!("expected internal-error, got {other:?}"),
         }
+    }
+
+    use std::net::IpAddr;
+
+    use http_body_util::BodyExt;
+
+    use crate::ssrf::{ResolveFuture, Resolver};
+
+    /// Resolves every name to one address.
+    struct To(IpAddr);
+
+    impl Resolver for To {
+        fn resolve<'a>(&'a self, _: &'a str) -> ResolveFuture<'a> {
+            let ip = self.0;
+            Box::pin(async move { Ok(vec![ip]) })
+        }
+    }
+
+    fn rules() -> Vec<NetRule> {
+        vec![NetRule {
+            host: None,
+            ip: None,
+            port: None,
+        }]
+    }
+
+    async fn send(gate: &mut HttpGate, url: &str) -> Result<u16, String> {
+        let request = http::Request::builder()
+            .uri(url)
+            .body(
+                http_body_util::Empty::<bytes::Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            )
+            .expect("request");
+        let fut: Box<dyn Future<Output = Result<(), HttpError>> + Send> =
+            Box::new(async { Ok(()) });
+        match Box::into_pin(gate.send_request(request, None, fut)).await {
+            Ok((response, _)) => Ok(response.status().as_u16()),
+            Err(HttpError::InternalError(Some(m))) => Err(m),
+            Err(other) => Err(other.to_string()),
+        }
+    }
+
+    fn public_only(resolves_to: &str) -> HttpGate {
+        let ip = resolves_to.parse().expect("ip");
+        HttpGate::new(rules(), true, Some(SharedResolver(Arc::new(To(ip)))))
+    }
+
+    #[tokio::test]
+    async fn public_only_refuses_before_connecting() {
+        // A public-looking name that resolves to loopback, and literals.
+        let mut gate = public_only("127.0.0.1");
+        for url in [
+            "http://evil.test/",
+            "http://[::1]:9/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.1.2.3/",
+            "http://[::ffff:10.0.0.1]/",
+            "https://evil.test/x",
+        ] {
+            assert_eq!(
+                send(&mut gate, url).await,
+                Err("blocked: address is private".to_owned()),
+                "{url}"
+            );
+        }
+        let mut gate = public_only("::1");
+        assert_eq!(
+            send(&mut gate, "http://evil.test/").await,
+            Err("blocked: address is private".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn private_net_lifts_the_check() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
+                .await;
+        });
+        let caps = crate::Capabilities {
+            net_public_only: true,
+            ..Default::default()
+        };
+        let grants =
+            crate::Grants::resolve(&caps, std::path::Path::new("/"), &[], &Default::default())
+                .expect("grants");
+        assert!(grants.net_public_only);
+        let granted = grants.with_private_net(&caps, true);
+        assert!(!granted.net_public_only);
+        let mut gate = HttpGate::new(rules(), granted.net_public_only, None);
+        assert_eq!(
+            send(&mut gate, &format!("http://127.0.0.1:{port}/")).await,
+            Ok(204)
+        );
     }
 }

@@ -819,6 +819,7 @@ impl Inner {
                     history: Some(self.history()),
                     dirs,
                     data,
+                    private_net: entry.private_net,
                     // Only plugins that may read it get one: the tail is
                     // drained by reads.
                     log: manifest

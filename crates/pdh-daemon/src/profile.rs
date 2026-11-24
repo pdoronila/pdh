@@ -77,6 +77,11 @@ pub struct Entry {
     /// `data:rw`. Default: `$PDH_HOME/data/<plugin id>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<PathBuf>,
+    /// A host grant: lets a plugin whose manifest says `net_public_only`
+    /// reach loopback, private and link-local addresses (ADR 0028). Off by
+    /// default; never read from the plugin's config.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_net: bool,
 }
 
 fn empty_object() -> Value {
@@ -402,6 +407,8 @@ pub struct PatchEntry {
     pub dirs: Option<Vec<PathBuf>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_net: Option<bool>,
     /// Drop this slot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remove: bool,
@@ -583,6 +590,7 @@ pub fn compose_with(
                 provide_as: None,
                 dirs: Vec::new(),
                 data: folder.map(|f| home.join(f)),
+                private_net: false,
             });
         }
     }
@@ -721,6 +729,7 @@ impl Patch {
                     provide_as: e.provide_as,
                     dirs: Some(e.dirs),
                     data: e.data,
+                    private_net: e.private_net.then_some(true),
                     remove: false,
                 })
                 .collect(),
@@ -767,6 +776,9 @@ fn apply(out: &mut Profile, patch: Patch) {
                 if p.data.is_some() {
                     existing.data = p.data;
                 }
+                if let Some(private_net) = p.private_net {
+                    existing.private_net = private_net;
+                }
             }
             None => out.plugins.push(Entry {
                 slot: p.slot,
@@ -778,6 +790,7 @@ fn apply(out: &mut Profile, patch: Patch) {
                 provide_as: p.provide_as,
                 dirs: p.dirs.unwrap_or_default(),
                 data: p.data,
+                private_net: p.private_net.unwrap_or(false),
             }),
         }
     }
