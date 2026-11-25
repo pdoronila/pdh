@@ -327,7 +327,7 @@ mod tests {
         std::fs::write(linked.join("references/api.md"), "API").unwrap();
         std::fs::write(linked.join(".hidden"), "x").unwrap();
         let found = discover_at(
-            &[linked.clone()],
+            std::slice::from_ref(&linked),
             &[Some(PathBuf::from("/host/elsewhere/linked"))],
         );
         assert_eq!(found[0].name, "linked");

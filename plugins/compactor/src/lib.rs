@@ -484,7 +484,7 @@ mod tests {
         );
         assert_eq!(with_pinned("summary", None), "summary");
         // A long request is capped.
-        let long = vec![
+        let long = [
             user(&"x".repeat(PIN_MAX + 10)),
             assistant(),
             tool(),
