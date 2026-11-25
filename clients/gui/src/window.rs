@@ -986,6 +986,8 @@ impl Root {
     pub(crate) fn switch_to(&mut self, id: &str, cx: &mut Context<Self>) {
         // The composer keeps a draft per session.
         if let Some(old) = self.current.clone().filter(|o| o != id) {
+            // Live boxes belong to the session being left.
+            self.live_scroll.borrow_mut().clear();
             let text = self.composer.read(cx).text().to_owned();
             if text.is_empty() {
                 self.drafts.remove(&old);
@@ -4220,6 +4222,40 @@ mod tests {
             let turn = r.transcript().unwrap().turns.last().unwrap();
             matches!(&turn.items[..], [pdh_client::Item::Tool(c)] if c.status.is_some())
         }));
+        assert!(
+            h.root
+                .read_with(cx, |r, _| r.live_scroll.borrow().is_empty())
+        );
+    }
+
+    #[gpui::test]
+    fn leaving_a_session_drops_its_live_scroll_handles(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        running(&h.root, cx);
+        let send =
+            |seq: u64, topic: &str, payload: serde_json::Value, cx: &mut VisualTestContext| {
+                h.root.update(cx, |root, cx| {
+                    root.receive(Update::Event("s".into(), event(seq, topic, payload)), cx);
+                });
+            };
+        let call = json!({ "call_id": "c1", "name": "shell.exec", "input": { "cmd": "make" } });
+        send(2, "tool.call.requested", call, cx);
+        send(3, "tool.call.started", json!({ "call_id": "c1" }), cx);
+        send(
+            4,
+            "tool.call.output",
+            json!({ "call_id": "c1", "text": "line\n" }),
+            cx,
+        );
+        paint(cx);
+        assert!(
+            h.root
+                .read_with(cx, |r, _| r.live_scroll.borrow().contains_key("c1"))
+        );
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s"), session("t")]), cx);
+            root.switch_to("t", cx);
+        });
         assert!(
             h.root
                 .read_with(cx, |r, _| r.live_scroll.borrow().is_empty())

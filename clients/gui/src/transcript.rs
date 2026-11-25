@@ -499,7 +499,7 @@ impl Root {
             return None;
         }
         const LINE: f32 = 16.;
-        let text = crate::panels::strip_ansi(&call.output);
+        let text = crate::panels::strip_ansi(crate::activity::tail(&call.output, 200));
         let lines: Vec<String> = crate::activity::last_lines(&text, 200)
             .into_iter()
             .map(str::to_owned)

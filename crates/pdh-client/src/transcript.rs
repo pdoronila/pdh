@@ -34,6 +34,8 @@ pub struct Transcript {
     pub codemax: Driver,
     /// The model the last request went to, as `provider/model`.
     pub routed: Option<String>,
+    /// When the session started (its session.started event), if seen.
+    pub started: Option<DateTime<Utc>>,
 }
 
 /// Who drives a codemax turn: the mode's model, the plan model after a
@@ -248,6 +250,7 @@ impl Transcript {
             "session.started" => {
                 self.profile = str_of(&p["profile"]);
                 self.workspace = str_of(&p["workspace"]);
+                self.started.get_or_insert(event.ts);
             }
             "session.forked" => {
                 self.forked_from = str_of(&p["of"]);

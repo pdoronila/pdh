@@ -57,6 +57,19 @@ pub(crate) fn last_lines(s: &str, max: usize) -> Vec<&str> {
     lines[lines.len().saturating_sub(max)..].to_vec()
 }
 
+/// The suffix of `s` holding its last `max` lines (a trailing '\n' doesn't
+/// count as an extra empty line). No allocation.
+pub(crate) fn tail(s: &str, max: usize) -> &str {
+    if max == 0 {
+        return "";
+    }
+    let body = s.strip_suffix('\n').unwrap_or(s);
+    match body.rmatch_indices('\n').nth(max - 1) {
+        Some((i, _)) => &s[i + 1..],
+        None => s,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,5 +106,15 @@ mod tests {
         assert_eq!(last_lines("a\nb\nc\n", 2), vec!["b", "c"]);
         assert_eq!(last_lines("a\nb", 5), vec!["a", "b"]);
         assert!(last_lines("", 5).is_empty());
+    }
+
+    #[test]
+    fn tail_keeps_the_last_lines() {
+        assert_eq!(tail("a\nb\nc\n", 2), "b\nc\n");
+        assert_eq!(tail("a\nb\nc", 2), "b\nc");
+        assert_eq!(tail("a\nb", 5), "a\nb");
+        assert_eq!(tail("", 3), "");
+        assert_eq!(tail("x\ny", 0), "");
+        assert_eq!(tail("a\n\nb\n", 2), "\nb\n");
     }
 }

@@ -173,7 +173,7 @@ impl Root {
                 )
                 .child(format!(
                     "working · {} total · turn {} {}",
-                    since(first.started),
+                    since(t.started.map_or(first.started, |s| s.min(first.started))),
                     turn.number,
                     since(turn.started)
                 ))

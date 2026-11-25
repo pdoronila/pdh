@@ -56,6 +56,18 @@ fn folds_the_sample_repo_session() {
 }
 
 #[test]
+fn session_started_sets_started() {
+    assert_eq!(Transcript::default().started, None);
+    let mut start = fixture().remove(0);
+    start.topic = "session.started".into();
+    start.payload = serde_json::json!({ "profile": "default", "workspace": "/w" });
+    start.ts += chrono::Duration::seconds(-3600);
+    let t = Transcript::from_events(std::slice::from_ref(&start));
+    assert_eq!(t.started, Some(start.ts));
+    assert_eq!(t.workspace.as_deref(), Some("/w"));
+}
+
+#[test]
 fn replayed_events_are_ignored() {
     let events = fixture();
     let whole = Transcript::from_events(&events);
