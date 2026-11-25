@@ -15,6 +15,9 @@
     "error_streak": { "type": "integer", "minimum": 0, "description": "N tool calls in a row ending in an error; 0 is off." },
     "budget": { "type": "number", "minimum": 0, "maximum": 1, "description": "Share of max_steps the implementer may use; 0 is off." },
     "asked": { "type": "boolean", "description": "codemax.escalate from the implementer hands back (default true)." },
+    "review": { "type": "boolean", "description": "Review a turn the implement model drove that changed files (default true)." },
+    "review_model": { "type": "string", "description": "The review model as provider/model (default: the plan model)." },
+    "review_rounds": { "type": "integer", "minimum": 0, "description": "Review rounds per request: a review asking for changes sends them to the implement model, then reviews again (default 2)." },
     "check_commands": { "type": "array", "items": { "type": "string" }, "description": "shell.exec command prefixes that count as checks (cargo, just, npm test, ...)." }
   },
   "additionalProperties": false

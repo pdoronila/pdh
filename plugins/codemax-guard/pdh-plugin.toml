@@ -13,6 +13,7 @@ world = "service-plugin"
 # $PDH_HOME/data/pdh.codemax-guard), summed by `stats`.
 [services]
 provide = ["codemax-guard@1", "tool@1"]
+optional = ["sessions@1"]
 
 [capabilities]
 log = true

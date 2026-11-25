@@ -5514,6 +5514,7 @@ dependencies = [
  "pdh-otel",
  "pdh-proc-host",
  "pdh-protocol",
+ "pdh-review",
  "pdh-sandbox",
  "pdh-terminal",
  "pdh-wasm-host",
@@ -5637,6 +5638,13 @@ version = "0.1.0"
 dependencies = [
  "pdh-log",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "pdh-review"
+version = "0.1.0"
+dependencies = [
  "serde_json",
 ]
 

@@ -34,6 +34,12 @@ pub fn sum(ledger: &str, since: Option<&str>, implement: Option<&str>) -> Value 
             continue;
         }
         let row = rows.entry(model).or_default();
+        // A review's own line (decision 6): its verdict only.
+        if r["kind"] == "review" {
+            let v = r["verdict"].as_str().unwrap_or("none").to_owned();
+            *row.reviews.entry(v).or_default() += 1;
+            continue;
+        }
         row.turns += 1;
         let handbacks = r["handbacks"].as_array().cloned().unwrap_or_default();
         if !handbacks.is_empty() {
@@ -51,9 +57,6 @@ pub fn sum(ledger: &str, since: Option<&str>, implement: Option<&str>) -> Value 
         row.delegated += r["delegated"].as_u64().unwrap_or(0);
         if r["status"] == "failed" {
             row.failed += 1;
-        }
-        if let Some(v) = r["review"]["verdict"].as_str() {
-            *row.reviews.entry(v.to_owned()).or_default() += 1;
         }
     }
     let total: u64 = rows.values().map(|r| r.turns).sum();
@@ -106,6 +109,8 @@ mod tests {
             ),
             line("local/inkling", "2026-11-24", &[], "implementer"),
             "not json".to_owned(),
+            json!({ "kind": "review", "implement": "local/inkling", "verdict": "changes", "date": "2026-11-24" }).to_string(),
+            json!({ "kind": "review", "implement": "local/inkling", "verdict": "approve", "date": "2026-11-24" }).to_string(),
             line(
                 "claude-plan/claude-sonnet-5-5",
                 "2026-11-24",
@@ -127,6 +132,7 @@ mod tests {
         assert_eq!(inkling["delegated"], 1);
         assert!((inkling["rate"].as_f64().unwrap() - 2.0 / 3.0).abs() < 1e-9);
         assert_eq!(all["models"][1]["with_handback"], 0);
+        assert_eq!(inkling["reviews"], json!({ "approve": 1, "changes": 1 }));
 
         let recent = sum(&ledger, Some("2026-11-21"), Some("local/inkling"));
         assert_eq!(recent["turns"], 2);

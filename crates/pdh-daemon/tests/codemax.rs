@@ -117,6 +117,12 @@ impl Rig {
 
     /// A codemax session in auto mode (past planning), one turn, its log.
     async fn run(&mut self, profile: PathBuf, prompt: &str) -> PathBuf {
+        self.run_turns(profile, prompt, 1).await
+    }
+
+    /// Like [`Rig::run`], waiting for `turns` turns (queued reviews and
+    /// fixes run after the first).
+    async fn run_turns(&mut self, profile: PathBuf, prompt: &str, turns: usize) -> PathBuf {
         self.client
             .call(proto::SettingsGeneral {
                 general: json!({ "codemax": { "plan": "lead/m", "implement": "impl/m" } }),
@@ -170,6 +176,7 @@ impl Rig {
             .unwrap();
         let log = created.log.clone();
         let mut seen = Vec::new();
+        let mut ended = 0;
         loop {
             let Ok(notice) =
                 tokio::time::timeout(Duration::from_secs(60), self.notices.recv()).await
@@ -183,7 +190,10 @@ impl Rig {
                     event.topic.as_str(),
                     "session.turn.finished" | "session.turn.failed"
                 ) {
-                    break;
+                    ended += 1;
+                    if ended == turns {
+                        break;
+                    }
                 }
             }
         }
@@ -417,5 +427,155 @@ async fn a_switch_to_a_smaller_window_compacts_before_the_planner_is_asked() {
         handoff < compacted && compacted < asked,
         "{:?}",
         topics(&events)
+    );
+}
+
+fn write(path: &str, content: &str) -> Value {
+    json!({ "text": "Writing it.", "tool_calls": [{ "name": "fs.write", "input": { "path": path, "content": content } }] })
+}
+
+fn verdict(v: &str, findings: Value) -> Value {
+    text(&format!(
+        "Checked.\n```json\n{}\n```",
+        json!({ "verdict": v, "findings": findings })
+    ))
+}
+
+fn users(events: &[Event]) -> Vec<String> {
+    of(events, "session.user")
+        .iter()
+        .map(|p| p["text"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_implemented_turn_is_reviewed_on_the_review_model_and_approved() {
+    let mut rig = Rig::new().await;
+    let implement = vec![write("notes.md", "hi\n"), text("Wrote notes.md.")];
+    let mut lead = vec![text("unused"); 2];
+    lead.push(verdict("approve", json!([])));
+    let profile = rig.profile(
+        Provider::Mock(implement),
+        Provider::Mock(lead),
+        (100_000, 100_000),
+        false,
+    );
+    let log = rig.run_turns(profile, "Add notes.md", 2).await;
+    let events = events_hydrated(&log);
+
+    let asked = users(&events);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(
+        asked[1].starts_with("[Codemax review, round 1 of 2]"),
+        "{}",
+        asked[1]
+    );
+    assert!(asked[1].contains("Files changed: notes.md"), "{}", asked[1]);
+    assert_eq!(routed(&events), ["impl", "impl", "lead"]);
+    let reviewed = of(&events, "codemax.reviewed");
+    assert_eq!(reviewed.len(), 1);
+    assert_eq!(
+        (reviewed[0]["verdict"].as_str(), reviewed[0]["of"].as_u64()),
+        (Some("approve"), Some(1))
+    );
+    let selected: Vec<&Value> = of(&events, "model.selected")
+        .into_iter()
+        .filter(|p| p["by"] == "codemax")
+        .collect();
+    assert_eq!(selected[0]["purpose"], "review");
+    assert_eq!(selected.last().unwrap()["cleared"], true);
+    // One record for the implemented turn, one ledger line for the review.
+    assert_eq!(of(&events, "codemax.turn").len(), 1);
+    let ledger = rig.ledger();
+    assert_eq!(ledger.len(), 2, "{ledger:?}");
+    assert_eq!(
+        (ledger[1]["kind"].as_str(), ledger[1]["verdict"].as_str()),
+        (Some("review"), Some("approve"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_asking_for_changes_sends_them_to_the_implementer_then_approves() {
+    let mut rig = Rig::new().await;
+    let implement = vec![
+        write("notes.md", "hi\n"),
+        text("Wrote notes.md."),
+        text("unused"),
+        write("notes.md", "hello\n"),
+        text("Fixed the greeting."),
+    ];
+    let mut lead = vec![text("unused"); 2];
+    lead.push(verdict(
+        "changes",
+        json!([{ "file": "notes.md", "line": 1, "text": "say hello, not hi" }]),
+    ));
+    lead.extend(vec![text("unused"); 2]);
+    lead.push(verdict("approve", json!([])));
+    let profile = rig.profile(
+        Provider::Mock(implement),
+        Provider::Mock(lead),
+        (100_000, 100_000),
+        false,
+    );
+    let log = rig.run_turns(profile, "Add notes.md", 4).await;
+    let events = events_hydrated(&log);
+
+    let asked = users(&events);
+    assert_eq!(asked.len(), 4, "{asked:?}");
+    assert!(
+        asked[2].contains("- notes.md:1: say hello, not hi"),
+        "{}",
+        asked[2]
+    );
+    assert!(
+        asked[3].starts_with("[Codemax review, round 2 of 2]"),
+        "{}",
+        asked[3]
+    );
+    assert_eq!(
+        routed(&events),
+        ["impl", "impl", "lead", "impl", "impl", "lead"]
+    );
+    let verdicts: Vec<&str> = of(&events, "codemax.reviewed")
+        .iter()
+        .map(|p| p["verdict"].as_str().unwrap())
+        .collect();
+    assert_eq!(verdicts, ["changes", "approve"]);
+    assert_eq!(
+        std::fs::read_to_string(rig.ws.path().join("notes.md")).unwrap(),
+        "hello\n"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_review_stops_and_leaves_the_findings_with_the_user() {
+    let mut rig = Rig::new().await;
+    let implement = vec![write("notes.md", "hi\n"), text("Wrote notes.md.")];
+    let mut lead = vec![text("unused"); 2];
+    lead.push(verdict(
+        "block",
+        json!([{ "text": "the plan asked for README.md" }]),
+    ));
+    let profile = rig.profile(
+        Provider::Mock(implement),
+        Provider::Mock(lead),
+        (100_000, 100_000),
+        false,
+    );
+    let log = rig.run_turns(profile, "Add notes.md", 2).await;
+    // Nothing else is queued after a block.
+    let events = events_hydrated(&log);
+    assert_eq!(users(&events).len(), 2);
+    assert_eq!(of(&events, "codemax.queued").len(), 1);
+    let reviewed = of(&events, "codemax.reviewed");
+    assert_eq!(reviewed[0]["verdict"], "block");
+    assert_eq!(
+        reviewed[0]["findings"][0]["text"],
+        "the plan asked for README.md"
+    );
+    let answer = of(&events, "session.assistant").last().unwrap()["text"].clone();
+    assert!(
+        answer.as_str().unwrap().contains("README.md"),
+        "the user sees the findings: {answer}"
     );
 }

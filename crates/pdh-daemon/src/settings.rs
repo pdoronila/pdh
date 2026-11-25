@@ -290,6 +290,13 @@ fn guard(profile: &mut Profile, picks: &crate::user_settings::Codemax, home: &Pa
     // The handback ledger, shared by this home's sessions (decision 9).
     entry.data = Some(home.join("data").join("pdh.codemax-guard"));
     profile.plugins.push(entry);
+    // The review turn is queued through sessions@1 (decision 6).
+    if profile.entry("sessions").is_none()
+        && let Ok(sessions) =
+            toml::from_str::<crate::profile::Entry>("slot = \"sessions\"\nnative = \"sessions\"")
+    {
+        profile.plugins.push(sessions);
+    }
     if let Some(policy) = profile.plugins.iter_mut().find(|e| e.slot == "policy") {
         if !policy.config.is_object() {
             policy.config = json!({});

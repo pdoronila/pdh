@@ -601,3 +601,202 @@ fn plan_mode_offers_no_escalate() {
     let run = Run::new(json!({ "mode": "plan" }));
     assert!(!run.guard.offers_escalate());
 }
+
+use super::{Action, Kind};
+
+/// Applies a queue action the way the plugin does, and returns its text.
+fn queued(run: &mut Run) -> (Kind, String) {
+    let actions = run.guard.take_actions();
+    let Some(Action::Queue {
+        key,
+        kind,
+        of,
+        text,
+    }) = actions
+        .into_iter()
+        .find(|a| matches!(a, Action::Queue { .. }))
+    else {
+        panic!("nothing queued");
+    };
+    let (name, round) = match &kind {
+        Kind::Review { round, .. } => ("review", *round),
+        Kind::Fix { round } => ("fix", *round),
+        Kind::User => unreachable!(),
+    };
+    run.event(
+        "codemax.queued",
+        json!({ "key": key, "kind": name, "round": round, "of": of, "text": text }),
+    );
+    (kind, text)
+}
+
+fn answer(run: &mut Run, text: &str) {
+    run.event("session.assistant", json!({ "text": text }));
+}
+
+fn verdict_text(verdict: &str, findings: Value) -> String {
+    format!(
+        "Checked.\n```json\n{}\n```",
+        json!({ "verdict": verdict, "findings": findings })
+    )
+}
+
+#[test]
+fn a_review_that_asks_for_changes_sends_them_back_then_reviews_again() {
+    let mut run = Run::new(json!({ "plan": PLAN }));
+    run.step();
+    run.edit("src/lib.rs", "a", "b");
+    run.end();
+    let (kind, text) = queued(&mut run);
+    assert_eq!(kind, Kind::Review { round: 1, of: 1 });
+    assert!(text.starts_with("[Codemax review, round 1 of 2]"), "{text}");
+    assert!(
+        text.contains("The user's request:\nfix the test")
+            && text.contains("Files changed: src/lib.rs"),
+        "{text}"
+    );
+
+    // The review turn: on the review model, not watched, not recorded.
+    run.event("session.user", json!({ "text": text }));
+    assert!(run.guard.reviewing());
+    assert!(!run.guard.offers_escalate());
+    run.step();
+    let finding = json!([{ "file": "src/lib.rs", "line": 3, "text": "b should be c" }]);
+    answer(&mut run, &verdict_text("changes", finding));
+    run.end();
+    let actions = run.guard.take_actions();
+    let Action::Reviewed {
+        round, verdict, of, ..
+    } = &actions[0]
+    else {
+        panic!("{actions:?}")
+    };
+    assert_eq!(
+        (*round, *of, verdict["verdict"].as_str()),
+        (1, 1, Some("changes"))
+    );
+    let Action::Queue { kind, text, .. } = &actions[1] else {
+        panic!("{actions:?}")
+    };
+    assert_eq!(*kind, Kind::Fix { round: 1 });
+    assert!(text.contains("- src/lib.rs:3: b should be c"), "{text}");
+    let records = run.guard.take_records();
+    assert_eq!(
+        records.len(),
+        1,
+        "the review turn leaves no codemax.turn: {records:?}"
+    );
+
+    // The fix turn, then round 2 approves.
+    let fix = text.clone();
+    let Action::Queue { key, of, .. } = &actions[1] else {
+        unreachable!()
+    };
+    run.event(
+        "codemax.queued",
+        json!({ "key": key, "kind": "fix", "round": 1, "of": of, "text": fix }),
+    );
+    run.event("session.user", json!({ "text": fix }));
+    run.step();
+    run.edit("src/lib.rs", "b", "c");
+    run.end();
+    let (kind, review) = queued(&mut run);
+    assert_eq!(kind, Kind::Review { round: 2, of: 3 });
+    assert!(
+        review.contains("round 2 of 2") && review.contains("fix the test"),
+        "{review}"
+    );
+    run.event("session.user", json!({ "text": review }));
+    answer(&mut run, &verdict_text("approve", json!([])));
+    run.end();
+    let actions = run.guard.take_actions();
+    assert_eq!(actions.len(), 1, "approved: nothing queued");
+    assert!(matches!(&actions[0], Action::Reviewed { round: 2, .. }));
+}
+
+#[test]
+fn block_no_verdict_and_the_last_round_stop_with_the_user() {
+    for (answer_text, rounds) in [
+        (
+            verdict_text("block", json!([{ "text": "deletes user data" }])),
+            2,
+        ),
+        ("Looks fine to me.".to_owned(), 2),
+        (verdict_text("changes", json!([{ "text": "still off" }])), 1),
+    ] {
+        let mut run = Run::new(json!({ "review_rounds": rounds }));
+        run.step();
+        run.edit("a.rs", "x", "y");
+        run.end();
+        let (_, text) = queued(&mut run);
+        run.event("session.user", json!({ "text": text }));
+        answer(&mut run, &answer_text);
+        run.end();
+        let actions = run.guard.take_actions();
+        assert_eq!(actions.len(), 1, "{answer_text}: {actions:?}");
+        let Action::Reviewed { verdict, .. } = &actions[0] else {
+            panic!()
+        };
+        assert!(["block", "none", "changes"].contains(&verdict["verdict"].as_str().unwrap()));
+    }
+}
+
+#[test]
+fn nothing_is_reviewed_without_changes_failed_turns_or_with_review_off() {
+    let mut run = Run::new(json!({}));
+    run.step();
+    run.call("fs.read", json!({ "path": "a" }), "ok", json!("x"));
+    run.end();
+    assert!(run.guard.take_actions().is_empty(), "no files changed");
+
+    let mut run = Run::new(json!({ "review": false }));
+    run.step();
+    run.edit("a.rs", "x", "y");
+    run.end();
+    assert!(run.guard.take_actions().is_empty(), "review off");
+
+    let mut run = Run::new(json!({}));
+    run.step();
+    run.edit("a.rs", "x", "y");
+    run.event("session.turn.failed", json!({ "error": "boom" }));
+    assert!(run.guard.take_actions().is_empty(), "a failed turn");
+}
+
+#[test]
+fn logged_reviews_and_queued_turns_are_not_redone_on_refold() {
+    let mut run = Run::new(json!({}));
+    run.step();
+    run.edit("a.rs", "x", "y");
+    run.end();
+    let text = run.guard.review_prompt_for_test();
+    run.event(
+        "codemax.queued",
+        json!({ "key": "review:1:1", "kind": "review", "round": 1, "of": 1, "text": text }),
+    );
+    assert!(
+        run.guard.take_actions().is_empty(),
+        "the queue is in the log"
+    );
+    run.event("session.user", json!({ "text": text }));
+    assert!(run.guard.reviewing(), "a queued turn is known by its text");
+    answer(&mut run, &verdict_text("approve", json!([])));
+    run.end();
+    run.event(
+        "codemax.reviewed",
+        json!({ "turn": 2, "verdict": "approve" }),
+    );
+    assert!(run.guard.take_actions().is_empty());
+}
+
+#[test]
+fn the_review_model_is_the_plan_model_unless_set() {
+    assert_eq!(
+        Run::new(json!({ "plan": PLAN }))
+            .guard
+            .review_model()
+            .as_deref(),
+        Some(PLAN)
+    );
+    let set = Run::new(json!({ "plan": PLAN, "review_model": "openrouter/x" }));
+    assert_eq!(set.guard.review_model().as_deref(), Some("openrouter/x"));
+}

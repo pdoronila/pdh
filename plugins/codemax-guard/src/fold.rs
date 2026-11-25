@@ -22,6 +22,8 @@ pub const TOPICS: &[&str] = &[
     "codemax.escalated",
     "codemax.delegated",
     "codemax.turn",
+    "codemax.queued",
+    "codemax.reviewed",
 ];
 
 /// What the user configured (`[codemax.friction]`, ADR 0029 decision 7).
@@ -43,6 +45,12 @@ pub struct Config {
     pub error_streak: Option<u32>,
     pub budget: Option<f64>,
     pub asked: bool,
+    /// Review a turn the implement model drove that changed files
+    /// (decision 6), on `review_model` (the plan model when unset), at most
+    /// `review_rounds` rounds per request.
+    pub review: bool,
+    pub review_model: Option<String>,
+    pub review_rounds: u32,
     pub check_commands: Vec<String>,
 }
 
@@ -108,6 +116,12 @@ impl Config {
             error_streak: count("error_streak", preset.3),
             budget,
             asked: v["asked"].as_bool().unwrap_or(true),
+            review: v["review"].as_bool().unwrap_or(true),
+            review_model: v["review_model"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            review_rounds: v["review_rounds"].as_u64().map_or(2, |n| n as u32),
             check_commands,
         }
     }
@@ -147,8 +161,53 @@ struct Change {
     added: String,
 }
 
+/// Where a turn came from: the user, or a turn the guard queued.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Kind {
+    #[default]
+    User,
+    /// Reviews turn `of` (round `round`).
+    Review { round: u32, of: u64 },
+    /// Fixes what review round `round` found.
+    Fix { round: u32 },
+}
+
+impl Kind {
+    fn key(&self, of: u64) -> String {
+        match self {
+            Kind::User => format!("user:{of}"),
+            Kind::Review { round, of } => format!("review:{of}:{round}"),
+            Kind::Fix { round } => format!("fix:{of}:{round}"),
+        }
+    }
+}
+
+/// What the plugin does after a turn (it logs, the fold only decides).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// Log `codemax.queued {key, kind, round, of, text}`, then queue `text`
+    /// as this session's next turn.
+    Queue {
+        key: String,
+        kind: Kind,
+        of: u64,
+        text: String,
+    },
+    /// Log `codemax.reviewed` (and a ledger line).
+    Reviewed {
+        turn: u64,
+        of: u64,
+        round: u32,
+        verdict: Value,
+        date: String,
+    },
+}
+
 #[derive(Debug, Default)]
 struct Turn {
+    kind: Kind,
+    /// The last answer's text (a review's verdict is in it).
+    answer: String,
     number: u64,
     /// The user's request (`session.user` text).
     request: String,
@@ -202,6 +261,16 @@ pub struct Guard {
     /// Ended turns' records (`codemax.turn`), and the turns already logged.
     records: Vec<Value>,
     logged_turns: HashSet<u64>,
+    /// Turns the guard queued and not yet started: text → kind.
+    queued: Vec<(String, Kind)>,
+    /// What the user asked last (a fix turn's review still checks it).
+    task_request: String,
+    /// Any codemax override is set (a handback's or a review's).
+    overridden: bool,
+    actions: Vec<Action>,
+    /// Keys of `codemax.queued` and turns of `codemax.reviewed` in the log.
+    logged_queued: HashSet<String>,
+    logged_reviews: HashSet<u64>,
 }
 
 impl Guard {
@@ -218,6 +287,12 @@ impl Guard {
             logged: HashSet::new(),
             records: Vec::new(),
             logged_turns: HashSet::new(),
+            queued: Vec::new(),
+            task_request: String::new(),
+            overridden: false,
+            actions: Vec::new(),
+            logged_queued: HashSet::new(),
+            logged_reviews: HashSet::new(),
         }
     }
 
@@ -235,6 +310,58 @@ impl Guard {
     /// Whether the planner has the turn.
     pub fn handed(&self) -> bool {
         self.handed
+    }
+
+    /// Whether any codemax override is set.
+    pub fn overridden(&self) -> bool {
+        self.overridden
+    }
+
+    /// The open turn is a review the guard queued.
+    pub fn reviewing(&self) -> bool {
+        self.turn
+            .as_ref()
+            .is_some_and(|t| matches!(t.kind, Kind::Review { .. }))
+    }
+
+    /// The text of the first review queued and not yet taken (tests).
+    #[cfg(test)]
+    pub fn review_prompt_for_test(&self) -> String {
+        self.actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Queue {
+                    kind: Kind::Review { .. },
+                    text,
+                    ..
+                } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// The model a review runs on.
+    pub fn review_model(&self) -> Option<String> {
+        self.cfg
+            .review_model
+            .clone()
+            .or_else(|| self.cfg.plan.clone())
+    }
+
+    /// Actions decided at turn ends and not yet in the log, oldest first;
+    /// each is returned once.
+    pub fn take_actions(&mut self) -> Vec<Action> {
+        let mut out = Vec::new();
+        for a in std::mem::take(&mut self.actions) {
+            let fresh = match &a {
+                Action::Queue { key, .. } => self.logged_queued.insert(key.clone()),
+                Action::Reviewed { turn, .. } => self.logged_reviews.insert(*turn),
+            };
+            if fresh {
+                out.push(a);
+            }
+        }
+        out
     }
 
     /// Whether the implementer may still ask to hand back (`codemax.escalate`).
@@ -343,7 +470,7 @@ impl Guard {
     }
 
     fn watching(&self, t: &Turn) -> bool {
-        t.fired < self.cfg.max_handbacks && !self.handed
+        t.fired < self.cfg.max_handbacks && !self.handed && !matches!(t.kind, Kind::Review { .. })
     }
 
     /// One event `{seq, topic, payload}`.
@@ -371,7 +498,33 @@ impl Guard {
             }
             "model.selected" => {
                 if p["by"] == "codemax" {
-                    self.handed = p["cleared"] != true && p["provider"].is_string();
+                    let on = p["cleared"] != true && p["provider"].is_string();
+                    self.overridden = on;
+                    self.handed = on && p["purpose"] != "review";
+                }
+                None
+            }
+            "codemax.queued" => {
+                if let Some(key) = p["key"].as_str() {
+                    self.logged_queued.insert(key.to_owned());
+                }
+                let kind = match p["kind"].as_str() {
+                    Some("review") => Kind::Review {
+                        round: p["round"].as_u64().unwrap_or(1) as u32,
+                        of: p["of"].as_u64().unwrap_or(0),
+                    },
+                    _ => Kind::Fix {
+                        round: p["round"].as_u64().unwrap_or(1) as u32,
+                    },
+                };
+                if let Some(text) = p["text"].as_str() {
+                    self.queued.push((text.to_owned(), kind));
+                }
+                None
+            }
+            "codemax.reviewed" => {
+                if let Some(turn) = p["turn"].as_u64() {
+                    self.logged_reviews.insert(turn);
                 }
                 None
             }
@@ -381,9 +534,18 @@ impl Guard {
             }
             "session.user" => {
                 self.turns += 1;
+                let request = text(&p["text"]);
+                let kind = match self.queued.iter().position(|(t, _)| *t == request) {
+                    Some(i) => self.queued.remove(i).1,
+                    None => {
+                        self.task_request = request.clone();
+                        Kind::User
+                    }
+                };
                 self.turn = Some(Turn {
                     number: self.turns,
-                    request: text(&p["text"]),
+                    kind,
+                    request,
                     ..Turn::default()
                 });
                 None
@@ -406,7 +568,12 @@ impl Guard {
                 }
                 None
             }
-            "session.assistant" => self.step(seq),
+            "session.assistant" => {
+                if let Some(t) = self.turn.as_mut() {
+                    t.answer = text(&p["text"]);
+                }
+                self.step(seq)
+            }
             "tool.call.requested" => self.requested(seq, p),
             "tool.call.finished" => self.finished(seq, p),
             _ => None,
@@ -415,15 +582,44 @@ impl Guard {
 
     /// A turn the implement model drove leaves a record (decision 9).
     fn end(&mut self, t: Turn, topic: &str, p: &Value, ts: &str) {
-        if t.steps == 0 || self.logged_turns.contains(&t.number) {
-            return;
-        }
         let status = match topic {
             "session.turn.cancelled" => "cancelled",
             "session.turn.failed" => "failed",
             _ if p["error"].is_string() => "failed",
             _ => "finished",
         };
+        if let Kind::Review { round, of } = t.kind {
+            self.reviewed(&t, round, of, status, ts.get(..10).unwrap_or(""));
+            return;
+        }
+        if t.steps == 0 {
+            return;
+        }
+        // Review what the implement model changed (decision 6).
+        let round = match t.kind {
+            Kind::Fix { round } => round + 1,
+            _ => 1,
+        };
+        if self.cfg.review
+            && status == "finished"
+            && !t.files.is_empty()
+            && round <= self.cfg.review_rounds
+        {
+            let text = self.review_prompt(&t, round);
+            let kind = Kind::Review {
+                round,
+                of: t.number,
+            };
+            self.actions.push(Action::Queue {
+                key: kind.key(t.number),
+                kind,
+                of: t.number,
+                text,
+            });
+        }
+        if self.logged_turns.contains(&t.number) {
+            return;
+        }
         self.records.push(json!({
             "turn": t.number,
             "implement": self.cfg.implement,
@@ -437,6 +633,61 @@ impl Guard {
             "status": status,
             "date": ts.get(..10).unwrap_or(""),
         }));
+    }
+
+    /// A review turn ended: its verdict, and a fix turn when it asks for
+    /// changes and rounds are left.
+    fn reviewed(&mut self, t: &Turn, round: u32, of: u64, status: &str, date: &str) {
+        let verdict = match pdh_review::verdict(&t.answer) {
+            Some(v) => v,
+            None => json!({ "verdict": "none", "findings": [], "status": status }),
+        };
+        self.actions.push(Action::Reviewed {
+            turn: t.number,
+            of,
+            round,
+            verdict: verdict.clone(),
+            date: date.to_owned(),
+        });
+        if verdict["verdict"] == "changes" && round < self.cfg.review_rounds {
+            let kind = Kind::Fix { round };
+            let text = fix_prompt(&verdict, round, self.cfg.review_rounds);
+            self.actions.push(Action::Queue {
+                key: kind.key(of),
+                kind,
+                of,
+                text,
+            });
+        }
+    }
+
+    fn review_prompt(&self, t: &Turn, round: u32) -> String {
+        let implement = self
+            .cfg
+            .implement
+            .as_deref()
+            .unwrap_or("the implement model");
+        let mut out = format!(
+            "[Codemax review, round {round} of {}] Review the work the implement model ({implement}) \
+             did in the last turn. Don't change any files: read them, and the diff (git.diff), to check \
+             the work.\n",
+            self.cfg.review_rounds
+        );
+        match &self.approved {
+            Some(plan) => out.push_str(&format!("\nThe approved plan:\n{}\n", clip(plan, 6000))),
+            None => out.push_str(&format!(
+                "\nThe user's request:\n{}\n",
+                clip(&self.task_request, 6000)
+            )),
+        }
+        let files: Vec<&str> = t.files.iter().map(String::as_str).collect();
+        out.push_str(&format!("\nFiles changed: {}\n", files.join(", ")));
+        out.push_str(
+            "\nEnd your answer with one JSON block:\n```json\n{\"verdict\": \"approve\" | \"changes\" | \"block\", \
+             \"findings\": [{\"file\": \"...\", \"line\": 1, \"text\": \"...\"}]}\n```\napprove: it does what was asked; \
+             changes: it needs fixes (list each one); block: it is wrong in a way only the user can decide.",
+        );
+        out
     }
 
     fn fire(&mut self, signal: &'static str, evidence: Value, at: u64) -> Option<Escalation> {
@@ -460,7 +711,7 @@ impl Guard {
         let handed = self.handed;
         let t = self.turn.as_mut()?;
         t.all_steps += 1;
-        if !implementer || handed {
+        if !implementer || handed || matches!(t.kind, Kind::Review { .. }) {
             return None;
         }
         t.steps += 1;
@@ -636,6 +887,26 @@ impl Guard {
             }
         }
     }
+}
+
+/// The turn that sends review findings back to the implement model.
+fn fix_prompt(verdict: &Value, round: u32, rounds: u32) -> String {
+    let mut out = format!(
+        "[Codemax review, round {round} of {rounds}] The review asked for changes. Fix these, check the \
+         work, then finish:\n"
+    );
+    for f in verdict["findings"].as_array().into_iter().flatten() {
+        let at = match (f["file"].as_str(), f["line"].as_u64()) {
+            (Some(file), Some(line)) => format!("{file}:{line}: "),
+            (Some(file), None) => format!("{file}: "),
+            _ => String::new(),
+        };
+        out.push_str(&format!(
+            "- {at}{}\n",
+            f["text"].as_str().unwrap_or_default()
+        ));
+    }
+    out
 }
 
 /// One line on what fired, for the brief.

@@ -21,6 +21,17 @@
 //! sessions). `stats {since?, implement?}` sums that file per implement
 //! model.
 //!
+//! Review (decision 6): when a turn the implement model drove ends having
+//! changed files, settling logs `codemax.queued {key, kind: "review", round,
+//! of, text}` and queues `text` as this session's next turn (`sessions@1`
+//! `send`, `notify: false`). That turn runs on the review model (an override
+//! with `purpose: "review"`) with no codemax tools; at its end the verdict
+//! (the reviewer's JSON block, `pdh-review`) is logged as `codemax.reviewed
+//! {turn, of, round, verdict, findings}` and added to the ledger. `changes`
+//! queues a fix turn for the implement model (then a review again), at most
+//! `review_rounds` rounds; `block`, no verdict, or the last round's findings
+//! stay with the user.
+//!
 //! Tools (`tool@1`): `codemax.escalate {why}` while the implementer drives;
 //! `codemax.delegate {instructions}` while the planner has the turn.
 
@@ -72,7 +83,7 @@ fn with_guard<T>(
     act: bool,
     max_steps: Option<u64>,
     f: impl FnOnce(&mut fold::Guard, bool) -> T,
-) -> Result<T, String> {
+) -> Result<(T, Vec<String>), String> {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         let State {
@@ -111,14 +122,18 @@ fn with_guard<T>(
         {
             *pending = None;
         }
+        let mut queue = Vec::new();
         if act {
             if let Some(e) = pending.take() {
                 hand_back(guard, &e);
             }
-            settle(guard);
+            if guard.reviewing() && !guard.overridden() {
+                route_review(guard);
+            }
+            queue = settle(guard);
         }
         let waiting = pending.is_some();
-        Ok(f(guard, waiting))
+        Ok((f(guard, waiting), queue))
     })
 }
 
@@ -144,9 +159,22 @@ fn hand_back(guard: &mut fold::Guard, e: &fold::Escalation) {
     );
 }
 
-/// After a turn: clear the override, record the turn (decision 9).
-fn settle(guard: &mut fold::Guard) {
-    if guard.open_turn().is_none() && guard.handed() {
+/// A review turn runs on the review model.
+fn route_review(guard: &mut fold::Guard) {
+    let Some(model) = guard.review_model() else {
+        return;
+    };
+    let mut selected = model_ref(&model);
+    selected["by"] = json!("codemax");
+    selected["purpose"] = json!("review");
+    emit("model.selected", selected.clone());
+    guard.apply(&json!({ "topic": "model.selected", "payload": selected }));
+}
+
+/// After a turn: clear the override, record the turn (decision 9), log
+/// reviews, and return the turns to queue.
+fn settle(guard: &mut fold::Guard) -> Vec<String> {
+    if guard.open_turn().is_none() && guard.overridden() {
         let cleared = json!({ "provider": null, "cleared": true, "by": "codemax" });
         emit("model.selected", cleared.clone());
         guard.apply(&json!({ "topic": "model.selected", "payload": cleared }));
@@ -162,6 +190,67 @@ fn settle(guard: &mut fold::Guard) {
             host::log("warn", &format!("codemax-guard: ledger: {error}"));
         }
     }
+    let mut queue = Vec::new();
+    for action in guard.take_actions() {
+        match action {
+            fold::Action::Queue {
+                key,
+                kind,
+                of,
+                text,
+            } => {
+                let (name, round) = match kind {
+                    fold::Kind::Review { round, .. } => ("review", round),
+                    fold::Kind::Fix { round } => ("fix", round),
+                    fold::Kind::User => continue,
+                };
+                let queued =
+                    json!({ "key": key, "kind": name, "round": round, "of": of, "text": text });
+                emit("codemax.queued", queued.clone());
+                guard.apply(&json!({ "topic": "codemax.queued", "payload": queued }));
+                queue.push(text);
+            }
+            fold::Action::Reviewed {
+                turn,
+                of,
+                round,
+                verdict,
+                date,
+            } => {
+                emit(
+                    "codemax.reviewed",
+                    json!({ "turn": turn, "of": of, "round": round,
+                            "verdict": verdict["verdict"], "findings": verdict["findings"] }),
+                );
+                let line = json!({
+                    "kind": "review", "session": session, "turn": turn, "of": of, "round": round,
+                    "implement": guard.config().implement, "verdict": verdict["verdict"],
+                    "findings": verdict["findings"].as_array().map_or(0, Vec::len), "date": date,
+                });
+                if let Err(error) = append(&line) {
+                    host::log("warn", &format!("codemax-guard: ledger: {error}"));
+                }
+            }
+        }
+    }
+    queue
+}
+
+/// Queues `text` as this session's next turn.
+async fn queue_turn(text: String) {
+    let session = serde_json::from_str::<Value>(&host::session_info())
+        .ok()
+        .and_then(|i| i["session"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let args = json!({ "id": session, "text": text, "when": "queue", "notify": false });
+    if let Err(error) =
+        host::call_service("sessions@1".into(), "send".into(), args.to_string()).await
+    {
+        host::log(
+            "warn",
+            &format!("codemax-guard: queuing a review turn: {error}"),
+        );
+    }
 }
 
 fn append(record: &Value) -> std::io::Result<()> {
@@ -174,6 +263,9 @@ fn append(record: &Value) -> std::io::Result<()> {
 
 fn specs(guard: &fold::Guard) -> Value {
     let mut out = Vec::new();
+    if guard.reviewing() {
+        return json!(out);
+    }
     if guard.offers_escalate() {
         out.push(json!({
             "name": "codemax.escalate",
@@ -256,7 +348,7 @@ fn invoke(guard: &mut fold::Guard, pending: bool, args: &Value) -> Value {
     }
 }
 
-fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
+fn dispatch(method: &str, args: &Value) -> Result<(Value, Vec<String>), String> {
     Ok(match method {
         "check" => with_guard(true, args["max_steps"].as_u64(), |g, _| {
             let model = g.handed().then(|| g.config().plan.clone()).flatten();
@@ -268,7 +360,10 @@ fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
         "invoke" => with_guard(false, None, |g, pending| invoke(g, pending, args))?,
         "stats" => {
             let text = std::fs::read_to_string(LEDGER).unwrap_or_default();
-            stats::sum(&text, args["since"].as_str(), args["implement"].as_str())
+            (
+                stats::sum(&text, args["since"].as_str(), args["implement"].as_str()),
+                Vec::new(),
+            )
         }
         other => return Err(format!("unknown method {other}")),
     })
@@ -279,7 +374,11 @@ struct Plugin;
 impl Guest for Plugin {
     async fn call(method: String, args: String) -> Result<String, String> {
         let args: Value = serde_json::from_str(&args).unwrap_or_default();
-        Ok(dispatch(&method, &args)?.to_string())
+        let (out, queue) = dispatch(&method, &args)?;
+        for text in queue {
+            queue_turn(text).await;
+        }
+        Ok(out.to_string())
     }
 }
 

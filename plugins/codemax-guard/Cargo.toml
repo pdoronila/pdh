@@ -8,5 +8,6 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+pdh-review = { path = "../../crates/pdh-review" }
 serde_json.workspace = true
 wit-bindgen.workspace = true

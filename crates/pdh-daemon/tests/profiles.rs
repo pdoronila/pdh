@@ -265,6 +265,11 @@ fn profiles_extend_and_codemax_plans_on_opus() {
         Some(Path::new("/h/data/pdh.codemax-guard"))
     );
     assert_eq!(
+        on.entry("sessions").unwrap().native.as_deref(),
+        Some("sessions"),
+        "reviews queue through sessions@1"
+    );
+    assert_eq!(
         on.entry("policy").unwrap().config["rules"][0],
         json!({ "tool": "codemax.*", "action": "allow" })
     );
