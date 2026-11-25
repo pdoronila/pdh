@@ -1,6 +1,6 @@
 # 0029: Codemax handback: the planner takes over a stuck implementer, and reviews the result
 
-Status: proposed (2026-11-24). Builds on ADR 0025 (codemax), 0021 (steering), 0026 (the reviewer's verdict).
+Status: accepted (2026-11-25; proposed 2026-11-24). Builds on ADR 0025 (codemax), 0021 (steering), 0026 (the reviewer's verdict). The decisions below describe it as built; "As built" lists what changed from the proposal.
 
 ## Context
 - **Codemax is one-way today.** A codemax session plans on the plan model, and approving the plan moves it to the implement model for good (ADR 0025). Nothing watches how the implementer does.
@@ -85,6 +85,15 @@ Status: proposed (2026-11-24). Builds on ADR 0025 (codemax), 0021 (steering), 00
    - **reading it:** `codemax-guard@1.stats {since?, implement?}` sums the ledger per implement model: turns, turns with a handback (the rate), handbacks per signal, turns the planner finished, review verdicts. Settings → Models → Codemax shows that table (the page's `codemax_stats`), and `pdh codemax stats [--since <date>] [--implement <model>] [--json]` prints it, reading the ledger without a daemon. The sum and the table live in the `pdh-codemax` crate, shared by the guard and the daemon;
    - the records hold signal names, counts and short evidence (the tool name, the check, the last lines of a failure), never file contents or prompts. Evidence passes the log's secret redaction like any event.
 
+## As built: what changed from the proposal
+- **Pull, not subscribe.** Phase 1 watched with `[events] subscribe`. Live events reached the guard after the loop had sent its next request, so a handback landed a step late; the loop now calls `check` before each request and `end` after the turn, and the guard folds the log with `read-log` there (decision 1). Escalations fired while a tool runs wait for the next `check`.
+- **The handoff waits only for open tool calls.** Folding `codemax.handoff` like a steer held it while the turn was busy, so it missed the planner's first request; the session store places it once no tool call is open (decision 3).
+- **A rerun after a successful edit isn't a repeat.** The first `repeat` counted reruns of a check after a fix; a successful edit clears the repeat counts (decision 2).
+- **The review queues itself through `sessions@1`.** The proposal said "a review turn"; it is queued to the session's own queue (`send`, `when: "queue"`, `notify: false`), so it shows and can be stopped, and `settings::codemax` adds the `sessions` slot (decision 6). The eval runner, with no daemon, gives its sessions a `sessions@1` that queues for itself.
+- **Two small shared crates.** `pdh-review` (the verdict parser, moved out of the daemon's `project.rs`) and `pdh-codemax` (the ledger sum and table) are plain crates the daemon and the WASM guard both depend on by path.
+- **Settings names.** The review model is `review_model` in `[codemax]`, apart from the `review` stage switch. `switch_on_approval` off leaves the guard watching the plan model with nothing to hand back, but still reviewing; `handback` off reaches the guard as `handback: false` (decision 7).
+- **Tests keep the real home clean.** The guard's ledger folder comes from the daemon's home (and the eval run's folder), never a fixed `~/.pdh` path.
+
 ## Consequences
 - **No kernel or WIT change.** Plugins change a little: the loop calls an optional `codemax-guard@1` (`check`, `end`); the router keeps a codemax override apart from the `/model` pick; the compactor takes the target `model`; the session store folds `codemax.handoff`; `settings::codemax` mounts the guard.
 - **Cost moves to the stronger model only when needed.** Handbacks run on the plan model and reviews on the review model; the limits and the stage switches bound them.
@@ -114,4 +123,4 @@ Each phase ends with its tests passing, and lands as its own commit.
    - The eval runner reads `[task.codemax]`: the plan model's script (`plan_mock`) and Settings → Codemax values. A mock run puts the router over two scripted providers; a live run takes Settings → Codemax's models. The guard's ledger stays in the run's folder.
    - In-process there is no daemon queue, so the runner gives the session a `sessions@1` that only queues turns for itself, and runs them after the task's turn (at most 8).
    - Scores keep `handbacks` (the `codemax.escalated` count), so the baseline records when the guard fires; the gate doesn't threshold it yet.
-6. **Docs.** This ADR to accepted, with what changed; CLAUDE.md's codemax line; the plugin-authoring skill if the guard is an example worth showing.
+6. **Docs.** Done. This ADR to accepted, with "As built"; a codemax handback line in CLAUDE.md; the plugin-authoring skill's service-plugin section on pulling at step boundaries instead of subscribing, with the guard as the example (its code is too large for a template).

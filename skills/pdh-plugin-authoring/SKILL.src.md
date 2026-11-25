@@ -164,7 +164,19 @@ With `log = true`, `host.read-log(after, topics)` returns the session's
 events since a seq, including everything emitted before the call; keep a
 fold of them as a cache and pass the returned `last` next time
 (`plugins/session-store`). `host.emit-caused` returns the new event's seq,
-to link later events to it. `host.session-info` gives the session id,
+to link later events to it.
+
+Live events can arrive after the plugin that caused them has moved on: the
+loop may already have sent its next model request when your handler runs.
+When a decision has to land before someone's next step, have that caller
+call you instead (an `optional` service in its manifest, called at each
+step) and fold what the log gained since the last call with `read-log`
+there. Mark each action you emit with the seq that caused it, so a refold
+after a reload or resume never acts twice. `plugins/codemax-guard` works
+this way: the loop calls its `check` before each model request, and it
+also provides `tool@1` for the tools it offers only in some states.
+
+`host.session-info` gives the session id,
 the local UTC offset (WASI has no time zone) and the workspace's host path;
 tools taking a `path` call `pdh_guest::paths::localize` so absolute paths
 into the workspace work and others get an error that says where the tools
