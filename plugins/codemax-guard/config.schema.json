@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "implement": { "type": "string", "description": "The implement model as provider/model; only turns it drives are watched. Empty watches every model." },
+    "max_steps": { "type": "integer", "minimum": 1, "description": "The loop's max_steps, for the budget signal (default 40)." },
+    "max_handbacks": { "type": "integer", "minimum": 0, "description": "Escalations per turn before the guard stops watching (default 2)." },
+    "sensitivity": { "type": "string", "enum": ["low", "medium", "high"], "description": "Preset for the thresholds below (default medium); a threshold set here overrides it." },
+    "repeat": { "type": "integer", "minimum": 0, "description": "The same call with the same result N times; 0 is off." },
+    "churn_edits": { "type": "integer", "minimum": 0, "description": "One file edited N times with no passing check between; 0 is off." },
+    "churn_revert": { "type": "boolean", "description": "An edit that undoes an earlier edit in the turn fires churn." },
+    "same_failure": { "type": "integer", "minimum": 0, "description": "A check failing N times with the same output; 0 is off." },
+    "error_streak": { "type": "integer", "minimum": 0, "description": "N tool calls in a row ending in an error; 0 is off." },
+    "budget": { "type": "number", "minimum": 0, "maximum": 1, "description": "Share of max_steps the implementer may use; 0 is off." },
+    "asked": { "type": "boolean", "description": "codemax.escalate from the implementer hands back (default true)." },
+    "check_commands": { "type": "array", "items": { "type": "string" }, "description": "shell.exec command prefixes that count as checks (cargo, just, npm test, ...)." }
+  },
+  "additionalProperties": false
+}
