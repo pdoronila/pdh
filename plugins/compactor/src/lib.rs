@@ -2,7 +2,9 @@
 //! model's view of the session nears the context window, older messages are
 //! replaced by a summary.
 //!
-//! The loop calls `maybe_compact {force?}` before each model request. Over
+//! The loop calls `maybe_compact {force?, model?}` before each model request
+//! (`model`, `provider/model`: where the next request goes when that changed,
+//! a codemax handback; its window decides). Over
 //! `threshold × context_window` tokens (the last `model.response` input
 //! tokens, or a chars/4 estimate of the view, whichever is larger), the
 //! compactor picks a cut that keeps the last `keep_turns` user turns (or,
@@ -280,7 +282,13 @@ async fn catalog_window(last: &Value) -> Option<u64> {
     m["context_window"].as_u64()
 }
 
-async fn maybe_compact(settings: &Settings, force: bool) -> Result<Value, String> {
+/// `model` (`provider/model`): the model the next request goes to, when it
+/// isn't the last one (a codemax handback, ADR 0029); its window decides.
+async fn maybe_compact(
+    settings: &Settings,
+    force: bool,
+    model: Option<&str>,
+) -> Result<Value, String> {
     let view = call("session-store@1", "view", json!({})).await?;
     let messages = view["messages"].as_array().cloned().unwrap_or_default();
     let seqs: Vec<u64> = view["seqs"]
@@ -291,9 +299,13 @@ async fn maybe_compact(settings: &Settings, force: bool) -> Result<Value, String
         .collect();
     let last = &view["last_response"];
     let tokens = estimate(&messages).max(last["input_tokens"].as_u64().unwrap_or(0));
+    let target = match model.and_then(|m| m.split_once('/')) {
+        Some((provider, model)) => json!({ "provider": provider, "model": model }),
+        None => last.clone(),
+    };
     let window = match settings.context_window {
         Some(w) => w,
-        None => catalog_window(last).await.unwrap_or(128_000),
+        None => catalog_window(&target).await.unwrap_or(128_000),
     };
     let limit = (settings.threshold * window as f64) as u64;
     if !force && tokens <= limit {
@@ -355,9 +367,11 @@ impl Guest for Compactor {
         let config: Value = serde_json::from_str(&host::config()).unwrap_or_default();
         let settings = Settings::from_config(&config);
         match method.as_str() {
-            "maybe_compact" => maybe_compact(&settings, args["force"] == true)
-                .await
-                .map(|v| v.to_string()),
+            "maybe_compact" => {
+                maybe_compact(&settings, args["force"] == true, args["model"].as_str())
+                    .await
+                    .map(|v| v.to_string())
+            }
             other => Err(format!("unknown method {other}")),
         }
     }

@@ -474,3 +474,130 @@ fn healthy_work_fires_nothing() {
     run.end();
     assert!(run.fired.is_empty());
 }
+
+fn selected(run: &mut Run, cleared: bool) {
+    if cleared {
+        run.event(
+            "model.selected",
+            json!({ "provider": null, "cleared": true, "by": "codemax" }),
+        );
+    } else {
+        run.event(
+            "model.selected",
+            json!({ "provider": "claude-plan", "model": "claude-opus-5-5", "by": "codemax" }),
+        );
+    }
+}
+
+#[test]
+fn the_brief_carries_the_plan_the_signal_and_the_files() {
+    let mut run = Run::new(json!({ "plan": PLAN, "error_streak": 0, "max_steps": 30 }));
+    run.call(
+        "plan.submit",
+        json!({ "title": "t", "markdown": "1. Fix add() in calc.sh" }),
+        "ok",
+        json!("saved"),
+    );
+    run.event("plan.approved", json!({ "n": 1 }));
+    run.step();
+    run.edit("calc.sh", "a - b", "a + b");
+    for _ in 0..3 {
+        failing_edit(&mut run);
+    }
+    let brief = run.guard.brief(&run.fired[0]);
+    for want in [
+        "local/inkling-2-mini",
+        "repeat: edit.replace was called 3 times",
+        "The approved plan:\n1. Fix add() in calc.sh",
+        "Files edited this turn: calc.sh",
+        "Steps used this turn: 1 of 30.",
+        "codemax.delegate",
+    ] {
+        assert!(brief.contains(want), "{want:?} not in:\n{brief}");
+    }
+}
+
+#[test]
+fn without_a_plan_the_brief_quotes_the_request() {
+    let mut run = Run::new(json!({ "error_streak": 0 }));
+    for _ in 0..3 {
+        failing_edit(&mut run);
+    }
+    let brief = run.guard.brief(&run.fired[0]);
+    assert!(
+        brief.contains("The user's request:\nfix the test"),
+        "{brief}"
+    );
+}
+
+#[test]
+fn the_planner_is_not_watched_and_a_delegation_watches_again() {
+    let mut run = Run::new(json!({ "error_streak": 0, "max_handbacks": 2 }));
+    for _ in 0..3 {
+        failing_edit(&mut run);
+    }
+    assert!(run.guard.offers_escalate(), "one handback left");
+    selected(&mut run, false);
+    assert!(run.guard.handed() && run.guard.can_delegate() && !run.guard.offers_escalate());
+    // Same model routing (an override the user kept): still not watched.
+    for _ in 0..4 {
+        failing_edit(&mut run);
+    }
+    assert_eq!(run.signals(), ["repeat"]);
+    run.event("codemax.delegated", json!({ "instructions": "use b" }));
+    selected(&mut run, true);
+    assert!(!run.guard.handed());
+    for _ in 0..3 {
+        failing_edit(&mut run);
+    }
+    assert_eq!(run.signals(), ["repeat", "repeat"]);
+    selected(&mut run, false);
+    assert!(!run.guard.can_delegate(), "the cap is reached");
+}
+
+#[test]
+fn a_turn_the_implementer_drove_leaves_one_record() {
+    let mut run = Run::new(json!({ "plan": PLAN, "error_streak": 0 }));
+    run.step();
+    for _ in 0..3 {
+        failing_edit(&mut run);
+    }
+    selected(&mut run, false);
+    run.routed(PLAN);
+    run.step();
+    run.end();
+    let records = run.guard.take_records();
+    assert_eq!(records.len(), 1);
+    let r = &records[0];
+    assert_eq!(r["turn"], 1);
+    assert_eq!(r["implement"], IMPL);
+    assert_eq!(r["plan"], PLAN);
+    assert_eq!(r["finished_by"], "planner");
+    assert_eq!(r["handbacks"][0]["signal"], "repeat");
+    assert_eq!(r["steps"], 2);
+    assert_eq!(r["implement_steps"], 1);
+    assert_eq!(r["status"], "finished");
+    assert!(run.guard.take_records().is_empty(), "returned once");
+
+    // A turn only the plan model drove (plan mode) leaves none.
+    run.turn();
+    run.routed(PLAN);
+    run.step();
+    run.end();
+    assert!(run.guard.take_records().is_empty());
+}
+
+#[test]
+fn a_logged_record_is_not_returned_again_on_refold() {
+    let mut run = Run::new(json!({}));
+    run.step();
+    run.event("session.turn.failed", json!({ "error": "boom" }));
+    run.event("codemax.turn", json!({ "turn": 1 }));
+    assert!(run.guard.take_records().is_empty());
+}
+
+#[test]
+fn plan_mode_offers_no_escalate() {
+    let run = Run::new(json!({ "mode": "plan" }));
+    assert!(!run.guard.offers_escalate());
+}

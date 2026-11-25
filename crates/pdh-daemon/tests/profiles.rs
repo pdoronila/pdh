@@ -242,12 +242,35 @@ fn profiles_extend_and_codemax_plans_on_opus() {
         Some(("coding", true))
     );
     let mut on = coding.profile.clone();
-    pdh_daemon::settings::codemax(&mut on, &Default::default());
+    pdh_daemon::settings::codemax(&mut on, &Default::default(), Path::new("/h"));
     let routed = |mode: &str| {
         let mut p = on.clone();
         pdh_daemon::mode::apply(&mut p, mode).unwrap();
         p.entry("model").unwrap().config["models"].clone()
     };
+    // The handback guard (ADR 0029), its tools allowed, its ledger in the
+    // home, the mode passed on.
+    let guard = on.entry("codemax_guard").unwrap();
+    assert!(
+        guard
+            .wasm
+            .as_ref()
+            .unwrap()
+            .ends_with("plugins-dist/codemax-guard")
+    );
+    assert_eq!(guard.config["plan"], "claude-plan/claude-opus-5-5");
+    assert_eq!(guard.config["implement"], "claude-plan/claude-sonnet-5-5");
+    assert_eq!(
+        guard.data.as_deref(),
+        Some(Path::new("/h/data/pdh.codemax-guard"))
+    );
+    assert_eq!(
+        on.entry("policy").unwrap().config["rules"][0],
+        json!({ "tool": "codemax.*", "action": "allow" })
+    );
+    let mut auto = on.clone();
+    pdh_daemon::mode::apply(&mut auto, "auto").unwrap();
+    assert_eq!(auto.entry("codemax_guard").unwrap().config["mode"], "auto");
     assert_eq!(routed("plan")[0], "claude-plan/claude-opus-5-5");
     assert_eq!(routed("ask")[0], "claude-plan/claude-sonnet-5-5");
     assert_eq!(routed("auto")[0], "claude-plan/claude-sonnet-5-5");

@@ -3,7 +3,9 @@
   "type": "object",
   "properties": {
     "implement": { "type": "string", "description": "The implement model as provider/model; only turns it drives are watched. Empty watches every model." },
-    "max_steps": { "type": "integer", "minimum": 1, "description": "The loop's max_steps, for the budget signal (default 40)." },
+    "plan": { "type": "string", "description": "The plan model as provider/model; it takes the turn on a handback." },
+    "mode": { "type": "string", "enum": ["ask", "auto", "plan"], "description": "Set by the daemon: the session's mode. Plan mode offers no tools." },
+    "max_steps": { "type": "integer", "minimum": 1, "description": "The loop's max_steps when it doesn't pass one to check (default 40)." },
     "max_handbacks": { "type": "integer", "minimum": 0, "description": "Escalations per turn before the guard stops watching (default 2)." },
     "sensitivity": { "type": "string", "enum": ["low", "medium", "high"], "description": "Preset for the thresholds below (default medium); a threshold set here overrides it." },
     "repeat": { "type": "integer", "minimum": 0, "description": "The same call with the same result N times; 0 is off." },

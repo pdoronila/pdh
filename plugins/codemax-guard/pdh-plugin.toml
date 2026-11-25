@@ -5,29 +5,18 @@ kind = "wasm"
 artifact = "codemax_guard.wasm"
 world = "service-plugin"
 
-# Codemax handback (docs/adr/0029): watches the implement model's turns for
-# friction (repeated calls, edit churn, the same failing check, error
-# streaks, the step budget, or the model asking) and logs
-# `codemax.escalated`. Phase 1: signals only, no handback yet.
+# Codemax handback (docs/adr/0029): the loop calls `check` before each model
+# request; when the implement model hits friction (repeated calls, edit
+# churn, the same failing check, error streaks, the step budget, or it asks)
+# the plan model takes the turn. Tools codemax.escalate / codemax.delegate.
+# One line per turn in /data/handbacks.jsonl (by default
+# $PDH_HOME/data/pdh.codemax-guard), summed by `stats`.
 [services]
-provide = ["codemax-guard@1"]
+provide = ["codemax-guard@1", "tool@1"]
 
-# Catches up from the log on its first event, so a resumed session refolds
-# the same state.
 [capabilities]
 log = true
-
-[events]
-subscribe = [
-  "session.user",
-  "session.assistant",
-  "session.turn.finished",
-  "session.turn.failed",
-  "session.turn.cancelled",
-  "model.routed",
-  "tool.call.requested",
-  "tool.call.finished",
-]
+fs = ["data:rw"]
 
 [config]
 schema = "config.schema.json"

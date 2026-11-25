@@ -3,7 +3,7 @@
 //! order, and returns an [`Escalation`] when a friction signal fires in a
 //! turn the implement model drives.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -17,7 +17,11 @@ pub const TOPICS: &[&str] = &[
     "model.routed",
     "tool.call.requested",
     "tool.call.finished",
+    "model.selected",
+    "plan.approved",
     "codemax.escalated",
+    "codemax.delegated",
+    "codemax.turn",
 ];
 
 /// What the user configured (`[codemax.friction]`, ADR 0029 decision 7).
@@ -26,6 +30,10 @@ pub const TOPICS: &[&str] = &[
 pub struct Config {
     /// `provider/model` of the implement model; `None` watches every model.
     pub implement: Option<String>,
+    /// `provider/model` of the plan model, which takes over on a handback.
+    pub plan: Option<String>,
+    /// The session's mode; plan mode offers no tools.
+    pub mode: String,
     pub max_steps: u64,
     pub max_handbacks: u32,
     pub repeat: Option<u32>,
@@ -83,8 +91,14 @@ impl Config {
                 .collect(),
             None => CHECK_COMMANDS.iter().map(|s| (*s).to_owned()).collect(),
         };
+        let plan = v["plan"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         Config {
             implement,
+            plan,
+            mode: v["mode"].as_str().unwrap_or("ask").to_owned(),
             max_steps: v["max_steps"].as_u64().filter(|n| *n > 0).unwrap_or(40),
             max_handbacks: v["max_handbacks"].as_u64().map_or(2, |n| n as u32),
             repeat: count("repeat", preset.0),
@@ -136,7 +150,17 @@ struct Change {
 #[derive(Debug, Default)]
 struct Turn {
     number: u64,
+    /// The user's request (`session.user` text).
+    request: String,
+    /// Steps the implement model took.
     steps: u64,
+    /// Steps any model took.
+    all_steps: u64,
+    /// Files edited this turn.
+    files: BTreeSet<String>,
+    /// `{signal, step, evidence}` of each escalation.
+    handbacks: Vec<Value>,
+    delegated: u32,
     fired: u32,
     budget_fired: bool,
     /// call_id → (name, input, watched)
@@ -167,8 +191,17 @@ pub struct Guard {
     turn: Option<Turn>,
     /// Whether the model driving now is the implement model.
     implementer: bool,
+    /// The planner has the turn (a `model.selected {by: "codemax"}`
+    /// override is set).
+    handed: bool,
+    /// The newest `plan.submit` and the plan the user approved.
+    proposed: Option<String>,
+    approved: Option<String>,
     /// `at` of every escalation already in the log.
     logged: HashSet<u64>,
+    /// Ended turns' records (`codemax.turn`), and the turns already logged.
+    records: Vec<Value>,
+    logged_turns: HashSet<u64>,
 }
 
 impl Guard {
@@ -179,8 +212,105 @@ impl Guard {
             turns: 0,
             turn: None,
             implementer,
+            handed: false,
+            proposed: None,
+            approved: None,
             logged: HashSet::new(),
+            records: Vec::new(),
+            logged_turns: HashSet::new(),
         }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// The loop's `max_steps`, for the budget signal.
+    pub fn set_max_steps(&mut self, max_steps: u64) {
+        if max_steps > 0 {
+            self.cfg.max_steps = max_steps;
+        }
+    }
+
+    /// Whether the planner has the turn.
+    pub fn handed(&self) -> bool {
+        self.handed
+    }
+
+    /// Whether the implementer may still ask to hand back (`codemax.escalate`).
+    pub fn offers_escalate(&self) -> bool {
+        self.cfg.asked && self.cfg.mode != "plan" && !self.handed && self.watching_open()
+    }
+
+    /// Whether the planner may hand the turn back down: it has the turn and
+    /// the cap leaves room for another handback.
+    pub fn can_delegate(&self) -> bool {
+        self.handed
+            && self
+                .turn
+                .as_ref()
+                .is_some_and(|t| t.fired < self.cfg.max_handbacks)
+    }
+
+    /// Ended turns' records not yet logged, oldest first; each is returned
+    /// once.
+    pub fn take_records(&mut self) -> Vec<Value> {
+        let records = std::mem::take(&mut self.records);
+        let mut out = Vec::new();
+        for r in records {
+            let turn = r["turn"].as_u64().unwrap_or(0);
+            if self.logged_turns.insert(turn) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// The handoff message for the plan model (decision 3): built from the
+    /// log, not by a model.
+    pub fn brief(&self, e: &Escalation) -> String {
+        let implement = self
+            .cfg
+            .implement
+            .as_deref()
+            .unwrap_or("the implement model");
+        let mut out = format!(
+            "[Codemax handback] The implement model ({implement}) got stuck on this turn, so you \
+             (the plan model) take over from here.\n\nWhat fired: {}\n",
+            describe(e)
+        );
+        out.push_str(&format!(
+            "Evidence:\n{}\n",
+            serde_json::to_string_pretty(&e.evidence).unwrap_or_default()
+        ));
+        match (&self.approved, self.turn.as_ref()) {
+            (Some(plan), _) => {
+                out.push_str(&format!("\nThe approved plan:\n{}\n", clip(plan, 6000)));
+            }
+            (None, Some(t)) if !t.request.is_empty() => {
+                out.push_str(&format!(
+                    "\nThe user's request:\n{}\n",
+                    clip(&t.request, 6000)
+                ));
+            }
+            _ => {}
+        }
+        if let Some(t) = &self.turn {
+            if !t.files.is_empty() {
+                let files: Vec<&str> = t.files.iter().map(String::as_str).collect();
+                out.push_str(&format!("\nFiles edited this turn: {}\n", files.join(", ")));
+            }
+            out.push_str(&format!(
+                "Steps used this turn: {} of {}.\n",
+                t.all_steps, self.cfg.max_steps
+            ));
+        }
+        out.push_str(
+            "\nCheck the work so far, then either finish the task yourself, or call \
+             codemax.delegate {instructions} to hand a narrower, concrete instruction back \
+             to the implement model.",
+        );
+        out
     }
 
     /// The open turn's number, if a turn is running.
@@ -213,7 +343,7 @@ impl Guard {
     }
 
     fn watching(&self, t: &Turn) -> bool {
-        t.fired < self.cfg.max_handbacks
+        t.fired < self.cfg.max_handbacks && !self.handed
     }
 
     /// One event `{seq, topic, payload}`.
@@ -227,16 +357,42 @@ impl Guard {
                 }
                 None
             }
+            "codemax.turn" => {
+                if let Some(turn) = p["turn"].as_u64() {
+                    self.logged_turns.insert(turn);
+                }
+                None
+            }
+            "codemax.delegated" => {
+                if let Some(t) = self.turn.as_mut() {
+                    t.delegated += 1;
+                }
+                None
+            }
+            "model.selected" => {
+                if p["by"] == "codemax" {
+                    self.handed = p["cleared"] != true && p["provider"].is_string();
+                }
+                None
+            }
+            "plan.approved" => {
+                self.approved = self.proposed.clone();
+                None
+            }
             "session.user" => {
                 self.turns += 1;
                 self.turn = Some(Turn {
                     number: self.turns,
+                    request: text(&p["text"]),
                     ..Turn::default()
                 });
                 None
             }
-            "session.turn.finished" | "session.turn.failed" | "session.turn.cancelled" => {
-                self.turn = None;
+            topic
+            @ ("session.turn.finished" | "session.turn.failed" | "session.turn.cancelled") => {
+                if let Some(t) = self.turn.take() {
+                    self.end(t, topic, p, e["ts"].as_str().unwrap_or(""));
+                }
                 None
             }
             "model.routed" => {
@@ -257,10 +413,38 @@ impl Guard {
         }
     }
 
+    /// A turn the implement model drove leaves a record (decision 9).
+    fn end(&mut self, t: Turn, topic: &str, p: &Value, ts: &str) {
+        if t.steps == 0 || self.logged_turns.contains(&t.number) {
+            return;
+        }
+        let status = match topic {
+            "session.turn.cancelled" => "cancelled",
+            "session.turn.failed" => "failed",
+            _ if p["error"].is_string() => "failed",
+            _ => "finished",
+        };
+        self.records.push(json!({
+            "turn": t.number,
+            "implement": self.cfg.implement,
+            "plan": self.cfg.plan,
+            "handbacks": t.handbacks,
+            "delegated": t.delegated,
+            "finished_by": if self.handed { "planner" } else { "implementer" },
+            "review": null,
+            "steps": t.all_steps,
+            "implement_steps": t.steps,
+            "status": status,
+            "date": ts.get(..10).unwrap_or(""),
+        }));
+    }
+
     fn fire(&mut self, signal: &'static str, evidence: Value, at: u64) -> Option<Escalation> {
         let t = self.turn.as_mut()?;
         t.fired += 1;
         t.reset_counters();
+        t.handbacks
+            .push(json!({ "signal": signal, "step": t.steps, "evidence": evidence }));
         Some(Escalation {
             turn: t.number,
             signal,
@@ -273,8 +457,10 @@ impl Guard {
     fn step(&mut self, seq: u64) -> Option<Escalation> {
         let (implementer, max_steps, budget) =
             (self.implementer, self.cfg.max_steps, self.cfg.budget);
+        let handed = self.handed;
         let t = self.turn.as_mut()?;
-        if !implementer {
+        t.all_steps += 1;
+        if !implementer || handed {
             return None;
         }
         t.steps += 1;
@@ -289,12 +475,17 @@ impl Guard {
     }
 
     fn requested(&mut self, seq: u64, p: &Value) -> Option<Escalation> {
-        let watched = self.implementer;
+        let watched = self.implementer && !self.handed;
         let asked = self.cfg.asked;
-        let t = self.turn.as_mut()?;
         let name = p["name"].as_str().unwrap_or("").to_owned();
         let id = p["call_id"].as_str().unwrap_or("").to_owned();
         let input = p["input"].clone();
+        if name == "plan.submit"
+            && let Some(plan) = input["markdown"].as_str()
+        {
+            self.proposed = Some(plan.to_owned());
+        }
+        let t = self.turn.as_mut()?;
         t.calls.insert(id, (name.clone(), input.clone(), watched));
         if !watched || !self.watching_open() {
             return None;
@@ -391,6 +582,7 @@ impl Guard {
         let t = self.turn.as_mut()?;
         // The workspace changed: rerunning a call now is not a loop.
         t.results.clear();
+        t.files.extend(changes.iter().map(|c| c.path.clone()));
         let mut fired = None;
         for c in changes {
             if fired.is_none() && revert && !(c.removed.is_empty() && c.added.is_empty()) {
@@ -443,6 +635,45 @@ impl Guard {
                 })
             }
         }
+    }
+}
+
+/// One line on what fired, for the brief.
+fn describe(e: &Escalation) -> String {
+    let ev = &e.evidence;
+    match e.signal {
+        "repeat" => format!(
+            "repeat: {} was called {} times with the same input and the same result.",
+            ev["tool"].as_str().unwrap_or("a tool"),
+            ev["times"]
+        ),
+        "churn" if ev["kind"] == "revert" => format!(
+            "churn: an edit to {} undid an earlier edit this turn.",
+            ev["path"].as_str().unwrap_or("a file")
+        ),
+        "churn" => format!(
+            "churn: {} was edited {} times with no passing check in between.",
+            ev["path"].as_str().unwrap_or("a file"),
+            ev["edits"]
+        ),
+        "same_failure" => format!(
+            "same_failure: `{}` failed the same way {} times.",
+            ev["check"].as_str().unwrap_or("a check"),
+            ev["times"]
+        ),
+        "error_streak" => format!(
+            "error_streak: {} tool calls in a row ended in an error.",
+            ev["calls"].as_array().map_or(0, Vec::len)
+        ),
+        "budget" => format!(
+            "budget: the implement model used {} of the turn's {} steps.",
+            ev["steps"], ev["max_steps"]
+        ),
+        "asked" => format!(
+            "asked: the implement model asked for help: {}",
+            ev["why"].as_str().unwrap_or("")
+        ),
+        other => other.to_owned(),
     }
 }
 

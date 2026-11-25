@@ -9,10 +9,11 @@ Status: proposed (2026-11-24). Builds on ADR 0025 (codemax), 0021 (steering), 00
 - **Other harnesses do the handback.** A planner model plans and reviews; an executor implements; when the executor gets stuck or loops, control goes back to the planner to recover and finish. PDH has the parts (per-request routing, steering, the reviewer's verdict format) but not the loop.
 
 ## Decisions
-1. **A `codemax-guard` plugin** (WASM, world `service-plugin`, service `codemax-guard@1`, slot `codemax_guard`) watches a codemax session. It's mounted for codemax sessions only (`settings::compose`, beside `mode_models`), and keeps its state in what it folds from the log, so a resumed session refolds the same state:
-   - events arrive live through the manifest's `[events] subscribe` (`call("event", …)`; service plugins have no `on-event`, and get no history);
-   - on its first event it folds the session's log so far with `read-log` (the `log` capability);
-   - every `codemax.escalated` carries `at`, the seq of the event that fired it, so a refold never logs one twice, and one from a turn that has ended is not logged late.
+1. **A `codemax-guard` plugin** (WASM, world `service-plugin`, services `codemax-guard@1` and `tool@1`, slot `codemax_guard`) watches a codemax session. `settings::codemax` mounts it when the session has a loop and the plan and implement models differ, with the two models in its config and its data folder in the daemon's home; the mode layer passes it the session's mode. It keeps its state in what it folds from the log, so a resumed session refolds the same state:
+   - **it pulls, at step boundaries:** the loop calls `check {step, max_steps}` before each model request (an optional service), and `end` after the turn. Each call folds what the log gained since the last one (`read-log`, the `log` capability). Live events (`[events] subscribe`) would arrive after the loop had already sent its next request, so a handback could land a step late; the pull makes it land before the request it changes;
+   - escalations the fold fires while a tool runs (`asked`, from the request of `codemax.escalate` itself) wait for the next `check`;
+   - every `codemax.escalated` carries `at`, the seq of the event that fired it, so a refold never logs one twice, and one from a turn that has ended is not acted on late;
+   - a turn that ended without `end` (a cancel) is settled by the next `check`.
 2. **Friction signals.** While the implement model drives a turn, the guard counts, per turn:
    | Signal | Fires when | Default |
    | --- | --- | --- |
@@ -26,8 +27,8 @@ Status: proposed (2026-11-24). Builds on ADR 0025 (codemax), 0021 (steering), 00
    Each signal can be turned off. The first one to fire hands back. Only calls the implement model made count (the model `model.routed` names when the call is requested). A check is a `cargo.*` diagnostics call, or a `shell.exec` whose command starts with one of `check_commands` (`cargo `, `just `, `make`, `npm test`, …); a passing check resets the per-file edit counts. Failures compare after normalizing (digit runs, whitespace), so the same failure at another line or with another timing is the same. After a signal fires, the counters start over.
 3. **Handback, mid-turn.** When a signal fires, the guard:
    1. logs `codemax.escalated {turn, signal, evidence, step}`;
-   2. emits `model.selected {provider, model, by: "codemax"}` for the plan model, so the router sends the next request to the planner (no router change: an override already wins);
-   3. logs `codemax.handoff {brief}`, which the session store folds into the view as a user-role message marked `handoff` (like a steer, ADR 0021).
+   2. emits `model.selected {provider, model, by: "codemax"}` for the plan model, so the router sends the next request to the planner. The router keeps it in its own slot, tried before a `/model` pick, so clearing it (`{provider: null, cleared: true, by: "codemax"}`) brings the user's pick back instead of dropping it;
+   3. logs `codemax.handoff {turn, to, model, brief}`, which the session store folds into the view as a user-role message marked `handoff`. Unlike a steer (ADR 0021) it waits only for open tool calls: logged between steps it is in the very next request; logged by `codemax.delegate` it follows that call's result. It is never dropped by a later turn.
 
    The **brief** is built by code from the log, not by a model:
    - the approved plan (`plan.approved`), or the user's request when `plan_first` is off;
@@ -38,11 +39,11 @@ Status: proposed (2026-11-24). Builds on ADR 0025 (codemax), 0021 (steering), 00
 4. **Any provider on either side.** The plan and implement models are whatever Settings → Models names: `claude-plan` (`claude -p` on the user's plan), OpenRouter, Command Code, Bedrock, the Anthropic API, or a local server (`local`). A handback can switch between any two of them inside one turn. That holds because:
    - **the view is the session's, not the provider's:** every request carries the whole view from the session store, in PDH's neutral message format, and each provider plugin translates it. Nothing relies on state a provider keeps between requests (a `claude -p` conversation, a prompt cache, a server-side thread);
    - **tool calls carry over:** call ids and results stay in the neutral format, so a model can answer tool results that another model's calls produced. Provider-only parts (thinking blocks, signatures) are dropped from what another provider sees;
-   - **the window is the target's:** before the first request after a switch, the guard asks the compactor to check the view against the *target* model's context window (`maybe_compact` with that model), since a local implement model's window can be much smaller than the planner's, or the other way round;
+   - **the window is the target's:** `check` answers `{model}`, the model the next request goes to after a handback, and the loop passes it to `maybe_compact {model}`, so the compactor checks the view against the *target* model's context window (from the catalog). A local implement model's window can be much smaller than the planner's, or the other way round;
    - **errors fall back as usual:** if the target model is down or rate-limited, the router's fallback list applies (ADR 0011), and `codemax.escalated` records which model actually took over.
 
-   Phase 2's tests switch between the scripted model and the OpenAI-compatible plugin against a local fake server (both directions), and between the `claude -p` stand-in and the scripted model.
-5. **Handing back down.** The planner has `codemax.delegate {instructions}`. It logs `codemax.delegated`, clears the override (`model.selected {provider: null, cleared: true}`), and logs a `codemax.handoff` with the planner's instructions, so the implement model resumes with them.
+   Phase 2's tests switch between the scripted model and the OpenAI-compatible plugin against a local fake server, both directions (the planner answers tool calls the other made, in its own wire format).
+5. **Handing back down.** The planner has `codemax.delegate {instructions}` (offered only while it has the turn; `codemax.escalate` only while the implementer drives; neither in plan mode, and the policy allows both without asking). It logs `codemax.delegated`, clears the override (`model.selected {provider: null, cleared: true, by: "codemax"}`), and logs a `codemax.handoff` with the planner's instructions, so the implement model resumes with them.
    - **Cap:** `max_handbacks` per turn (default 2). After that, the guard stops watching and the planner finishes the turn. `codemax.delegate` then answers that the cap is reached.
    - **At the end of the turn** the override is cleared, so the next turn starts on the mode's model as usual.
 6. **Review.** When a turn the implement model drove ends with changes, the guard queues a review turn on the **review model** (decision 7; the plan model unless set): `turn.submit when: queue`, routed with a `by: "codemax"` override.
@@ -74,17 +75,17 @@ Status: proposed (2026-11-24). Builds on ADR 0025 (codemax), 0021 (steering), 00
    - the Trajectory tab shows the handoffs on its timeline.
 
 9. **Handback metrics.** Every handback is kept as data, to compare implement models and tune the friction rules later:
-   - **per session:** at the end of a turn the implement model drove, the guard logs `codemax.turn {turn, implement, plan, handbacks: [{signal, step, evidence}], delegated, finished_by: "implementer" | "planner", review: {rounds, verdict} | null, steps, status}`. `finished_by` says who ended the turn: the implementer (no handback, or the planner handed back down), or the planner;
+   - **per session:** at the end of a turn the implement model drove, the guard logs `codemax.turn {turn, implement, plan, handbacks: [{signal, step, evidence}], delegated, finished_by: "implementer" | "planner", review: {rounds, verdict} | null, steps, implement_steps, status, date}` (`date` is the turn end's UTC day). `finished_by` says who ended the turn: the implementer (no handback, or the planner handed back down), or the planner;
    - **across sessions:** the same record is appended to a ledger in the guard's folder (`/data/handbacks.jsonl`, by default `$PDH_HOME/data/pdh.codemax-guard`), one line per turn, with the session id and date, like `budget-ledger`. The guard keeps nothing else there, and a turn's line is written once (keyed by session and turn, so a refold doesn't add it twice);
    - **reading it:** `codemax-guard@1.stats {since?, implement?}` sums the ledger per implement model: turns, turns with a handback (the rate), handbacks per signal, turns the planner finished, review verdicts. Settings → Models → Codemax shows that table, and `pdh codemax stats [--since <date>]` prints it;
    - the records hold signal names, counts and short evidence (the tool name, the check, the last lines of a failure), never file contents or prompts. Evidence passes the log's secret redaction like any event.
 
 ## Consequences
-- **No kernel or WIT change.** `on-event`, `model.selected` overrides and steer-like messages exist. The session store gains one folded topic (`codemax.handoff`); `settings::compose` gains the guard's slot and config.
+- **No kernel or WIT change.** Plugins change a little: the loop calls an optional `codemax-guard@1` (`check`, `end`); the router keeps a codemax override apart from the `/model` pick; the compactor takes the target `model`; the session store folds `codemax.handoff`; `settings::codemax` mounts the guard.
 - **Cost moves to the stronger model only when needed.** Handbacks run on the plan model and reviews on the review model; the limits and the stage switches bound them.
 - **False positives are the main risk.** A legitimate run of edits to one file, or a test fixed in several tries, can look like churn. Hence the conservative defaults, per-signal switches, and evals for the healthy case (below).
 - **Open questions:**
-  - **Steps after a handback.** If `budget` fires at 70% of `max_steps`, the planner has only the rest. Should the loop grant extra steps on `codemax.escalated` (a `loop-react` config, `handback_steps`)?
+  - **Steps after a handback.** If `budget` fires at 70% of `max_steps`, the planner has only the rest (the guard reads `max_steps` from the loop's `check`). Should the loop grant extra steps on `codemax.escalated` (a `loop-react` config, `handback_steps`)?
   - **Queuing the review turn from a plugin.** `turn.submit` is a client method. The guard needs a way to queue a turn in its own session: `sessions@1.send` to itself, or a small host path. Settle in phase 3.
   - **Signals outside codemax.** The same guard could escalate any session to a stronger model. Left for later.
 
@@ -95,10 +96,10 @@ Each phase ends with its tests passing, and lands as its own commit.
    - folds tool, edit and model events per turn; computes the six signals; logs `codemax.escalated`, but takes no action yet;
    - unit tests per signal (pure functions over event lists), including the healthy cases that must not fire;
    - a host test (`crates/pdh-wasm-host/tests/codemax_guard.rs`): the loaded component logs a repeated failing edit once, and a remounted guard refolds the log without logging it again.
-2. **Handback.** The guard emits the override and `codemax.handoff`; the brief builder; `codemax.escalate` and `codemax.delegate` tools; the cap; clearing at turn end; the compaction check against the target model's window (decision 4).
+2. **Handback.** Done. The guard emits the override and `codemax.handoff`; the brief builder; `codemax.escalate` and `codemax.delegate` tools; the cap; clearing at turn end; the compaction check against the target model's window (decision 4). The loop's `check`/`end` calls and the router's codemax slot (decision 3).
    - `plugins/session-store`: fold `codemax.handoff` into the view.
    - `settings::compose`: mount the guard for codemax sessions, with its config.
-   - Daemon test with the scripted model: the implementer repeats a failing edit, the planner takes over and finishes; the model log shows the switch.
+   - Daemon tests (`crates/pdh-daemon/tests/codemax.rs`) with the scripted model: the implementer repeats a failing read, the planner takes over and finishes; the planner delegates back and the implementer finishes; the model log shows each switch, the override clears at the end, and the ledger has the turn.
    - Metrics (decision 9): `codemax.turn` at turn end, the ledger line (written once), `stats`; tests that a refold adds no second line and that `stats` sums per model and signal.
    - Cross-provider tests (decision 4): scripted ↔ OpenAI-compatible against a local fake server, both directions; a tool call made by one answered by the other; a switch to a smaller window compacts first.
 3. **Review.** The queued review turn, the verdict parsing (shared with `project.rs`), findings to the implementer, rounds, block → the user; the verdict and rounds go into `codemax.turn` (decision 9).

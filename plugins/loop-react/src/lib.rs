@@ -1,8 +1,11 @@
 //! A plain tool-use loop: ask the model, run the tools it calls, repeat until
 //! it answers without tools or `max_steps` is reached.
 //!
-//! Before each model request it asks `compactor@1` (when there is one) to
-//! shrink the view near the context window.
+//! Before each model request it asks `codemax-guard@1` (when there is one,
+//! ADR 0029) to `check` the turn, which may hand it to the plan model, then
+//! `compactor@1` (when there is one) to shrink the view near the context
+//! window of the model the request goes to. After the turn it tells the
+//! guard (`end`).
 //!
 //! The loop keeps no conversation state. Every step reads the transcript from
 //! `session-store@1` and records what happened as `session.*` events, so the
@@ -55,90 +58,117 @@ impl Guest for Loop {
             }
         }
         emit("session.user", user);
-        let mut seen: Option<u64> = None;
-        for step in 0..max_steps {
-            // Shrink the model's view first if it nears the context window
-            // (optional; the log keeps everything either way).
-            if let Err(error) = call("compactor@1", "maybe_compact", json!({})).await
-                && !error.starts_with("no provider for")
-            {
-                host::log("warn", &format!("compaction failed: {error}"));
+        let out = steps(&session_id, &config, max_steps).await;
+        optional("codemax-guard@1", "end", json!({})).await;
+        out
+    }
+}
+
+/// An optional service's answer; null when there is no provider. Other
+/// errors are logged and also null: the turn goes on without it.
+async fn optional(service: &str, method: &str, args: Value) -> Value {
+    match call(service, method, args).await {
+        Ok(v) => v,
+        Err(error) => {
+            if !error.starts_with("no provider for") {
+                host::log("warn", &format!("{service} {method} failed: {error}"));
             }
-            let view = call("session-store@1", "view", json!({})).await?;
-            let asked_at = view["head"].as_u64();
-            seen = asked_at.or(seen);
-            let history = view["messages"].clone();
-            // The system prompt is assembled from prompt-section plugins; the
-            // loop owns no prompt text. Without an assembler there is none.
-            let system = call("prompt@1", "assemble", json!({}))
-                .await
-                .ok()
-                .and_then(|p| p["text"].as_str().map(str::to_owned))
-                .filter(|t| !t.is_empty());
-            let mut messages: Vec<Value> = system
-                .map(|text| json!({ "role": "system", "content": [{ "type": "text", "text": text }] }))
-                .into_iter()
-                .collect();
-            messages.extend(history.as_array().cloned().unwrap_or_default());
-            let tools = call("tool-registry@1", "specs", json!({})).await?;
-            let mut request = json!({ "messages": messages, "tools": tools });
-            for key in ["model", "params"] {
-                if let (Some(value), Some(obj)) = (config.get(key), request.as_object_mut()) {
-                    obj.insert(key.into(), value.clone());
-                }
+            Value::Null
+        }
+    }
+}
+
+async fn steps(session_id: &str, config: &Value, max_steps: u64) -> Result<String, String> {
+    let mut seen: Option<u64> = None;
+    for step in 0..max_steps {
+        // Codemax may hand the turn to the plan model (ADR 0029).
+        let guard = optional(
+            "codemax-guard@1",
+            "check",
+            json!({ "step": step, "max_steps": max_steps }),
+        )
+        .await;
+        // Shrink the model's view first if it nears the context window
+        // of the model the request goes to (optional; the log keeps
+        // everything either way).
+        let mut compact = json!({});
+        if let Some(model) = guard["model"].as_str() {
+            compact["model"] = json!(model);
+        }
+        optional("compactor@1", "maybe_compact", compact).await;
+        let view = call("session-store@1", "view", json!({})).await?;
+        let asked_at = view["head"].as_u64();
+        seen = asked_at.or(seen);
+        let history = view["messages"].clone();
+        // The system prompt is assembled from prompt-section plugins; the
+        // loop owns no prompt text. Without an assembler there is none.
+        let system = call("prompt@1", "assemble", json!({}))
+            .await
+            .ok()
+            .and_then(|p| p["text"].as_str().map(str::to_owned))
+            .filter(|t| !t.is_empty());
+        let mut messages: Vec<Value> = system
+            .map(|text| json!({ "role": "system", "content": [{ "type": "text", "text": text }] }))
+            .into_iter()
+            .collect();
+        messages.extend(history.as_array().cloned().unwrap_or_default());
+        let tools = call("tool-registry@1", "specs", json!({})).await?;
+        let mut request = json!({ "messages": messages, "tools": tools });
+        for key in ["model", "params"] {
+            if let (Some(value), Some(obj)) = (config.get(key), request.as_object_mut()) {
+                obj.insert(key.into(), value.clone());
             }
-            let response = call("model@1", "complete", request).await?;
-            let tool_calls = response["tool_calls"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
+        }
+        let response = call("model@1", "complete", request).await?;
+        let tool_calls = response["tool_calls"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        emit(
+            "session.assistant",
+            json!({ "session": session_id, "step": step, "text": response["text"], "tool_calls": tool_calls }),
+        );
+        if tool_calls.is_empty() {
+            // A steer that came while the model answered: answer it too.
+            let after = call("session-store@1", "view", json!({})).await?;
+            seen = after["head"].as_u64().or(seen);
+            if after["last_steer"].as_u64() > asked_at {
+                continue;
+            }
             emit(
-                "session.assistant",
-                json!({ "session": session_id, "step": step, "text": response["text"], "tool_calls": tool_calls }),
+                "session.turn.finished",
+                json!({ "session": session_id, "steps": step + 1, "seen": seen }),
             );
-            if tool_calls.is_empty() {
-                // A steer that came while the model answered: answer it too.
-                let after = call("session-store@1", "view", json!({})).await?;
-                seen = after["head"].as_u64().or(seen);
-                if after["last_steer"].as_u64() > asked_at {
-                    continue;
-                }
-                emit(
-                    "session.turn.finished",
-                    json!({ "session": session_id, "steps": step + 1, "seen": seen }),
-                );
-                return Ok(
-                    json!({ "text": response["text"], "steps": step + 1, "seen": seen })
-                        .to_string(),
-                );
-            }
-            for tool_call in tool_calls {
-                let result = call(
+            return Ok(
+                json!({ "text": response["text"], "steps": step + 1, "seen": seen }).to_string(),
+            );
+        }
+        for tool_call in tool_calls {
+            let result = call(
                     "tool-registry@1",
                     "dispatch",
                     json!({ "call_id": tool_call["call_id"], "name": tool_call["name"], "input": tool_call["input"] }),
                 )
                 .await?;
-                let ok = result["status"] == "ok";
-                let output = if ok {
-                    result["output"].clone()
-                } else {
-                    json!({ "status": result["status"], "message": result["message"] })
-                };
-                emit(
-                    "session.tool_result",
-                    json!({ "session": session_id, "call_id": tool_call["call_id"], "output": output, "is_error": !ok }),
-                );
-            }
+            let ok = result["status"] == "ok";
+            let output = if ok {
+                result["output"].clone()
+            } else {
+                json!({ "status": result["status"], "message": result["message"] })
+            };
+            emit(
+                "session.tool_result",
+                json!({ "session": session_id, "call_id": tool_call["call_id"], "output": output, "is_error": !ok }),
+            );
         }
-        emit(
-            "session.turn.finished",
-            json!({ "session": session_id, "steps": max_steps, "error": "max_steps", "seen": seen }),
-        );
-        Err(format!(
-            "stopped after max_steps ({max_steps}) without a final answer"
-        ))
     }
+    emit(
+        "session.turn.finished",
+        json!({ "session": session_id, "steps": max_steps, "error": "max_steps", "seen": seen }),
+    );
+    Err(format!(
+        "stopped after max_steps ({max_steps}) without a final answer"
+    ))
 }
 
 export!(Loop);

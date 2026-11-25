@@ -1,7 +1,7 @@
-//! The codemax guard (docs/adr/0029) as a loaded component: it gets the
-//! session's events through `[events] subscribe`, catches up with
-//! `read-log`, and logs `codemax.escalated`; a remounted guard refolds the
-//! log and doesn't log the same escalation twice.
+//! The codemax guard (docs/adr/0029) as a loaded component: `check` folds
+//! the log with `read-log` and hands a stuck turn to the plan model; a
+//! remounted guard refolds the log and acts on nothing twice; `end` clears
+//! the override and records the turn in its folder.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -99,6 +99,7 @@ struct World {
     log: Arc<Recorded>,
     dir: PathBuf,
     ws: TempDir,
+    data: TempDir,
     slot: Arc<Mutex<Option<Context>>>,
     _session: TempDir,
 }
@@ -129,6 +130,7 @@ impl World {
             log,
             dir: plugin_dir(),
             ws: TempDir::new().unwrap(),
+            data: TempDir::new().unwrap(),
             slot,
             _session: session,
         };
@@ -138,7 +140,8 @@ impl World {
 
     async fn mount(&self) -> pdh_kernel::PluginId {
         let options = LoadOptions {
-            config: json!({ "implement": "local/inkling", "error_streak": 0 }),
+            config: json!({ "implement": "local/inkling", "plan": "claude-plan/claude-opus-5-5", "error_streak": 0 }),
+            data: Some(self.data.path().to_owned()),
             log: Some(SessionLog(Arc::clone(&self.log) as Arc<dyn LogSource>)),
             session: Some("s1".into()),
             ..LoadOptions::default()
@@ -170,28 +173,14 @@ impl World {
         panic!("timed out");
     }
 
-    async fn status(&self) -> Value {
+    async fn call(&self, method: &str) -> Value {
         let name = ServiceName::new("codemax-guard@1").unwrap();
-        let Some(ctx) = self.slot.lock().unwrap().clone() else {
-            return Value::Null;
-        };
-        match ctx.inject(&name) {
-            Ok(Some(guard)) => guard.call("status", json!({})).await.unwrap_or_default(),
-            _ => Value::Null,
-        }
-    }
-
-    /// Waits until the guard has caught up from the log (its first event).
-    async fn caught_up(&self) {
-        self.emit("session.turn.finished", json!({ "steps": 0 }))
-            .await;
-        for _ in 0..500 {
-            if self.status().await.get("turn").is_some() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("the guard never caught up");
+        let ctx = self.slot.lock().unwrap().clone().unwrap();
+        let guard = ctx.inject(&name).unwrap().unwrap();
+        guard
+            .call(method, json!({ "max_steps": 20 }))
+            .await
+            .unwrap()
     }
 
     async fn failing_edit(&self, n: u32) {
@@ -208,47 +197,71 @@ impl World {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_repeated_failing_edit_is_logged_once_even_after_a_remount() {
+async fn a_stuck_turn_is_handed_back_once_even_after_a_remount_and_recorded_at_its_end() {
     let w = World::new().await;
-    w.caught_up().await;
     w.emit("session.user", json!({ "text": "fix it" })).await;
     w.emit(
         "model.routed",
         json!({ "provider": "local", "model": "inkling" }),
     )
     .await;
+    w.emit("session.assistant", json!({ "text": "" })).await;
     for n in 0..3 {
         w.failing_edit(n).await;
     }
-    w.until(|w| !w.log.topic("codemax.escalated").is_empty())
+    let out = w.call("check").await;
+    assert_eq!(out["model"], "claude-plan/claude-opus-5-5", "{out}");
+    w.until(|w| !w.log.topic("codemax.handoff").is_empty())
         .await;
     let escalated = w.log.topic("codemax.escalated");
+    assert_eq!(escalated.len(), 1);
     assert_eq!(escalated[0]["signal"], "repeat");
-    assert_eq!(escalated[0]["turn"], 1);
     assert_eq!(escalated[0]["evidence"]["times"], 3);
+    let selected = w.log.topic("model.selected");
+    assert_eq!(selected[0]["by"], "codemax");
+    assert_eq!(selected[0]["provider"], "claude-plan");
+    let handoff = w.log.topic("codemax.handoff");
+    assert!(handoff[0]["brief"].as_str().unwrap().contains("fix it"));
 
-    // A new guard (a reload, a resumed session) refolds the log, turn 1
-    // still open, and knows the escalation is logged.
+    // A new guard (a reload, a resumed session) refolds the log and acts
+    // on nothing twice.
     w.kernel
         .unmount(&pdh_kernel::PluginId::new("pdh.codemax-guard"))
         .await
         .unwrap();
     w.mount().await;
-    w.emit("session.assistant", json!({ "text": "" })).await;
-    let mut status = Value::Null;
-    for _ in 0..500 {
-        status = w.status().await;
-        if status.get("turn").is_some_and(|t| !t.is_null()) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(status["turn"], 1, "{status}");
-    assert_eq!(status["fired"], 1, "{status}");
+    let again = w.call("check").await;
+    assert_eq!(again["handed"], true, "{again}");
+    let status = w.call("status").await;
+    assert_eq!(
+        (status["turn"].as_u64(), status["fired"].as_u64()),
+        (Some(1), Some(1)),
+        "{status}"
+    );
     assert_eq!(
         w.log.topic("codemax.escalated").len(),
         1,
         "not logged twice"
     );
+    assert_eq!(w.log.topic("model.selected").len(), 1);
+
+    // The end of the turn clears the override and records the turn.
+    w.emit("session.turn.finished", json!({ "steps": 2 })).await;
+    w.call("end").await;
+    w.until(|w| !w.log.topic("codemax.turn").is_empty()).await;
+    let selected = w.log.topic("model.selected");
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected[1]["cleared"], true);
+    let turn = w.log.topic("codemax.turn");
+    assert_eq!(turn.len(), 1);
+    assert_eq!(turn[0]["finished_by"], "planner");
+    let ledger = std::fs::read_to_string(w.data.path().join("handbacks.jsonl")).unwrap();
+    assert_eq!(ledger.lines().count(), 1);
+    assert!(ledger.contains("\"session\":\"s1\""), "{ledger}");
+    w.call("end").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(w.log.topic("codemax.turn").len(), 1, "recorded once");
+    let stats = w.call("stats").await;
+    assert_eq!(stats["models"][0]["planner_finished"], 1, "{stats}");
     w.kernel.shutdown().await.unwrap();
 }

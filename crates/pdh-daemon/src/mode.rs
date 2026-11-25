@@ -56,7 +56,7 @@ pub fn apply(profile: &mut Profile, mode: &str) -> Result<(), DaemonError> {
         }
         match e.slot.as_str() {
             "policy" => policy(&mut e.config, mode),
-            "plan" => e.config["mode"] = json!(mode),
+            "plan" | crate::settings::GUARD => e.config["mode"] = json!(mode),
             "model" => {
                 if let Some(models) = e.config["mode_models"].get(mode).cloned() {
                     e.config["models"] = models;

@@ -226,7 +226,7 @@ pub fn compose(
         } else {
             crate::user_settings::UserSettings::load(home)?.codemax
         };
-        codemax(&mut effective, &picks);
+        codemax(&mut effective, &picks, home);
     }
     crate::mode::apply(&mut effective, &settings.mode)?;
     Ok(Built {
@@ -240,7 +240,7 @@ pub fn compose(
 /// Codemax's routing: `mode_models` with the plan model first in plan mode
 /// and the implement model first in the others, the profile's own models
 /// after each as fallbacks.
-pub fn codemax(profile: &mut Profile, picks: &crate::user_settings::Codemax) {
+pub fn codemax(profile: &mut Profile, picks: &crate::user_settings::Codemax, home: &Path) {
     let Some(e) = profile.plugins.iter_mut().find(|e| e.slot == "model") else {
         return;
     };
@@ -270,7 +270,41 @@ pub fn codemax(profile: &mut Profile, picks: &crate::user_settings::Codemax) {
         modes.insert(mode.into(), json!(first(model)));
     }
     e.config["mode_models"] = Value::Object(modes);
+    guard(profile, picks, home);
 }
+
+/// The codemax guard (ADR 0029): watches the implement model and hands a
+/// stuck turn to the plan model. Mounted when the profile has a loop to
+/// call it and the two models differ; its tools never ask.
+fn guard(profile: &mut Profile, picks: &crate::user_settings::Codemax, home: &Path) {
+    let (plan, implement) = (picks.plan_model(), picks.implement_model());
+    if plan == implement || profile.entry("loop").is_none() || profile.entry(GUARD).is_some() {
+        return;
+    }
+    let mut entry: crate::profile::Entry = match toml::from_str(&format!("slot = {GUARD:?}")) {
+        Ok(entry) => entry,
+        Err(_) => return,
+    };
+    entry.wasm = Some(profile.dist_for("codemax-guard").join("codemax-guard"));
+    entry.config = json!({ "plan": plan, "implement": implement });
+    // The handback ledger, shared by this home's sessions (decision 9).
+    entry.data = Some(home.join("data").join("pdh.codemax-guard"));
+    profile.plugins.push(entry);
+    if let Some(policy) = profile.plugins.iter_mut().find(|e| e.slot == "policy") {
+        if !policy.config.is_object() {
+            policy.config = json!({});
+        }
+        let mut rules = policy.config["rules"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        rules.insert(0, json!({ "tool": "codemax.*", "action": "allow" }));
+        policy.config["rules"] = json!(rules);
+    }
+}
+
+/// The guard's slot.
+pub const GUARD: &str = "codemax_guard";
 
 /// Writes `profile.toml` (and, for sessions with a source, the pre-agent
 /// `profile.base.toml`).
@@ -385,7 +419,7 @@ config = { models = ["claude-plan/claude-opus-5-5", "commandcode/x"] }
             implement: Some("openrouter/cheap".into()),
             ..Default::default()
         };
-        codemax(&mut p, &picks);
+        codemax(&mut p, &picks, Path::new("/home"));
         let mut plan = p.clone();
         crate::mode::apply(&mut plan, "plan").unwrap();
         assert_eq!(

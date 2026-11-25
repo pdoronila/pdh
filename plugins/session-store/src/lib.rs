@@ -24,6 +24,10 @@
 //! never between a call and its result or right before a reply. A turn
 //! started for steers it never read (`session.user` with `steer_seqs`)
 //! drops their earlier copies, so the model sees them once.
+//!
+//! A codemax handoff (`codemax.handoff {brief}`, ADR 0029: the brief for the
+//! model taking the turn) is placed the same way, as a user message marked
+//! `handoff`, and never dropped.
 
 wit_bindgen::generate!({
     path: "../../crates/pdh-wit/wit",
@@ -40,6 +44,7 @@ use serde_json::{Value, json};
 pub const TOPICS: &[&str] = &[
     "session.user",
     "session.steer",
+    "codemax.handoff",
     "session.turn.finished",
     "session.turn.failed",
     "session.note",
@@ -84,11 +89,23 @@ impl View {
                 }));
                 return;
             }
-            "session.steer" => {
-                if self.busy {
-                    self.held.push((seq, p.clone()));
+            "session.steer" | "codemax.handoff" => {
+                let mut p = p.clone();
+                if event["topic"] == "codemax.handoff" {
+                    p = json!({ "handoff": true, "text": p["brief"] });
+                }
+                // A handoff is logged between steps (the next request is
+                // the new model's) or while a codemax tool runs: it waits
+                // only for open calls.
+                let wait = if p["handoff"] == true {
+                    !open_calls(&self.messages).is_empty()
                 } else {
-                    self.place(vec![(seq, p.clone())]);
+                    self.busy
+                };
+                if wait {
+                    self.held.push((seq, p));
+                } else {
+                    self.place(vec![(seq, p)]);
                 }
                 return;
             }
@@ -129,9 +146,16 @@ impl View {
         self.place(held);
     }
 
-    /// Steers as user messages, each with its own seq.
+    /// Steers (and handoffs) as user messages, each with its own seq.
     fn place(&mut self, steers: Vec<(u64, Value)>) {
         for (seq, p) in steers {
+            if p["handoff"] == true {
+                let text = p["text"].as_str().unwrap_or_default();
+                self.messages.push(json!({ "role": "user", "handoff": true,
+                    "content": [{ "type": "text", "text": text }] }));
+                self.seqs.push(seq);
+                continue;
+            }
             let mut content = Vec::new();
             for image in p["images"].as_array().into_iter().flatten() {
                 content.push(json!({
@@ -522,6 +546,66 @@ mod tests {
         assert_eq!(view.messages[0]["content"][1]["text"], "two");
         assert!(view.last_response.is_none());
     }
+    #[test]
+    fn a_codemax_handoff_waits_for_the_tool_results_and_stays() {
+        let call = json!({ "call_id": "c1", "name": "codemax.delegate", "input": {} });
+        let v = folded(&[
+            ev(1, "session.user", json!({ "text": "fix it" })),
+            ev(
+                2,
+                "session.assistant",
+                json!({ "text": "", "tool_calls": [call] }),
+            ),
+            ev(
+                3,
+                "codemax.handoff",
+                json!({ "to": "implement", "brief": "do b" }),
+            ),
+            ev(
+                4,
+                "session.tool_result",
+                json!({ "call_id": "c1", "output": "ok" }),
+            ),
+            ev(
+                5,
+                "session.user",
+                json!({ "text": "next", "steer_seqs": [3] }),
+            ),
+        ]);
+        let roles: Vec<&str> = v
+            .messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "user", "user"]);
+        assert_eq!(v.messages[3]["handoff"], true);
+        assert_eq!(v.messages[3]["content"][0]["text"], "do b");
+        assert_eq!(v.seqs, [1, 2, 4, 3, 5]);
+        assert_eq!(v.last_steer, None, "a handoff is not a steer");
+
+        // Between steps (every call answered) it goes in at once.
+        let v = folded(&[
+            ev(1, "session.user", json!({ "text": "fix it" })),
+            ev(
+                2,
+                "session.assistant",
+                json!({ "text": "", "tool_calls": [call] }),
+            ),
+            ev(
+                3,
+                "session.tool_result",
+                json!({ "call_id": "c1", "output": "ok" }),
+            ),
+            ev(
+                4,
+                "codemax.handoff",
+                json!({ "to": "plan", "brief": "take over" }),
+            ),
+        ]);
+        assert_eq!(v.messages.len(), 4);
+        assert_eq!(v.messages[3]["handoff"], true);
+    }
+
     #[test]
     fn steers_wait_for_a_safe_point_and_a_new_turn_drops_unread_copies() {
         let call = json!({ "call_id": "c1", "name": "fs.read", "input": {} });

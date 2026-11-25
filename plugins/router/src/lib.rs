@@ -19,7 +19,9 @@
 //!   profile order.
 //! - **Each request** emits `model.routed {provider, model, agent, attempt,
 //!   reason}`: `preferred`, `override` (from `/model`, a `model.selected`
-//!   event) or `fallback:<cause>`. A 429 is `rate_limit`, 529 or
+//!   event; one with `by: "codemax"`, a codemax handback (ADR 0029), goes
+//!   ahead of it and clearing it brings the `/model` pick back) or
+//!   `fallback:<cause>`. A 429 is `rate_limit`, 529 or
 //!   "overloaded" is `overloaded`, 5xx/connect/timeout is `outage`: the
 //!   provider cools down (`cooldown_s`, or a `retry-after` in the error) and
 //!   the next model is tried. Other errors (a 400) fail the request.
@@ -211,6 +213,9 @@ pub struct State {
     pub spend: Spend,
     /// The `/model` override, as `provider/model`.
     pub selected: Option<String>,
+    /// A codemax handback's override (`model.selected {by: "codemax"}`),
+    /// tried before `selected`.
+    pub handback: Option<String>,
     /// Provider → when it may be tried again.
     pub cooling: HashMap<String, Instant>,
     /// The newest seq folded.
@@ -232,6 +237,7 @@ impl State {
                 self.spend.tokens += p["tokens"].as_u64().unwrap_or(0);
                 self.spend.dollars += p["dollars"].as_f64().unwrap_or(0.0);
             }
+            "model.selected" if p["by"] == "codemax" => self.handback = model_ref(p),
             "model.selected" => self.selected = model_ref(p),
             "budget.extended" => {
                 let key = extension_key(
@@ -583,10 +589,13 @@ impl Router {
     /// The models to try, in order: the override, then the agent's list (or
     /// every provider), cooling providers last.
     fn candidates(&self, providers: &[Value]) -> Vec<(String, &'static str)> {
-        let (selected, cooling) = with_state(|s| (s.selected.clone(), s.cooling.clone()));
+        let (handback, selected, cooling) =
+            with_state(|s| (s.handback.clone(), s.selected.clone(), s.cooling.clone()));
         let mut candidates: Vec<(String, &'static str)> = Vec::new();
-        if let Some(s) = selected {
-            candidates.push((s, "override"));
+        for s in handback.into_iter().chain(selected) {
+            if !candidates.iter().any(|(c, _)| *c == s) {
+                candidates.push((s, "override"));
+            }
         }
         if self.settings.models.is_empty() {
             for info in providers {
@@ -817,5 +826,18 @@ mod tests {
             &json!({ "topic": "model.selected", "payload": { "provider": null, "cleared": true } }),
         );
         assert_eq!(s.selected, None);
+    }
+
+    #[test]
+    fn a_codemax_handback_goes_ahead_of_the_pick_and_clearing_it_keeps_the_pick() {
+        let mut s = State::default();
+        s.fold(&json!({ "topic": "model.selected", "payload": { "provider": "a", "model": "m" } }));
+        s.fold(&json!({ "topic": "model.selected", "payload": { "provider": "b", "model": "opus", "by": "codemax" } }));
+        assert_eq!(
+            (s.handback.as_deref(), s.selected.as_deref()),
+            (Some("b/opus"), Some("a/m"))
+        );
+        s.fold(&json!({ "topic": "model.selected", "payload": { "provider": null, "cleared": true, "by": "codemax" } }));
+        assert_eq!((s.handback, s.selected.as_deref()), (None, Some("a/m")));
     }
 }

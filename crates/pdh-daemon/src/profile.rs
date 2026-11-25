@@ -234,7 +234,7 @@ impl Profile {
     /// Where to find the WASM plugin `name`: the folder of the profile's
     /// other WASM plugins that holds it, else one named `plugins-dist`,
     /// else the repo layout relative to the profile file.
-    fn dist_for(&self, name: &str) -> PathBuf {
+    pub(crate) fn dist_for(&self, name: &str) -> PathBuf {
         let parents: Vec<&Path> = self
             .plugins
             .iter()
