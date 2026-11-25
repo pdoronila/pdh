@@ -18,6 +18,31 @@
       "tokens": 4045,
       "millis": 0
     },
+    "codemax-healthy-calc": {
+      "kind": "codemax",
+      "pass": true,
+      "turns": 1,
+      "steps": 4,
+      "tokens": 1444,
+      "millis": 0
+    },
+    "codemax-rescue-calc": {
+      "kind": "codemax",
+      "pass": true,
+      "turns": 1,
+      "steps": 7,
+      "tokens": 3910,
+      "millis": 0,
+      "handbacks": 1
+    },
+    "codemax-review-calc": {
+      "kind": "codemax",
+      "pass": true,
+      "turns": 4,
+      "steps": 7,
+      "tokens": 3880,
+      "millis": 0
+    },
     "feature-calc": {
       "kind": "feature",
       "pass": true,
@@ -63,6 +88,24 @@
       "diverged": 0,
       "steps": 5,
       "tokens": 4045
+    },
+    "codemax-healthy-calc": {
+      "identical": true,
+      "diverged": 0,
+      "steps": 4,
+      "tokens": 1444
+    },
+    "codemax-rescue-calc": {
+      "identical": true,
+      "diverged": 0,
+      "steps": 7,
+      "tokens": 3910
+    },
+    "codemax-review-calc": {
+      "identical": true,
+      "diverged": 0,
+      "steps": 7,
+      "tokens": 3880
     },
     "feature-calc": {
       "identical": true,
