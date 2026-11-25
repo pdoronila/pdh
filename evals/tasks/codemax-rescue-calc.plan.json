@@ -1,0 +1,50 @@
+{
+  "responses": [
+    {
+      "text": "unused"
+    },
+    {
+      "text": "unused"
+    },
+    {
+      "text": "unused"
+    },
+    {
+      "text": "The implementer is reading calc.py, which doesn't exist; the code is in calc.sh.",
+      "tool_calls": [
+        {
+          "name": "fs.read",
+          "input": {
+            "path": "calc.sh"
+          }
+        }
+      ]
+    },
+    {
+      "text": "add() subtracts. Fixing it.",
+      "tool_calls": [
+        {
+          "name": "fs.write",
+          "input": {
+            "path": "calc.sh",
+            "content": "#!/bin/sh\n# Tiny calculator library used as an agent acceptance fixture.\n\nadd() {\n  echo $(( $1 + $2 ))\n}\n\nmul() {\n  echo $(( $1 * $2 ))\n}\n"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Running the tests.",
+      "tool_calls": [
+        {
+          "name": "shell.exec",
+          "input": {
+            "cmd": "sh test.sh"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Fixed add() in calc.sh; sh test.sh passes."
+    }
+  ]
+}

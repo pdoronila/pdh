@@ -1,0 +1,13 @@
+# Codemax (ADR 0029): the implementer loops on a file that isn't there; the
+# guard hands the turn to the planner, which fixes add(). Review is off so
+# the task measures the handback alone.
+[task]
+fixture = "fixtures/sample-repo"
+prompt = "Fix the failing test"
+check = ["sh", "test.sh"]
+kind = "codemax"
+mock = "codemax-rescue-calc.mock.json"
+
+[task.codemax]
+plan_mock = "codemax-rescue-calc.plan.json"
+review = false

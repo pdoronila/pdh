@@ -1,0 +1,40 @@
+{
+  "responses": [
+    {
+      "text": "Let me read calc.py.",
+      "tool_calls": [
+        {
+          "name": "fs.read",
+          "input": {
+            "path": "calc.py"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Let me read calc.py.",
+      "tool_calls": [
+        {
+          "name": "fs.read",
+          "input": {
+            "path": "calc.py"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Let me read calc.py.",
+      "tool_calls": [
+        {
+          "name": "fs.read",
+          "input": {
+            "path": "calc.py"
+          }
+        }
+      ]
+    },
+    {
+      "text": "never asked"
+    }
+  ]
+}

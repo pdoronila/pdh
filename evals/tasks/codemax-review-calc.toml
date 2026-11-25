@@ -1,0 +1,12 @@
+# Codemax (ADR 0029): the implementer fixes add() but breaks mul(); the
+# review on the plan model asks for changes, the fix turn restores mul(),
+# and round 2 approves. Only the fix makes the check pass.
+[task]
+fixture = "fixtures/sample-repo"
+prompt = "Fix add() in calc.sh"
+check = ["sh", "test.sh"]
+kind = "codemax"
+mock = "codemax-review-calc.mock.json"
+
+[task.codemax]
+plan_mock = "codemax-review-calc.plan.json"

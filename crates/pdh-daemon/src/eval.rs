@@ -5,6 +5,7 @@
 //! ```text
 //! evals/
 //!   tasks/<name>.toml          [task] fixture, overlay, prompt, check, kind, mock, mock_profile, max_steps
+//!                              [task.codemax] plan_mock + Settings → Codemax values (ADR 0029)
 //!   checks/                    acceptance scripts and held-out tests (`{evals}` in `check`)
 //!   tasks/<name>.mock.json     model-mock script for the deterministic suite
 //!   golden/<name>/session.jsonl (+ blobs/, golden.toml: task = "<name>")
@@ -16,6 +17,14 @@
 //! so the suite is deterministic and a regression is a real change in PDH
 //! (prompt, loop, registry, tools, kernel). With `--agent` it runs on the
 //! `coding` profile against real models.
+//!
+//! A task with `[task.codemax]` runs as a codemax session past planning
+//! (auto mode): with the mock, the router's `impl` provider plays the
+//! `mock` script and `lead` (the plan and review model) plays `plan_mock`;
+//! live, the models are Settings → Codemax's. The table's other keys are
+//! Settings → Codemax values (`handback`, `review`, `friction`, ...). The
+//! turns the guard queues (reviews, fixes) run after the task's own, as
+//! the daemon's queue would run them.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -49,7 +58,20 @@ pub struct Task {
     /// always use `coding`.
     pub mock_profile: String,
     pub max_steps: Option<u64>,
+    /// Codemax (ADR 0029): Settings → Codemax values, and the plan model's
+    /// script for the mock suite.
+    pub codemax: Option<CodemaxTask>,
 }
+
+#[derive(Debug, Clone)]
+pub struct CodemaxTask {
+    pub settings: Value,
+    pub plan_mock: Option<Value>,
+}
+
+/// Turns queued in one eval session (the guard's reviews and fixes) run
+/// after the task's turn, at most this many.
+const QUEUED_TURNS: usize = 8;
 
 /// A recorded session replayed against recorded tool results.
 #[derive(Debug, Clone)]
@@ -153,14 +175,27 @@ fn load_task(path: &Path, repo: &Path) -> Result<Task, DaemonError> {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mock = match t["mock"].as_str() {
-        Some(m) => {
-            let file = path.parent().unwrap_or(Path::new(".")).join(m);
-            let text = std::fs::read_to_string(&file)
-                .map_err(|e| err(format!("{}: {e}", file.display())))?;
-            let v: Value =
-                serde_json::from_str(&text).map_err(|e| err(format!("{}: {e}", file.display())))?;
-            Some(v["responses"].clone())
+    let script = |m: &str| -> Result<Value, DaemonError> {
+        let file = path.parent().unwrap_or(Path::new(".")).join(m);
+        let text =
+            std::fs::read_to_string(&file).map_err(|e| err(format!("{}: {e}", file.display())))?;
+        let v: Value =
+            serde_json::from_str(&text).map_err(|e| err(format!("{}: {e}", file.display())))?;
+        Ok(v["responses"].clone())
+    };
+    let mock = t["mock"].as_str().map(script).transpose()?;
+    let codemax = match t["codemax"].as_object() {
+        Some(table) => {
+            let mut settings = table.clone();
+            let plan_mock = settings
+                .remove("plan_mock")
+                .and_then(|m| m.as_str().map(str::to_owned))
+                .map(|m| script(&m))
+                .transpose()?;
+            Some(CodemaxTask {
+                settings: Value::Object(settings),
+                plan_mock,
+            })
         }
         None => None,
     };
@@ -193,6 +228,7 @@ fn load_task(path: &Path, repo: &Path) -> Result<Task, DaemonError> {
         mock,
         mock_profile: t["mock_profile"].as_str().unwrap_or("mock").to_owned(),
         max_steps: t["max_steps"].as_u64(),
+        codemax,
     })
 }
 
@@ -211,6 +247,14 @@ pub struct TaskScore {
     /// Wall time; reported, never gated.
     #[serde(default)]
     pub millis: u64,
+    /// Codemax handbacks (`codemax.escalated`, ADR 0029); kept in the
+    /// baseline so a change in when the guard fires shows in its diff.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub handbacks: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Scores for one golden replay.
@@ -523,6 +567,7 @@ fn median(mut scores: Vec<TaskScore>) -> TaskScore {
         dollars: dollars.get(dollars.len() / 2).copied(),
         error: scores.iter().find_map(|s| s.error.clone()),
         millis: mid(scores.iter().map(|s| s.millis).collect()),
+        handbacks: mid(scores.iter().map(|s| s.handbacks).collect()),
     }
 }
 
@@ -599,6 +644,9 @@ impl RunCtx<'_> {
                 model.config = json!({ "script": script });
             }
         }
+        if let Some(cm) = &task.codemax {
+            self.codemax(p, task, cm, dir)?;
+        }
         if let Some(n) = task.max_steps
             && let Some(e) = p.plugins.iter_mut().find(|e| e.slot == "loop")
         {
@@ -612,6 +660,60 @@ impl RunCtx<'_> {
         let text = toml::to_string(&composed.profile).map_err(|e| err(e.to_string()))?;
         std::fs::write(&out, text).map_err(|e| err(e.to_string()))?;
         Ok(out)
+    }
+
+    /// A codemax task's profile: the guard, routing by mode, auto mode.
+    /// The guard's ledger stays in the run's folder, not `$PDH_HOME`.
+    fn codemax(
+        &self,
+        p: &mut Profile,
+        task: &Task,
+        cm: &CodemaxTask,
+        dir: &Path,
+    ) -> Result<(), DaemonError> {
+        let mut picks = match self.agent {
+            Some(_) => crate::user_settings::UserSettings::load(self.home)?.codemax,
+            None => {
+                // The router over two scripted providers: `impl` plays the
+                // task's script, `lead` the planner's.
+                let model = p
+                    .plugins
+                    .iter()
+                    .position(|e| e.slot == "model")
+                    .ok_or_else(|| err("the mock profile has no model slot"))?;
+                let mock = p.plugins[model].clone();
+                let plan = cm.plan_mock.clone().ok_or_else(|| {
+                    err(format!(
+                        "task {}: [task.codemax] needs plan_mock",
+                        task.name
+                    ))
+                })?;
+                let provider = |slot: &str, script: Value| {
+                    let mut e = mock.clone();
+                    e.slot = slot.to_owned();
+                    e.provide_as = Some("model-provider@1".into());
+                    e.config = json!({ "script": script, "model": "m" });
+                    e
+                };
+                let implement = provider("impl", p.plugins[model].config["script"].clone());
+                let lead = provider("lead", plan);
+                let router: crate::profile::Entry = toml::from_str(
+                    "slot = \"model\"\nnative = \"router\"\nconfig = { models = [\"impl\", \"lead\"] }",
+                )
+                .map_err(|e| err(e.to_string()))?;
+                p.plugins[model] = router;
+                p.plugins.insert(model + 1, implement);
+                p.plugins.insert(model + 2, lead);
+                crate::user_settings::Codemax {
+                    plan: Some("lead/m".into()),
+                    implement: Some("impl/m".into()),
+                    ..Default::default()
+                }
+            }
+        };
+        picks.set(&cm.settings)?;
+        crate::settings::codemax(p, &picks, dir);
+        crate::mode::apply(p, "auto")
     }
 
     /// A fresh copy of the task's fixture, as a git repo.
@@ -657,6 +759,7 @@ impl RunCtx<'_> {
             .map_err(|e| err(e.to_string()))?;
         let log = session_dir.join("session.jsonl");
         let mut error = None;
+        let queue = std::sync::Arc::new(Queue::default());
         match Session::start_with(
             SessionOptions {
                 profile: session_dir.join("profile.toml"),
@@ -673,6 +776,9 @@ impl RunCtx<'_> {
             },
             Links {
                 credentials: self.credentials.cloned(),
+                orchestrator: Some(
+                    queue.clone() as std::sync::Arc<dyn crate::orchestrator::Orchestrator>
+                ),
                 ..Default::default()
             },
         )
@@ -681,6 +787,14 @@ impl RunCtx<'_> {
             Ok(session) => {
                 if let Err(e) = session.run_turn(&task.prompt).await {
                     error = Some(e.to_string());
+                }
+                // What the guard queued (reviews, fixes), as the daemon's
+                // queue would run it.
+                for _ in 0..QUEUED_TURNS {
+                    let Some(text) = queue.next() else { break };
+                    if let Err(e) = session.run_turn(&text).await {
+                        error.get_or_insert(e.to_string());
+                    }
                 }
                 let _ = session.shutdown().await;
             }
@@ -698,6 +812,7 @@ impl RunCtx<'_> {
                 dollars: m.dollars,
                 error,
                 millis: started.elapsed().as_millis() as u64,
+                handbacks: m.handbacks,
             },
             log.is_file().then_some(session_dir),
         ))
@@ -792,6 +907,73 @@ async fn check(command: &[String], ws: &Path) -> bool {
     )
 }
 
+/// `sessions@1` for an eval session: `send` with `when: queue` (the
+/// codemax guard's review and fix turns) queues the text for the runner;
+/// everything else is not available.
+#[derive(Default)]
+struct Queue(std::sync::Mutex<std::collections::VecDeque<String>>);
+
+impl Queue {
+    fn next(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+    }
+}
+
+impl crate::orchestrator::Orchestrator for Queue {
+    fn list(&self) -> pdh_kernel::BoxFuture<'_, Vec<pdh_protocol::SessionInfo>> {
+        Box::pin(async { Vec::new() })
+    }
+
+    fn start(
+        &self,
+        _from: &str,
+        _spec: crate::orchestrator::Start,
+    ) -> pdh_kernel::BoxFuture<'_, Result<String, String>> {
+        Box::pin(async { Err("no other sessions in an eval".to_owned()) })
+    }
+
+    fn send(
+        &self,
+        from: &str,
+        id: &str,
+        text: String,
+        steer: bool,
+        _notify: bool,
+    ) -> pdh_kernel::BoxFuture<'_, Result<(String, u64), String>> {
+        let own = id == from || id.is_empty();
+        let queued = (own && !steer).then(|| {
+            let mut q = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.push_back(text);
+            q.len() as u64
+        });
+        Box::pin(async move {
+            match queued {
+                Some(n) => Ok(("queued".to_owned(), n)),
+                None => Err("an eval session can only queue turns for itself".to_owned()),
+            }
+        })
+    }
+
+    fn read(&self, _id: &str, _turns: usize) -> Result<Value, String> {
+        Err("no other sessions in an eval".to_owned())
+    }
+
+    fn wait(
+        &self,
+        _id: &str,
+        _timeout: Duration,
+        _turn: Option<u64>,
+    ) -> pdh_kernel::BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async { Err("no other sessions in an eval".to_owned()) })
+    }
+}
+
 #[derive(Default)]
 struct Metrics {
     turns: u64,
@@ -799,6 +981,7 @@ struct Metrics {
     tokens: u64,
     dollars: Option<f64>,
     diverged: u64,
+    handbacks: u64,
 }
 
 fn metrics(log: &Path) -> Metrics {
@@ -810,6 +993,7 @@ fn metrics(log: &Path) -> Metrics {
         let p = &event.payload;
         match event.topic.as_str() {
             "session.user" => m.turns += 1,
+            "codemax.escalated" => m.handbacks += 1,
             "session.turn.finished" => m.steps += p["steps"].as_u64().unwrap_or(0),
             "model.response" => {
                 m.tokens += p["usage"]["input_tokens"].as_u64().unwrap_or(0)
@@ -1124,6 +1308,26 @@ mod tests {
         .unwrap();
         let t = load_task(&path, repo.path()).unwrap();
         assert_eq!((t.overlay, t.mock_profile.as_str()), (None, "mock"));
+        assert!(t.codemax.is_none());
+
+        // [task.codemax]: the planner's script, and Settings → Codemax
+        // values for the rest.
+        std::fs::write(
+            tasks.join("p.json"),
+            r#"{ "responses": [{ "text": "planned" }] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &path,
+            "[task]\nfixture = \"f\"\nprompt = \"p\"\ncheck = [\"true\"]\n\n[task.codemax]\nplan_mock = \"p.json\"\nreview = false\n\n[task.codemax.friction]\nrepeat = 2\n",
+        )
+        .unwrap();
+        let cm = load_task(&path, repo.path()).unwrap().codemax.unwrap();
+        assert_eq!(cm.plan_mock, Some(json!([{ "text": "planned" }])));
+        assert_eq!(
+            cm.settings,
+            json!({ "review": false, "friction": { "repeat": 2 } })
+        );
     }
 
     #[test]

@@ -1,0 +1,25 @@
+{
+  "responses": [
+    {
+      "text": "unused"
+    },
+    {
+      "text": "unused"
+    },
+    {
+      "text": "unused"
+    },
+    {
+      "text": "Reviewed calc.sh against the request.\n\n```json\n{\"verdict\": \"changes\", \"findings\": [{\"file\": \"calc.sh\", \"line\": 9, \"text\": \"mul() now adds; it must multiply\"}]}\n```"
+    },
+    {
+      "text": "unused"
+    },
+    {
+      "text": "unused"
+    },
+    {
+      "text": "Reviewed calc.sh against the request.\n\n```json\n{\"verdict\": \"approve\", \"findings\": []}\n```"
+    }
+  ]
+}

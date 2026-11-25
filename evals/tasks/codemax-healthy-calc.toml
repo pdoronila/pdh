@@ -1,0 +1,13 @@
+# Codemax (ADR 0029): a healthy implementer (read, fix, one test run) is
+# never handed back. The planner's script breaks calc.sh, so a false
+# handback fails the check.
+[task]
+fixture = "fixtures/sample-repo"
+prompt = "Fix the failing test"
+check = ["sh", "test.sh"]
+kind = "codemax"
+mock = "codemax-healthy-calc.mock.json"
+
+[task.codemax]
+plan_mock = "codemax-healthy-calc.plan.json"
+review = false

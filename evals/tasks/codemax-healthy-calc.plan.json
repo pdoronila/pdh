@@ -1,0 +1,100 @@
+{
+  "responses": [
+    {
+      "text": "Rewriting calc.sh.",
+      "tool_calls": [
+        {
+          "name": "fs.write",
+          "input": {
+            "path": "calc.sh",
+            "content": "#!/bin/sh\n# Broken on purpose: an eval planner that should never run.\n\nadd() {\n  echo 0\n}\n\nmul() {\n  echo 0\n}\n"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Rewriting calc.sh.",
+      "tool_calls": [
+        {
+          "name": "fs.write",
+          "input": {
+            "path": "calc.sh",
+            "content": "#!/bin/sh\n# Broken on purpose: an eval planner that should never run.\n\nadd() {\n  echo 0\n}\n\nmul() {\n  echo 0\n}\n"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Rewriting calc.sh.",
+      "tool_calls": [
+        {
+          "name": "fs.write",
+          "input": {
+            "path": "calc.sh",
+            "content": "#!/bin/sh\n# Broken on purpose: an eval planner that should never run.\n\nadd() {\n  echo 0\n}\n\nmul() {\n  echo 0\n}\n"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Rewriting calc.sh.",
+      "tool_calls": [
+        {
+          "name": "fs.write",
+          "input": {
+            "path": "calc.sh",
+            "content": "#!/bin/sh\n# Broken on purpose: an eval planner that should never run.\n\nadd() {\n  echo 0\n}\n\nmul() {\n  echo 0\n}\n"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Rewriting calc.sh.",
+      "tool_calls": [
+        {
+          "name": "fs.write",
+          "input": {
+            "path": "calc.sh",
+            "content": "#!/bin/sh\n# Broken on purpose: an eval planner that should never run.\n\nadd() {\n  echo 0\n}\n\nmul() {\n  echo 0\n}\n"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Rewriting calc.sh.",
+      "tool_calls": [
+        {
+          "name": "fs.write",
+          "input": {
+            "path": "calc.sh",
+            "content": "#!/bin/sh\n# Broken on purpose: an eval planner that should never run.\n\nadd() {\n  echo 0\n}\n\nmul() {\n  echo 0\n}\n"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Rewriting calc.sh.",
+      "tool_calls": [
+        {
+          "name": "fs.write",
+          "input": {
+            "path": "calc.sh",
+            "content": "#!/bin/sh\n# Broken on purpose: an eval planner that should never run.\n\nadd() {\n  echo 0\n}\n\nmul() {\n  echo 0\n}\n"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Rewriting calc.sh.",
+      "tool_calls": [
+        {
+          "name": "fs.write",
+          "input": {
+            "path": "calc.sh",
+            "content": "#!/bin/sh\n# Broken on purpose: an eval planner that should never run.\n\nadd() {\n  echo 0\n}\n\nmul() {\n  echo 0\n}\n"
+          }
+        }
+      ]
+    }
+  ]
+}

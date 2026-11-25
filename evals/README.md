@@ -9,7 +9,9 @@ PDH's regression suite for self-made changes (Phase 10; docs/adr/0012-eval-gate.
   - `check`: a command run in the workspace afterwards (exit 0 = pass); `{evals}` in it is this directory;
   - `mock`: the model-mock script for the deterministic suite;
   - `mock_profile`: the profile the mock run uses (default `mock`; `mock-coding` has the edit, search, cargo and git tools); live runs always use `coding`;
-  - `max_steps`.
+  - `max_steps`;
+  - `[task.codemax]` (optional, ADR 0029): run the task as a codemax session past planning. `plan_mock` is the plan (and review) model's script; the mock suite puts the router over two scripted providers, `impl` (the task's `mock`) and `lead` (`plan_mock`). The other keys are Settings → Codemax values (`handback`, `review`, `review_rounds`, `[task.codemax.friction]`, ...); live runs take the models from your Settings → Codemax. Turns the guard queues (reviews, fixes) run after the task's turn, as the daemon's queue runs them, and the guard's ledger stays in the run's folder. Each task's `handbacks` is kept in the scores.
+- The `codemax-*` tasks: `codemax-rescue-calc` (the implementer loops, the planner takes over and fixes it), `codemax-healthy-calc` (a healthy run is never handed back; the planner's script would break the code, so a false handback fails the check) and `codemax-review-calc` (the review asks for changes, the fix turn makes them, round 2 approves).
 - `fixtures/`: fixture repos used only by evals. `mini-pdh` is a three-crate Rust workspace shaped like PDH (log, kernel, tools); `mini-pdh-bugs/` holds its overlays.
 - `checks/`: acceptance scripts and held-out tests. `checks/mini-pdh.sh <task>` copies `checks/mini-pdh/<task>/` into the workspace (over anything the agent changed) and runs `cargo test --workspace`. The agent never sees these tests.
 - `golden/<name>/`: recorded sessions, replayed against their recorded tool results; they must stay identical.
