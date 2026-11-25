@@ -157,6 +157,7 @@ fn shape(t: &Transcript) -> Vec<String> {
                 ),
                 pdh_client::Item::Note(n) => format!("note {n}"),
                 pdh_client::Item::Steer(n) => format!("steer {n}"),
+                pdh_client::Item::Codemax(n) => format!("codemax {n}"),
             });
         }
     }

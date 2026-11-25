@@ -443,6 +443,7 @@ impl Connection {
                 if crate::settings::Settings::load(&running.dir).is_some_and(|x| x.codemax) {
                     keep.push(user.codemax.plan_model());
                     keep.push(user.codemax.implement_model());
+                    keep.push(user.codemax.review_model());
                 }
                 to_value(super::settings_page::picked(out, &user, &keep, &configured))
             }

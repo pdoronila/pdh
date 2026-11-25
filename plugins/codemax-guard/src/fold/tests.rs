@@ -800,3 +800,16 @@ fn the_review_model_is_the_plan_model_unless_set() {
     let set = Run::new(json!({ "plan": PLAN, "review_model": "openrouter/x" }));
     assert_eq!(set.guard.review_model().as_deref(), Some("openrouter/x"));
 }
+
+#[test]
+fn handback_off_fires_nothing_and_offers_no_escalate() {
+    let cfg = Config::from_json(&json!({ "handback": false, "repeat": 3 }));
+    assert_eq!((cfg.repeat, cfg.budget, cfg.asked), (None, None, false));
+    assert!(cfg.review, "reviews still run");
+    let mut run = Run::new(json!({ "handback": false }));
+    for _ in 0..6 {
+        failing_edit(&mut run);
+    }
+    assert!(run.fired.is_empty());
+    assert!(!run.guard.offers_escalate());
+}

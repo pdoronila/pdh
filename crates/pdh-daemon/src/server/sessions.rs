@@ -49,6 +49,9 @@ pub struct Running {
     /// A mode set for every session while this one was mid-turn: applied
     /// when the turn ends (with `$PDH_HOME`).
     pending_mode: Mutex<Option<(String, PathBuf)>>,
+    /// Settings → Codemax changed while this codemax session was mid-turn:
+    /// its profile is rebuilt when the turn ends (with `$PDH_HOME`).
+    pending_refresh: Mutex<Option<PathBuf>>,
 }
 
 impl Running {
@@ -229,9 +232,21 @@ impl Running {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .take();
-                if let Some((mode, home)) = pending {
+                let refresh = self
+                    .pending_refresh
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if pending.is_some() || refresh.is_some() {
                     let me = Arc::clone(self);
-                    tokio::spawn(async move { me.set_mode(&home, &mode).await });
+                    tokio::spawn(async move {
+                        if let Some((mode, home)) = pending {
+                            me.set_mode(&home, &mode).await;
+                        }
+                        if let Some(home) = refresh {
+                            me.refresh_codemax(&home).await;
+                        }
+                    });
                 }
             }
         }
@@ -257,6 +272,26 @@ impl Running {
         };
         if let Err(error) = self.configure(home, change).await {
             tracing::warn!(%error, session = self.id, "setting the mode for every session");
+        }
+    }
+
+    /// Rebuilds a codemax session's profile after Settings → Codemax
+    /// changed: now, or when the running turn ends. Other sessions are left
+    /// alone.
+    pub async fn refresh_codemax(self: &Arc<Self>, home: &Path) {
+        if !crate::settings::Settings::load(&self.dir).is_some_and(|s| s.codemax) {
+            return;
+        }
+        if self.turn_running() {
+            *self
+                .pending_refresh
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(home.to_owned());
+            return;
+        }
+        let change = crate::settings::Change::default();
+        if let Err(error) = self.configure(home, change).await {
+            tracing::warn!(%error, session = self.id, "applying codemax settings");
         }
     }
 
@@ -1196,9 +1231,10 @@ impl Sessions {
             ),
             patches,
             agent: req.agent.clone(),
-            // Codemax starts in plan mode; otherwise the mode set for every
-            // session (the header's ask / auto), else ask.
-            mode: if codemax {
+            // Codemax starts in plan mode (unless Settings turned plan_first
+            // off); otherwise the mode set for every session (the header's
+            // ask / auto), else ask.
+            mode: if codemax && (safe || user.codemax.plan_first()) {
                 "plan".to_owned()
             } else {
                 user.default_mode
@@ -1217,6 +1253,7 @@ impl Sessions {
             if codemax {
                 wanted.push(user.codemax.plan_model());
                 wanted.push(user.codemax.implement_model());
+                wanted.push(user.codemax.review_model());
             }
             let added = self.provider_patches(&built.effective, &wanted, &req.profile, &user);
             if !added.is_empty() {
@@ -1404,6 +1441,7 @@ impl Sessions {
             queue: Mutex::new(queue),
             steers: Mutex::new(Vec::new()),
             pending_mode: Mutex::new(None),
+            pending_refresh: Mutex::new(None),
         });
         self.running.lock().await.insert(key, Arc::clone(&r));
         Ok(r)

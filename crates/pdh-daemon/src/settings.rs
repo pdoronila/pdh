@@ -123,7 +123,8 @@ impl Settings {
             }
         }
         if let Some(on) = change.codemax {
-            if on && !self.codemax && change.mode.is_none() {
+            // Codemax on plans first unless Settings turned that stage off.
+            if on && !self.codemax && change.mode.is_none() && self.plans_first(home) {
                 self.mode = "plan".into();
             }
             self.codemax = on;
@@ -144,6 +145,14 @@ impl Settings {
             self.agent = Some(agent).filter(|a| a != "default");
         }
         Ok(())
+    }
+
+    /// Whether codemax starts in plan mode (Settings → Codemax).
+    fn plans_first(&self, home: &Path) -> bool {
+        self.safe
+            || crate::user_settings::UserSettings::load(home)
+                .map(|u| u.codemax.plan_first())
+                .unwrap_or(true)
     }
 
     /// What clients show: `session.settings` and `session.settings.changed`.
@@ -265,7 +274,7 @@ pub fn codemax(profile: &mut Profile, picks: &crate::user_settings::Codemax, hom
         let model = if mode == "plan" {
             picks.plan_model()
         } else {
-            picks.implement_model()
+            picks.working_model()
         };
         modes.insert(mode.into(), json!(first(model)));
     }
@@ -273,12 +282,18 @@ pub fn codemax(profile: &mut Profile, picks: &crate::user_settings::Codemax, hom
     guard(profile, picks, home);
 }
 
-/// The codemax guard (ADR 0029): watches the implement model and hands a
-/// stuck turn to the plan model. Mounted when the profile has a loop to
-/// call it and the two models differ; its tools never ask.
+/// The codemax guard (ADR 0029): watches the implement model, hands a
+/// stuck turn to the plan model and reviews implemented turns. Mounted when
+/// the profile has a loop to call it and there is something to do: a
+/// handback (on, and the two models differ) or a review (on). Its tools
+/// never ask.
 fn guard(profile: &mut Profile, picks: &crate::user_settings::Codemax, home: &Path) {
-    let (plan, implement) = (picks.plan_model(), picks.implement_model());
-    if plan == implement || profile.entry("loop").is_none() || profile.entry(GUARD).is_some() {
+    let (plan, implement) = (picks.plan_model(), picks.working_model());
+    let handback = picks.handback() && plan != implement;
+    if !(handback || picks.review())
+        || profile.entry("loop").is_none()
+        || profile.entry(GUARD).is_some()
+    {
         return;
     }
     let mut entry: crate::profile::Entry = match toml::from_str(&format!("slot = {GUARD:?}")) {
@@ -286,9 +301,13 @@ fn guard(profile: &mut Profile, picks: &crate::user_settings::Codemax, home: &Pa
         Err(_) => return,
     };
     entry.wasm = Some(profile.dist_for("codemax-guard").join("codemax-guard"));
-    entry.config = json!({ "plan": plan, "implement": implement });
+    let mut config = picks.guard_config();
+    config.insert("plan".into(), json!(plan));
+    config.insert("implement".into(), json!(implement));
+    config.insert("handback".into(), json!(handback));
+    entry.config = Value::Object(config);
     // The handback ledger, shared by this home's sessions (decision 9).
-    entry.data = Some(home.join("data").join("pdh.codemax-guard"));
+    entry.data = codemax_ledger(home).parent().map(Path::to_owned);
     profile.plugins.push(entry);
     // The review turn is queued through sessions@1 (decision 6).
     if profile.entry("sessions").is_none()
@@ -312,6 +331,20 @@ fn guard(profile: &mut Profile, picks: &crate::user_settings::Codemax, home: &Pa
 
 /// The guard's slot.
 pub const GUARD: &str = "codemax_guard";
+
+/// The handback ledger every session of this home writes (decision 9).
+pub fn codemax_ledger(home: &Path) -> PathBuf {
+    home.join("data")
+        .join("pdh.codemax-guard")
+        .join(pdh_codemax::LEDGER)
+}
+
+/// The ledger summed per implement model (`since` a `YYYY-MM-DD` day); no
+/// ledger yet sums to nothing.
+pub fn codemax_stats(home: &Path, since: Option<&str>) -> Value {
+    let text = std::fs::read_to_string(codemax_ledger(home)).unwrap_or_default();
+    pdh_codemax::sum(&text, since, None)
+}
 
 /// Writes `profile.toml` (and, for sessions with a source, the pre-agent
 /// `profile.base.toml`).
@@ -442,6 +475,62 @@ config = { models = ["claude-plan/claude-opus-5-5", "commandcode/x"] }
                 "commandcode/x"
             ])
         );
+    }
+
+    /// Settings → Codemax's stages and rules reach the guard (ADR 0029
+    /// decision 7): switching off approval's switch routes every mode to the
+    /// plan model and leaves only the review; both off mounts no guard.
+    #[test]
+    fn codemax_stages_and_friction_rules_reach_the_guard() {
+        let base: Profile = toml::from_str(
+            "[[plugin]]\nslot = \"model\"\nnative = \"router\"\n\n\
+             [[plugin]]\nslot = \"loop\"\nwasm = \"/d/loop-react\"\n",
+        )
+        .unwrap();
+        let guard = |picks: &crate::user_settings::Codemax| {
+            let mut p = base.clone();
+            codemax(&mut p, picks, Path::new("/home"));
+            (p.entry(GUARD).map(|e| e.config.clone()), p)
+        };
+        let mut picks = crate::user_settings::Codemax {
+            implement: Some("local/inkling".into()),
+            ..Default::default()
+        };
+        picks
+            .set(&json!({ "review_model": "openrouter/r", "max_handbacks": 1,
+                          "friction": { "sensitivity": "high", "repeat": 0 } }))
+            .unwrap();
+        let (config, _) = guard(&picks);
+        let config = config.expect("the guard");
+        assert_eq!(config["implement"], "local/inkling");
+        assert_eq!(config["review_model"], "openrouter/r");
+        assert_eq!(
+            (config["handback"].clone(), config["review"].clone()),
+            (json!(true), json!(true))
+        );
+        assert_eq!(config["max_handbacks"], 1);
+        assert_eq!(
+            (config["sensitivity"].clone(), config["repeat"].clone()),
+            (json!("high"), json!(0))
+        );
+
+        picks.set(&json!({ "switch_on_approval": false })).unwrap();
+        let (config, mut p) = guard(&picks);
+        let config = config.expect("still mounted, to review");
+        assert_eq!(config["implement"], "claude-plan/claude-opus-5-5");
+        assert_eq!(config["handback"], false, "nothing to hand back from");
+        crate::mode::apply(&mut p, "auto").unwrap();
+        assert_eq!(
+            p.entry("model").unwrap().config["models"][0],
+            "claude-plan/claude-opus-5-5"
+        );
+
+        picks.set(&json!({ "review": false })).unwrap();
+        assert!(guard(&picks).0.is_none(), "no handback and no review");
+        picks
+            .set(&json!({ "switch_on_approval": true, "handback": false, "review": true }))
+            .unwrap();
+        assert_eq!(guard(&picks).0.unwrap()["handback"], false);
     }
 
     #[test]

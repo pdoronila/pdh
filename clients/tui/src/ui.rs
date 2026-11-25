@@ -305,6 +305,10 @@ pub fn transcript_lines(app: &App, t: &Transcript, width: u16) -> (Vec<Line<'sta
                     );
                 }
                 Item::Note(n) => lines.push(Line::from(Span::styled(n.clone(), DIM))),
+                Item::Codemax(n) => lines.push(Line::from(Span::styled(
+                    format!("── {n} ──"),
+                    Style::new().fg(Color::Yellow),
+                ))),
                 Item::Steer(n) => lines.push(Line::from(vec![
                     Span::styled("↪ you: ", Style::new().add_modifier(Modifier::BOLD)),
                     Span::raw(n.clone()),
@@ -736,6 +740,17 @@ fn status(f: &mut Frame, app: &App, area: Rect) {
             format!(" [{mode}] {agent}{model} "),
             Style::new().fg(Color::Cyan),
         ));
+        if app.codemax.get(cur).copied().unwrap_or(false) {
+            let driver = app
+                .transcripts
+                .get(cur)
+                .map(|t| t.codemax.clone())
+                .unwrap_or_default();
+            spans.push(Span::styled(
+                format!("[{}] ", crate::app::codemax_status(mode, &driver)),
+                Style::new().fg(Color::Yellow),
+            ));
+        }
         let queued = app.transcripts.get(cur).map_or(0, |t| t.queued.len());
         if queued > 0 {
             spans.push(Span::styled(

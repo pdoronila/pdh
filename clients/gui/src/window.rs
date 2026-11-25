@@ -778,6 +778,12 @@ impl Root {
                 if let (Some(plan), Some(implement)) =
                     (cm["plan"].as_str(), cm["implement"].as_str())
                 {
+                    // Approval that doesn't switch leaves the plan model on.
+                    let implement = if cm["switch_on_approval"] == false {
+                        plan
+                    } else {
+                        implement
+                    };
                     self.codemax_models = (short_model(plan), short_model(implement));
                 }
                 if self.ui.codemax_default != on {
@@ -1362,6 +1368,19 @@ impl Root {
             .is_some_and(|s| s.codemax)
     }
 
+    /// The header chip (ADR 0029 decision 8): the stage and the model
+    /// driving it.
+    pub(crate) fn codemax_chip(&self) -> String {
+        if !self.codemax_on() {
+            return "codemax: off".into();
+        }
+        let driver = self
+            .transcript()
+            .map(|t| t.codemax.clone())
+            .unwrap_or_default();
+        codemax_chip(self.mode(), &driver, &self.codemax_models)
+    }
+
     /// Turns codemax on (entering plan mode) or off for the current session.
     pub(crate) fn toggle_codemax(&mut self) {
         let Some(session) = self.current.clone() else {
@@ -1809,19 +1828,12 @@ impl Root {
                     )),
                 )
                 .child(
-                    chip(
-                        "codemax-chip",
-                        if self.codemax_on() {
-                            "codemax: on"
-                        } else {
-                            "codemax: off"
-                        },
-                    )
-                    .debug_selector(|| "codemax-chip".into())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_codemax();
-                        cx.notify();
-                    })),
+                    chip("codemax-chip", &self.codemax_chip())
+                        .debug_selector(|| "codemax-chip".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_codemax();
+                            cx.notify();
+                        })),
                 )
                 .child(
                     chip(
@@ -2302,6 +2314,22 @@ pub(crate) fn provider_title(provider: &str) -> &str {
 
 /// A model id for a line of UI: `claude-plan/claude-opus-5-5` as
 /// "Opus 5.5", others as their last part.
+/// "Codemax · planning on Opus 5.5", "implementing on inkling", "Opus 5.5
+/// took over", "reviewing on Opus 5.5". `models` is (plan, implement),
+/// short.
+pub(crate) fn codemax_chip(
+    mode: &str,
+    driver: &pdh_client::Driver,
+    models: &(String, String),
+) -> String {
+    match driver {
+        pdh_client::Driver::Reviewing(m) => format!("codemax · reviewing on {}", short_model(m)),
+        pdh_client::Driver::TookOver(m) => format!("codemax · {} took over", short_model(m)),
+        pdh_client::Driver::Mode if mode == "plan" => format!("codemax · planning on {}", models.0),
+        pdh_client::Driver::Mode => format!("codemax · implementing on {}", models.1),
+    }
+}
+
 pub(crate) fn short_model(id: &str) -> String {
     let id = id.trim();
     let name = id.rsplit('/').next().unwrap_or(id);
@@ -4624,6 +4652,36 @@ mod tests {
         assert!(h.sent().contains(&Cmd::SettingsGeneral(
             json!({ "codemax": { "plan": "claude-plan/claude-haiku-5-5" } })
         )));
+        // ADR 0029: the review model, a stage switch, and a threshold under
+        // Advanced.
+        let same = cx
+            .debug_bounds("codemax-review-same")
+            .expect("the review model's same-as-plan choice");
+        cx.simulate_click(same.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::SettingsGeneral(
+            json!({ "codemax": { "review_model": "" } })
+        )));
+        let review = cx
+            .debug_bounds("toggle-codemax-review")
+            .expect("the review stage");
+        cx.simulate_click(review.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::SettingsGeneral(
+            json!({ "codemax": { "review": false } })
+        )));
+        let advanced = cx.debug_bounds("codemax-advanced").expect("Advanced");
+        cx.simulate_click(advanced.center(), Modifiers::none());
+        paint(cx);
+        let up = cx
+            .debug_bounds("codemax-repeat-up")
+            .expect("the repeat threshold");
+        cx.simulate_click(up.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::SettingsGeneral(
+            json!({ "codemax": { "friction": { "repeat": 4 } } })
+        )));
+        assert!(
+            cx.debug_bounds("codemax-stats").is_some(),
+            "the stats table"
+        );
         // The default reaches the dialog.
         page["codemax"]["on_by_default"] = json!(true);
         h.root.update(cx, |root, cx| {
@@ -4648,6 +4706,22 @@ mod tests {
             codemax: Some(true),
         }));
         assert_eq!(short_model("claude-plan/claude-opus-5-5"), "Opus 5.5");
+        let models = ("Opus 5.5".to_owned(), "inkling".to_owned());
+        let opus = "claude-plan/claude-opus-5-5".to_owned();
+        assert_eq!(
+            [
+                codemax_chip("plan", &pdh_client::Driver::Mode, &models),
+                codemax_chip("auto", &pdh_client::Driver::Mode, &models),
+                codemax_chip("auto", &pdh_client::Driver::TookOver(opus.clone()), &models),
+                codemax_chip("auto", &pdh_client::Driver::Reviewing(opus), &models),
+            ],
+            [
+                "codemax · planning on Opus 5.5",
+                "codemax · implementing on inkling",
+                "codemax · Opus 5.5 took over",
+                "codemax · reviewing on Opus 5.5",
+            ]
+        );
         assert_eq!(
             short_model("commandcode/z-ai/glm-5.3-flash"),
             "glm-5.3-flash"

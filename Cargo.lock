@@ -5460,6 +5460,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pdh-codemax"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "pdh-creator"
 version = "0.1.0"
 dependencies = [
@@ -5505,6 +5512,7 @@ dependencies = [
  "notify",
  "pdh-catalog",
  "pdh-client",
+ "pdh-codemax",
  "pdh-creator",
  "pdh-credentials",
  "pdh-index",

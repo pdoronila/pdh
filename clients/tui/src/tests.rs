@@ -665,11 +665,20 @@ fn slash_settings_asks_for_the_page_and_sums_it_up() {
         "providers": [{ "id": "openrouter", "stored": true }],
         "plugins": [{ "slot": "web-search", "enabled": false }, { "slot": "fs", "enabled": true }],
         "models": ["openrouter/a"],
-        "codemax": { "plan": "claude-plan/claude-opus-5-5", "implement": "openrouter/a", "on_by_default": true },
+        "codemax": { "plan": "claude-plan/claude-opus-5-5", "implement": "openrouter/a", "on_by_default": true,
+                     "review": false, "handback": true },
+        "codemax_stats": { "turns": 5, "models": [{ "implement": "openrouter/a", "with_handback": 2 }] },
     }));
     assert_eq!(
         line,
-        "claude NOT logged in, devin not installed · 1 provider key(s) saved · plugins off: web-search · models shown: 1 · codemax claude-plan/claude-opus-5-5 → openrouter/a (on by default) · edit in the GUI (Cmd-,)"
+        "claude NOT logged in, devin not installed · 1 provider key(s) saved · plugins off: web-search · models shown: 1 · codemax claude-plan/claude-opus-5-5 → openrouter/a (on by default) · codemax stages off: review · handed back 2 of 5 turns (pdh codemax stats) · edit in the GUI (Cmd-,)"
+    );
+    assert_eq!(
+        crate::app::codemax_status(
+            "auto",
+            &pdh_client::Driver::TookOver("claude-plan/claude-opus-5-5".into())
+        ),
+        "codemax · claude-opus-5-5 took over"
     );
     assert_eq!(
         crate::app::parse_slash("/codemax on"),

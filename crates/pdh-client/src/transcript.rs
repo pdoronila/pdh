@@ -30,6 +30,21 @@ pub struct Transcript {
     pub queued: Vec<(String, String)>,
     /// Where each call sits: (turn index, item index).
     calls: HashMap<String, (usize, usize)>,
+    /// Who drives the turn under codemax (ADR 0029), for the header chip.
+    pub codemax: Driver,
+    /// The model the last request went to, as `provider/model`.
+    pub routed: Option<String>,
+}
+
+/// Who drives a codemax turn: the mode's model, the plan model after a
+/// handback, or the review model on a review turn (`model.selected
+/// {by: codemax}`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Driver {
+    #[default]
+    Mode,
+    TookOver(String),
+    Reviewing(String),
 }
 
 /// Where a UI plugin view goes (its manifest's `[ui.views]`).
@@ -104,6 +119,9 @@ pub enum Item {
     Note(String),
     /// A message you sent while the turn ran (ADR 0021).
     Steer(String),
+    /// A codemax divider (ADR 0029): a handback with its signal and
+    /// evidence, a delegation, a review's verdict.
+    Codemax(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -155,6 +173,35 @@ pub struct Approval {
     pub approved: Option<bool>,
     /// Changes PDH itself (promote, rollback): only a person may approve.
     pub guarded: bool,
+}
+
+/// A handback's evidence on one line: `key value` pairs by key (the same
+/// order whether or not serde_json preserves it), strings and numbers only,
+/// clipped.
+fn evidence_line(evidence: &Value) -> String {
+    let Some(o) = evidence.as_object() else {
+        return evidence.as_str().map(|s| clip(s, 160)).unwrap_or_default();
+    };
+    let mut pairs: Vec<(&String, &Value)> = o.iter().collect();
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    let parts: Vec<String> = pairs
+        .into_iter()
+        .filter_map(|(k, v)| match v {
+            Value::String(s) => Some(format!("{k} {}", s.lines().next().unwrap_or(""))),
+            Value::Number(n) => Some(format!("{k} {n}")),
+            Value::Bool(true) => Some(k.clone()),
+            _ => None,
+        })
+        .collect();
+    clip(&parts.join(", "), 160)
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_owned()
+    } else {
+        format!("{}…", s.chars().take(max).collect::<String>())
+    }
 }
 
 fn stop_streaming(turn: &mut Turn) {
@@ -373,6 +420,7 @@ impl Transcript {
                 }
             }
             "session.turn.failed" => {
+                self.codemax = Driver::Mode;
                 if let Some(turn) = self.turns.last_mut() {
                     stop_streaming(turn);
                     // A failed step that streamed nothing leaves no text.
@@ -399,6 +447,7 @@ impl Transcript {
             }
             "session.turn.cancelled" => {
                 self.pending.clear();
+                self.codemax = Driver::Mode;
                 if let Some(turn) = self.turns.last_mut() {
                     turn.status = TurnStatus::Cancelled;
                     turn.finished = Some(event.ts);
@@ -413,6 +462,59 @@ impl Transcript {
                         }
                     }
                 }
+            }
+            "model.routed" => {
+                if let (Some(provider), Some(model)) = (p["provider"].as_str(), p["model"].as_str())
+                {
+                    self.routed = Some(format!("{provider}/{model}"));
+                }
+            }
+            "model.selected" if p["by"] == "codemax" => {
+                let model = match (p["provider"].as_str(), p["model"].as_str()) {
+                    (Some(provider), Some(model)) => Some(format!("{provider}/{model}")),
+                    _ => None,
+                };
+                self.codemax = match model {
+                    None => Driver::Mode,
+                    Some(m) if p["purpose"] == "review" => Driver::Reviewing(m),
+                    Some(m) => Driver::TookOver(m),
+                };
+            }
+            "codemax.escalated" => {
+                let signal = p["signal"].as_str().unwrap_or("stuck");
+                let evidence = evidence_line(&p["evidence"]);
+                let mut line = format!("Handed to the plan model · {signal}");
+                if !evidence.is_empty() {
+                    line.push_str(": ");
+                    line.push_str(&evidence);
+                }
+                self.items().push(Item::Codemax(line));
+            }
+            "codemax.delegated" => {
+                let first = p["instructions"]
+                    .as_str()
+                    .and_then(|i| i.lines().find(|l| !l.trim().is_empty()))
+                    .unwrap_or("");
+                self.items().push(Item::Codemax(format!(
+                    "Handed back to the implement model · {}",
+                    clip(first.trim(), 160)
+                )));
+            }
+            "codemax.reviewed" => {
+                let verdict = p["verdict"].as_str().unwrap_or("no verdict");
+                let findings = p["findings"].as_array().map_or(0, Vec::len);
+                let mut line = format!(
+                    "Review {} of {} · {verdict}",
+                    p["round"].as_u64().unwrap_or(1),
+                    p["of"].as_u64().unwrap_or(1)
+                );
+                if findings > 0 {
+                    line.push_str(&format!(
+                        " · {findings} finding{}",
+                        if findings == 1 { "" } else { "s" }
+                    ));
+                }
+                self.items().push(Item::Codemax(line));
             }
             "ui.view.updated" => {
                 let key = (

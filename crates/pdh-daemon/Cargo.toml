@@ -32,6 +32,7 @@ pdh-kernel.workspace = true
 pdh-log.workspace = true
 pdh-native.workspace = true
 pdh-otel.workspace = true
+pdh-codemax.workspace = true
 pdh-review.workspace = true
 pdh-proc-host.workspace = true
 pdh-sandbox.workspace = true

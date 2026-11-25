@@ -29,6 +29,7 @@ const USAGE: &str = "usage:
   pdh eval run [--suite <evals dir>] [--agent <name> [--repeat <n>]] [--dist <plugins-dist>] [--patch <file>]...
                [--task <glob>] [--json] [--out <file>] [--update-baseline] [--record-golden] [--no-gate] [--keep]
   pdh eval gate --report <report.json> [--suite <evals dir>] [--baseline <file>] [--json]
+  pdh codemax stats [--since <YYYY-MM-DD>] [--implement <provider/model>] [--json]   (handbacks per implement model)
   pdh upgrade --from <worktree> [--repo <dir>] [--skip-tests] [--yes]   (build, test, gate, hand the daemon over)";
 
 const LOG_USAGE: &str = "usage (<session> is a session dir, an id under $PDH_HOME/sessions, or `last`):
@@ -63,6 +64,7 @@ async fn main() -> Result<()> {
         Some("auth") => auth(&args[1..]).await,
         Some("models") => models(&args[1..]).await,
         Some("eval") => eval(&args[1..]).await,
+        Some("codemax") => codemax(&args[1..]),
         Some("upgrade") => upgrade(&args[1..]).await,
         Some("version") => {
             let v = serde_json::json!({
@@ -1255,6 +1257,42 @@ async fn auth(args: &[String]) -> Result<()> {
 
 /// `pdh models`: the catalog (shipped prices + cached live lists) for the
 /// providers in a profile; `--refresh` fetches their live model lists.
+/// `pdh codemax stats`: the handback ledger (ADR 0029 decision 9) summed
+/// per implement model. Reads `$PDH_HOME/data/pdh.codemax-guard` directly,
+/// so it needs no daemon.
+fn codemax(args: &[String]) -> Result<()> {
+    if args.first().map(String::as_str) != Some("stats") {
+        bail!(
+            "usage: pdh codemax stats [--since <YYYY-MM-DD>] [--implement <provider/model>] [--json]"
+        );
+    }
+    let (mut since, mut implement, mut json) = (None, None, false);
+    let mut it = args[1..].iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--since" => since = Some(it.next().context("--since needs a date")?.clone()),
+            "--implement" => {
+                implement = Some(it.next().context("--implement needs a model")?.clone());
+            }
+            "--json" => json = true,
+            other => bail!("unknown argument {other:?}\n{USAGE}"),
+        }
+    }
+    let ledger = pdh_daemon::settings::codemax_ledger(&pdh_home());
+    let text = match std::fs::read_to_string(&ledger) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", ledger.display())),
+    };
+    let stats = pdh_codemax::sum(&text, since.as_deref(), implement.as_deref());
+    if json {
+        println!("{stats}");
+    } else {
+        print!("{}", pdh_codemax::table(&stats));
+    }
+    Ok(())
+}
+
 async fn models(args: &[String]) -> Result<()> {
     let mut refresh = false;
     let mut json = false;

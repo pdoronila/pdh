@@ -9,8 +9,9 @@
 //! - `default_profile`, `aws` (Bedrock's region and profile), `clis` (a
 //!   command per CLI when it is not the one on `PATH`);
 //! - `models`: the `provider/model` ids model pickers show (none: all);
-//! - `[codemax]`: the plan and implement models, and whether new sessions
-//!   start with codemax on (ADR 0025).
+//! - `[codemax]`: the plan, implement and review models, whether new
+//!   sessions start with codemax on (ADR 0025), its stages and limits, and
+//!   `[codemax.friction]` (ADR 0029).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -57,7 +58,9 @@ pub struct UserSettings {
     pub plugins: Vec<PatchEntry>,
 }
 
-/// Plan on a bigger model, implement on a cheaper one (ADR 0025).
+/// Plan on a bigger model, implement on a cheaper one (ADR 0025); hand a
+/// stuck implementer back to the planner and review its work (ADR 0029,
+/// decision 7). Unset fields take the defaults.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Codemax {
@@ -67,6 +70,164 @@ pub struct Codemax {
     pub plan: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub implement: Option<String>,
+    /// Reviews implemented turns; unset, the plan model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_model: Option<String>,
+    /// Stages, each on unless set off: start in plan mode, switch to the
+    /// implement model on approval, hand back, review.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_first: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switch_on_approval: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handback: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_handbacks: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_rounds: Option<u64>,
+    #[serde(skip_serializing_if = "Friction::is_empty")]
+    pub friction: Friction,
+}
+
+/// What counts as a stuck implementer (ADR 0029, decision 2): a
+/// sensitivity preset, and each threshold set by hand on top (0 or `false`
+/// turns a signal off).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Friction {
+    /// `low`, `medium` (the default) or `high`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub churn_edits: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub churn_revert: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub same_failure: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_streak: Option<u64>,
+    /// Share of the turn's steps, 0 to 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked: Option<bool>,
+}
+
+/// The friction thresholds' names, as the guard's config has them.
+pub const FRICTION_COUNTS: [&str; 4] = ["repeat", "churn_edits", "same_failure", "error_streak"];
+pub const FRICTION_SWITCHES: [&str; 2] = ["churn_revert", "asked"];
+pub const SENSITIVITIES: [&str; 3] = ["low", "medium", "high"];
+
+impl Friction {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The guard's config keys for what is set.
+    pub fn json(&self) -> Map<String, Value> {
+        let mut out = Map::new();
+        if let Some(s) = &self.sensitivity {
+            out.insert("sensitivity".into(), Value::from(s.as_str()));
+        }
+        for (key, v) in [
+            ("repeat", self.repeat),
+            ("churn_edits", self.churn_edits),
+            ("same_failure", self.same_failure),
+            ("error_streak", self.error_streak),
+        ] {
+            if let Some(v) = v {
+                out.insert(key.into(), Value::from(v));
+            }
+        }
+        for (key, v) in [("churn_revert", self.churn_revert), ("asked", self.asked)] {
+            if let Some(v) = v {
+                out.insert(key.into(), Value::from(v));
+            }
+        }
+        if let Some(b) = self.budget {
+            out.insert("budget".into(), Value::from(b));
+        }
+        out
+    }
+
+    /// Sets what `v` names (the page's `friction` object); `null` or an
+    /// empty string unsets a key, so it takes the preset again.
+    pub fn set(&mut self, v: &Value) -> Result<(), DaemonError> {
+        let Some(o) = v.as_object() else {
+            return Ok(());
+        };
+        let bad = |key: &str, v: &Value| {
+            DaemonError::Profile(format!("codemax friction {key}: {v} is not a valid value"))
+        };
+        let unset = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
+        for (key, val) in o {
+            match key.as_str() {
+                "sensitivity" => {
+                    self.sensitivity = if unset(val) {
+                        None
+                    } else {
+                        match val.as_str() {
+                            Some(s) if SENSITIVITIES.contains(&s) => Some(s.to_owned()),
+                            _ => return Err(bad(key, val)),
+                        }
+                    }
+                }
+                "repeat" | "churn_edits" | "same_failure" | "error_streak" => {
+                    let n = if unset(val) {
+                        None
+                    } else {
+                        Some(
+                            val.as_u64()
+                                .or_else(|| val.as_str().and_then(|s| s.trim().parse().ok()))
+                                .or_else(|| (val == &Value::Bool(false)).then_some(0))
+                                .ok_or_else(|| bad(key, val))?,
+                        )
+                    };
+                    match key.as_str() {
+                        "repeat" => self.repeat = n,
+                        "churn_edits" => self.churn_edits = n,
+                        "same_failure" => self.same_failure = n,
+                        _ => self.error_streak = n,
+                    }
+                }
+                "churn_revert" | "asked" => {
+                    let b = if unset(val) {
+                        None
+                    } else {
+                        Some(val.as_bool().ok_or_else(|| bad(key, val))?)
+                    };
+                    if key == "asked" {
+                        self.asked = b;
+                    } else {
+                        self.churn_revert = b;
+                    }
+                }
+                "budget" => {
+                    self.budget = if unset(val) {
+                        None
+                    } else {
+                        let b = val
+                            .as_f64()
+                            .or_else(|| val.as_str().and_then(|s| s.trim().parse().ok()))
+                            .or_else(|| (val == &Value::Bool(false)).then_some(0.0))
+                            .filter(|b| (0.0..=1.0).contains(b))
+                            .ok_or_else(|| bad(key, val))?;
+                        Some(b)
+                    }
+                }
+                other => {
+                    return Err(DaemonError::Profile(format!(
+                        "codemax friction has no {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The local server's address when none is set.
@@ -108,6 +269,137 @@ impl Codemax {
         self.implement
             .clone()
             .unwrap_or_else(|| IMPLEMENT_MODEL.into())
+    }
+
+    /// The model that reviews implemented turns.
+    pub fn review_model(&self) -> String {
+        self.review_model
+            .clone()
+            .unwrap_or_else(|| self.plan_model())
+    }
+
+    /// A new codemax session starts in plan mode.
+    pub fn plan_first(&self) -> bool {
+        self.plan_first.unwrap_or(true)
+    }
+
+    /// Approving the plan moves to the implement model; off, the plan model
+    /// implements too.
+    pub fn switch_on_approval(&self) -> bool {
+        self.switch_on_approval.unwrap_or(true)
+    }
+
+    pub fn handback(&self) -> bool {
+        self.handback.unwrap_or(true)
+    }
+
+    pub fn review(&self) -> bool {
+        self.review.unwrap_or(true)
+    }
+
+    /// The model the modes other than plan route to: the implement model,
+    /// or the plan model when approval doesn't switch.
+    pub fn working_model(&self) -> String {
+        if self.switch_on_approval() {
+            self.implement_model()
+        } else {
+            self.plan_model()
+        }
+    }
+
+    /// What the Settings page shows: every value, defaults filled in, and
+    /// the friction keys set by hand.
+    pub fn page(&self) -> Value {
+        serde_json::json!({
+            "on_by_default": self.on_by_default,
+            "plan": self.plan_model(),
+            "implement": self.implement_model(),
+            "review_model": self.review_model.clone().unwrap_or_default(),
+            "plan_first": self.plan_first(),
+            "switch_on_approval": self.switch_on_approval(),
+            "handback": self.handback(),
+            "review": self.review(),
+            "max_handbacks": self.max_handbacks.unwrap_or(2),
+            "review_rounds": self.review_rounds.unwrap_or(2),
+            "friction": Value::Object(self.friction.json()),
+        })
+    }
+
+    /// Applies the page's `codemax` object: models (an empty one is the
+    /// default), stage switches, limits and `friction`.
+    pub fn set(&mut self, c: &Value) -> Result<(), DaemonError> {
+        let text = |v: &Value| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+        };
+        if let Some(on) = c.get("on_by_default").and_then(Value::as_bool) {
+            self.on_by_default = on;
+        }
+        for (key, slot) in [
+            ("plan", &mut self.plan),
+            ("implement", &mut self.implement),
+            ("review_model", &mut self.review_model),
+        ] {
+            if let Some(m) = c.get(key) {
+                *slot = text(m);
+            }
+        }
+        for (key, slot) in [
+            ("plan_first", &mut self.plan_first),
+            ("switch_on_approval", &mut self.switch_on_approval),
+            ("handback", &mut self.handback),
+            ("review", &mut self.review),
+        ] {
+            if let Some(v) = c.get(key) {
+                // Saved only when off: on is the default.
+                *slot = v.as_bool().filter(|on| !on);
+            }
+        }
+        for (key, slot) in [
+            ("max_handbacks", &mut self.max_handbacks),
+            ("review_rounds", &mut self.review_rounds),
+        ] {
+            if let Some(v) = c.get(key) {
+                *slot = if v.is_null() {
+                    None
+                } else {
+                    Some(
+                        v.as_u64()
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                            .filter(|n| *n <= 20)
+                            .ok_or_else(|| {
+                                DaemonError::Profile(format!(
+                                    "codemax {key}: {v} is not a number from 0 to 20"
+                                ))
+                            })?,
+                    )
+                };
+            }
+        }
+        if let Some(f) = c.get("friction") {
+            self.friction.set(f)?;
+        }
+        Ok(())
+    }
+
+    /// The guard's config past its two models: the stage switches, limits
+    /// and friction rules (`implement` and `plan` are the caller's).
+    pub fn guard_config(&self) -> Map<String, Value> {
+        let mut out = self.friction.json();
+        out.insert("handback".into(), Value::from(self.handback()));
+        out.insert("review".into(), Value::from(self.review()));
+        if let Some(m) = &self.review_model {
+            out.insert("review_model".into(), Value::from(m.as_str()));
+        }
+        if let Some(n) = self.max_handbacks {
+            out.insert("max_handbacks".into(), Value::from(n));
+        }
+        if let Some(n) = self.review_rounds {
+            out.insert("review_rounds".into(), Value::from(n));
+        }
+        out
     }
 }
 
@@ -381,5 +673,46 @@ mod tests {
         );
         assert!(s.plugins.is_empty());
         assert_eq!(s.models, ["commandcode/x"]);
+    }
+
+    /// The page's codemax object round-trips: on is the default and isn't
+    /// written, off is; a friction key set to null takes the preset again.
+    #[test]
+    fn codemax_settings_round_trip_and_reject_bad_values() {
+        let mut c = Codemax::default();
+        c.set(
+            &json!({ "plan_first": false, "review": true, "review_rounds": "3",
+                       "review_model": " ", "friction": { "budget": 0.5, "asked": false } }),
+        )
+        .unwrap();
+        assert_eq!(
+            (c.plan_first, c.review, c.review_rounds),
+            (Some(false), None, Some(3))
+        );
+        assert_eq!(c.review_model(), PLAN_MODEL, "empty is the plan model");
+        let text = toml::to_string(&UserSettings {
+            codemax: c.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(text.contains("[codemax.friction]"), "{text}");
+        let back: UserSettings = toml::from_str(&text).unwrap();
+        assert_eq!(back.codemax, c);
+        let page = c.page();
+        assert_eq!(
+            (page["plan_first"].clone(), page["review"].clone()),
+            (json!(false), json!(true))
+        );
+        assert_eq!(page["friction"], json!({ "budget": 0.5, "asked": false }));
+
+        c.set(&json!({ "friction": { "budget": null } })).unwrap();
+        assert_eq!(c.friction.budget, None);
+        assert!(
+            c.set(&json!({ "friction": { "sensitivity": "max" } }))
+                .is_err()
+        );
+        assert!(c.set(&json!({ "friction": { "budget": 2 } })).is_err());
+        assert!(c.set(&json!({ "friction": { "nope": 1 } })).is_err());
+        assert!(c.set(&json!({ "max_handbacks": 99 })).is_err());
     }
 }

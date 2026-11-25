@@ -369,6 +369,120 @@ async fn codemax_routes_by_mode_and_pickers_show_ticked_models() {
     assert!(cleared.is_some_and(|c| c > picked), "the pick is cleared");
 }
 
+/// Settings → Codemax's stages (ADR 0029 decision 7): plan_first off starts
+/// a codemax session in the usual mode; switching off approval's switch
+/// reaches an open idle session at once (every mode on the plan model); the
+/// page shows the values and the handback stats.
+#[tokio::test(flavor = "multi_thread")]
+async fn codemax_stages_reach_new_and_open_sessions() {
+    let home = TempDir::new().unwrap();
+    let ws = workspace("sample-repo");
+    let socket = home.path().join("d.sock");
+    let daemon = Daemon::serve(ServeOptions {
+        config: DaemonConfig {
+            home: home.path().to_owned(),
+            token: TOKEN.to_owned(),
+            redaction_key: Some([9; 32]),
+            safe: false,
+            credentials: None,
+        },
+        socket: Some(socket.clone()),
+        websocket: false,
+        write_runtime_info: false,
+    })
+    .await
+    .unwrap();
+    let (client, _notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
+    // A ledger line, as a guard writes it.
+    let data = home.path().join("data/pdh.codemax-guard");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("handbacks.jsonl"),
+        "{\"turn\":1,\"implement\":\"b/mock-b\",\"handbacks\":[{\"signal\":\"repeat\"}],\"finished_by\":\"planner\",\"date\":\"2026-11-25\"}\n",
+    )
+    .unwrap();
+    let page = client
+        .call(proto::SettingsGeneral {
+            general: json!({ "codemax": { "plan": "a/mock-a", "implement": "b/mock-b",
+                                          "plan_first": false, "max_handbacks": 1,
+                                          "friction": { "sensitivity": "high" } } }),
+        })
+        .await
+        .unwrap();
+    let cm = &page["codemax"];
+    assert_eq!(
+        (
+            cm["plan_first"].clone(),
+            cm["review"].clone(),
+            cm["max_handbacks"].clone()
+        ),
+        (json!(false), json!(true), json!(1)),
+        "{cm}"
+    );
+    assert_eq!(cm["friction"], json!({ "sensitivity": "high" }));
+    assert_eq!(page["codemax_stats"]["models"][0]["planner_finished"], 1);
+    let saved = std::fs::read_to_string(home.path().join("settings.toml")).unwrap();
+    assert!(
+        saved.contains("plan_first = false") && saved.contains("[codemax.friction]"),
+        "{saved}"
+    );
+
+    let created = client
+        .call(proto::SessionCreate {
+            profile: router_profile(home.path()),
+            workspace: ws.path().to_owned(),
+            env: Default::default(),
+            title: None,
+            patches: Vec::new(),
+            safe: false,
+            agent: None,
+            codemax: Some(true),
+        })
+        .await
+        .unwrap();
+    let id = created.session_id.clone();
+    let settings = client
+        .call(proto::SessionSettings {
+            session_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(settings["mode"], "ask", "plan_first off: no plan mode");
+    assert_eq!(routed_models(&created.log)[0], "b/mock-b");
+    let profile = |log: &Path| -> pdh_daemon::profile::Profile {
+        let text = std::fs::read_to_string(log.parent().unwrap().join("profile.toml")).unwrap();
+        toml::from_str(&text).unwrap()
+    };
+    let guard = profile(&created.log)
+        .entry("codemax_guard")
+        .map(|e| e.config.clone())
+        .expect("the guard");
+    assert_eq!(
+        (guard["max_handbacks"].clone(), guard["sensitivity"].clone()),
+        (json!(1), json!("high"))
+    );
+
+    // Approval that doesn't switch: the open (idle) session moves to the
+    // plan model now.
+    client
+        .call(proto::SettingsGeneral {
+            general: json!({ "codemax": { "switch_on_approval": false } }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(routed_models(&created.log)[0], "a/mock-a");
+    let guard = profile(&created.log)
+        .entry("codemax_guard")
+        .unwrap()
+        .config
+        .clone();
+    assert_eq!(
+        (guard["implement"].clone(), guard["handback"].clone()),
+        (json!("a/mock-a"), json!(false))
+    );
+    daemon.shutdown().await;
+}
+
 /// The header's mode (ADR 0027): set for every session, open idle ones
 /// switch and new ones start in it; plan is per session and refused here.
 #[tokio::test(flavor = "multi_thread")]

@@ -1,5 +1,6 @@
-//! `stats` (docs/adr/0029, decision 9): the handback ledger summed per
-//! implement model. One JSON line per turn the implement model drove.
+//! Codemax's handback ledger (docs/adr/0029, decision 9), summed per
+//! implement model: shared by the guard (its `stats` method), the daemon
+//! (Settings → Codemax) and `pdh codemax stats`.
 
 use std::collections::BTreeMap;
 
@@ -82,6 +83,69 @@ pub fn sum(ledger: &str, since: Option<&str>, implement: Option<&str>) -> Value 
     json!({ "models": models, "turns": total })
 }
 
+/// The ledger's file in the guard's data folder.
+pub const LEDGER: &str = "handbacks.jsonl";
+
+/// [`sum`]'s answer as a text table, one row per implement model: what
+/// `pdh codemax stats` prints.
+pub fn table(stats: &Value) -> String {
+    let models = stats["models"].as_array().cloned().unwrap_or_default();
+    if models.is_empty() {
+        return "No codemax turns recorded yet.\n".into();
+    }
+    let n = |v: &Value| v.as_u64().unwrap_or(0);
+    let mut rows = vec![[
+        "implement".to_owned(),
+        "turns".into(),
+        "handed back".into(),
+        "planner finished".into(),
+        "delegated".into(),
+        "failed".into(),
+        "signals".into(),
+        "reviews".into(),
+    ]];
+    for m in &models {
+        let counts = |v: &Value| {
+            v.as_object()
+                .map(|o| {
+                    o.iter()
+                        .map(|(k, c)| format!("{k} {}", n(c)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default()
+        };
+        rows.push([
+            m["implement"].as_str().unwrap_or("?").to_owned(),
+            n(&m["turns"]).to_string(),
+            format!(
+                "{} ({:.0}%)",
+                n(&m["with_handback"]),
+                m["rate"].as_f64().unwrap_or(0.0) * 100.0
+            ),
+            n(&m["planner_finished"]).to_string(),
+            n(&m["delegated"]).to_string(),
+            n(&m["failed"]).to_string(),
+            counts(&m["signals"]),
+            counts(&m["reviews"]),
+        ]);
+    }
+    let widths: Vec<usize> = (0..8)
+        .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
+        .collect();
+    let mut out = String::new();
+    for r in &rows {
+        let cells: Vec<String> = r
+            .iter()
+            .zip(&widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        out.push_str(cells.join("  ").trim_end());
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +202,26 @@ mod tests {
         assert_eq!(recent["turns"], 2);
         assert_eq!(recent["models"].as_array().unwrap().len(), 1);
         assert_eq!(recent["models"][0]["planner_finished"], 0);
+    }
+
+    #[test]
+    fn the_table_has_a_row_per_model() {
+        let ledger = [
+            line("local/inkling", "2026-11-24", &["repeat"], "planner"),
+            line("local/inkling", "2026-11-24", &[], "implementer"),
+        ]
+        .join("\n");
+        let text = table(&sum(&ledger, None, None));
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with("implement"), "{text}");
+        assert!(lines[1].starts_with("local/inkling  2"), "{text}");
+        assert!(
+            lines[1].contains("1 (50%)") && lines[1].contains("repeat 1"),
+            "{text}"
+        );
+        assert_eq!(
+            table(&sum("", None, None)),
+            "No codemax turns recorded yet.\n"
+        );
     }
 }

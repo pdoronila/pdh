@@ -253,6 +253,24 @@ impl Root {
                 Item::Note(n) => {
                     col.child(div().text_xs().text_color(theme::dim()).child(n.clone()))
                 }
+                // Codemax (ADR 0029): a rule with the handback, delegation
+                // or verdict on it.
+                Item::Codemax(text) => col.child(
+                    div()
+                        .id(SharedString::from(format!("codemax-{item_key}")))
+                        .debug_selector({
+                            let k = item_key.clone();
+                            move || format!("codemax-{k}")
+                        })
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme::yellow())
+                        .child(div().h(px(1.)).w(px(24.)).flex_none().bg(theme::border()))
+                        .child(div().flex_none().max_w(px(720.)).child(text.clone()))
+                        .child(div().h(px(1.)).flex_1().bg(theme::border())),
+                ),
                 // Sent while the turn ran: your message, marked as a steer.
                 Item::Steer(text) => col.child(
                     div().flex().flex_col().items_end().child(

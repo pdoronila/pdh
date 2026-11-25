@@ -41,7 +41,6 @@ wit_bindgen::generate!({
 });
 
 pub mod fold;
-pub mod stats;
 
 use std::cell::RefCell;
 use std::io::Write as _;
@@ -361,7 +360,7 @@ fn dispatch(method: &str, args: &Value) -> Result<(Value, Vec<String>), String> 
         "stats" => {
             let text = std::fs::read_to_string(LEDGER).unwrap_or_default();
             (
-                stats::sum(&text, args["since"].as_str(), args["implement"].as_str()),
+                pdh_codemax::sum(&text, args["since"].as_str(), args["implement"].as_str()),
                 Vec::new(),
             )
         }

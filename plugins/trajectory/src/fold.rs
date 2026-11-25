@@ -23,6 +23,10 @@ pub const TOPICS: &[&str] = &[
     "session.turn.failed",
     "session.turn.cancelled",
     "budget.exceeded",
+    "codemax.escalated",
+    "codemax.handoff",
+    "codemax.delegated",
+    "codemax.reviewed",
 ];
 
 /// Rows and spans kept; older ones are dropped.
@@ -42,6 +46,8 @@ pub enum Kind {
     Assistant,
     Tool,
     Subagent,
+    /// A codemax handback, delegation or review verdict (ADR 0029).
+    Codemax,
     Error,
 }
 
@@ -54,6 +60,7 @@ impl Kind {
             Kind::Assistant => "ASSISTANT",
             Kind::Tool => "TOOL",
             Kind::Subagent => "SUBAGENT",
+            Kind::Codemax => "CODEMAX",
             Kind::Error => "ERROR",
         }
     }
@@ -65,6 +72,7 @@ impl Kind {
             Kind::Assistant => "model",
             Kind::Tool => "tool",
             Kind::Subagent => "subagent",
+            Kind::Codemax => "warn",
             Kind::Error => "error",
         }
     }
@@ -75,7 +83,7 @@ impl Kind {
 pub enum Show {
     #[default]
     All,
-    /// USER, ASSISTANT and ERROR rows.
+    /// USER, ASSISTANT, CODEMAX and ERROR rows.
     Turns,
     /// TOOL rows.
     Calls,
@@ -94,7 +102,10 @@ impl Show {
     fn keeps(self, kind: Kind) -> bool {
         match self {
             Show::All => true,
-            Show::Turns => matches!(kind, Kind::User | Kind::Assistant | Kind::Error),
+            Show::Turns => matches!(
+                kind,
+                Kind::User | Kind::Assistant | Kind::Codemax | Kind::Error
+            ),
             Show::Calls => kind == Kind::Tool,
             Show::Subcalls => kind == Kind::Subagent,
         }
@@ -171,6 +182,8 @@ pub struct Fold {
     subs: HashMap<String, Sub>,
     model_calls: u64,
     tool_calls: u64,
+    /// The last codemax row, which a handoff's brief joins.
+    codemax_row: Option<u64>,
     pub show: Show,
     pub collapse_context: bool,
 }
@@ -307,9 +320,69 @@ impl Fold {
                 );
                 self.push_row(Kind::Error, 0, &text, String::new());
             }
+            "codemax.escalated" => {
+                let signal = str_of(&p["signal"]);
+                let text = format!(
+                    "Handed to the plan model · {signal}\n{}",
+                    serde_json::to_string_pretty(&p["evidence"]).unwrap_or_default()
+                );
+                let step = p["step"].as_u64().unwrap_or(0);
+                self.codemax_row =
+                    Some(self.push_row(Kind::Codemax, 0, &text, format!("step {step}")));
+                self.mark(ts, format!("handback: {signal}"));
+            }
+            // The planner's brief: the handback row's detail.
+            "codemax.handoff" if p["to"] == "plan" => {
+                let brief = cap(&str_of(&p["brief"]), DETAIL_CAP);
+                if let Some(row) = self.codemax_row.and_then(|id| self.row_mut(id)) {
+                    row.detail = format!(
+                        "{}\n\nBrief to {}:\n{brief}",
+                        row.detail,
+                        str_of(&p["model"])
+                    );
+                }
+            }
+            "codemax.delegated" => {
+                let text = format!(
+                    "Handed back to the implement model\n{}",
+                    str_of(&p["instructions"])
+                );
+                self.codemax_row = Some(self.push_row(Kind::Codemax, 0, &text, String::new()));
+                self.mark(ts, "delegated".into());
+            }
+            "codemax.reviewed" => {
+                let verdict = p["verdict"].as_str().unwrap_or("no verdict").to_owned();
+                let findings = p["findings"].as_array().cloned().unwrap_or_default();
+                let mut text = format!(
+                    "Review {} of {} · {verdict}",
+                    p["round"].as_u64().unwrap_or(1),
+                    p["of"].as_u64().unwrap_or(1)
+                );
+                for f in &findings {
+                    text.push_str(&format!("\n{}", one_line(&f.to_string(), TEXT_CAP)));
+                }
+                let meta = match findings.len() {
+                    0 => String::new(),
+                    1 => "1 finding".into(),
+                    n => format!("{n} findings"),
+                };
+                let row = self.push_row(Kind::Codemax, 0, &text, meta);
+                if verdict == "block"
+                    && let Some(r) = self.row_mut(row)
+                {
+                    r.error = true;
+                }
+                self.mark(ts, format!("review: {verdict}"));
+            }
             _ => {}
         }
         true
+    }
+
+    /// A codemax moment on the model lane: a short span at `ts`.
+    fn mark(&mut self, ts: i64, label: String) {
+        let id = self.push_span(Lane::Model, ts, "warn", label);
+        self.close_span(id, ts + 1);
     }
 
     /// Runs a toolbar command.
@@ -1192,6 +1265,75 @@ mod tests {
             session().render(),
             golden["tree"],
             "update fixtures/views/trajectory.json"
+        );
+    }
+
+    #[test]
+    fn codemax_handbacks_and_reviews_are_rows_and_marks() {
+        let mut f = Fold::default();
+        let events = [
+            ev(1, 0, "session.user", json!({ "text": "fix it" })),
+            ev(
+                2,
+                100,
+                "codemax.escalated",
+                json!({ "turn": 1, "signal": "repeat", "evidence": { "tool": "edit.replace", "times": 3 }, "step": 4 }),
+            ),
+            ev(
+                3,
+                110,
+                "codemax.handoff",
+                json!({ "turn": 1, "to": "plan", "model": "claude-plan/claude-opus-5-5", "brief": "The plan: X" }),
+            ),
+            ev(
+                4,
+                900,
+                "codemax.delegated",
+                json!({ "turn": 1, "instructions": "Change a" }),
+            ),
+            ev(
+                5,
+                1500,
+                "codemax.reviewed",
+                json!({ "turn": 2, "of": 2, "round": 1, "verdict": "block", "findings": [{ "file": "a.rs" }] }),
+            ),
+        ];
+        for e in &events {
+            f.apply(e);
+        }
+        let tree = f.render();
+        let rows = entries(&tree);
+        let codemax: Vec<_> = rows.iter().filter(|r| r.0 == "CODEMAX").collect();
+        assert_eq!(codemax.len(), 3);
+        assert_eq!(codemax[0].2, "Handed to the plan model · repeat");
+        assert_eq!(
+            (codemax[0].1.as_str(), codemax[0].5.as_str()),
+            ("warn", "step 4")
+        );
+        assert_eq!(codemax[1].2, "Handed back to the implement model");
+        assert_eq!(codemax[2].2, "Review 1 of 2 · block");
+        assert_eq!(
+            (codemax[2].1.as_str(), codemax[2].5.as_str()),
+            ("error", "1 finding")
+        );
+        let detail = tree["children"]
+            .as_array()
+            .and_then(|c| c.iter().find(|c| c["tag"] == "CODEMAX"))
+            .map(|c| c["detail"].as_str().unwrap_or("").to_owned())
+            .unwrap_or_default();
+        assert!(
+            detail.contains("\"times\": 3") && detail.contains("The plan: X"),
+            "{detail}"
+        );
+        let labels = tree.to_string();
+        assert!(labels.contains("handback: repeat") && labels.contains("review: block"));
+        f.command("filter", &json!({ "show": "turns" })).unwrap();
+        assert_eq!(
+            entries(&f.render())
+                .iter()
+                .filter(|r| r.0 == "CODEMAX")
+                .count(),
+            3
         );
     }
 }

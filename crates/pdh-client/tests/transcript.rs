@@ -98,3 +98,79 @@ proptest! {
         prop_assert_eq!(t, whole);
     }
 }
+
+/// Codemax (ADR 0029): a handback, a delegation and a review are dividers
+/// in the turn, and `model.selected {by: codemax}` says who drives.
+#[test]
+fn codemax_handbacks_and_reviews_are_dividers_and_the_driver_follows() {
+    use pdh_client::Driver;
+    use serde_json::json;
+    let events = std::cell::RefCell::new(fixture());
+    let push = |topic: &str, payload: serde_json::Value| {
+        let mut events = events.borrow_mut();
+        let mut e = events[0].clone();
+        e.seq = events.last().unwrap().seq + 1;
+        e.topic = topic.into();
+        e.payload = payload;
+        events.push(e);
+    };
+    push("session.user", json!({ "text": "fix it" }));
+    push(
+        "model.routed",
+        json!({ "provider": "local", "model": "inkling" }),
+    );
+    push(
+        "codemax.escalated",
+        json!({ "turn": 2, "signal": "repeat", "evidence": { "tool": "edit.replace", "times": 3 }, "step": 4 }),
+    );
+    push(
+        "model.selected",
+        json!({ "provider": "claude-plan", "model": "claude-opus-5-5", "by": "codemax" }),
+    );
+    let t = Transcript::from_events(events.borrow().iter());
+    assert_eq!(
+        t.codemax,
+        Driver::TookOver("claude-plan/claude-opus-5-5".into())
+    );
+    assert_eq!(t.routed.as_deref(), Some("local/inkling"));
+    push(
+        "codemax.delegated",
+        json!({ "turn": 2, "instructions": "\nChange fn a in src/lib.rs\nthen test" }),
+    );
+    push(
+        "model.selected",
+        json!({ "provider": null, "cleared": true, "by": "codemax" }),
+    );
+    push(
+        "model.selected",
+        json!({ "provider": "claude-plan", "model": "claude-opus-5-5", "by": "codemax", "purpose": "review" }),
+    );
+    push(
+        "codemax.reviewed",
+        json!({ "turn": 3, "of": 2, "round": 1, "verdict": "changes", "findings": [{}, {}] }),
+    );
+    let t = Transcript::from_events(events.borrow().iter());
+    assert_eq!(
+        t.codemax,
+        Driver::Reviewing("claude-plan/claude-opus-5-5".into())
+    );
+    let dividers: Vec<&str> = t
+        .turns
+        .last()
+        .unwrap()
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Codemax(line) => Some(line.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        dividers,
+        [
+            "Handed to the plan model · repeat: times 3, tool edit.replace",
+            "Handed back to the implement model · Change fn a in src/lib.rs",
+            "Review 1 of 2 · changes · 2 findings",
+        ]
+    );
+}

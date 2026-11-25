@@ -1284,6 +1284,17 @@ pub use pdh_client::sessions::{depth, nest};
 
 /// `/settings` in one line: each CLI's login, keys saved, plugins off. Full
 /// editing is the GUI's Settings page (Cmd-,).
+/// The codemax stage in the status line (ADR 0029 decision 8).
+pub fn codemax_status(mode: &str, driver: &pdh_client::Driver) -> String {
+    let short = |m: &str| m.rsplit('/').next().unwrap_or(m).to_owned();
+    match driver {
+        pdh_client::Driver::Reviewing(m) => format!("codemax · reviewing on {}", short(m)),
+        pdh_client::Driver::TookOver(m) => format!("codemax · {} took over", short(m)),
+        pdh_client::Driver::Mode if mode == "plan" => "codemax · planning".into(),
+        pdh_client::Driver::Mode => "codemax · implementing".into(),
+    }
+}
+
 pub fn settings_summary(page: &serde_json::Value) -> String {
     let list = |k: &str| page[k].as_array().cloned().unwrap_or_default();
     let clis: Vec<String> = list("clis")
@@ -1309,8 +1320,28 @@ pub fn settings_summary(page: &serde_json::Value) -> String {
         .collect();
     let ticked = list("models").len();
     let cm = &page["codemax"];
+    let stages_off: Vec<&str> = ["plan_first", "switch_on_approval", "handback", "review"]
+        .into_iter()
+        .filter(|k| cm[*k] == false)
+        .collect();
+    let stats = &page["codemax_stats"];
+    let handed: u64 = stats["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["with_handback"].as_u64())
+        .sum();
+    let mut extra = String::new();
+    if !stages_off.is_empty() {
+        extra.push_str(&format!(" · codemax stages off: {}", stages_off.join(", ")));
+    }
+    if let Some(turns) = stats["turns"].as_u64().filter(|t| *t > 0) {
+        extra.push_str(&format!(
+            " · handed back {handed} of {turns} turns (pdh codemax stats)"
+        ));
+    }
     format!(
-        "{} · {keys} provider key(s) saved · plugins off: {} · models shown: {} · codemax {} → {}{} · edit in the GUI (Cmd-,)",
+        "{} · {keys} provider key(s) saved · plugins off: {} · models shown: {} · codemax {} → {}{}{extra} · edit in the GUI (Cmd-,)",
         clis.join(", "),
         if off.is_empty() {
             "none".into()

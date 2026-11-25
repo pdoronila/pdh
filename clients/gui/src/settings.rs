@@ -6,7 +6,8 @@
 //! (`settings.*`), which answers with the whole page after each change.
 //! Models (ADR 0025): each provider's Models button lists what it reaches;
 //! ticked models are all the model pickers show, and the Models section
-//! picks codemax's plan and implement models.
+//! holds codemax's card (`settings/codemax.rs`): its models, stages,
+//! limits, friction rules and handback stats (ADR 0029).
 
 use std::collections::HashMap;
 
@@ -18,6 +19,8 @@ use crate::bridge::Cmd;
 use crate::input::TextInput;
 use crate::theme;
 use crate::window::{Root, button};
+
+mod codemax;
 
 /// The page's sections, in order.
 pub const SECTIONS: [&str; 6] = [
@@ -42,6 +45,8 @@ pub struct SettingsState {
     pub inputs: HashMap<String, Entity<TextInput>>,
     /// The provider whose model list is open under its card.
     pub models_open: Option<String>,
+    /// Codemax's per-signal thresholds are shown.
+    pub codemax_advanced: bool,
 }
 
 /// The fields each provider card has: `(key, env or general key, label,
@@ -745,64 +750,15 @@ impl Root {
             );
         }
         let cm = &page["codemax"];
-        let plan = cm["plan"].as_str().unwrap_or_default().to_owned();
-        let implement = cm["implement"].as_str().unwrap_or_default().to_owned();
-        let on = cm["on_by_default"] == true;
-        let choices = codemax_choices(&ticked, &plan, &implement);
-        let mut codemax = card("Codemax").child(dim(
-            "Plan on a bigger model, implement on a cheaper one. A codemax session starts in plan mode on the plan model; approving the plan (or any mode but plan) routes to the implement model. Switch it per session in the New session dialog or the header's Codemax chip.",
-        ));
-        codemax = codemax.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(toggle("codemax-default", on, true).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.send(Cmd::SettingsGeneral(
-                            json!({ "codemax": { "on_by_default": !on } }),
-                        ));
-                        cx.notify();
-                    },
-                )))
-                .child(line(
-                    "Codemax on for new sessions (and the dialog's default)",
-                )),
+        let choices = codemax_choices(
+            &ticked,
+            &[
+                cm["plan"].as_str().unwrap_or_default(),
+                cm["implement"].as_str().unwrap_or_default(),
+                cm["review_model"].as_str().unwrap_or_default(),
+            ],
         );
-        for (role, title, current) in [
-            ("plan", "Plan model", &plan),
-            ("implement", "Implement model", &implement),
-        ] {
-            let mut row = div().flex().flex_wrap().gap_2();
-            for id in &choices {
-                let chosen = id == current;
-                let (r, pick) = (role.to_owned(), id.clone());
-                row = row.child(
-                    button(
-                        &format!("codemax-{role}-{id}"),
-                        id,
-                        if chosen {
-                            theme::accent()
-                        } else {
-                            theme::dim()
-                        },
-                    )
-                    .debug_selector({
-                        let key = format!("codemax-{role}-{id}");
-                        move || key.clone()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.send(Cmd::SettingsGeneral(
-                            json!({ "codemax": { r.clone(): pick.clone() } }),
-                        ));
-                        cx.notify();
-                    })),
-                );
-            }
-            codemax = codemax
-                .child(dim(&format!("{title} · now {current}")))
-                .child(row);
-        }
+        let codemax = self.codemax_card(page, &choices, cx);
         div()
             .flex()
             .flex_col()
@@ -1156,7 +1112,7 @@ fn picked_ids(page: &Value) -> Vec<String> {
 
 /// What codemax's pickers offer: the ticked models (or Claude's on the
 /// plan when none are), plus the current choices.
-fn codemax_choices(ticked: &[String], plan: &str, implement: &str) -> Vec<String> {
+fn codemax_choices(ticked: &[String], current: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = if ticked.is_empty() {
         [
             "claude-plan/claude-opus-5-5",
@@ -1168,7 +1124,7 @@ fn codemax_choices(ticked: &[String], plan: &str, implement: &str) -> Vec<String
     } else {
         ticked.to_vec()
     };
-    for c in [plan, implement] {
+    for &c in current {
         if !c.is_empty() && !out.iter().any(|o| o == c) {
             out.push(c.to_owned());
         }
@@ -1235,7 +1191,7 @@ mod tests {
     #[test]
     fn codemax_offers_the_ticked_models_and_the_current_choices() {
         assert_eq!(
-            codemax_choices(&[], "claude-plan/claude-opus-5-5", "openrouter/x"),
+            codemax_choices(&[], &["claude-plan/claude-opus-5-5", "openrouter/x", ""]),
             [
                 "claude-plan/claude-opus-5-5",
                 "claude-plan/claude-sonnet-5-5",
@@ -1244,7 +1200,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            codemax_choices(&["a/1".into()], "a/1", "b/2"),
+            codemax_choices(&["a/1".into()], &["a/1", "b/2"]),
             ["a/1", "b/2"]
         );
         assert_eq!(

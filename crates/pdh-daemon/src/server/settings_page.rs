@@ -102,9 +102,8 @@ impl Sessions {
             "patches": patches,
             "budgets": s.budgets(),
             "models": s.models,
-            "codemax": { "on_by_default": s.codemax.on_by_default,
-                         "plan": s.codemax.plan_model(),
-                         "implement": s.codemax.implement_model() },
+            "codemax": s.codemax.page(),
+            "codemax_stats": crate::settings::codemax_stats(home, None),
             "general": { "default_profile": s.default_profile.clone().unwrap_or_else(|| "coding".into()),
                          "default_mode": s.default_mode.clone().unwrap_or_else(|| "ask".into()),
                          "profiles": profiles, "aws": s.aws, "clis": s.clis, "local": s.local },
@@ -199,17 +198,14 @@ impl Sessions {
                 s.aws.profile = text(p);
             }
         }
-        if let Some(c) = general.get("codemax") {
-            if let Some(on) = c.get("on_by_default").and_then(Value::as_bool) {
-                s.codemax.on_by_default = on;
+        let codemax_changed = match general.get("codemax") {
+            Some(c) => {
+                let before = s.codemax.clone();
+                s.codemax.set(c)?;
+                s.codemax != before
             }
-            if let Some(m) = c.get("plan") {
-                s.codemax.plan = text(m);
-            }
-            if let Some(m) = c.get("implement") {
-                s.codemax.implement = text(m);
-            }
-        }
+            None => false,
+        };
         if let Some(l) = general.get("local") {
             // Fields left out keep what was saved; an empty one clears it.
             let mut local = s.local.clone();
@@ -247,6 +243,13 @@ impl Sessions {
             }
         }
         s.save(&self.config.home)?;
+        // Codemax sessions pick the change up now, or when their turn ends
+        // (ADR 0029 decision 7).
+        if codemax_changed {
+            for running in self.loaded().await {
+                running.refresh_codemax(&self.config.home).await;
+            }
+        }
         if let Some(mode) = apply_mode {
             for running in self.loaded().await {
                 running.set_mode(&self.config.home, &mode).await;

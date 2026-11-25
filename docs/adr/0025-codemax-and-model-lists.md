@@ -2,6 +2,8 @@
 
 Status: accepted (2026-11-22). Supersedes ADR 0018's `codemaxing` profile.
 
+Extended by ADR 0029: `[codemax]` in `settings.toml` also holds the review model, four stage switches (`plan_first`, which decides whether turning codemax on enters plan mode; `switch_on_approval`, which decides the non-plan modes' model), the limits and `[codemax.friction]`.
+
 ## Context
 - **Codemaxing was buried in a profile.** `profiles/codemaxing.toml` (`coding` plus `default_mode = "plan"` and the router's `mode_models`) meant picking a different profile for each kind of work.
 - **A pick broke it.** A model picked with `/model` or the picker is a `model.selected` override the router ranks first. After a pick, approving a plan no longer moved the session to Sonnet.

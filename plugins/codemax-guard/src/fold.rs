@@ -103,19 +103,23 @@ impl Config {
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        // Handback off (decision 7's stage switch): no signal fires and the
+        // implementer has no codemax.escalate; reviews still run.
+        let on = v["handback"].as_bool().unwrap_or(true);
+        let when = |x: Option<u32>| x.filter(|_| on);
         Config {
             implement,
             plan,
             mode: v["mode"].as_str().unwrap_or("ask").to_owned(),
             max_steps: v["max_steps"].as_u64().filter(|n| *n > 0).unwrap_or(40),
             max_handbacks: v["max_handbacks"].as_u64().map_or(2, |n| n as u32),
-            repeat: count("repeat", preset.0),
-            churn_edits: count("churn_edits", preset.1),
-            churn_revert: v["churn_revert"].as_bool().unwrap_or(true),
-            same_failure: count("same_failure", preset.2),
-            error_streak: count("error_streak", preset.3),
-            budget,
-            asked: v["asked"].as_bool().unwrap_or(true),
+            repeat: when(count("repeat", preset.0)),
+            churn_edits: when(count("churn_edits", preset.1)),
+            churn_revert: on && v["churn_revert"].as_bool().unwrap_or(true),
+            same_failure: when(count("same_failure", preset.2)),
+            error_streak: when(count("error_streak", preset.3)),
+            budget: budget.filter(|_| on),
+            asked: on && v["asked"].as_bool().unwrap_or(true),
             review: v["review"].as_bool().unwrap_or(true),
             review_model: v["review_model"]
                 .as_str()
