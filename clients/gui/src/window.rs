@@ -418,6 +418,10 @@ pub struct Root {
     pub(crate) chat: Entity<ChatPane>,
     /// Repaints for terminal output, which leave the chat alone.
     pub(crate) tick: Entity<Tick>,
+    /// When the animation last laid the chat out (`animate`).
+    anim_chat: Option<Instant>,
+    /// Each running call's live-output box, by call id (`tool_view`).
+    pub(crate) live_scroll: std::cell::RefCell<HashMap<String, ScrollHandle>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -478,6 +482,17 @@ impl Root {
             }
         })
         .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(crate::activity::ANIM_TICK)
+                    .await;
+                if this.update(cx, |this, cx| this.animate(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let focus = cx.focus_handle();
         composer.read(cx).focus_handle(cx).focus(window);
         let mut ui = GuiState::load(&home);
@@ -494,6 +509,8 @@ impl Root {
         Self {
             chat,
             tick,
+            anim_chat: None,
+            live_scroll: Default::default(),
             home,
             cmds,
             sessions: Vec::new(),
@@ -573,6 +590,32 @@ impl Root {
 
     pub(crate) fn running(&self) -> bool {
         self.transcript().is_some_and(Transcript::running)
+    }
+
+    /// Repaints the spinners, dots and timers while something runs;
+    /// nothing when idle. The open session's chat is laid out again at
+    /// most every [`crate::activity::CHAT_ANIM`]; the rest repaints through
+    /// `tick`, which leaves the cached chat alone.
+    fn animate(&mut self, cx: &mut Context<Self>) {
+        let busy = self.transcripts.values().any(Transcript::running)
+            || self
+                .sessions
+                .iter()
+                .any(|s| s.state == proto::SessionState::Running);
+        if !busy {
+            return;
+        }
+        let now = Instant::now();
+        if self.running()
+            && self
+                .anim_chat
+                .is_none_or(|t| now.saturating_duration_since(t) >= crate::activity::CHAT_ANIM)
+        {
+            self.anim_chat = Some(now);
+            cx.notify();
+        } else {
+            self.tick.update(cx, |_, cx| cx.notify());
+        }
     }
 
     pub(crate) fn info(&self, id: &str) -> Option<&proto::SessionInfo> {
@@ -2238,7 +2281,7 @@ impl Root {
 
 /// Whether the transcript is scrolled to (or within a few pixels of) the
 /// end.
-fn at_bottom(scroll: &ScrollHandle) -> bool {
+pub(crate) fn at_bottom(scroll: &ScrollHandle) -> bool {
     let max: f32 = scroll.max_offset().height.into();
     let y: f32 = scroll.offset().y.into();
     -y >= max - 24.
@@ -4102,6 +4145,85 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(renders(cx) > before, "a chat event repaints the chat");
+    }
+
+    #[gpui::test]
+    fn the_animation_costs_nothing_idle_and_bounds_the_chat_while_running(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx)
+        });
+        paint(cx);
+        let renders =
+            |cx: &mut VisualTestContext| h.root.update(cx, |root, cx| root.chat.read(cx).renders);
+        let before = renders(cx);
+        cx.executor().advance_clock(crate::activity::ANIM_TICK * 10);
+        cx.run_until_parked();
+        assert_eq!(renders(cx), before, "idle: no repaints");
+        running(&h.root, cx);
+        paint(cx);
+        let before = renders(cx);
+        cx.executor().advance_clock(crate::activity::ANIM_TICK * 10);
+        cx.run_until_parked();
+        // Ten ticks in well under CHAT_ANIM of wall time: one chat layout,
+        // the rest through `tick`.
+        let after = renders(cx);
+        assert!(after > before, "the running chat animates");
+        assert!(after - before <= 2, "{} chat layouts", after - before);
+    }
+
+    #[gpui::test]
+    fn a_running_tool_shows_its_live_output_until_it_finishes(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        running(&h.root, cx);
+        paint(cx);
+        assert!(
+            cx.debug_bounds("turn-working").is_some(),
+            "a running turn with nothing else moving says it works"
+        );
+        let send =
+            |seq: u64, topic: &str, payload: serde_json::Value, cx: &mut VisualTestContext| {
+                h.root.update(cx, |root, cx| {
+                    root.receive(Update::Event("s".into(), event(seq, topic, payload)), cx);
+                });
+            };
+        let call = json!({ "call_id": "c1", "name": "shell.exec", "input": { "cmd": "make" } });
+        send(2, "tool.call.requested", call, cx);
+        send(3, "tool.call.started", json!({ "call_id": "c1" }), cx);
+        for i in 0..12 {
+            let text = format!("\u{1b}[32mline {i}\u{1b}[0m");
+            send(
+                4 + i,
+                "tool.call.output",
+                json!({ "call_id": "c1", "text": text }),
+                cx,
+            );
+        }
+        paint(cx);
+        let live = cx.debug_bounds("live-c1").expect("the live output box");
+        assert!(f32::from(live.size.height) < 120., "5 lines high: {live:?}");
+        assert!(
+            h.root
+                .read_with(cx, |r, _| r.live_scroll.borrow().contains_key("c1"))
+        );
+        send(
+            20,
+            "tool.call.finished",
+            json!({ "call_id": "c1", "status": "ok", "output": "done" }),
+            cx,
+        );
+        paint(cx);
+        // gpui 0.2.2 never clears a frame's debug bounds, so a box once
+        // drawn stays listed; the box's scroll handle goes only when a
+        // render leaves the box out.
+        assert!(h.root.read_with(cx, |r, _| {
+            let turn = r.transcript().unwrap().turns.last().unwrap();
+            matches!(&turn.items[..], [pdh_client::Item::Tool(c)] if c.status.is_some())
+        }));
+        assert!(
+            h.root
+                .read_with(cx, |r, _| r.live_scroll.borrow().is_empty())
+        );
     }
     #[gpui::test]
     fn a_view_form_draws_its_fields_and_submits_what_was_typed(cx: &mut TestAppContext) {

@@ -5,6 +5,8 @@
 //! UI plugin panels, drawn from the same view trees. macOS only for now.
 
 #[cfg(target_os = "macos")]
+mod activity;
+#[cfg(target_os = "macos")]
 mod bridge;
 #[cfg(target_os = "macos")]
 mod chat;

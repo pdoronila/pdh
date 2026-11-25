@@ -143,8 +143,42 @@ impl Root {
             .py_4()
             .flex()
             .flex_col()
+            .children(self.working_line())
             .children(self.view_body(plugin, view, cx))
             .into_any_element()
+    }
+
+    /// Over a `main` view while the open session runs: a spinner, the
+    /// session's time since its first turn, and the running turn's.
+    fn working_line(&self) -> Option<AnyElement> {
+        let t = self.transcript().filter(|t| t.running())?;
+        let turn = t.turns.last()?;
+        let first = t.turns.iter().find(|t| t.number > 0).unwrap_or(turn);
+        let now = chrono::Utc::now();
+        let since =
+            |at: chrono::DateTime<chrono::Utc>| crate::activity::elapsed((now - at).num_seconds());
+        Some(
+            div()
+                .id("main-working")
+                .debug_selector(|| "main-working".into())
+                .flex()
+                .gap_2()
+                .mb_2()
+                .text_xs()
+                .text_color(theme::dim())
+                .child(
+                    div()
+                        .text_color(theme::green())
+                        .child(crate::activity::spinner()),
+                )
+                .child(format!(
+                    "working · {} total · turn {} {}",
+                    since(first.started),
+                    turn.number,
+                    since(turn.started)
+                ))
+                .into_any_element(),
+        )
     }
 
     /// Tabs over `views`; the chosen one (or the first) is `Some`.

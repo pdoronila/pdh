@@ -310,6 +310,29 @@ impl Root {
                 }
             })
             .unwrap_or_default();
+        // Something always moves while the turn runs: a running tool and
+        // streaming text show their own marks, anything else this line.
+        let moving = match turn.items.last() {
+            Some(Item::Tool(c)) => c.status.is_none(),
+            Some(Item::Text { streaming, .. }) => *streaming,
+            _ => false,
+        };
+        if turn.status == TurnStatus::Running && !moving {
+            let secs = (chrono::Utc::now() - turn.started).num_seconds();
+            col = col.child(
+                div()
+                    .id(SharedString::from(format!("working-{key}")))
+                    .debug_selector(|| "turn-working".into())
+                    .text_xs()
+                    .font_family("Menlo")
+                    .text_color(theme::dim())
+                    .child(format!(
+                        "working {} {}",
+                        crate::activity::dots(),
+                        crate::activity::elapsed(secs)
+                    )),
+            );
+        }
         let footer = match &turn.status {
             TurnStatus::Running => None,
             TurnStatus::Finished => Some((format!("turn {}{took}", turn.number), theme::dim())),
@@ -370,7 +393,7 @@ impl Root {
             None if call.approval.as_ref().is_some_and(|a| a.approved.is_none()) => {
                 ("?", theme::yellow())
             }
-            None => ("…", theme::accent()),
+            None => (crate::activity::dots(), theme::accent()),
             Some("ok") => ("✓", theme::green()),
             Some("cancelled") => ("⊘", theme::yellow()),
             Some(_) => ("✗", theme::red()),
@@ -417,7 +440,7 @@ impl Root {
                             .child(call.summary()),
                     )
                     .child(div().text_xs().text_color(theme::dim()).child(took))
-                    .child(div().text_color(color).child(mark))
+                    .child(div().font_family("Menlo").text_color(color).child(mark))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.expanded.remove(&id) {
                             this.expanded.insert(id.clone());
@@ -425,6 +448,9 @@ impl Root {
                         cx.notify();
                     })),
             );
+        if let Some(live) = self.live_output(call) {
+            el = el.child(live);
+        }
         if open {
             let mut body = div().px_2().pb_2().flex().flex_col().gap_2();
             if let Some((decision, reason)) = &call.policy {
@@ -459,6 +485,61 @@ impl Root {
             el = el.child(body);
         }
         el.into_any_element()
+    }
+}
+
+impl Root {
+    /// Under a running call, even collapsed: the newest lines of its
+    /// streamed output, 5 lines high, following the end unless you scroll
+    /// up in it. Gone (and its scroll handle with it) once the call ends.
+    fn live_output(&self, call: &ToolCall) -> Option<AnyElement> {
+        let waiting = call.approval.as_ref().is_some_and(|a| a.approved.is_none());
+        if call.status.is_some() || waiting || call.output.is_empty() {
+            self.live_scroll.borrow_mut().remove(&call.call_id);
+            return None;
+        }
+        const LINE: f32 = 16.;
+        let text = crate::panels::strip_ansi(&call.output);
+        let lines: Vec<String> = crate::activity::last_lines(&text, 200)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let scroll = self
+            .live_scroll
+            .borrow_mut()
+            .entry(call.call_id.clone())
+            .or_default()
+            .clone();
+        if crate::window::at_bottom(&scroll) {
+            scroll.scroll_to_bottom();
+        }
+        let id = format!("live-{}", call.call_id);
+        Some(
+            div()
+                .id(SharedString::from(id.clone()))
+                .debug_selector(move || id.clone())
+                .track_scroll(&scroll)
+                .overflow_y_scroll()
+                .mx_2()
+                .mb_2()
+                .px_2()
+                .py_1()
+                .h(px(LINE * 5. + 8.))
+                .rounded_md()
+                .bg(theme::code_bg())
+                .font_family("Menlo")
+                .text_xs()
+                .line_height(px(LINE))
+                .text_color(theme::dim())
+                .flex()
+                .flex_col()
+                .children(
+                    lines
+                        .into_iter()
+                        .map(|l| div().flex_none().h(px(LINE)).truncate().child(l)),
+                )
+                .into_any_element(),
+        )
     }
 }
 

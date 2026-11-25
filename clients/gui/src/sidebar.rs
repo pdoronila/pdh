@@ -246,7 +246,7 @@ impl Root {
     /// and for how long; a click opens its session.
     fn agent_row(&self, a: AgentRow, cx: &mut Context<Self>) -> impl IntoElement {
         let (mark, color) = match a.state {
-            State::Working => ("●", theme::green()),
+            State::Working => (crate::activity::spinner(), theme::green()),
             State::Waiting => ("?", theme::yellow()),
             State::Done => ("✓", theme::accent()),
             State::Failed => ("✗", theme::red()),
@@ -560,10 +560,10 @@ fn ago(ts: &str) -> Option<String> {
     })
 }
 
-/// An activity's mark and color.
+/// An activity's mark and color (a spinner while it runs).
 fn mark_of(activity: Activity) -> (&'static str, Hsla) {
     match activity {
-        Activity::Running => ("●", theme::green()),
+        Activity::Running => (crate::activity::spinner(), theme::green()),
         Activity::Waiting => ("?", theme::yellow()),
         Activity::Failed => ("✗", theme::red()),
         Activity::Idle => ("○", theme::accent()),
