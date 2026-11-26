@@ -163,7 +163,9 @@ impl Exec {
     /// the whole group is killed. A `cargo` shim first on PATH records
     /// cargo's lock waits even when the command filters stderr: each one is
     /// emitted as a `notice` output line, listed in `notices` and (unless
-    /// `quiet`) put on top of `output` as `[pdh] cargo: …`.
+    /// `quiet`) put on top of `output` as `[pdh] cargo: …`. A command that
+    /// points `CARGO_TARGET_DIR` (or `--target-dir`) into this checkout or
+    /// the main one gets a warning the same way; it still runs.
     async fn run(&self, args: Value) -> Result<Value, ServiceError> {
         let cmd = args["cmd"]
             .as_str()
@@ -179,6 +181,13 @@ impl Exec {
             .map_or(TAIL_BYTES, |n| (n as usize).min(4 << 20));
 
         let mut notices = NoticeFile::new();
+        let mut warnings = Vec::new();
+        for dir in target_dirs(cmd) {
+            if let Some(checkout) = into_checkout(&dir, &self.workspace).await {
+                warnings.push(target_dir_warning(&checkout));
+            }
+        }
+        warnings.dedup();
         let mut command = Command::new("sh");
         command
             .arg("-c")
@@ -222,6 +231,9 @@ impl Exec {
         };
         let mut tail = String::new();
         let (mut stdout, mut stderr, mut truncated) = (String::new(), String::new(), false);
+        for warning in &warnings {
+            emitter.notice(warning);
+        }
         let mut ticker = tokio::time::interval(NOTICE_POLL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let collect = async {
@@ -280,7 +292,8 @@ impl Exec {
         for notice in notices.poll() {
             emitter.notice(&notice);
         }
-        let notices = std::mem::take(&mut notices.seen);
+        let mut notices = [warnings, std::mem::take(&mut notices.seen)].concat();
+        notices.dedup();
         let output = if quiet {
             tail
         } else {
@@ -314,6 +327,161 @@ fn with_notices(notices: &[String], output: String) -> String {
         }
     }
     head + &output
+}
+
+fn target_dir_warning(checkout: &Path) -> String {
+    format!(
+        "warning: CARGO_TARGET_DIR points into {}: builds there wait on that checkout's \
+         cargo lock and fight its builds; leave it unset (this checkout has its own target/)",
+        checkout.display()
+    )
+}
+
+/// The target dirs `cmd` sets, as written: `CARGO_TARGET_DIR=<p>` (also
+/// after `export`), `--target-dir <p>` and `--target-dir=<p>`.
+fn target_dirs(cmd: &str) -> Vec<String> {
+    let words = shell_words(cmd);
+    let mut out = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        if let Some(dir) = word
+            .strip_prefix("CARGO_TARGET_DIR=")
+            .or_else(|| word.strip_prefix("--target-dir="))
+        {
+            out.push(dir.to_owned());
+        } else if word == "--target-dir"
+            && let Some(dir) = words.get(i + 1)
+        {
+            out.push(dir.clone());
+        }
+    }
+    out.retain(|d| !d.is_empty());
+    out
+}
+
+/// `cmd` split into words roughly as `sh` would: on blanks and `;&|()`,
+/// with quotes removed (no expansion).
+fn shell_words(cmd: &str) -> Vec<String> {
+    let (mut words, mut word, mut quote) = (Vec::new(), String::new(), None);
+    let mut in_word = false;
+    let mut chars = cmd.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') => {
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                }
+            }
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                in_word = true;
+            }
+            (None, '\\') => {
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                    in_word = true;
+                }
+            }
+            (None, c) if c.is_whitespace() || ";&|()".contains(c) => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            (None, c) => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
+}
+
+/// The checkout `dir` (as written in a command run in `workspace`) points
+/// into: the workspace's git toplevel or the main checkout, if either.
+async fn into_checkout(dir: &str, workspace: &Path) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let dir = real(&resolve_dir(dir, workspace, home.as_deref())?);
+    let toplevel = git_path(workspace, &["rev-parse", "--show-toplevel"]).await;
+    let common = git_path(
+        workspace,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .await;
+    let main = common
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    [toplevel, main]
+        .into_iter()
+        .flatten()
+        .map(|c| real(&c))
+        .filter(|c| dir.starts_with(c))
+        .max_by_key(|c| c.components().count())
+}
+
+/// `dir` as an absolute path: `~` and `$HOME` expanded, relative paths
+/// against `workspace`. `None` for anything else with a `$` in it.
+fn resolve_dir(dir: &str, workspace: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let home_rest = ["~", "$HOME", "${HOME}"].iter().find_map(|h| {
+        let rest = dir.strip_prefix(h)?;
+        (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+    });
+    let path = match home_rest {
+        Some(rest) => home?.join(rest.trim_start_matches('/')),
+        None if dir.contains('$') => return None,
+        None => workspace.join(dir),
+    };
+    Some(path)
+}
+
+/// `path` with `.`/`..` dropped and symlinks resolved as far as it exists
+/// (it may not yet: a target dir is made by the build).
+fn real(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other),
+        }
+    }
+    let mut rest = Vec::new();
+    let mut base = clean.as_path();
+    loop {
+        if let Ok(found) = base.canonicalize() {
+            return rest.iter().rev().fold(found, |p, name| p.join(name));
+        }
+        match (base.parent(), base.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                base = parent;
+            }
+            _ => return clean,
+        }
+    }
+}
+
+/// A path git prints for `args` in `dir`, if it does.
+async fn git_path(dir: &Path, args: &[&str]) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let text = text.trim();
+    (out.status.success() && !text.is_empty()).then(|| PathBuf::from(text))
 }
 
 /// The per-call file the cargo shim appends its notices to, read as it grows
@@ -438,6 +606,40 @@ mod tests {
             std::fs::read_dir(&dir).unwrap().count(),
             1,
             "no temp files left"
+        );
+    }
+
+    #[test]
+    fn target_dirs_are_found_however_they_are_set() {
+        assert_eq!(
+            target_dirs(
+                "CARGO_TARGET_DIR='/a b' cargo x; export CARGO_TARGET_DIR=c && \
+                 cargo build --target-dir d|cat; cargo t --target-dir=\"e\""
+            ),
+            ["/a b", "c", "d", "e"]
+        );
+        assert!(target_dirs("cargo build; echo CARGO_TARGET_DIR").is_empty());
+        assert!(target_dirs("CARGO_TARGET_DIR= cargo build").is_empty());
+    }
+
+    #[test]
+    fn target_dirs_resolve_home_and_relative_paths() {
+        let (ws, home) = (Path::new("/w/s"), Some(Path::new("/h")));
+        assert_eq!(resolve_dir("~/t", ws, home).unwrap(), Path::new("/h/t"));
+        assert_eq!(resolve_dir("$HOME/t", ws, home).unwrap(), Path::new("/h/t"));
+        assert_eq!(resolve_dir("~", ws, home).unwrap(), Path::new("/h"));
+        assert_eq!(
+            resolve_dir("../t", ws, home).unwrap(),
+            Path::new("/w/s/../t")
+        );
+        assert_eq!(resolve_dir("/abs", ws, home).unwrap(), Path::new("/abs"));
+        assert!(resolve_dir("$OTHER/t", ws, home).is_none());
+        assert!(resolve_dir("~x/t", ws, home).unwrap().starts_with("/w/s"));
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().canonicalize().unwrap();
+        assert_eq!(
+            real(&dir.path().join("a/../not-yet/target")),
+            real_dir.join("not-yet/target")
         );
     }
 

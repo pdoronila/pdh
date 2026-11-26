@@ -35,9 +35,13 @@ struct Rig {
 
 async fn rig() -> Rig {
     let dir = TempDir::new().unwrap();
-    let log = dir.path().join("log.jsonl");
     let workspace = dir.path().join("ws");
     std::fs::create_dir(&workspace).unwrap();
+    rig_at(dir, workspace).await
+}
+
+async fn rig_at(dir: TempDir, workspace: PathBuf) -> Rig {
+    let log = dir.path().join("log.jsonl");
     let kernel = KernelBuilder::new(&log).start().unwrap();
     kernel
         .mount(Arc::new(HostExec::new(workspace)))
@@ -204,4 +208,83 @@ async fn a_timeout_kills_the_whole_process_group() {
         !alive(pid),
         "the background sleep {pid} outlived the timeout"
     );
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+}
+
+/// A rig whose workspace is a worktree (`wt`) of a repo (`main`).
+async fn worktree_rig() -> (Rig, PathBuf, PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let main = dir.path().join("main");
+    std::fs::create_dir(&main).unwrap();
+    git(&main, &["init", "-q"]);
+    git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let wt = dir.path().join("wt");
+    git(&main, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+    let (main, wt) = (main.canonicalize().unwrap(), wt.canonicalize().unwrap());
+    (rig_at(dir, wt.clone()).await, main, wt)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_dir_into_a_checkout_is_warned_about_but_runs() {
+    let (rig, main, wt) = worktree_rig().await;
+    let into_main = format!(
+        "warning: CARGO_TARGET_DIR points into {}: builds there wait on that checkout's \
+         cargo lock and fight its builds; leave it unset (this checkout has its own target/)",
+        main.display()
+    );
+    let main_target = main.join("target");
+    for (i, cmd) in [
+        format!("CARGO_TARGET_DIR={} echo ran", main_target.display()),
+        "export CARGO_TARGET_DIR=../main/target; echo ran".to_owned(),
+        ": cargo build --target-dir ../main/target; echo ran".to_owned(),
+        ": cargo build --target-dir=\"../main/target\"; echo ran".to_owned(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let call_id = format!("t{i}");
+        let out = rig.run(json!({ "cmd": cmd, "call_id": call_id })).await;
+        assert_eq!(out["notices"], json!([into_main]), "{cmd}: {out}");
+        assert_eq!(out["output"], format!("[pdh] {into_main}\nran\n"), "{cmd}");
+        let streamed: Vec<Value> = rig
+            .outputs(&call_id)
+            .into_iter()
+            .filter(|p| p["stream"] == "notice")
+            .collect();
+        assert_eq!(streamed.len(), 1, "{cmd}: {streamed:?}");
+        assert_eq!(streamed[0]["text"], format!("[pdh] {into_main}\n"));
+    }
+    // Into the worktree itself: named as that checkout.
+    let out = rig
+        .run(json!({ "cmd": "CARGO_TARGET_DIR=target echo ran" }))
+        .await;
+    let notice = out["notices"][0].as_str().unwrap();
+    assert!(
+        notice.starts_with(&format!(
+            "warning: CARGO_TARGET_DIR points into {}:",
+            wt.display()
+        )),
+        "{notice}"
+    );
+    // Elsewhere: no warning.
+    let elsewhere = rig.dir.path().join("elsewhere");
+    let out = rig
+        .run(json!({ "cmd": format!("CARGO_TARGET_DIR={} echo ran", elsewhere.display()) }))
+        .await;
+    assert!(out.get("notices").is_none(), "{out}");
+    assert_eq!(out["output"], "ran\n");
 }
