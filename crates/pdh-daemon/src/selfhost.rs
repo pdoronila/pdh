@@ -9,7 +9,8 @@
 //!   `Cargo.lock`, `.config/`, any file outside a workspace crate, or
 //!   `scope: "workspace"` run everything. The result is recorded by commit
 //!   in `$PDH_HOME/selfhost/checks/<commit>.json` (passes and failures
-//!   alike, keyed by a hash of the scoped test commands and the sweep);
+//!   alike, keyed by a hash of the scoped test commands, their environment
+//!   and timeout, and the sweep);
 //!   checking the same commit with the same commands again returns that
 //!   record (`cached: true`) without running anything, and `fresh: true`
 //!   reruns. Uncommitted changes are refused, so they never get a cached
@@ -82,7 +83,9 @@ pub trait Upgrader: Send + Sync {
 }
 
 mod scope;
-pub use scope::{Graph, Member, Scope, apply_scope, changed_files, scope_for, workspace_graph};
+pub use scope::{
+    Graph, Member, Scope, apply_scope, changed_files, scope_for, workspace_graph, workspace_wide,
+};
 
 fn svc(name: &str) -> ServiceName {
     ServiceName::new(name).unwrap_or_else(|e| unreachable!("{e}"))
@@ -787,20 +790,24 @@ async fn resolve_scope(config: &Config, wt: &Path, commit: &str, options: &Check
         };
     }
     let (repo, wt, commit) = (config.repo.clone(), wt.to_path_buf(), commit.to_owned());
-    tokio::task::spawn_blocking(move || {
-        let changed = changed_files(&repo, &wt, &commit)?;
-        let scope = scope_for(&changed, &Graph::default());
-        if matches!(scope, Scope::Workspace { .. }) {
-            return Ok(scope);
-        }
-        Ok::<_, String>(scope_for(&changed, &workspace_graph(&wt)?))
-    })
-    .await
-    .map_err(|e| e.to_string())
-    .and_then(|r| r)
-    .unwrap_or_else(|e| Scope::Workspace {
-        reason: format!("could not scope the change: {e}"),
-    })
+    tokio::task::spawn_blocking(move || scope_of(&repo, &wt, &commit))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r)
+        .unwrap_or_else(|e| Scope::Workspace {
+            reason: format!("could not scope the change: {e}"),
+        })
+}
+
+/// What `commit` in `wt` (a worktree of `repo`) needs tested: the whole
+/// workspace for a workspace-wide change (without asking cargo), otherwise
+/// [`scope_for`] over the worktree's real workspace graph.
+fn scope_of(repo: &Path, wt: &Path, commit: &str) -> Result<Scope, String> {
+    let changed = changed_files(repo, wt, commit)?;
+    if let Some(reason) = workspace_wide(&changed) {
+        return Ok(Scope::Workspace { reason });
+    }
+    Ok(scope_for(&changed, &workspace_graph(wt)?))
 }
 
 /// Where the result of checking `commit` is recorded.
@@ -812,10 +819,16 @@ fn check_record(config: &Config, commit: &str) -> PathBuf {
         .join(format!("{commit}.json"))
 }
 
-/// What a recorded check depends on besides the commit: the sweep and the
-/// test commands that run.
-fn check_key(config: &Config, commands: &[Vec<String>]) -> String {
-    let what = json!({ "sweep": config.sweep, "test": commands });
+/// What a recorded check depends on besides the commit: the sweep, the
+/// test commands that run, their environment and their timeout.
+fn check_key(config: &Config, wt: &Path, commands: &[Vec<String>]) -> String {
+    let env: Vec<(&str, Option<String>)> = config
+        .test_env(wt)
+        .into_iter()
+        .map(|(k, v)| (k, v.map(|v| v.to_string_lossy().into_owned())))
+        .collect();
+    let what = json!({ "sweep": config.sweep, "test": commands, "env": env,
+                       "timeout_s": config.test_timeout.as_secs() });
     blake3::hash(what.to_string().as_bytes())
         .to_hex()
         .to_string()
@@ -845,7 +858,7 @@ pub async fn checked(
 ) -> Value {
     let scope = resolve_scope(config, wt, commit, options).await;
     let commands = apply_scope(&config.test, &scope);
-    let key = check_key(config, &commands);
+    let key = check_key(config, wt, &commands);
     let record = check_record(config, commit);
     if !options.fresh
         && let Ok(text) = std::fs::read_to_string(&record)
@@ -942,6 +955,47 @@ mod tests {
             .status()
             .is_ok_and(|s| s.success());
         assert!(ok, "{script}");
+    }
+
+    /// A real two-crate workspace (b depends on a): a change to b tests b,
+    /// a change to a tests a and b.
+    #[test]
+    fn scope_of_uses_the_real_workspace_graph() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap_or_else(|e| panic!("{e}"));
+        sh(
+            &repo,
+            "mkdir -p crates/a/src crates/b/src && touch crates/a/src/lib.rs crates/b/src/lib.rs \
+             && printf '[workspace]\\nmembers = [\"crates/a\", \"crates/b\"]\\nresolver = \"2\"\\n' > Cargo.toml \
+             && printf '[package]\\nname = \"a\"\\nversion = \"0.1.0\"\\nedition = \"2021\"\\n' > crates/a/Cargo.toml \
+             && printf '[package]\\nname = \"b\"\\nversion = \"0.1.0\"\\nedition = \"2021\"\\n[dependencies]\\na = { path = \"../a\" }\\n' > crates/b/Cargo.toml \
+             && git init -q -b main && git add . && git commit -qm init && git worktree add -q -b work ../wt",
+        );
+        let wt = dir.path().join("wt");
+        let head = |wt: &Path| {
+            crate::git::git(wt, &["rev-parse", "HEAD"])
+                .unwrap_or_else(|e| panic!("{e}"))
+                .trim()
+                .to_owned()
+        };
+        let crates = |scope: Scope| match scope {
+            Scope::Crates { crates, .. } => crates,
+            other => panic!("{other:?}"),
+        };
+        // Only the crate's files: cargo metadata may leave an untracked Cargo.lock.
+        sh(
+            &wt,
+            "echo '// b' > crates/b/src/lib.rs && git add crates/b && git commit -qm b",
+        );
+        let scope = scope_of(&repo, &wt, &head(&wt)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(crates(scope), ["b"]);
+        sh(
+            &wt,
+            "echo '// a' > crates/a/src/lib.rs && git add crates/a && git commit -qm a",
+        );
+        let scope = scope_of(&repo, &wt, &head(&wt)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(crates(scope), ["a", "b"]);
     }
 
     /// A repo with files a, b, c on main and a worktree branch that changes a.

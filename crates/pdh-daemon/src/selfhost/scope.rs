@@ -146,36 +146,49 @@ pub fn graph_from_metadata(metadata: &Value) -> Result<Graph, String> {
     })
 }
 
-/// The member whose directory holds `file` (the deepest one).
+/// The member whose directory holds `file` (the deepest one). A root
+/// package (an empty directory) owns nothing: its files reach the whole
+/// workspace.
 fn owner<'g>(file: &str, graph: &'g Graph) -> Option<&'g Member> {
     graph
         .members
         .iter()
         .filter(|m| {
-            m.dir.is_empty()
-                || file
+            !m.dir.is_empty()
+                && file
                     .strip_prefix(m.dir.as_str())
                     .is_some_and(|rest| rest.starts_with('/'))
         })
         .max_by_key(|m| m.dir.len())
 }
 
+/// Why `changed` needs the whole workspace tested regardless of the graph:
+/// an empty diff, the root `Cargo.toml`, `Cargo.lock` or `.config/`.
+pub fn workspace_wide(changed: &[String]) -> Option<String> {
+    if changed.is_empty() {
+        return Some("no changed files against the main branch".into());
+    }
+    changed.iter().find_map(|file| {
+        if file == "Cargo.toml" || file == "Cargo.lock" {
+            Some(format!("{file} changed"))
+        } else if file.starts_with(".config/") {
+            Some(format!("{file} changed (cargo/nextest config)"))
+        } else {
+            None
+        }
+    })
+}
+
 /// What a change to `changed` (paths relative to the workspace root) needs
 /// tested.
 pub fn scope_for(changed: &[String], graph: &Graph) -> Scope {
     let workspace = |reason: String| Scope::Workspace { reason };
-    if changed.is_empty() {
-        return workspace("no changed files against the main branch".into());
+    if let Some(reason) = workspace_wide(changed) {
+        return workspace(reason);
     }
     let mut why = BTreeMap::new();
     let mut queue = VecDeque::new();
     for file in changed {
-        if file == "Cargo.toml" || file == "Cargo.lock" {
-            return workspace(format!("{file} changed"));
-        }
-        if file.starts_with(".config/") {
-            return workspace(format!("{file} changed (cargo/nextest config)"));
-        }
         let Some(member) = owner(file, graph) else {
             return workspace(format!("{file} is outside every workspace crate"));
         };
@@ -201,7 +214,8 @@ pub fn scope_for(changed: &[String], graph: &Graph) -> Scope {
 }
 
 /// The test commands for `scope`: with crates, each `--workspace` becomes
-/// `-p a -p b …`; other commands, and the workspace scope, stay as they are.
+/// `-p a -p b …`; other commands (and those with `--exclude`, which needs
+/// `--workspace`), and the workspace scope, stay as they are.
 pub fn apply_scope(commands: &[Vec<String>], scope: &Scope) -> Vec<Vec<String>> {
     let Scope::Crates { crates, .. } = scope else {
         return commands.to_vec();
@@ -209,10 +223,12 @@ pub fn apply_scope(commands: &[Vec<String>], scope: &Scope) -> Vec<Vec<String>> 
     commands
         .iter()
         .map(|command| {
+            // cargo rejects `--exclude` without `--workspace`.
+            let excludes = command.iter().any(|a| a == "--exclude");
             command
                 .iter()
                 .flat_map(|arg| {
-                    if arg == "--workspace" {
+                    if arg == "--workspace" && !excludes {
                         crates
                             .iter()
                             .flat_map(|c| ["-p".to_owned(), c.clone()])
@@ -300,6 +316,18 @@ mod tests {
             scope_for(&files(&["clients/gui/Cargo.toml"]), &graph()),
             Scope::Crates { .. }
         ));
+        // A root package owns no files: they reach the whole workspace.
+        let mut rooted = graph();
+        rooted.members.push(member("root", "", &[]));
+        assert!(matches!(
+            scope_for(&files(&["src/main.rs"]), &rooted),
+            Scope::Workspace { .. }
+        ));
+        assert!(matches!(
+            scope_for(&files(&["clients/gui/src/main.rs"]), &rooted),
+            Scope::Crates { .. }
+        ));
+        assert_eq!(workspace_wide(&files(&["docs/x.md"])), None);
     }
 
     #[test]
@@ -307,6 +335,7 @@ mod tests {
         let commands = vec![
             files(&["cargo", "nextest", "run", "--workspace"]),
             files(&["cargo", "test", "--doc", "-p", "x"]),
+            files(&["cargo", "test", "--workspace", "--exclude", "y"]),
         ];
         let scope = scope_for(&files(&["clients/gui/src/a.rs"]), &graph());
         assert_eq!(
@@ -314,6 +343,7 @@ mod tests {
             vec![
                 files(&["cargo", "nextest", "run", "-p", "pdh-gui"]),
                 files(&["cargo", "test", "--doc", "-p", "x"]),
+                files(&["cargo", "test", "--workspace", "--exclude", "y"]),
             ]
         );
         let all = Scope::Workspace {
