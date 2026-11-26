@@ -49,10 +49,14 @@ impl Scope {
 }
 
 /// The files `commit` changes since it left the repo's HEAD:
-/// `git diff --name-only <merge-base HEAD commit> <commit>`.
+/// `git diff --name-only --no-renames <merge-base HEAD commit> <commit>`
+/// (a moved file counts on both sides: its old and its new path).
 pub fn changed_files(repo: &Path, wt: &Path, commit: &str) -> Result<Vec<String>, String> {
     let base = crate::git::git(repo, &["merge-base", "HEAD", commit])?;
-    let diff = crate::git::git(wt, &["diff", "--name-only", base.trim(), commit])?;
+    let diff = crate::git::git(
+        wt,
+        &["diff", "--name-only", "--no-renames", base.trim(), commit],
+    )?;
     Ok(diff
         .lines()
         .map(str::trim)
@@ -429,20 +433,23 @@ mod tests {
         };
         sh(
             &repo,
-            "git init -q -b main && mkdir -p crates/a && echo 1 > crates/a/x && git add . \
+            "git init -q -b main && mkdir -p crates/a && echo 1 > crates/a/x \
+             && seq 1 20 > crates/a/y && git add . \
              && git commit -qm init && git worktree add -q -b work ../wt",
         );
         let wt = dir.path().join("wt");
         sh(
             &wt,
-            "mkdir -p docs && echo d > docs/x.md && echo 2 > crates/a/x && git add . && git commit -qm w",
+            "mkdir -p docs crates/b && echo d > docs/x.md && echo 2 > crates/a/x \
+             && git mv crates/a/y crates/b/y && git add . && git commit -qm w",
         );
         // main moves on too: its changes are not the worktree's.
         sh(&repo, "echo m > other && git add other && git commit -qm m");
         let commit = crate::git::git(&wt, &["rev-parse", "HEAD"]).unwrap();
         assert_eq!(
             changed_files(&repo, &wt, commit.trim()).unwrap(),
-            ["crates/a/x", "docs/x.md"]
+            // The move counts on both sides.
+            ["crates/a/x", "crates/a/y", "crates/b/y", "docs/x.md"]
         );
     }
 }

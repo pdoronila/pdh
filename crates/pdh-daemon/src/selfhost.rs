@@ -11,7 +11,7 @@
 //!   crates may `include_str!` it), or `scope: "workspace"` run everything. The result is recorded by commit
 //!   in `$PDH_HOME/selfhost/checks/<commit>.json` (passes and failures
 //!   alike, keyed by a hash of the scoped test commands, their environment
-//!   and timeout, and the sweep);
+//!   and timeout, the sweep, and the toolchain (`rustc -V`, `cargo -V`));
 //!   checking the same commit with the same commands again returns that
 //!   record (`cached: true`) without running anything, and `fresh: true`
 //!   reruns. Uncommitted changes are refused, so they never get a cached
@@ -821,15 +821,27 @@ fn check_record(config: &Config, commit: &str) -> PathBuf {
 }
 
 /// What a recorded check depends on besides the commit: the sweep, the
-/// test commands that run, their environment and their timeout.
+/// test commands that run, their environment and their timeout, and the
+/// toolchain (`rustc -V` and `cargo -V` in `wt`; empty when they fail).
 fn check_key(config: &Config, wt: &Path, commands: &[Vec<String>]) -> String {
+    let version = |tool: &str| {
+        std::process::Command::new(tool)
+            .arg("-V")
+            .current_dir(wt)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default()
+    };
     let env: Vec<(&str, Option<String>)> = config
         .test_env(wt)
         .into_iter()
         .map(|(k, v)| (k, v.map(|v| v.to_string_lossy().into_owned())))
         .collect();
     let what = json!({ "sweep": config.sweep, "test": commands, "env": env,
-                       "timeout_s": config.test_timeout.as_secs() });
+                       "timeout_s": config.test_timeout.as_secs(),
+                       "rustc": version("rustc"), "cargo": version("cargo") });
     blake3::hash(what.to_string().as_bytes())
         .to_hex()
         .to_string()
@@ -884,10 +896,14 @@ pub async fn checked(
     let entry = json!({ "commit": commit, "key": key, "passed": passed, "results": results,
                         "scope": scope.to_json(),
                         "ran_at": chrono::Utc::now().to_rfc3339() });
+    // Written beside it and renamed into place, so a reader never sees a
+    // half-written record.
+    let tmp = record.with_file_name(format!("{commit}.json.tmp"));
     let written = record
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&record, entry.to_string()));
+        .and_then(|()| std::fs::write(&tmp, entry.to_string()))
+        .and_then(|()| std::fs::rename(&tmp, &record));
     if let Err(error) = written {
         tracing::warn!(%error, record = %record.display(), "selfhost: could not record a check");
     }
