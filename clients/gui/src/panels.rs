@@ -149,7 +149,8 @@ impl Root {
     }
 
     /// Over a `main` view while the open session runs: a spinner, the
-    /// session's time since its first turn, and the running turn's.
+    /// session's total time from its start (its `session.started`, else its
+    /// first loaded turn), and the running turn's.
     fn working_line(&self) -> Option<AnyElement> {
         let t = self.transcript().filter(|t| t.running())?;
         let turn = t.turns.last()?;

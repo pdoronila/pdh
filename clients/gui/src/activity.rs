@@ -70,6 +70,16 @@ pub(crate) fn tail(s: &str, max: usize) -> &str {
     }
 }
 
+/// The suffix of `s` holding at most its last `max` bytes, starting on a
+/// char boundary (so it may be a little shorter). No allocation.
+pub(crate) fn tail_bytes(s: &str, max: usize) -> &str {
+    let mut start = s.len().saturating_sub(max);
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,5 +126,16 @@ mod tests {
         assert_eq!(tail("", 3), "");
         assert_eq!(tail("x\ny", 0), "");
         assert_eq!(tail("a\n\nb\n", 2), "\nb\n");
+    }
+
+    #[test]
+    fn tail_bytes_keeps_the_last_bytes_on_a_char_boundary() {
+        assert_eq!(tail_bytes("abcdef", 3), "def");
+        // "héllo": 'é' is bytes 1..3; the last 4 bytes start inside it.
+        assert_eq!(tail_bytes("héllo", 4), "llo");
+        assert_eq!(tail_bytes("héllo", 5), "éllo");
+        assert_eq!(tail_bytes("héllo", 6), "héllo");
+        assert_eq!(tail_bytes("hi", 64), "hi");
+        assert_eq!(tail_bytes("", 4), "");
     }
 }

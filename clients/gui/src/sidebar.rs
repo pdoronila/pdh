@@ -488,6 +488,8 @@ impl Root {
         }
         let was_current = self.current.as_ref().is_some_and(|c| removed.contains(c));
         if was_current {
+            // Live boxes belong to the deleted session.
+            self.live_scroll.borrow_mut().clear();
             self.current = None;
             let next = self
                 .sessions

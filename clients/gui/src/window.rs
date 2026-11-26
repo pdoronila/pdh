@@ -4261,6 +4261,36 @@ mod tests {
                 .read_with(cx, |r, _| r.live_scroll.borrow().is_empty())
         );
     }
+
+    #[gpui::test]
+    fn deleting_the_open_session_drops_its_live_scroll_handles(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        running(&h.root, cx);
+        let send =
+            |seq: u64, topic: &str, payload: serde_json::Value, cx: &mut VisualTestContext| {
+                h.root.update(cx, |root, cx| {
+                    root.receive(Update::Event("s".into(), event(seq, topic, payload)), cx);
+                });
+            };
+        let call = json!({ "call_id": "c1", "name": "shell.exec", "input": { "cmd": "make" } });
+        send(2, "tool.call.requested", call, cx);
+        send(3, "tool.call.started", json!({ "call_id": "c1" }), cx);
+        send(
+            4,
+            "tool.call.output",
+            json!({ "call_id": "c1", "text": "line\n" }),
+            cx,
+        );
+        paint(cx);
+        assert!(
+            h.root
+                .read_with(cx, |r, _| r.live_scroll.borrow().contains_key("c1"))
+        );
+        // The only session goes, so nothing is switched to.
+        h.root.update(cx, |root, cx| root.delete_session("s", cx));
+        assert!(h.root.read_with(cx, |r, _| r.current.is_none()
+            && r.live_scroll.borrow().is_empty()));
+    }
     #[gpui::test]
     fn a_view_form_draws_its_fields_and_submits_what_was_typed(cx: &mut TestAppContext) {
         let (mut h, cx) = open(cx);
