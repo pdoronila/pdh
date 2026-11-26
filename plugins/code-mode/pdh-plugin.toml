@@ -1,0 +1,23 @@
+[plugin]
+id = "pdh.code.mode"
+version = "0.1.0"
+kind = "wasm"
+artifact = "code_mode.wasm"
+world = "tool-plugin"
+
+# code.run (ADR 0030): a script's tool calls go back through the registry,
+# which is optional (not a `require` cycle). No capabilities: the script
+# reaches the world only through tool-registry@1.
+[services]
+provide = ["tool@1"]
+optional = ["tool-registry@1"]
+
+[limits]
+# The QuickJS heap is capped at 192 MB inside this. Fuel is the backstop for
+# a script the interrupt handler never stops (a tight loop burns about 1 G a
+# second; the deadline normally ends it first).
+memory_mb = 256
+fuel = 100_000_000_000
+
+[config]
+schema = "config.schema.json"

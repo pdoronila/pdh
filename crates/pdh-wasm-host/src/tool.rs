@@ -104,8 +104,11 @@ fn tool_call(args: &Value) -> Result<ToolCall, ServiceError> {
 }
 
 /// Spec flags a WASM tool can't express in the WIT record ride in its input
-/// schema as `"x-pdh": {"requires_approval": true, "untrusted": true}`; they
-/// are lifted to the spec and removed from the schema the model sees.
+/// schema as `"x-pdh": {"requires_approval": true, "untrusted": true,
+/// "catalog": true, "callers": ["direct"]}`; they are lifted to the spec and
+/// removed from the schema the model sees. `catalog` asks the registry to
+/// append the callable tools' declarations to the description, `callers`
+/// says who may call the tool (`direct`, `code`; ADR 0030).
 fn spec_json(spec: &ToolSpec) -> Value {
     let mut schema = parse_or_string(&spec.input_schema);
     let flags = schema
@@ -117,10 +120,14 @@ fn spec_json(spec: &ToolSpec) -> Value {
         "description": spec.description,
         "input_schema": schema,
     });
-    for flag in ["requires_approval", "untrusted"] {
+    for flag in ["requires_approval", "untrusted", "catalog"] {
         if flags[flag] == true {
             out[flag] = Value::Bool(true);
         }
+    }
+    if let Some(callers) = flags["callers"].as_array() {
+        let callers: Vec<Value> = callers.iter().filter(|c| c.is_string()).cloned().collect();
+        out["callers"] = Value::Array(callers);
     }
     out
 }
@@ -130,5 +137,41 @@ pub(crate) fn result_json(result: ToolResult) -> Value {
         ToolResult::Ok(output) => json!({ "status": "ok", "output": parse_or_string(&output) }),
         ToolResult::Error(message) => json!({ "status": "error", "message": message }),
         ToolResult::Denied(message) => json!({ "status": "denied", "message": message }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(schema: Value) -> ToolSpec {
+        ToolSpec {
+            name: "code.run".into(),
+            description: "d".into(),
+            input_schema: schema.to_string(),
+        }
+    }
+
+    #[test]
+    fn spec_json_lifts_every_x_pdh_flag_out_of_the_schema() {
+        let out = spec_json(&spec(json!({
+            "type": "object",
+            "x-pdh": { "catalog": true, "callers": ["direct", 3, "code"], "untrusted": true },
+        })));
+        assert_eq!(out["catalog"], true);
+        assert_eq!(out["callers"], json!(["direct", "code"]));
+        assert_eq!(out["untrusted"], true);
+        assert!(out.get("requires_approval").is_none());
+        assert_eq!(out["input_schema"], json!({ "type": "object" }));
+    }
+
+    #[test]
+    fn spec_json_without_x_pdh_adds_no_flags() {
+        let out = spec_json(&spec(json!({ "type": "object" })));
+        for flag in ["catalog", "callers", "untrusted", "requires_approval"] {
+            assert!(out.get(flag).is_none(), "{flag}: {out}");
+        }
+        let out = spec_json(&spec(json!({ "x-pdh": { "catalog": false, "callers": "direct" } })));
+        assert!(out.get("catalog").is_none() && out.get("callers").is_none(), "{out}");
     }
 }

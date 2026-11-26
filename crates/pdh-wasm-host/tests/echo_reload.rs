@@ -25,6 +25,12 @@ fn repo_root() -> PathBuf {
 fn build_echo(prefix: &str) -> Vec<u8> {
     let root = repo_root();
     let target = root.join("target/plugin-tests");
+    // The C toolchain rquickjs-sys builds with (plugins/.cargo/config.toml).
+    let sdk = Command::new("sh")
+        .arg(root.join("scripts/wasi-sdk.sh"))
+        .status()
+        .unwrap();
+    assert!(sdk.success(), "scripts/wasi-sdk.sh failed");
     let status = Command::new(env!("CARGO"))
         .current_dir(root.join("plugins"))
         .args([

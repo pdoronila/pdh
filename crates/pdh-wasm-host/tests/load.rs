@@ -26,6 +26,12 @@ fn artifact(name: &str) -> Vec<u8> {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
     let target = BUILT.get_or_init(|| {
         let target = repo_root().join("target/plugin-tests-load");
+        // The C toolchain rquickjs-sys builds with (plugins/.cargo/config.toml).
+        let sdk = Command::new("sh")
+            .arg(repo_root().join("scripts/wasi-sdk.sh"))
+            .status()
+            .unwrap();
+        assert!(sdk.success(), "scripts/wasi-sdk.sh failed");
         let status = Command::new(env!("CARGO"))
             .current_dir(repo_root().join("plugins"))
             .args([

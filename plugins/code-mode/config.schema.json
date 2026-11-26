@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "timeout_s": {
+      "type": "number",
+      "minimum": 1,
+      "maximum": 600,
+      "default": 120,
+      "description": "The longest a script may work, in seconds; time waiting for an approval doesn't count. A script's own timeout_s can only shorten it."
+    },
+    "max_calls": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200,
+      "default": 50,
+      "description": "Tool calls one script may make; one more stops it (error kind max_calls)."
+    },
+    "parallel": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 32,
+      "default": 8,
+      "description": "Tool calls in flight at once; the rest wait their turn."
+    },
+    "max_output_bytes": {
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 262144,
+      "default": 32768,
+      "description": "Bytes of value plus logs returned; more is cut with a marker."
+    }
+  },
+  "additionalProperties": false
+}

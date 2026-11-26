@@ -1,2 +1,8 @@
 [build]
 target = "wasm32-wasip2"
+
+# rquickjs-sys (plugins/code-mode) compiles QuickJS with this wasi-sdk
+# instead of downloading one; scripts/wasi-sdk.sh puts it there (ADR 0030).
+# A WASI_SDK set in the environment wins over this default.
+[env]
+WASI_SDK = { value = ".wasi-sdk/sdk", relative = true }

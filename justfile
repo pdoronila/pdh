@@ -5,6 +5,7 @@ check:
 
 test:
     @just sweep
+    sh scripts/wasi-sdk.sh
     cargo nextest run --workspace
     cd plugins && cargo test -q --target "$(rustc -vV | sed -n 's/host: //p')" -p tool-edit -p tool-search -p tool-diagnostics -p tool-git -p web-fetch -p web-fetch-jina -p web-fetch-firecrawl -p web-core -p web-search -p web-search-tavily -p web-search-exa -p web-search-firecrawl -p model-bedrock -p commands-core -p compactor -p prompt-assembler -p skills -p hooks -p session-store -p router -p budget-ledger -p otel-exporter -p pdh-guest -p tool-ui -p trajectory -p memory -p plan -p codemax-guard
     @just sweep
@@ -12,6 +13,7 @@ test:
 lint:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets -- -D warnings
+    sh scripts/wasi-sdk.sh
     cd plugins && cargo fmt --all --check && cargo clippy -q -- -D warnings
 
 fmt:
@@ -34,6 +36,7 @@ loc:
 plugins:
     #!/usr/bin/env bash
     set -euo pipefail
+    sh scripts/wasi-sdk.sh
     (cd plugins && cargo build --release -q)
     rm -rf plugins-dist && mkdir -p plugins-dist
     for manifest in plugins/*/pdh-plugin.toml; do

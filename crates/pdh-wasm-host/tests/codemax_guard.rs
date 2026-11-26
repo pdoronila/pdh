@@ -21,6 +21,12 @@ fn plugin_dir() -> PathBuf {
         .canonicalize()
         .unwrap();
     let target = root.join("target/plugin-tests-guard");
+    // The C toolchain rquickjs-sys builds with (plugins/.cargo/config.toml).
+    let sdk = Command::new("sh")
+        .arg(root.join("scripts/wasi-sdk.sh"))
+        .status()
+        .unwrap();
+    assert!(sdk.success(), "scripts/wasi-sdk.sh failed");
     let status = Command::new(env!("CARGO"))
         .current_dir(root.join("plugins"))
         .args([

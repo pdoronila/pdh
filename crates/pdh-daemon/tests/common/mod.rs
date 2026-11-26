@@ -24,6 +24,12 @@ pub fn dist() -> &'static Path {
         std::fs::create_dir_all(&target).unwrap();
         let lock = std::fs::File::create(target.join(".build.lock")).unwrap();
         lock.lock().unwrap();
+        // The C toolchain rquickjs-sys builds with (plugins/.cargo/config.toml).
+        let sdk = Command::new("sh")
+            .arg(root.join("scripts/wasi-sdk.sh"))
+            .status()
+            .unwrap();
+        assert!(sdk.success(), "scripts/wasi-sdk.sh failed");
         let status = Command::new(env!("CARGO"))
             .current_dir(root.join("plugins"))
             .args(["build", "--release", "-q", "--target-dir"])
