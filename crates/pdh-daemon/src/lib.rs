@@ -18,6 +18,7 @@ pub mod logcli;
 pub mod mode;
 mod natives;
 pub mod orchestrator;
+pub mod parent_watch;
 pub mod pipeline;
 pub mod printer;
 mod process;

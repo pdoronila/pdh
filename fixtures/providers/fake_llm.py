@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOCK = threading.Lock()
@@ -112,7 +113,22 @@ def openai(step):
     return out
 
 
+def exit_with_parent():
+    """Exit when the process that started this fake (a test) is gone: a
+    killed test must not leave its fake server running."""
+    parent = os.getppid()
+
+    def watch():
+        while True:
+            time.sleep(0.5)
+            if os.getppid() != parent:
+                os._exit(0)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
 if __name__ == "__main__":
+    exit_with_parent()
     Handler.mode = sys.argv[1]
     script = json.load(open(sys.argv[2]))
     if isinstance(script, dict):

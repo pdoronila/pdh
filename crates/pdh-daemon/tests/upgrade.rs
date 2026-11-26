@@ -35,9 +35,10 @@ impl Rig {
         )
         .unwrap();
         let log = std::fs::File::create(home.path().join("daemon.log")).unwrap();
-        let daemon = Command::new(env!("CARGO_BIN_EXE_pdh"))
+        // Owned by this test (PDH_DAEMON_PARENT_PID): it, and any successor
+        // it hands over to, stop when the test process ends.
+        let daemon = common::pdh(home.path())
             .arg("daemon")
-            .env("PDH_HOME", home.path())
             .env_remove("PDH_SAFE")
             .stdin(Stdio::null())
             .stdout(Stdio::null())

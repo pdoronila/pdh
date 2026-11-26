@@ -15,6 +15,8 @@ import json
 import os
 import struct
 import sys
+import threading
+import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -96,7 +98,22 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(out)
 
 
+def exit_with_parent():
+    """Exit when the process that started this fake (a test) is gone: a
+    killed test must not leave its fake server running."""
+    parent = os.getppid()
+
+    def watch():
+        while True:
+            time.sleep(0.5)
+            if os.getppid() != parent:
+                os._exit(0)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
 if __name__ == "__main__":
+    exit_with_parent()
     Handler.script = json.load(open(sys.argv[1]))
     Handler.log = sys.argv[2]
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)

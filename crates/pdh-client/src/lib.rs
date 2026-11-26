@@ -237,7 +237,9 @@ fn start_daemon(endpoint: &Endpoint) -> Result<(), ClientError> {
         .stdout(log)
         .stderr(err)
         // Its own process group: Ctrl-C in the client's terminal must not
-        // reach the daemon.
+        // reach the daemon, which outlives the client. (It inherits this
+        // client's env: a test harness that sets PDH_DAEMON_PARENT_PID gets
+        // a daemon that stops when the harness ends.)
         .process_group(0)
         .spawn()
         .map_err(|e| ClientError::Start(format!("{}: {e}", bin.display())))?;

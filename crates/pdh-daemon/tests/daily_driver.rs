@@ -44,10 +44,12 @@ fn fake(
     if let Some(m) = mode {
         cmd.arg(m);
     }
-    let child = cmd
-        .args([&script_path, &requests, &port_file])
-        .spawn()
-        .unwrap();
+    // Guarded from the start: a panic below still kills it.
+    let child = Killed(
+        cmd.args([&script_path, &requests, &port_file])
+            .spawn()
+            .unwrap(),
+    );
     for _ in 0..100 {
         if port_file.exists() {
             break;
@@ -55,7 +57,7 @@ fn fake(
         std::thread::sleep(Duration::from_millis(50));
     }
     let port = std::fs::read_to_string(&port_file).unwrap();
-    (Killed(child), format!("http://127.0.0.1:{port}"), requests)
+    (child, format!("http://127.0.0.1:{port}"), requests)
 }
 
 fn agent_cli(dir: &Path) -> PathBuf {

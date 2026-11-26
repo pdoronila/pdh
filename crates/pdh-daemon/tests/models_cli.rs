@@ -12,6 +12,8 @@ fn pdh_models(home: &TempDir, extra: &[&str]) -> std::process::Output {
         .arg("models")
         .args(extra)
         .env("PDH_HOME", home.path())
+        // Owned by this test: a daemon it started would stop with it.
+        .env("PDH_DAEMON_PARENT_PID", std::process::id().to_string())
         // `profiles/coding.toml` resolves against the workspace root.
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
         .output()

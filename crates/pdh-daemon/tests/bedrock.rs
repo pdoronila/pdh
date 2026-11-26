@@ -30,11 +30,14 @@ pub fn fake_bedrock(dir: &Path, script: Value) -> (Killed, String, std::path::Pa
     std::fs::write(&script_path, script.to_string()).unwrap();
     let requests = dir.join("bedrock-requests.jsonl");
     let port_file = dir.join("bedrock-port");
-    let child = Command::new("python3")
-        .arg(repo_root().join("fixtures/bedrock/fake_bedrock.py"))
-        .args([&script_path, &requests, &port_file])
-        .spawn()
-        .unwrap();
+    // Guarded from the start: a panic below still kills it.
+    let child = Killed(
+        Command::new("python3")
+            .arg(repo_root().join("fixtures/bedrock/fake_bedrock.py"))
+            .args([&script_path, &requests, &port_file])
+            .spawn()
+            .unwrap(),
+    );
     for _ in 0..100 {
         if port_file.exists() {
             break;
@@ -42,7 +45,7 @@ pub fn fake_bedrock(dir: &Path, script: Value) -> (Killed, String, std::path::Pa
         std::thread::sleep(Duration::from_millis(50));
     }
     let port = std::fs::read_to_string(&port_file).unwrap();
-    (Killed(child), format!("http://127.0.0.1:{port}"), requests)
+    (child, format!("http://127.0.0.1:{port}"), requests)
 }
 
 #[tokio::test(flavor = "multi_thread")]

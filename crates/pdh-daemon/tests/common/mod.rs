@@ -393,3 +393,47 @@ pub fn events_hydrated(path: &Path) -> Vec<pdh_kernel::Event> {
         .map(Result::unwrap)
         .collect()
 }
+
+/// `pdh` (the test build) for `home`, owned by this test process: any
+/// daemon it is or starts gets `PDH_DAEMON_PARENT_PID` set to this process,
+/// so it stops when the test ends, even when nextest kills a timed-out test
+/// (its process group; the daemon runs in its own).
+pub fn pdh(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pdh"));
+    cmd.env("PDH_HOME", home);
+    owned_by_this_test(&mut cmd);
+    cmd
+}
+
+/// Sets `PDH_DAEMON_PARENT_PID` to this test process on `cmd`.
+pub fn owned_by_this_test(cmd: &mut Command) -> &mut Command {
+    cmd.env(
+        pdh_daemon::parent_watch::ENV,
+        std::process::id().to_string(),
+    )
+}
+
+/// Stops the daemon running in `home` (if any) when dropped, so a test that
+/// panics cleans up too.
+pub struct DaemonGuard(pub PathBuf);
+
+impl DaemonGuard {
+    pub fn new(home: &Path) -> Self {
+        Self(home.to_owned())
+    }
+
+    /// `pdh daemon stop`; true when it stopped one.
+    pub fn stop(&self) -> bool {
+        pdh_client::pdh_protocol::runtime::read(&self.0).is_some()
+            && pdh(&self.0)
+                .args(["daemon", "stop"])
+                .output()
+                .is_ok_and(|o| o.status.success())
+    }
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

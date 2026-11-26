@@ -7,7 +7,7 @@ mod common;
 
 use std::process::Command;
 
-use common::{SharedBuf, events, mock_profile, workspace};
+use common::{DaemonGuard, SharedBuf, events, mock_profile, pdh, workspace};
 use pdh_daemon::{Approvals, Session, SessionOptions};
 use serde_json::json;
 use tempfile::TempDir;
@@ -111,8 +111,7 @@ fn pdh_run_cli_works_end_to_end() {
     let session_dir = TempDir::new().unwrap();
     let profile = mock_profile(session_dir.path());
     // Its own home: never your ~/.pdh settings (a local model, its key).
-    let out = Command::new(env!("CARGO_BIN_EXE_pdh"))
-        .env("PDH_HOME", session_dir.path().join("home"))
+    let out = pdh(&session_dir.path().join("home"))
         .args(["run", "--yes", "--profile"])
         .arg(&profile)
         .arg("--workspace")
@@ -139,9 +138,8 @@ fn pdh_run_starts_a_daemon_and_runs_as_a_client() {
     let ws = workspace("sample-repo");
     let home = TempDir::new().unwrap();
     let profile = mock_profile(home.path());
-    let pdh = env!("CARGO_BIN_EXE_pdh");
-    let out = Command::new(pdh)
-        .env("PDH_HOME", home.path())
+    let daemon = DaemonGuard::new(home.path());
+    let out = pdh(home.path())
         .args(["run", "--yes", "--profile"])
         .arg(&profile)
         .arg("--workspace")
@@ -151,17 +149,7 @@ fn pdh_run_starts_a_daemon_and_runs_as_a_client() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let stop = || {
-        Command::new(pdh)
-            .env("PDH_HOME", home.path())
-            .args(["daemon", "stop"])
-            .output()
-            .unwrap()
-    };
-    if !out.status.success() {
-        stop();
-        panic!("stdout:\n{stdout}\nstderr:\n{stderr}");
-    }
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(stdout.contains("⚙ shell.exec"), "{stdout}");
     assert!(stdout.contains("│ PASS"), "{stdout}");
     assert!(stderr.contains("resume with --resume"), "{stderr}");
@@ -174,7 +162,7 @@ fn pdh_run_starts_a_daemon_and_runs_as_a_client() {
         .to_owned();
     let log = home.path().join("sessions").join(&id).join("session.jsonl");
     assert!(log.is_file(), "{}", log.display());
-    assert!(stop().status.success());
+    assert!(daemon.stop(), "pdh daemon stop");
     // The daemon removes its runtime files when it stops.
     for _ in 0..50 {
         if !info.socket.exists() {
@@ -224,9 +212,8 @@ fn pdh_run_answers_subagent_approvals() {
     std::fs::write(pdh_dir.join("parent.json"), parent.to_string()).unwrap();
     std::fs::write(pdh_dir.join("child.json"), child.to_string()).unwrap();
 
-    let pdh = env!("CARGO_BIN_EXE_pdh");
-    let mut run = Command::new(pdh)
-        .env("PDH_HOME", home.path())
+    let daemon = DaemonGuard::new(home.path());
+    let mut run = pdh(home.path())
         .args(["run", "--profile"])
         .arg(pdh_dir.join("parent.toml"))
         .arg("--workspace")
@@ -239,10 +226,7 @@ fn pdh_run_answers_subagent_approvals() {
         .unwrap();
     run.stdin.take().unwrap().write_all(b"y\n").unwrap();
     let out = run.wait_with_output().unwrap();
-    let _ = Command::new(pdh)
-        .env("PDH_HOME", home.path())
-        .args(["daemon", "stop"])
-        .output();
+    drop(daemon);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");

@@ -16,7 +16,7 @@ use tokio::io::AsyncBufReadExt;
 
 const USAGE: &str = "usage:
   pdh [--safe] <command>    (--safe: built-in plugins only)
-  pdh daemon [stop|status|info]
+  pdh daemon [stop|status|info]   (env PDH_DAEMON_PARENT_PID=<pid>: stop when that process ends; for tests)
   pdh version [--json]
   pdh run --profile <name|path> [--agent <name>] [--codemax] [--workspace <dir>] [--patch <file>]... [--resume <id>] [--yes] \"prompt\"
   pdh run --in-process [--session <dir> | --resume <dir>] ...   (no daemon)
@@ -568,7 +568,9 @@ async fn reattach(
     }
 }
 
-/// `pdh daemon` runs it in the foreground until Ctrl-C or SIGTERM;
+/// `pdh daemon` runs it in the foreground until Ctrl-C or SIGTERM (or, with
+/// `PDH_DAEMON_PARENT_PID=<pid>`, until that process ends: test harnesses set
+/// it so their daemons don't outlive them; see `parent_watch`);
 /// `pdh daemon stop` stops the running one; `pdh daemon status` reports it.
 async fn daemon(args: &[String]) -> Result<()> {
     use pdh_daemon::server::{Daemon, DaemonConfig, ServeOptions, new_token};
@@ -700,11 +702,22 @@ async fn daemon(args: &[String]) -> Result<()> {
     );
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let stop = daemon.stop_token();
+    // A test harness owns this daemon: stop when it ends (PDH_DAEMON_PARENT_PID).
+    let parent = pdh_daemon::parent_watch::from_env();
+    if let Some(pid) = parent {
+        eprintln!(
+            "pdh daemon watches pid {pid} ({})",
+            pdh_daemon::parent_watch::ENV
+        );
+    }
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
         // Handed over to a new daemon.
         () = stop.cancelled() => {}
+        () = pdh_daemon::parent_watch::parent_ended(parent) => {
+            eprintln!("pdh daemon: pid {} ended", parent.unwrap_or_default());
+        }
     }
     eprintln!("pdh daemon stopping");
     daemon.shutdown().await;
