@@ -41,7 +41,7 @@ Status: proposed (2026-11-26). Builds on ADR 0015 (service plugins, `call-servic
 3. **Nested calls go through the normal path.**
    - The plugin calls `tool-registry@1.dispatch {call_id: "<parent>:<n>", name, input, cause, parent}` through `call-service`. Policy, hooks, the full lifecycle, untrusted-content marking and replay work unchanged.
    - `cause` defaults to `code.run`'s `tool.call.started` seq (the host already forwards it), so `pdh log tree` nests nested calls under the script for free.
-   - The registry adds `parent` (the `code.run` call id) to `tool.call.requested` and `approval.requested`, `approval_ms` to a nested call's dispatch result (decision 5), and a `callable` method that answers whether a name may be called from a script.
+   - The registry adds `parent` (the `code.run` call id) to `tool.call.requested` and `tool.call.approval.requested`, `approval_ms` to a nested call's dispatch result (decision 5), and a `callable` method that answers whether a name may be called from a script.
    - **Kernel changes: none.** The plugin lists `optional = ["tool-registry@1"]`, which is not a `require` cycle; the kernel rules in CLAUDE.md hold.
 4. **Approvals are per call.**
    - `code.run` itself is allowed by default in ask mode: a script acts only through nested calls, and each one is decided on its own.
@@ -91,4 +91,13 @@ Status: proposed (2026-11-26). Builds on ADR 0015 (service plugins, `call-servic
 | 6 | Replay: code.run replays from its recorded result; nested calls marked consumed | pdh replay last on a code-mode session shows no divergence |
 | 7 | Evals (separate reviewed commit): codemode-* on/off tasks plus nested-tree golden, baseline re-recorded | pdh eval run --task 'codemode-*' reports on/off turns, tokens and time; golden passes |
 
-Phase 0 is done (this ADR and its bench). Each phase is one or a few commits; each goes through `self.check` and `self.eval`, and each can be run on its own in codemax mode.
+Phase 0 and phase 1 are done (the ADR and its bench for phase 0; the native registry tests for phase 1).
+Each phase is one or a few commits; each goes through `self.check` and `self.eval`, and each can be run on its own in codemax mode.
+
+## Open questions
+
+- Phase 2: pdh-wasm-host's `spec_json` lifts only `requires_approval` and `untrusted` out of `x-pdh`, so a WASM `code.run` needs
+  `catalog` and `callers` lifted too (and the plugin-authoring skill updated).
+- Phase 3: should the registry check that `parent` names an in-flight `code.run`? The catalog filter for plan mode is also still to do.
+- Phase 4/6: a nested call still emits `context.injected` even though its result goes to the script, not the context, so stats overcount.
+- Phase 5: the `callable` globs live in the registry's config for now; the code-mode patch must set them there or move them.
