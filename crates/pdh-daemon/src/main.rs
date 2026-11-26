@@ -32,7 +32,7 @@ const USAGE: &str = "usage:
   pdh codemax stats [--since <YYYY-MM-DD>] [--implement <provider/model>] [--json]   (handbacks per implement model)
   pdh upgrade --from <worktree> [--repo <dir>] [--skip-tests] [--yes]   (build, test, gate, hand the daemon over)";
 
-const LOG_USAGE: &str = "usage (<session> is a session dir, an id under $PDH_HOME/sessions, or `last`):
+const LOG_USAGE: &str = "usage (<session>, anywhere among the arguments, is a session dir, an id or unique id prefix under $PDH_HOME/sessions, or `last`, the default):
   pdh log tail   [<session>] [-f]
   pdh log tree   [<session>] [<call_id> | --turn <n>]
   pdh log list   [<session>] [--topic <glob>] [--plugin <id>] [--call-id <id>] [--since <seq>] [--limit <n>] [--json]
@@ -747,16 +747,7 @@ async fn log(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let home = pdh_home();
-    let mut rest: Vec<String> = args[1..].to_vec();
-    let session = match rest.first() {
-        Some(first)
-            if !first.starts_with("--") && logcli::resolve_session(first, &home).is_ok() =>
-        {
-            rest.remove(0)
-        }
-        _ => "last".to_owned(),
-    };
-    let log = logcli::resolve_session(&session, &home)?;
+    let (log, rest) = logcli::split_args(cmd, &args[1..], &home)?;
     let flag = |name: &str| {
         rest.iter()
             .position(|a| a == name)

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use pdh_kernel::{BoxError, BoxFuture, Context, Manifest, Plugin, ServiceError, ServiceObj};
@@ -305,11 +306,18 @@ impl Registry {
             last: std::sync::atomic::AtomicU64::new(requested),
             armed: std::sync::atomic::AtomicBool::new(true),
         };
+        // Time spent in hook@1.before / .after (ms), recorded on `finished`
+        // (not in the result the model sees) so stats can tell it apart.
+        let hook_ms = [AtomicU64::new(0), AtomicU64::new(0)];
         let finish = |status: &str, detail: Value, cause: u64| -> Result<Value, ServiceError> {
             unfinished
                 .armed
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             let mut payload = json!({ "call_id": call_id, "name": name, "status": status });
+            let [before, after] = hook_ms.each_ref().map(|t| t.load(Ordering::Relaxed));
+            if before + after > 0 {
+                payload["hooks_ms"] = json!({ "before": before, "after": after });
+            }
             let mut result = json!({ "status": status });
             if let (Some(p), Some(r), Some(d)) = (
                 payload.as_object_mut(),
@@ -460,7 +468,10 @@ impl Registry {
         if let Some(hooks) = &hooks {
             let mut args = json!({ "call": call, "cause": approved_at });
             args["call"]["cause"] = approved_at.into();
-            match hooks.call("before", args).await {
+            let at = std::time::Instant::now();
+            let answer = hooks.call("before", args).await;
+            hook_ms[0].store(elapsed_ms(at), Ordering::Relaxed);
+            match answer {
                 Ok(v) => {
                     if let Some(message) = v["block"].as_str() {
                         return finish("blocked", json!({ "message": message }), approved_at);
@@ -506,7 +517,10 @@ impl Registry {
                 let mut notes = before_notes;
                 if let Some(hooks) = &hooks {
                     let args = json!({ "call": call, "status": status, "cause": started });
-                    match hooks.call("after", args).await {
+                    let at = std::time::Instant::now();
+                    let answer = hooks.call("after", args).await;
+                    hook_ms[1].store(elapsed_ms(at), Ordering::Relaxed);
+                    match answer {
                         Ok(v) => {
                             notes.extend(v["notes"].as_array().cloned().unwrap_or_default());
                             if let Some(message) = v["block"].as_str() {
@@ -528,6 +542,10 @@ impl Registry {
             Err(error) => finish("error", json!({ "message": error.to_string() }), started),
         }
     }
+}
+
+fn elapsed_ms(since: std::time::Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Wraps outside content in an `<untrusted>` marker the prompt explains.

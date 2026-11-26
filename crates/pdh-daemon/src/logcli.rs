@@ -11,7 +11,8 @@ use serde_json::Value;
 use crate::DaemonError;
 
 /// A session argument: a session dir, a `session.jsonl` path, an id under
-/// `$PDH_HOME/sessions`, or `last` (the most recently modified session).
+/// `$PDH_HOME/sessions` or a unique prefix of one (`01a21403`), or `last`
+/// (the most recently modified session).
 pub fn resolve_session(arg: &str, home: &Path) -> Result<PathBuf, DaemonError> {
     let sessions = home.join("sessions");
     let candidate = if arg == "last" {
@@ -39,8 +40,10 @@ pub fn resolve_session(arg: &str, home: &Path) -> Result<PathBuf, DaemonError> {
         let path = PathBuf::from(arg);
         if path.exists() {
             path
-        } else {
+        } else if sessions.join(arg).exists() {
             sessions.join(arg)
+        } else {
+            by_prefix(arg, &sessions)?.unwrap_or_else(|| sessions.join(arg))
         }
     };
     let log = if candidate.is_dir() {
@@ -56,6 +59,83 @@ pub fn resolve_session(arg: &str, home: &Path) -> Result<PathBuf, DaemonError> {
             log.display()
         )))
     }
+}
+
+/// The one session under `sessions` whose id starts with `prefix` (at least
+/// four hex digits or dashes); `None` when none does.
+fn by_prefix(prefix: &str, sessions: &Path) -> Result<Option<PathBuf>, DaemonError> {
+    if prefix.len() < 4 || !prefix.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+        return Ok(None);
+    }
+    let Ok(entries) = std::fs::read_dir(sessions) else {
+        return Ok(None);
+    };
+    let mut found: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+        .map(|e| e.path())
+        .filter(|p| p.join("session.jsonl").is_file())
+        .collect();
+    found.sort();
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.pop()),
+        n => Err(DaemonError::Profile(format!(
+            "session prefix {prefix} matches {n} sessions: {}",
+            found
+                .iter()
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+/// Flags of `pdh log` that take no value.
+const SWITCHES: [&str; 4] = ["--json", "--time", "--tree", "-f"];
+
+/// Splits `pdh log <cmd>`'s arguments into the session log and the rest:
+/// the session is the first positional argument (anywhere, skipping flag
+/// values like `--limit 5`) that resolves as one, else `last`. Commands
+/// that take no positionals (`tail`, `stats`, `verify`, `export`) refuse
+/// one that doesn't resolve instead of quietly reading `last`.
+pub fn split_args(
+    cmd: &str,
+    args: &[String],
+    home: &Path,
+) -> Result<(PathBuf, Vec<String>), DaemonError> {
+    let mut positionals = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a.starts_with('-') {
+            // `--flag=value` carries its value; only a bare flag takes the next one.
+            if !a.contains('=') && !SWITCHES.contains(&a.as_str()) {
+                i += 1;
+            }
+        } else {
+            positionals.push(i);
+        }
+        i += 1;
+    }
+    let takes_none = matches!(cmd, "tail" | "stats" | "verify" | "export");
+    let mut rest = args.to_vec();
+    for &at in &positionals {
+        match resolve_session(&args[at], home) {
+            Ok(log) => {
+                rest.remove(at);
+                return Ok((log, rest));
+            }
+            Err(error) if takes_none => {
+                return Err(DaemonError::Profile(format!(
+                    "pdh log {cmd}: {} is not a session ({error})",
+                    args[at]
+                )));
+            }
+            Err(_) => {}
+        }
+    }
+    Ok((resolve_session("last", home)?, rest))
 }
 
 pub fn read(log: &Path) -> Result<Vec<Event>, DaemonError> {
@@ -75,6 +155,35 @@ fn compact(value: &Value, max: usize) -> String {
     } else {
         text
     }
+}
+
+/// A slow call's input: for `shell.exec` the whole command on one line (up
+/// to [`COMMAND_PREVIEW`] characters, keeping both ends: chained commands
+/// put the expensive part last), else the compact JSON.
+fn preview(name: &str, input: &Value) -> String {
+    match input["cmd"].as_str() {
+        Some(cmd) if name == "shell.exec" => ends(
+            &cmd.split_whitespace().collect::<Vec<_>>().join(" "),
+            COMMAND_PREVIEW,
+        ),
+        _ => compact(input, 60),
+    }
+}
+
+const COMMAND_PREVIEW: usize = 160;
+
+/// `text` if it fits in `max` characters, else its start and end around ` … `.
+fn ends(text: &str, max: usize) -> String {
+    let n = text.chars().count();
+    if n <= max {
+        return text.to_owned();
+    }
+    let keep = max.saturating_sub(3);
+    let head = keep * 2 / 5;
+    let tail = keep - head;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(n - tail).collect();
+    format!("{start} … {end}")
 }
 
 /// A one-line summary of what an event says.
@@ -555,7 +664,10 @@ struct ToolTime {
 /// One finished tool call, for the slowest-calls list.
 #[derive(Clone)]
 struct SlowCall {
+    /// The call's own time, without its hooks.
     ms: i64,
+    /// Time in its `hook@1.before` and `.after` hooks.
+    hooks_ms: i64,
     name: String,
     input: String,
     /// The subagent the call ran in (`--tree`); `None` for the log itself.
@@ -571,6 +683,10 @@ struct Breakdown {
     model_ms: i64,
     tools: BTreeMap<String, ToolTime>,
     tools_ms: i64,
+    /// Time in tool hooks (`hooks_ms` on `tool.call.finished`), apart from
+    /// `tools_ms`.
+    hooks_ms: i64,
+    hook_calls: u64,
     overhead_ms: i64,
     /// Slowest first, at most [`SLOWEST`].
     slowest: Vec<SlowCall>,
@@ -620,6 +736,8 @@ fn breakdown(events: &[Event]) -> Breakdown {
             model_ms: 0,
             tools: BTreeMap::new(),
             tools_ms: 0,
+            hooks_ms: 0,
+            hook_calls: 0,
             overhead_ms: 0,
             slowest: Vec::new(),
         };
@@ -676,6 +794,7 @@ fn breakdown(events: &[Event]) -> Breakdown {
         .collect();
     let mut tools: BTreeMap<String, ToolTime> = BTreeMap::new();
     let mut calls = Vec::new();
+    let (mut hooks_ms, mut hook_calls) = (0, 0);
     for started in events.iter().filter(|e| e.topic == "tool.call.started") {
         let name = started.payload["name"].as_str().unwrap_or("?").to_owned();
         let t = tools.entry(name.clone()).or_default();
@@ -686,21 +805,31 @@ fn breakdown(events: &[Event]) -> Breakdown {
         else {
             continue;
         };
-        let ms = (fin.ts - started.ts).num_milliseconds().max(0);
+        // `before` hooks run ahead of `started`, `after` hooks inside the
+        // started → finished span: take them out of the tool's time.
+        let hook = |k: &str| fin.payload["hooks_ms"][k].as_i64().unwrap_or(0).max(0);
+        let (before, after) = (hook("before"), hook("after"));
+        let span = (fin.ts - started.ts).num_milliseconds().max(0);
+        let ms = (span - after).max(0);
         t.timed += 1;
         t.total_ms += ms;
         t.max_ms = t.max_ms.max(ms);
-        busy.push((at(started.ts), at(fin.ts)));
+        if before + after > 0 {
+            hooks_ms += before + after;
+            hook_calls += 1;
+        }
+        busy.push((at(started.ts) - before, at(fin.ts)));
         calls.push(SlowCall {
             ms,
+            hooks_ms: before + after,
+            input: preview(&name, &started.payload["input"]),
             name,
-            input: compact(&started.payload["input"], 60),
             child: None,
         });
     }
     let tools_ms = tools.values().map(|t| t.total_ms).sum();
     let covered = overlap(&merge(busy), &turns);
-    calls.sort_by_key(|a| std::cmp::Reverse(a.ms));
+    calls.sort_by_key(|a| std::cmp::Reverse(a.ms + a.hooks_ms));
     calls.truncate(SLOWEST);
     Breakdown {
         wall_ms: end,
@@ -710,6 +839,8 @@ fn breakdown(events: &[Event]) -> Breakdown {
         model_ms,
         tools,
         tools_ms,
+        hooks_ms,
+        hook_calls,
         overhead_ms: (active_ms - covered).max(0),
         slowest: calls,
     }
@@ -736,6 +867,8 @@ impl Breakdown {
             "model_ms": self.model_ms,
             "tools": tools,
             "tools_ms": self.tools_ms,
+            "hooks_ms": self.hooks_ms,
+            "hook_calls": self.hook_calls,
             "overhead_ms": self.overhead_ms,
             "slowest": self.slowest.iter().map(slow_json).collect::<Vec<_>>(),
         })
@@ -752,6 +885,13 @@ impl Breakdown {
             "{indent}model {}ms ({} calls)  tools {}ms  pdh overhead {}ms",
             self.model_ms, self.model_calls, self.tools_ms, self.overhead_ms
         );
+        if self.hooks_ms > 0 {
+            let _ = writeln!(
+                out,
+                "{indent}hooks {}ms ({} calls; not in the tool times)",
+                self.hooks_ms, self.hook_calls
+            );
+        }
         if !self.tools.is_empty() {
             let _ = writeln!(out, "{indent}tools:");
             for (name, t) in &self.tools {
@@ -781,7 +921,8 @@ impl Breakdown {
 }
 
 fn slow_json(c: &SlowCall) -> Value {
-    serde_json::json!({ "ms": c.ms, "name": c.name, "input": c.input, "child": c.child })
+    serde_json::json!({ "ms": c.ms, "hooks_ms": c.hooks_ms, "name": c.name,
+                        "input": c.input, "child": c.child })
 }
 
 fn slow_lines(calls: &[SlowCall], indent: &str, out: &mut String) {
@@ -791,7 +932,16 @@ fn slow_lines(calls: &[SlowCall], indent: &str, out: &mut String) {
             .as_deref()
             .map(|c| format!("[{c}] "))
             .unwrap_or_default();
-        let _ = writeln!(out, "{indent}  {:>8}ms {tag}{} {}", c.ms, c.name, c.input);
+        let hooks = if c.hooks_ms > 0 {
+            format!(" (+hooks {}ms)", c.hooks_ms)
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "{indent}  {:>8}ms {tag}{} {}{hooks}",
+            c.ms, c.name, c.input
+        );
     }
 }
 
@@ -879,7 +1029,7 @@ fn children_json(kids: &[ChildTime]) -> Vec<Value> {
 fn combined(own: &Breakdown, kids: &[ChildTime]) -> Vec<SlowCall> {
     let mut all = own.slowest.clone();
     child_calls(kids, &mut all);
-    all.sort_by_key(|a| std::cmp::Reverse(a.ms));
+    all.sort_by_key(|a| std::cmp::Reverse(a.ms + a.hooks_ms));
     all.truncate(SLOWEST);
     all
 }
@@ -1129,5 +1279,151 @@ mod tests {
                 .unwrap()
                 .contains("subagent")
         );
+    }
+
+    #[test]
+    fn hook_time_is_its_own_line_and_not_in_the_tools() {
+        let ev = events(&[
+            (0, "session.user", None, json!({})),
+            (
+                200,
+                "tool.call.started",
+                None,
+                started("a", "fs.edit", json!({ "path": "x" })),
+            ),
+            (
+                1200,
+                "tool.call.finished",
+                None,
+                json!({ "call_id": "a", "status": "ok",
+                        "hooks_ms": { "before": 200, "after": 300 } }),
+            ),
+            (1200, "session.turn.finished", None, json!({})),
+        ]);
+        let b = breakdown(&ev);
+        assert_eq!((b.tools_ms, b.hooks_ms, b.hook_calls), (700, 500, 1));
+        assert_eq!(b.tools["fs.edit"].total_ms, 700);
+        // The before hook (0-200) counts as busy, not as PDH overhead.
+        assert_eq!(b.overhead_ms, 0);
+        let text = time_breakdown(Path::new("x"), &ev, false).unwrap();
+        assert!(text.contains("tools 700ms"), "{text}");
+        assert!(text.contains("\nhooks 500ms (1 calls"), "{text}");
+        assert!(
+            text.contains(r#"fs.edit {"path":"x"} (+hooks 500ms)"#),
+            "{text}"
+        );
+        let j = time_breakdown_json(Path::new("x"), &ev, false).unwrap();
+        assert_eq!(j["hooks_ms"], 500);
+        assert_eq!(j["slowest"][0]["hooks_ms"], 500);
+        assert_eq!(j["slowest"][0]["ms"], 700);
+        // No hooks: no hooks line, no suffix.
+        let plain = events(&[
+            (0, "session.user", None, json!({})),
+            (0, "tool.call.started", None, started("b", "t", json!(null))),
+            (10, "tool.call.finished", None, finished("b")),
+        ]);
+        let text = time_breakdown(Path::new("x"), &plain, false).unwrap();
+        assert!(!text.contains("hooks"), "{text}");
+    }
+
+    #[test]
+    fn shell_commands_show_whole_or_both_ends() {
+        let short = json!({ "cmd": "cargo clippy -p x\n  -- -D warnings" });
+        assert_eq!(
+            preview("shell.exec", &short),
+            "cargo clippy -p x -- -D warnings"
+        );
+        let long = format!(
+            "cargo clippy -p pdh-daemon --all-targets -- -D warnings; {}; cargo nextest run --workspace",
+            "echo filler ".repeat(20)
+        );
+        let shown = preview("shell.exec", &json!({ "cmd": long }));
+        assert_eq!(shown.chars().count(), COMMAND_PREVIEW);
+        assert!(shown.starts_with("cargo clippy -p pdh-daemon"), "{shown}");
+        assert!(
+            shown.ends_with("; cargo nextest run --workspace"),
+            "{shown}"
+        );
+        assert!(shown.contains(" … "), "{shown}");
+        // Other tools keep the 60-character JSON preview.
+        let other = preview("fs.read", &json!({ "path": "a".repeat(100) }));
+        assert_eq!(other.chars().count(), 61);
+    }
+
+    /// `$PDH_HOME` with sessions `01a21403-aaaa`, `01a21403-bbbb`, `01b00000-cccc`.
+    fn home_with_sessions() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        for id in ["01a21403-aaaa", "01a21403-bbbb", "01b00000-cccc"] {
+            let dir = home.path().join("sessions").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("session.jsonl"), "").unwrap();
+        }
+        home
+    }
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn id_of(log: &Path) -> String {
+        log.parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn sessions_resolve_by_unique_prefix() {
+        let home = home_with_sessions();
+        let log = resolve_session("01b0", home.path()).unwrap();
+        assert_eq!(id_of(&log), "01b00000-cccc");
+        let ambiguous = resolve_session("01a21403", home.path()).unwrap_err();
+        assert!(
+            ambiguous.to_string().contains("matches 2 sessions"),
+            "{ambiguous}"
+        );
+        assert!(resolve_session("01a21403-b", home.path()).is_ok());
+        // Too short, or not an id: no prefix lookup.
+        assert!(resolve_session("01", home.path()).is_err());
+        assert!(resolve_session("tests", home.path()).is_err());
+    }
+
+    #[test]
+    fn the_session_argument_may_come_anywhere() {
+        let home = home_with_sessions();
+        let h = home.path();
+        let (log, rest) = split_args("stats", &args(&["--time", "01b0"]), h).unwrap();
+        assert_eq!(
+            (id_of(&log).as_str(), rest),
+            ("01b00000-cccc", args(&["--time"]))
+        );
+        let (log, rest) = split_args("list", &args(&["--limit", "5", "01a21403-a"]), h).unwrap();
+        assert_eq!(id_of(&log), "01a21403-aaaa");
+        assert_eq!(rest, args(&["--limit", "5"]));
+        // A flag's value is never the session.
+        let (_, rest) = split_args("list", &args(&["--call-id", "01b0"]), h).unwrap();
+        assert_eq!(rest, args(&["--call-id", "01b0"]));
+        // `--flag=value` is one argument: the next one is still the session.
+        let (log, rest) = split_args("list", &args(&["--limit=5", "01b0"]), h).unwrap();
+        assert_eq!(
+            (id_of(&log).as_str(), rest),
+            ("01b00000-cccc", args(&["--limit=5"]))
+        );
+        // `tree <call_id> <session>`: the call id stays.
+        let (log, rest) = split_args("tree", &args(&["call_7", "01b0"]), h).unwrap();
+        assert_eq!(
+            (id_of(&log).as_str(), rest),
+            ("01b00000-cccc", args(&["call_7"]))
+        );
+        // A tree call id alone falls back to `last`.
+        assert!(split_args("tree", &args(&["call_7"]), h).is_ok());
+        // Commands without positionals refuse what isn't a session.
+        for cmd in ["stats", "verify", "export"] {
+            let err = split_args(cmd, &args(&["--time", "nope"]), h).unwrap_err();
+            assert!(err.to_string().contains("nope is not a session"), "{err}");
+        }
+        assert!(split_args("stats", &args(&["--time"]), h).is_ok());
     }
 }

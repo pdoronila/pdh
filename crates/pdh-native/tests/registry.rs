@@ -101,6 +101,10 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
+    rig_with(Vec::new()).await
+}
+
+async fn rig_with(extra: Vec<Arc<dyn Plugin>>) -> Rig {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("log.jsonl");
     let mut builder = KernelBuilder::new(&path);
@@ -110,6 +114,9 @@ async fn rig() -> Rig {
     let kernel = builder.start().unwrap();
     kernel.mount(policy()).await.unwrap();
     kernel.mount(tools()).await.unwrap();
+    for plugin in extra {
+        kernel.mount(plugin).await.unwrap();
+    }
     kernel.mount(Arc::new(ToolRegistry::new())).await.unwrap();
     let slot: Arc<Mutex<Option<Context>>> = Arc::default();
     let s = Arc::clone(&slot);
@@ -325,4 +332,49 @@ impl Rig {
         );
         mine.iter().map(|e| e.topic.clone()).collect()
     }
+}
+
+/// hook@1 that takes 30 ms before and 20 ms after each call.
+fn slow_hooks() -> Arc<dyn Plugin> {
+    Arc::new(FnPlugin(
+        Manifest::new("test.hooks", "1").provides(svc("hook@1")),
+        Box::new(|ctx| {
+            let service = FnService(ctx.clone(), |_, method, _| {
+                let ms = if method == "before" { 30 } else { 20 };
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                Ok(json!({}))
+            });
+            ctx.provide(svc("hook@1"), Arc::new(service))?;
+            Ok(())
+        }),
+    ))
+}
+
+impl Rig {
+    fn finished(&self, call_id: &str) -> Value {
+        self.kernel.flush_log().unwrap();
+        pdh_log::Reader::open(&self.path)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|e: &Event| e.topic == "tool.call.finished" && e.payload["call_id"] == call_id)
+            .unwrap()
+            .payload
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hook_time_is_recorded_apart_from_the_call() {
+    let rig = rig_with(vec![slow_hooks()]).await;
+    let out = rig.dispatch("h1", "t.ok").await;
+    assert!(out.get("hooks_ms").is_none(), "not for the model: {out}");
+    let hooks = &rig.finished("h1")["hooks_ms"];
+    assert!(hooks["before"].as_u64().unwrap() >= 30, "{hooks}");
+    assert!(hooks["after"].as_u64().unwrap() >= 20, "{hooks}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_hooks_no_hook_time() {
+    let rig = rig().await;
+    rig.dispatch("h2", "t.ok").await;
+    assert!(rig.finished("h2").get("hooks_ms").is_none());
 }

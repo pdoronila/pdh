@@ -398,16 +398,8 @@ impl Root {
             Some("cancelled") => ("⊘", theme::yellow()),
             Some(_) => ("✗", theme::red()),
         };
-        let took = call
-            .duration_ms()
-            .map(|ms| {
-                if ms >= 1000 {
-                    format!("{:.1}s", ms as f64 / 1000.)
-                } else {
-                    format!("{ms}ms")
-                }
-            })
-            .unwrap_or_default();
+        let took = call.duration_ms().map(short_ms).unwrap_or_default();
+        let hooks = call.hooks_ms.map(|ms| format!("hooks {}", short_ms(ms)));
         let id = call.call_id.clone();
         let mut el = div()
             .flex()
@@ -440,6 +432,14 @@ impl Root {
                             .child(call.summary()),
                     )
                     .child(div().text_xs().text_color(theme::dim()).child(took))
+                    .children(hooks.map(|hooks| {
+                        let selector = format!("hooks-{id}");
+                        div()
+                            .debug_selector(move || selector)
+                            .text_xs()
+                            .text_color(theme::dim())
+                            .child(hooks)
+                    }))
                     .child(div().font_family("Menlo").text_color(color).child(mark))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.expanded.remove(&id) {
@@ -579,6 +579,15 @@ fn copy_link(id: &str, text: String) -> impl IntoElement {
         .hover(|s| s.text_color(theme::fg()))
         .child("Copy")
         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
+}
+
+/// `850ms`, `2.5s`: a tool call's duration (or its hooks') in its row.
+pub(crate) fn short_ms(ms: i64) -> String {
+    if ms >= 1000 {
+        format!("{:.1}s", ms as f64 / 1000.)
+    } else {
+        format!("{ms}ms")
+    }
 }
 
 /// The last `max` bytes of `s` (on a char boundary), marked when cut.

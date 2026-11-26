@@ -145,6 +145,8 @@ pub struct ToolCall {
     pub result: Value,
     pub finished: Option<DateTime<Utc>>,
     pub replayed: bool,
+    /// Time in the call's `hook@1` hooks (before + after, ms), when any ran.
+    pub hooks_ms: Option<i64>,
 }
 
 impl ToolCall {
@@ -337,6 +339,7 @@ impl Transcript {
                     result: Value::Null,
                     finished: None,
                     replayed: false,
+                    hooks_ms: None,
                 };
                 let id = call.call_id.clone();
                 // A step's streaming text ends where its tool calls begin.
@@ -410,6 +413,10 @@ impl Transcript {
                         _ => p["message"].clone(),
                     };
                     call.finished = Some(event.ts);
+                    let hooks = &p["hooks_ms"];
+                    let ms = hooks["before"].as_i64().unwrap_or(0)
+                        + hooks["after"].as_i64().unwrap_or(0);
+                    call.hooks_ms = (ms > 0).then_some(ms);
                 }
             }
             "session.turn.finished" => {

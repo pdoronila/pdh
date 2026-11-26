@@ -4229,6 +4229,43 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_tool_row_shows_its_hook_time_beside_the_duration(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        running(&h.root, cx);
+        let send =
+            |seq: u64, topic: &str, payload: serde_json::Value, cx: &mut VisualTestContext| {
+                h.root.update(cx, |root, cx| {
+                    root.receive(Update::Event("s".into(), event(seq, topic, payload)), cx);
+                });
+            };
+        for (seq, id, hooks) in [
+            (2, "c1", json!({ "before": 1000, "after": 1500 })),
+            (5, "c2", serde_json::Value::Null),
+        ] {
+            let call = json!({ "call_id": id, "name": "fs.edit", "input": { "path": "x" } });
+            send(seq, "tool.call.requested", call, cx);
+            send(seq + 1, "tool.call.started", json!({ "call_id": id }), cx);
+            let mut done = json!({ "call_id": id, "status": "ok", "output": "done" });
+            if !hooks.is_null() {
+                done["hooks_ms"] = hooks;
+            }
+            send(seq + 2, "tool.call.finished", done, cx);
+        }
+        paint(cx);
+        assert!(h.root.read_with(cx, |r, _| {
+            let turn = r.transcript().unwrap().turns.last().unwrap();
+            matches!(&turn.items[..], [pdh_client::Item::Tool(a), pdh_client::Item::Tool(b)]
+                if a.hooks_ms == Some(2500) && b.hooks_ms.is_none())
+        }));
+        assert!(
+            cx.debug_bounds("hooks-c1").is_some(),
+            "hooks 2.5s in c1's row"
+        );
+        assert!(cx.debug_bounds("hooks-c2").is_none(), "no hooks, no label");
+        assert_eq!(crate::transcript::short_ms(2500), "2.5s");
+    }
+
+    #[gpui::test]
     fn leaving_a_session_drops_its_live_scroll_handles(cx: &mut TestAppContext) {
         let (h, cx) = open(cx);
         running(&h.root, cx);
