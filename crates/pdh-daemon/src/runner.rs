@@ -51,6 +51,9 @@ pub(crate) async fn run(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    // Its own process group, killed whole on timeout or drop: a test
+    // command's cargo must not outlive it holding the build lock.
+    pdh_native::own_process_group(&mut cmd);
     for (k, v) in env {
         match v {
             Some(v) => cmd.env(k, v),
@@ -66,6 +69,7 @@ pub(crate) async fn run(
             };
         }
     };
+    let mut group = pdh_native::GroupKill::new(child.id());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     if let Some(out) = child.stdout.take() {
         tokio::spawn(forward_lines(out, "stdout", tx.clone()));
@@ -84,19 +88,19 @@ pub(crate) async fn run(
     };
     let outcome = tokio::time::timeout(timeout, collect).await;
     match outcome {
-        Ok(Ok(status)) => Ran {
-            ok: status.success(),
-            output,
-        },
+        Ok(Ok(status)) => {
+            group.disarm();
+            Ran {
+                ok: status.success(),
+                output,
+            }
+        }
         Ok(Err(e)) => Ran {
             ok: false,
             output: format!("{program}: {e}"),
         },
         Err(_) => {
-            // The child is killed when dropped (`kill_on_drop`); be explicit.
-            if let Err(error) = child.start_kill() {
-                tracing::warn!(%error, "killing a timed-out command");
-            }
+            group.kill();
             Ran {
                 ok: false,
                 output: format!(

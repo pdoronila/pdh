@@ -1267,6 +1267,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_times_out_and_kills_the_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("sleep.pid");
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pidfile.display());
+        let r = run(
+            &cmd(&script),
+            dir.path(),
+            &[],
+            Duration::from_millis(500),
+            &quiet,
+        )
+        .await;
+        assert!(!r.ok);
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        let alive = || {
+            std::process::Command::new("kill")
+                .args(["-0", pid.trim()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while alive() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!alive(), "the background sleep outlived the timeout");
+    }
+
+    #[tokio::test]
     async fn quiet_sink_and_spawn_errors() {
         let r = run(
             &["/nonexistent/pdh-selfhost-test".to_owned()],

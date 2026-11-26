@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub use exec::HostExec;
+pub use exec::{GroupKill, HostExec, own_process_group};
 use pdh_kernel::{Kernel, Plugin, ServiceName};
 pub use registry::{RecordedCall, ToolRegistry, recorded_calls};
 use serde_json::Value;
