@@ -37,7 +37,7 @@ const LOG_USAGE: &str = "usage (<session> is a session dir, an id under $PDH_HOM
   pdh log tree   [<session>] [<call_id> | --turn <n>]
   pdh log list   [<session>] [--topic <glob>] [--plugin <id>] [--call-id <id>] [--since <seq>] [--limit <n>] [--json]
   pdh log search [<session>] <fts query> [--limit <n>]
-  pdh log stats  [<session>] [--json]
+  pdh log stats  [<session>] [--time] [--tree] [--json]
   pdh log verify [<session>]
   pdh log export [<session>] [--otlp <url>]";
 
@@ -768,7 +768,7 @@ async fn log(args: &[String]) -> Result<()> {
         let mut it = rest.iter();
         while let Some(a) = it.next() {
             if a.starts_with("--") {
-                if !matches!(a.as_str(), "--json" | "-f") {
+                if !matches!(a.as_str(), "--json" | "-f" | "--time" | "--tree") {
                     it.next();
                 }
             } else if a != "-f" {
@@ -848,7 +848,15 @@ async fn log(args: &[String]) -> Result<()> {
         }
         "stats" => {
             let events = logcli::read(&log)?;
-            if rest.iter().any(|a| a == "--json") {
+            let json = rest.iter().any(|a| a == "--json");
+            let tree = rest.iter().any(|a| a == "--tree");
+            if rest.iter().any(|a| a == "--time") {
+                if json {
+                    println!("{}", logcli::time_breakdown_json(&log, &events, tree)?);
+                } else {
+                    print!("{}", logcli::time_breakdown(&log, &events, tree)?);
+                }
+            } else if json {
                 let v = logcli::stats_json(&log, &events)?;
                 println!("{v}");
             } else {
