@@ -31,7 +31,7 @@ Status: proposed (2026-11-26). Builds on ADR 0015 (service plugins, `call-servic
 
      Both build for the repo's `wasm32-wasip2` target and run the same script (`async`, `Promise.all`, a chained call, `JSON.stringify`). The rule was: QuickJS if it builds and cold start is under 50 ms, else Boa under 150 ms. **QuickJS is chosen** (0.22 ms). It is also a fifth of Boa's size, about 3.6x faster warm, and has a periodic interrupt callback, which Boa lacks. Boa stays the fallback if the C toolchain becomes a burden. Javy was not measured (not installed); it is QuickJS too.
    - **The C toolchain:** `rquickjs-sys` compiles QuickJS's C sources with wasi-sdk, and its `build.rs` downloads wasi-sdk 24 with `curl` unless `WASI_SDK` is set. The plugin build must set `WASI_SDK` to a pinned, checksummed SDK (fetched once by a script) so `just plugins` stays offline and reproducible.
-   - **Stopping a script:** QuickJS's interrupt handler checks the step count and a deadline read from the plugin's monotonic clock, which the script can't see. Fuel is the backstop if the handler is never reached.
+   - **Stopping a script:** QuickJS's interrupt handler checks the step count and a deadline read from the plugin's monotonic clock, which the script can't see (approval waits extend it, decision 5). Fuel is the backstop if the handler is never reached.
 2. **The tool surface: `code.run` beside the direct tools.**
    - **The tool:** `code.run {script, timeout_s?}`. It sits beside the direct tools and does not replace them. The code mode switch (decision 7) only adds `code.run` and a prompt hint ("batch independent reads, filter big outputs").
    - **Calling tools:** `await tools.fs.read({path})`. Dots in a tool name nest; other characters use brackets (`tools["web-search"]({...})`).
@@ -41,18 +41,19 @@ Status: proposed (2026-11-26). Builds on ADR 0015 (service plugins, `call-servic
 3. **Nested calls go through the normal path.**
    - The plugin calls `tool-registry@1.dispatch {call_id: "<parent>:<n>", name, input, cause, parent}` through `call-service`. Policy, hooks, the full lifecycle, untrusted-content marking and replay work unchanged.
    - `cause` defaults to `code.run`'s `tool.call.started` seq (the host already forwards it), so `pdh log tree` nests nested calls under the script for free.
-   - The registry adds `parent` (the `code.run` call id) to `tool.call.requested` and `approval.requested`, and a `callable` method that answers whether a name may be called from a script.
+   - The registry adds `parent` (the `code.run` call id) to `tool.call.requested` and `approval.requested`, `approval_ms` to a nested call's dispatch result (decision 5), and a `callable` method that answers whether a name may be called from a script.
    - **Kernel changes: none.** The plugin lists `optional = ["tool-registry@1"]`, which is not a `require` cycle; the kernel rules in CLAUDE.md hold.
 4. **Approvals are per call.**
    - `code.run` itself is allowed by default in ask mode: a script acts only through nested calls, and each one is decided on its own.
    - A nested call that needs approval pauses the script: its `await` stays pending on the registry's oneshot until the human answers.
    - The approval shows the call and its input plus "from script `<first line>`", with the whole script expandable.
    - **Deny** rejects that call's promise (`ToolDenied`); the script may catch it and continue. **Deny and stop** ends the script.
-   - No whole-script pre-approval by default: reviewing a script can't see the values it will pass at run time. Users who want it add `{tool = "code.run", action = "ask"}`.
+   - No whole-script pre-approval by default: reviewing a script can't see the values it will pass at run time. Users who want it add `{tool = "code.run", action = "ask"}`. That rule has no effect in auto mode, which drops `ask` rules (`policy` in `crates/pdh-daemon/src/mode.rs`); approving scripts in auto mode would need a guarded, always-ask mechanism, which is out of scope here, so such users stay in ask mode.
    - **Auto mode** follows each nested call's policy.
    - **Plan mode:** `code.run` joins `PLAN_ALLOWED` (`crates/pdh-daemon/src/mode.rs`); the catalog is filtered to plan-allowed tools, and each nested call still meets the plan policy's `* -> deny`.
 5. **Limits and failure.**
-   - **Code-mode config:** `timeout_s` 120 (max 600; time spent waiting for an approval doesn't count), `max_calls` 50, `parallel` 8 (a semaphore in the plugin), `max_output_bytes` 32 KB (value plus logs, cut with a marker; the full value goes to the blob store through the normal finished payload). Fuel and memory come from the manifest's `[limits]`.
+   - **Code-mode config:** `timeout_s` 120 (max 600; time spent waiting for an approval doesn't count, see below), `max_calls` 50, `parallel` 8 (a semaphore in the plugin), `max_output_bytes` 32 KB (value plus logs, cut with a marker; the full value goes to the blob store through the normal finished payload). Fuel and memory come from the manifest's `[limits]`.
+   - **Approval time and the deadline:** the plugin's monotonic clock can't tell an approval wait from work, so the registry reports it: a nested call's dispatch result carries `approval_ms`, the time between its `tool.call.approval.requested` and `.resolved` (0 if none). When the call returns, the plugin extends its deadline by that amount. While an approval is pending, the interrupt handler can't fire on the deadline: the engine is idle awaiting the host, and the handler (with its step counter) runs only while JS executes.
    - **Result shape, always:** `{ok, value | error {kind, message, line}, logs, truncated, calls: [{call_id, name, status}]}`.
    - A failing nested call rejects its promise with `{status, message}`. An uncaught throw gives `ok: false` with the error and the partial results.
    - **Cancellation:** Esc drops the loop's dispatch future, which drops the plugin's invoke, which drops its in-flight nested dispatches; each one's `Unfinished` logs it cancelled. That needs a test, not a new mechanism.
@@ -66,9 +67,9 @@ Status: proposed (2026-11-26). Builds on ADR 0015 (service plugins, `call-servic
    - **Settings:** a Code mode switch per profile and per session (header chip, `/codemode`, `pdh run --code-mode`), stored in `settings.toml`, off by default, mounted as the patch `profiles/patches/code-mode.toml`.
 
 ## Consequences
-- **No kernel or WIT change.** The registry (`pdh-native`) gains `parent`, `callable`, the refusal and the catalog fill-in; the rest is a new plugin, a patch profile, client folds and settings.
+- **No kernel or WIT change.** The registry (`pdh-native`) gains `parent`, `approval_ms`, `callable`, the refusal and the catalog fill-in; the rest is a new plugin, a patch profile, client folds and settings.
 - **Engine size per session.** Each session that mounts `code-mode` has its own instance: about 0.7-0.8 MB of code (shared compiled module, cached on disk) and a QuickJS heap capped by the manifest's memory limit. Instantiation itself is cheap (0.02 ms measured).
-- **A C toolchain in the plugin build.** QuickJS needs wasi-sdk; the build pins it through `WASI_SDK` (decision 1) instead of letting `rquickjs-sys` download one. If that turns out costly, Boa is the measured, pure-Rust fallback, at about 5x the size and 2-4x the run time and fuel.
+- **A C toolchain in the plugin build.** QuickJS needs wasi-sdk; the build pins it through `WASI_SDK` (decision 1) instead of letting `rquickjs-sys` download one. If that turns out costly, Boa is the measured, pure-Rust fallback, at about 5x the size; in the bench it used about 1.8x the fuel on the first script (5.61 M vs 3.10 M) and 3x warm (3.07 M vs 1.01 M), and took about 2.2x the time on the first script (0.44 vs 0.20 ms) and 3.6x warm (0.246 vs 0.068 ms).
 - **Async host calls are unproven.** The bench used a sync stub. Phase 2 must drive `rquickjs` futures (its `futures` feature builds for `wasm32-wasip2`) under wit-bindgen's WASI 0.3 executor, with `Promise.all` over pending registry calls.
 - **Fuel needs tuning.** The bench script used about 3 M fuel of the 10 G default; a script that loops over large outputs uses far more. The interrupt handler's step count and deadline should end runaway scripts first, with clear errors; fuel exhaustion is a trap that loses the partial result.
 - **Script quality on other models.** Claude writes these scripts well; smaller or non-Claude models may write worse ones, or fail on the TS declarations. Code mode is off by default, and the `codemode-*` evals measure on vs off per model.
@@ -82,7 +83,7 @@ Status: proposed (2026-11-26). Builds on ADR 0015 (service plugins, `call-servic
 | Phase | Delivers | Done when |
 | --- | --- | --- |
 | 0 | Engine spike and benchmark | Numbers in the ADR; engine chosen |
-| 1 | Registry: parent on dispatch and its events, callable method, refusing non-callable nested calls, x-pdh.catalog description fill-in with the TS declaration generator (pdh-native) | Native registry tests: nested lifecycle carries parent and cause; non-callable refused; declaration snapshot test |
+| 1 | Registry: parent on dispatch and its events, approval_ms in the nested dispatch result, callable method, refusing non-callable nested calls, x-pdh.catalog description fill-in with the TS declaration generator (pdh-native) | Native registry tests: nested lifecycle carries parent and cause; approval_ms matches the approval wait; non-callable refused; declaration snapshot test |
 | 2 | plugins/code-mode (tool-plugin, engine, tools.* bridge, limits, result shape) | wasm-host test with mock tools: chained and Promise.all calls, parallel cap, timeout, max_calls, throw with partial results, rejected promise caught, no Date/fs/fetch |
 | 3 | Policy, approvals, cancellation and plan mode: PLAN_ALLOWED plus catalog filter, approval payload with parent, deny-vs-stop | Daemon test on the mock profile: an ask pauses the script and resumes on approval; cancel mid-script logs cancelled for every in-flight nested call; plan mode refuses a nested edit |
 | 4 | Client fold (children), GUI and TUI rendering, trajectory | pdh-client fold unit tests (backlog plus live overlap); GPUI test for the nested rows; ui.screenshot before/after |
