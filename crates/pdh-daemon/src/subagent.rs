@@ -19,16 +19,25 @@
 //!   there on that worktree's branch and its changes are committed the same
 //!   way. This is how a parent fixes a worktree: its own tools only reach
 //!   its own workspace.
-//! - **In a Rust workspace**, `$PDH_HOME/worktrees/<id>/.cargo/config.toml`
-//!   (Cargo reads config from parent directories) makes the parent
-//!   checkout's `target/` the worktree's `build-dir`, so compiled crates.io
-//!   dependencies are shared rather than rebuilt per worktree. Cargo gives a
-//!   workspace crate the same artifact hash in every checkout, so the file
-//!   also sets a codegen-units value unique to the worktree
-//!   ([`codegen_units_for`]). The workspace pins dependencies to rustc's
-//!   default, so only workspace crates change hash, and two checkouts never
-//!   overwrite each other's crates or test binaries. Final binaries stay in
-//!   the worktree's own `target/`.
+//! - **In a Rust workspace**, a new worktree gets its own `target/`, its
+//!   `target/debug` seeded from the parent checkout's (its target dir:
+//!   `CARGO_TARGET_DIR` from the parent's environment, else `target/`) by
+//!   copy-on-write clone ([`seed_target`]): the units in `.fingerprint/`,
+//!   `build/` and `deps/` of crates outside the workspace (named neither
+//!   like a workspace package nor a target, per `cargo metadata`), without
+//!   `.o` files or workspace crates, which Cargo rebuilds or relinks. The
+//!   clone is `cp -c` within one APFS volume on macOS and
+//!   `cp --reflink=always` on Linux; where it can't clone, the worktree
+//!   starts with an empty `target/` (never a real copy). So compiled
+//!   dependencies are not rebuilt, and no build waits on another
+//!   checkout's lock or searches its hundreds of thousands of files.
+//!   Invariant: two checkouts never share or overwrite each other's
+//!   artifacts. Each worktree writes only to its own `target/` (clones are
+//!   copy-on-write, so its writes never reach the parent's files).
+//!   Worktrees made by older PDH builds keep their
+//!   `$PDH_HOME/worktrees/<id>/.cargo/config.toml` (the parent's `target/`
+//!   as `build-dir`, with a codegen-units of their own that keeps their
+//!   workspace crates apart), which stays safe.
 //! - **The parent logs** `subagent.started {child, call_id, task, workspace,
 //!   branch}` and `subagent.finished {child, status, summary, branch, commit,
 //!   files}`, caused by the tool call.
@@ -37,7 +46,7 @@
 //!   their approvals), or in-process sessions inheriting the parent's
 //!   approval mode.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -220,101 +229,195 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// The Cargo `codegen-units` value for the workspace crates of the checkout
-/// at `checkout`: the one its PDH-written config file records (subagent
-/// worktrees, see [`worktree_cargo_config`]), else one hashed from its path.
-/// Either way it differs from rustc's default (256), which the main checkout
-/// uses, and only changes artifact hashes.
-pub fn codegen_units_for(checkout: &Path) -> u32 {
-    recorded_units(checkout).unwrap_or_else(|| hashed_units(checkout))
-}
-
-/// Values available to worktrees: 257..=1280.
-const UNITS_FROM: u32 = 257;
-const UNITS_SPAN: u32 = 1024;
-
-fn hashed_units(checkout: &Path) -> u32 {
-    let path = checkout
-        .canonicalize()
-        .unwrap_or_else(|_| checkout.to_owned());
-    let hash = blake3::hash(path.to_string_lossy().as_bytes());
-    let [a, b, c, d, ..] = *hash.as_bytes();
-    UNITS_FROM + u32::from_le_bytes([a, b, c, d]) % UNITS_SPAN
-}
-
-/// The value in a PDH-written `<checkout>/../.cargo/config.toml`.
-fn recorded_units(checkout: &Path) -> Option<u32> {
-    let path = checkout.parent()?.join(".cargo/config.toml");
-    units_in(&std::fs::read_to_string(path).ok()?)
-}
-
-fn units_in(config: &str) -> Option<u32> {
-    if !config.starts_with(WRITTEN_BY_PDH) {
-        return None;
-    }
-    let table: toml::Table = config.parse().ok()?;
-    u32::try_from(
-        table
-            .get("profile")?
-            .get("dev")?
-            .get("codegen-units")?
-            .as_integer()?,
-    )
-    .ok()
-}
-
-/// A value for a new worktree under `worktrees`: its hash, or the next one
-/// up that no other worktree's config uses (two worktrees sharing a value
-/// would share and overwrite each other's crates). Called under
-/// `WORKTREE_ADD`, so two new worktrees never pick at once.
-fn free_units(worktrees: &Path, checkout: &Path) -> u32 {
-    let used: std::collections::HashSet<u32> = std::fs::read_dir(worktrees)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| std::fs::read_to_string(e.path().join(".cargo/config.toml")).ok())
-        .filter_map(|text| units_in(&text))
-        .collect();
-    let start = hashed_units(checkout) - UNITS_FROM;
-    (0..UNITS_SPAN)
-        .map(|i| UNITS_FROM + (start + i) % UNITS_SPAN)
-        .find(|u| !used.contains(u))
-        .unwrap_or(UNITS_FROM + start)
-}
-
 const WRITTEN_BY_PDH: &str = "# Written by PDH";
 
-/// The Cargo config for the worktree at `checkout` (written to
-/// `<checkout>/../.cargo/config.toml`), if the parent is a Cargo workspace:
-/// the parent's target dir as `build-dir`, and the worktree's own
-/// codegen-units (see the module docs).
-fn worktree_cargo_config(
-    workspace: &Path,
-    checkout: &Path,
-    target: Option<String>,
-) -> Result<(), String> {
-    let top = PathBuf::from(git(workspace, &["rev-parse", "--show-toplevel"])?);
-    if !top.join("Cargo.toml").is_file() {
-        return Ok(());
+/// The subdirectories of `target/debug` a seed takes units from.
+const SEEDED: [&str; 3] = [".fingerprint", "build", "deps"];
+
+/// Paths handed to one `cp`.
+const CLONE_BATCH: usize = 500;
+
+/// The names Cargo may give a workspace unit: every package and target name
+/// in `cargo metadata --no-deps` output, as written and with `_` for `-`.
+fn workspace_names(metadata: &Value) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for p in metadata["packages"].as_array().into_iter().flatten() {
+        let targets = p["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| &t["name"]);
+        for name in std::iter::once(&p["name"])
+            .chain(targets)
+            .filter_map(Value::as_str)
+        {
+            names.insert(name.to_owned());
+            names.insert(name.replace('-', "_"));
+        }
     }
-    let target = target.map_or_else(|| top.join("target"), |t| top.join(t));
-    let dir = checkout
-        .parent()
-        .ok_or("a worktree checkout has a parent directory")?
-        .join(".cargo");
-    let worktrees = checkout
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("a worktree lives under the worktrees directory")?;
-    let text = format!(
-        "{WRITTEN_BY_PDH}: this worktree shares the parent checkout's compiled\n\
-         # dependencies (build-dir); its codegen-units keeps its own crates apart.\n\
-         [build]\nbuild-dir = {}\n\n[profile.dev]\ncodegen-units = {}\n",
-        toml::Value::String(target.to_string_lossy().into_owned()),
-        free_units(worktrees, checkout),
-    );
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("config.toml"), text).map_err(|e| e.to_string())
+    names
+}
+
+/// The unit name in a Cargo artifact entry `<name>-<16 hex>[.ext]`.
+fn unit_name(entry: &str) -> Option<&str> {
+    let stem = entry.split_once('.').map_or(entry, |(stem, _)| stem);
+    let (name, hash) = stem.rsplit_once('-')?;
+    let hex = hash.len() == 16
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (hex && !name.is_empty()).then_some(name)
+}
+
+/// The entries of a `target/debug/{.fingerprint,build,deps}` listing a new
+/// worktree is seeded with: units (`<name>-<16 hex>[.ext]`, in `deps/`
+/// maybe `lib`-prefixed) of crates outside the workspace, without object
+/// files. Workspace units would be rebuilt anyway; `.o` files are hundreds
+/// per unit and only feed links Cargo redoes.
+fn seed_entries<'a>(entries: &'a [String], workspace: &HashSet<String>) -> Vec<&'a str> {
+    entries
+        .iter()
+        .map(String::as_str)
+        .filter(|e| !e.ends_with(".o"))
+        .filter(|e| {
+            unit_name(e).is_some_and(|name| {
+                let bare = name.strip_prefix("lib");
+                !workspace.contains(name) && !bare.is_some_and(|b| workspace.contains(b))
+            })
+        })
+        .collect()
+}
+
+/// `cp` flags that clone (copy-on-write) from `source` into `dest`, never
+/// copying for real; `None` where that is impossible. macOS `cp -c` quietly
+/// copies when `clonefile` fails, so it is only used within one APFS volume.
+#[cfg(target_os = "macos")]
+fn clone_flags(source: &Path, dest: &Path) -> Option<&'static [&'static str]> {
+    use std::os::unix::fs::MetadataExt;
+    let same_volume = source.metadata().ok()?.dev() == dest.metadata().ok()?.dev();
+    // `df -T apfs <path>` lists the volume only when it is APFS.
+    let apfs = Command::new("df")
+        .args(["-T", "apfs"])
+        .arg(dest)
+        .output()
+        .is_ok_and(|o| {
+            o.status.success() && String::from_utf8_lossy(&o.stdout).lines().count() > 1
+        });
+    (same_volume && apfs).then_some(&["-c", "-R", "-p"])
+}
+
+/// `--reflink=always` fails (rather than copies) where reflinks don't work.
+#[cfg(target_os = "linux")]
+fn clone_flags(_source: &Path, _dest: &Path) -> Option<&'static [&'static str]> {
+    Some(&["--reflink=always", "-R", "-p"])
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn clone_flags(_source: &Path, _dest: &Path) -> Option<&'static [&'static str]> {
+    None
+}
+
+/// `cargo metadata --no-deps` of the workspace at `top`, offline.
+fn cargo_metadata(top: &Path) -> Result<Value, String> {
+    let out = Command::new("cargo")
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--offline",
+        ])
+        .current_dir(top)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .output()
+        .map_err(|e| format!("cargo metadata: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "cargo metadata: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata: {e}"))
+}
+
+/// Seeds the new worktree `checkout`'s `target/debug` with the parent
+/// checkout's compiled dependencies (see the module docs). Best effort: a
+/// failed seed is removed and the worktree builds from scratch. Blocking.
+fn seed_target(repo: &Path, checkout: &Path, target: Option<String>) {
+    let started = std::time::Instant::now();
+    match try_seed(repo, checkout, target) {
+        Ok(Some(units)) => tracing::info!(
+            units,
+            elapsed_ms = started.elapsed().as_millis(),
+            checkout = %checkout.display(),
+            "subagent: seeded the worktree's target/ by clone"
+        ),
+        Ok(None) => {}
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(checkout.join("target"));
+            tracing::info!(%error, checkout = %checkout.display(), "subagent: worktree target/ not seeded");
+        }
+    }
+}
+
+/// The number of entries cloned, or `None` when there is nothing to seed
+/// from (not a Cargo workspace, or no `target/debug`).
+fn try_seed(repo: &Path, checkout: &Path, target: Option<String>) -> Result<Option<usize>, String> {
+    let top = PathBuf::from(git(repo, &["rev-parse", "--show-toplevel"])?);
+    if !top.join("Cargo.toml").is_file() {
+        return Ok(None);
+    }
+    let source = target
+        .map_or_else(|| top.join("target"), |t| top.join(t))
+        .join("debug");
+    if !source.is_dir() {
+        return Ok(None);
+    }
+    let dest = checkout.join("target").join("debug");
+    std::fs::create_dir_all(&dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    let flags = clone_flags(&source, &dest)
+        .ok_or("no copy-on-write clone from the parent's target/ here")?;
+    let names = workspace_names(&cargo_metadata(&top)?);
+    if names.is_empty() {
+        return Err("cargo metadata listed no workspace packages".into());
+    }
+    let mut cloned = 0;
+    for sub in SEEDED {
+        let from = source.join(sub);
+        let Ok(listing) = std::fs::read_dir(&from) else {
+            continue;
+        };
+        let entries: Vec<String> = listing
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        let picked = seed_entries(&entries, &names);
+        let to = dest.join(sub);
+        std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+        // No lock on the parent's target/: a dependency rebuilt in place
+        // during the clone could leave a stale fingerprint beside a
+        // half-written rlib. Rare, since dependency units are rebuilt only
+        // when their hash changes (a new hash means new file names), and
+        // cargo rebuilds a unit whose output doesn't match its fingerprint.
+        for batch in picked.chunks(CLONE_BATCH) {
+            let out = Command::new("cp")
+                .args(flags)
+                .args(batch.iter().map(|e| from.join(e)))
+                .arg(&to)
+                .output()
+                .map_err(|e| format!("cp: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "cp {}: {}",
+                    flags.join(" "),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+        cloned += picked.len();
+    }
+    Ok(Some(cloned))
 }
 
 /// Removes the `$PDH_HOME/worktrees/.cargo/config.toml` older PDH builds
@@ -600,8 +703,8 @@ impl Service {
 }
 
 /// A new worktree of `repo` for one piece of work: `$PDH_HOME/worktrees/
-/// <id>/<repo name>` on branch `pdh/sub-<id>`, from HEAD, sharing the
-/// cargo build dir. Blocking.
+/// <id>/<repo name>` on branch `pdh/sub-<id>`, from HEAD, its `target/`
+/// seeded from the parent's ([`seed_target`]). Blocking.
 pub(crate) fn new_worktree(
     repo: &Path,
     home: &Path,
@@ -615,31 +718,31 @@ pub(crate) fn new_worktree(
         .map_or_else(|| "checkout".into(), |n| n.to_string_lossy().into_owned());
     let dir = home.join("worktrees").join(&short).join(repo_name);
     let name = format!("pdh/sub-{short}");
-    // Concurrent `git worktree add`s on one repository race on
-    // `.git/worktrees/` ("failed to read .../commondir"): one at a time.
-    let _one_at_a_time = WORKTREE_ADD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let root = dir.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
-    if let Some(worktrees) = root.parent() {
-        remove_shared_cargo_config(worktrees);
+    {
+        // Concurrent `git worktree add`s on one repository race on
+        // `.git/worktrees/` ("failed to read .../commondir"): one at a time.
+        let _one_at_a_time = WORKTREE_ADD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = dir.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+        if let Some(worktrees) = root.parent() {
+            remove_shared_cargo_config(worktrees);
+        }
+        git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &name,
+                &dir.to_string_lossy(),
+                "HEAD",
+            ],
+        )?;
     }
-    git(
-        repo,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            &name,
-            &dir.to_string_lossy(),
-            "HEAD",
-        ],
-    )?;
-    if let Err(error) = worktree_cargo_config(repo, &dir, target) {
-        tracing::warn!(%error, "subagent: sharing the cargo build dir");
-    }
+    seed_target(repo, &dir, target);
     Ok((dir, name))
 }
 
@@ -869,36 +972,62 @@ mod tests {
         );
     }
 
-    fn config(dir: &Path, units: u32) {
-        std::fs::create_dir_all(dir.join(".cargo")).unwrap();
-        std::fs::write(
-            dir.join(".cargo/config.toml"),
-            format!("{WRITTEN_BY_PDH}: test\n[profile.dev]\ncodegen-units = {units}\n"),
-        )
-        .unwrap();
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
     }
 
     #[test]
-    fn a_new_worktree_never_reuses_another_ones_codegen_units() {
-        let root = tempfile::TempDir::new().unwrap();
-        let worktrees = root.path().join("worktrees");
-        let checkout = worktrees.join("b/repo");
-        std::fs::create_dir_all(&checkout).unwrap();
-        let hashed = hashed_units(&checkout);
-        // Another worktree already holds this one's hashed value (and the
-        // next): the new one takes the first free value after them.
-        config(&worktrees.join("a"), hashed);
-        config(
-            &worktrees.join("c"),
-            UNITS_FROM + (hashed - UNITS_FROM + 1) % UNITS_SPAN,
+    fn seeds_take_dependency_units_and_leave_workspace_ones() {
+        let metadata = json!({ "packages": [
+            { "name": "pdh-daemon", "targets": [{ "name": "pdh_daemon" }, { "name": "pdh" }, { "name": "coding" }] },
+            { "name": "libfoo", "targets": [{ "name": "libfoo" }] },
+        ] });
+        let workspace = workspace_names(&metadata);
+        for n in ["pdh-daemon", "pdh_daemon", "pdh", "coding", "libfoo"] {
+            assert!(workspace.contains(n), "{n}");
+        }
+        let h = "0123456789abcdef";
+        let entries = names(&[
+            // Dependencies: fingerprint and build dirs, deps files with and
+            // without the `lib` prefix, dash and underscore names.
+            &format!("serde-{h}"),
+            &format!("serde_json-{h}"),
+            &format!("proc-macro2-{h}"),
+            &format!("libserde-{h}.rlib"),
+            &format!("libserde-{h}.rmeta"),
+            &format!("serde-{h}.d"),
+            &format!("libc-{h}"),
+            &format!("liblibc-{h}.rlib"),
+            // Object files, even of dependencies.
+            &format!("serde-{h}.serde.a1b2c3-cgu.0.rcgu.o"),
+            // Workspace units, in every spelling.
+            &format!("pdh-daemon-{h}"),
+            &format!("pdh_daemon-{h}"),
+            &format!("libpdh_daemon-{h}.rlib"),
+            &format!("pdh-{h}"),
+            &format!("coding-{h}"),
+            &format!("libfoo-{h}"),
+            &format!("liblibfoo-{h}.rlib"),
+            // Not hashed units.
+            "pdh",
+            "libserde.rlib",
+            "serde-0123",
+            "serde-0123456789ABCDEF",
+            &format!("-{h}"),
+            "CACHEDIR.TAG",
+        ]);
+        assert_eq!(
+            seed_entries(&entries, &workspace),
+            [
+                format!("serde-{h}"),
+                format!("serde_json-{h}"),
+                format!("proc-macro2-{h}"),
+                format!("libserde-{h}.rlib"),
+                format!("libserde-{h}.rmeta"),
+                format!("serde-{h}.d"),
+                format!("libc-{h}"),
+                format!("liblibc-{h}.rlib"),
+            ]
         );
-        let picked = free_units(&worktrees, &checkout);
-        assert_eq!(picked, UNITS_FROM + (hashed - UNITS_FROM + 2) % UNITS_SPAN);
-        // Once written, the recorded value is the worktree's value.
-        config(&worktrees.join("b"), picked);
-        assert_eq!(codegen_units_for(&checkout), picked);
-        // Without a PDH-written config, the hash decides.
-        assert_eq!(codegen_units_for(root.path()), hashed_units(root.path()));
-        assert!((UNITS_FROM..UNITS_FROM + UNITS_SPAN).contains(&hashed));
     }
 }

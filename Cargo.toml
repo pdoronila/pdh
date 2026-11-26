@@ -77,10 +77,10 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 # rustc's default, pinned so dependencies never inherit [profile.dev]'s
-# value: each PDH worktree sets its own codegen-units for the workspace
-# crates (crates/pdh-daemon/src/subagent.rs, worktree_cargo_config), which
-# gives them their own artifact hashes in a shared build dir while
-# crates.io dependencies keep one shared copy.
+# value: it keeps dependency artifact hashes identical across checkouts, so
+# the units a new PDH worktree's target/ is seeded with from the main
+# checkout's (crates/pdh-daemon/src/subagent.rs, seed_target) match. (Older
+# worktrees set their own codegen-units for the workspace crates.)
 codegen-units = 256
 
 [workspace.lints.rust]

@@ -122,7 +122,7 @@ daemon-status:
     ls -t "{{pdh_home}}/builds" 2>/dev/null | head -8
 
 # Stopping needs no new code, so the binary you have does it: a build first
-# could queue for minutes behind an agent's cargo on the shared build cache.
+# could queue for minutes behind another cargo holding this checkout's target/.
 [doc("Stop the running daemon (waits for it to exit; the next client starts a new one)")]
 daemon-stop:
     [ -x ./target/debug/pdh ] || cargo build -q -p pdh-daemon --bin pdh

@@ -21,8 +21,9 @@ With `--min-free-gb G`, when the disk still has less than G GB free after
 that, it keeps deleting, least recently used first and linked executables
 before everything else, until G GB are free or nothing older than
 `--keep-minutes` (default 30, so a running build keeps its files) is left.
-Agent worktrees share this build dir and each `self.check` links a fresh
-set of test binaries, so age alone can let a busy day fill the disk.
+Builds link a fresh set of test binaries under new hashes, so age alone can
+let a busy day fill the disk. (Agent worktrees build into target/ dirs of
+their own, seeded from this one by copy-on-write clone.)
 
 Usage: sweep-target.py [--dry-run] [--days N] [--bin-hours H]
                        [--min-free-gb G] [--keep-minutes M] <target dir>...

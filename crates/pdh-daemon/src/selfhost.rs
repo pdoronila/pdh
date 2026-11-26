@@ -33,14 +33,15 @@
 //!            build = [["cargo", "build", "-q", "-p", "pdh-daemon", "--bin", "pdh"],
 //!                     ["cargo", "build", "-q", "-p", "pdh-tui", "-p", "pdh-gui"]],
 //!            test = [["cargo", "nextest", "run", "--workspace"]],
-//!            target_dir = "../target/selfhost", build_dir = "../target",
+//!            target_dir = "../target/selfhost",
 //!            binary = "debug/pdh", clients = ["pdh-tui", "pdh-gui"],
 //!            sweep = [["just", "sweep"]] }
 //! ```
 //!
 //! `sweep` commands run in `repo` before self.check's tests and self.eval's
-//! build: worktrees share the repo's build dir, and every check links a new
-//! set of test binaries there. A failing sweep is reported, never fatal.
+//! build: the repo's own `target/` grows with every build there (and
+//! `target_dir` with every judged build). A failing sweep is reported,
+//! never fatal.
 //!
 //! A judged build keeps `pdh` and the `clients` built next to it under
 //! `$PDH_HOME/builds/<commit>/`, so after an upgrade `pdh tui` / `pdh gui`
@@ -51,15 +52,28 @@
 //! header) streams live as `tool.call.output` events for the call.
 //!
 //! Builds run with `CARGO_TARGET_DIR = target_dir` and
-//! `CARGO_BUILD_BUILD_DIR = build_dir`: intermediate artifacts (compiled
-//! dependencies) are shared with the repo's own builds, while the worktree's
-//! binaries land in `target_dir`, never over the repo's `target/debug/pdh`.
+//! `CARGO_BUILD_BUILD_DIR` = the worktree's own `target/` (or `build_dir`,
+//! an explicit override): intermediate artifacts stay in the worktree,
+//! already warm from its own builds and seeded with the repo's compiled
+//! dependencies when `agent.run` made it (copy-on-write clones, see
+//! subagent.rs), while the binaries land in `target_dir`, never over the
+//! repo's `target/debug/pdh`.
 //!
 //! Test commands run with both variables *removed*: tests spawn nested
 //! `cargo` on fixture crates, which would inherit them and reuse stale
 //! fixture builds from a shared target dir. Worktree tests build into the
-//! worktree's own `target/` (sharing intermediates through the `build-dir`
-//! that `agent.run` writes to `$PDH_HOME/worktrees/.cargo/config.toml`).
+//! worktree's own `target/`.
+//!
+//! Both also remove `CARGO_PROFILE_DEV_CODEGEN_UNITS`: older daemons gave
+//! each worktree its own codegen-units to keep it apart in a shared
+//! build-dir, and a value inherited from whoever started this daemon must
+//! not reach worktree builds or tests. Worktrees have private targets now;
+//! legacy worktrees still get theirs from their own `.cargo/config.toml`.
+//!
+//! Invariant: two checkouts never share or overwrite each other's
+//! artifacts. Each worktree writes only to its own `target/` (its seed is
+//! a copy-on-write clone, so writes never reach the repo's files), and
+//! self.eval's final binaries go to `target_dir`.
 //!
 //! Every tool refuses unless the session runs a self-improvement agent (the
 //! router's `self_improvement`, which brings hard per-task and per-day
@@ -103,9 +117,9 @@ pub struct Config {
     /// Client binaries kept with a judged build (next to `binary`).
     pub clients: Vec<String>,
     pub target_dir: PathBuf,
-    /// Cargo's `build-dir` for worktree builds: shared intermediate artifacts
-    /// (default the repo's `target/`).
-    pub build_dir: PathBuf,
+    /// Cargo's `build-dir` for worktree builds, an explicit override
+    /// (default each worktree's own `target/`).
+    pub build_dir: Option<PathBuf>,
     /// The built `pdh`, relative to `target_dir`.
     pub binary: PathBuf,
     /// The plugins the candidate is evaluated with (default the repo's).
@@ -120,33 +134,28 @@ pub struct Config {
     pub test_timeout: Duration,
 }
 
-fn codegen_units(wt: &Path) -> (&'static str, Option<OsString>) {
-    (
-        "CARGO_PROFILE_DEV_CODEGEN_UNITS",
-        Some(crate::subagent::codegen_units_for(wt).to_string().into()),
-    )
-}
-
 impl Config {
-    /// Where builds of the worktree `wt` put their artifacts. Its workspace
-    /// crates get their own codegen-units, so they never share artifacts
-    /// with another checkout's in the shared build dir (subagent.rs).
+    /// Where builds of the worktree `wt` put their artifacts: binaries in
+    /// `target_dir`, intermediates in the worktree's own `target/` (or
+    /// `build_dir`), never in another checkout's. An inherited
+    /// codegen-units is removed (see the module docs).
     fn cargo_env(&self, wt: &Path) -> Vec<(&'static str, Option<OsString>)> {
+        let build_dir = self.build_dir.clone().unwrap_or_else(|| wt.join("target"));
         vec![
             ("CARGO_TARGET_DIR", Some(self.target_dir.clone().into())),
-            ("CARGO_BUILD_BUILD_DIR", Some(self.build_dir.clone().into())),
-            codegen_units(wt),
+            ("CARGO_BUILD_BUILD_DIR", Some(build_dir.into())),
+            ("CARGO_PROFILE_DEV_CODEGEN_UNITS", None),
         ]
     }
 
     /// Test commands: the target and build dirs removed, so nested `cargo`
-    /// runs on fixture crates get their own target dirs (see the module
-    /// docs); the worktree's codegen-units kept.
-    fn test_env(&self, wt: &Path) -> Vec<(&'static str, Option<OsString>)> {
+    /// runs on fixture crates get their own target dirs, and an inherited
+    /// codegen-units removed too (see the module docs).
+    fn test_env() -> Vec<(&'static str, Option<OsString>)> {
         vec![
             ("CARGO_TARGET_DIR", None),
             ("CARGO_BUILD_BUILD_DIR", None),
-            codegen_units(wt),
+            ("CARGO_PROFILE_DEV_CODEGEN_UNITS", None),
         ]
     }
 
@@ -181,9 +190,7 @@ impl Config {
             target_dir: config["target_dir"]
                 .as_str()
                 .map_or_else(|| repo.join("target/selfhost"), PathBuf::from),
-            build_dir: config["build_dir"]
-                .as_str()
-                .map_or_else(|| repo.join("target"), PathBuf::from),
+            build_dir: config["build_dir"].as_str().map(PathBuf::from),
             dist: config["dist"]
                 .as_str()
                 .map_or_else(|| repo.join("plugins-dist"), PathBuf::from),
@@ -755,7 +762,7 @@ async fn run_commands(
     sweep(config, sink).await;
     let mut outputs = Vec::new();
     for command in commands {
-        let r = run(command, wt, &config.test_env(wt), config.test_timeout, sink).await;
+        let r = run(command, wt, &Config::test_env(), config.test_timeout, sink).await;
         outputs.push(json!({ "command": command.join(" "), "passed": r.ok, "output": tail(&r.output, 4000) }));
         if !r.ok {
             return (false, outputs);
@@ -834,8 +841,7 @@ fn check_key(config: &Config, wt: &Path, commands: &[Vec<String>]) -> String {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
             .unwrap_or_default()
     };
-    let env: Vec<(&str, Option<String>)> = config
-        .test_env(wt)
+    let env: Vec<(&str, Option<String>)> = Config::test_env()
         .into_iter()
         .map(|(k, v)| (k, v.map(|v| v.to_string_lossy().into_owned())))
         .collect();
@@ -1130,37 +1136,69 @@ mod tests {
 
     #[tokio::test]
     async fn tests_run_without_the_build_target_dirs() {
-        let config = Config::from_json(
-            &json!({ "target_dir": "/tmp/pdh-t", "build_dir": "/tmp/pdh-b" }),
-            std::env::temp_dir(),
-        );
         let print = cmd(
             r#"echo "t=${CARGO_TARGET_DIR-unset} b=${CARGO_BUILD_BUILD_DIR-unset} cgu=${CARGO_PROFILE_DEV_CODEGEN_UNITS-unset}""#,
         );
         let dir = std::env::temp_dir();
-        let cgu = crate::subagent::codegen_units_for(&dir);
         let secs = Duration::from_secs(10);
-        let build = run(&print, &dir, &config.cargo_env(&dir), secs, &quiet).await;
+        // What the daemon may have inherited from whoever started it (or,
+        // here, from the test runner): set first, so every assertion holds
+        // whatever the outer environment is.
+        let inherited = Some(OsString::from("/tmp/inherited"));
+        let outer = [
+            ("CARGO_TARGET_DIR", inherited.clone()),
+            ("CARGO_BUILD_BUILD_DIR", inherited),
+            (
+                "CARGO_PROFILE_DEV_CODEGEN_UNITS",
+                Some(OsString::from("853")),
+            ),
+        ];
+        let with_outer = |env: Vec<(&'static str, Option<OsString>)>| -> Vec<_> {
+            outer.iter().cloned().chain(env).collect()
+        };
+        // By default a build's intermediates go to the worktree's own
+        // target/, its binaries to target_dir; codegen-units is removed.
+        let wt = Path::new("/tmp/pdh-wt");
+        let config = Config::from_json(&json!({ "target_dir": "/tmp/pdh-t" }), dir.clone());
+        assert_eq!(config.build_dir, None);
+        let build = run(
+            &print,
+            &dir,
+            &with_outer(config.cargo_env(wt)),
+            secs,
+            &quiet,
+        )
+        .await;
         assert!(
             build
                 .output
-                .contains(&format!("t=/tmp/pdh-t b=/tmp/pdh-b cgu={cgu}")),
+                .contains("t=/tmp/pdh-t b=/tmp/pdh-wt/target cgu=unset"),
             "{}",
             build.output
         );
-        // Removed even when the daemon itself inherited them; the worktree's
-        // codegen-units stays, so tests never reuse another checkout's crates.
-        let inherited = Some(OsString::from("/tmp/inherited"));
-        let env: Vec<_> = [
-            ("CARGO_TARGET_DIR", inherited.clone()),
-            ("CARGO_BUILD_BUILD_DIR", inherited),
-        ]
-        .into_iter()
-        .chain(config.test_env(&dir))
-        .collect();
+        // An explicit build_dir overrides it.
+        let config = Config::from_json(
+            &json!({ "target_dir": "/tmp/pdh-t", "build_dir": "/tmp/pdh-b" }),
+            dir.clone(),
+        );
+        let build = run(
+            &print,
+            &dir,
+            &with_outer(config.cargo_env(wt)),
+            secs,
+            &quiet,
+        )
+        .await;
+        assert!(
+            build.output.contains("t=/tmp/pdh-t b=/tmp/pdh-b cgu=unset"),
+            "{}",
+            build.output
+        );
+        // Tests: all three removed.
+        let env = with_outer(Config::test_env());
         let test = run(&print, &dir, &env, secs, &quiet).await;
         assert!(
-            test.output.contains(&format!("t=unset b=unset cgu={cgu}")),
+            test.output.contains("t=unset b=unset cgu=unset"),
             "{}",
             test.output
         );

@@ -486,6 +486,34 @@ native = "host-exec"
     std::fs::write(ws.join(".pdh").join(name), text).unwrap();
 }
 
+/// Whether a file in `from` can be cloned copy-on-write into `to` (APFS on
+/// one volume on macOS, a reflink on Linux), the way worktree seeds are.
+fn clones_between(from: &Path, to: &Path) -> bool {
+    let (src, dst) = (from.join(".clone-probe"), to.join(".clone-probe"));
+    std::fs::write(&src, "probe").unwrap();
+    let ok = if cfg!(target_os = "macos") {
+        // `cp -c` copies for real across volumes; only one APFS volume clones.
+        use std::os::unix::fs::MetadataExt;
+        let same = from.metadata().unwrap().dev() == to.metadata().unwrap().dev();
+        let apfs = Command::new("df")
+            .args(["-T", "apfs"])
+            .arg(to)
+            .output()
+            .is_ok_and(|o| o.status.success() && o.stdout.split(|b| *b == b'\n').count() > 2);
+        same && apfs
+    } else {
+        Command::new("cp")
+            .arg("--reflink=always")
+            .arg(&src)
+            .arg(&dst)
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&dst);
+    ok
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn subagents_work_in_parallel_worktrees() {
     let ws = rust_ws();
@@ -521,6 +549,27 @@ async fn subagents_work_in_parallel_worktrees() {
     // Worktrees start from HEAD: the children's scripts must be committed.
     git(ws.path(), &["add", "-A"]);
     git(ws.path(), &["commit", "-q", "-m", "child scripts"]);
+    // The parent's (ignored) target/debug: a dependency unit and a unit of
+    // the workspace crate `shapes`.
+    let seeding = std::env::var_os("CARGO_TARGET_DIR").is_none();
+    let h = "0123456789abcdef";
+    let dep_units = [
+        format!(".fingerprint/serde-{h}/lib-serde"),
+        format!("deps/libserde-{h}.rlib"),
+        format!("build/serde-{h}/output"),
+    ];
+    let ws_units = [
+        format!(".fingerprint/shapes-{h}/lib-shapes"),
+        format!("deps/libshapes-{h}.rlib"),
+        format!("deps/serde-{h}.serde.x-cgu.0.rcgu.o"),
+    ];
+    if seeding {
+        for unit in dep_units.iter().chain(&ws_units) {
+            let path = ws.path().join("target/debug").join(unit);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "unit").unwrap();
+        }
+    }
     let parent = json!({ "responses": [
         { "tool_calls": [{ "name": "agent.run", "input": { "tasks": [
             { "task": "Create a.txt", "profile": ".pdh/child-a.toml", "worktree": true },
@@ -564,35 +613,30 @@ async fn subagents_work_in_parallel_worktrees() {
         assert_eq!(shown.trim(), mine);
     }
     assert_ne!(results[0]["branch"], results[1]["branch"]);
-    // Each worktree's Cargo config shares the parent checkout's intermediate
-    // artifacts (not its final ones) and keeps the worktree's own crates
-    // apart with a codegen-units of its own.
-    let mut units = Vec::new();
+    // No PDH Cargo config: each worktree builds into its own target/,
+    // seeded with the parent's dependency units (not its workspace ones)
+    // where the filesystem clones copy-on-write.
+    let clones = seeding && clones_between(ws.path(), home.path());
     for r in results {
         let wt = Path::new(r["workspace"].as_str().unwrap());
-        let path = wt.parent().unwrap().join(".cargo/config.toml");
-        let config: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(
-            !config["build"]
-                .as_table()
-                .unwrap()
-                .contains_key("target-dir")
+            !wt.parent().unwrap().join(".cargo/config.toml").exists(),
+            "no build-dir config"
         );
-        let target = Path::new(config["build"]["build-dir"].as_str().unwrap());
-        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
-            assert_eq!(target, ws.path().canonicalize().unwrap().join("target"));
+        let debug = wt.join("target/debug");
+        if clones {
+            for unit in &dep_units {
+                assert_eq!(
+                    std::fs::read_to_string(debug.join(unit)).ok().as_deref(),
+                    Some("unit"),
+                    "{unit} seeded"
+                );
+            }
         }
-        let cgu = config["profile"]["dev"]["codegen-units"]
-            .as_integer()
-            .unwrap();
-        assert_eq!(cgu, i64::from(pdh_daemon::subagent::codegen_units_for(wt)));
-        assert!(
-            cgu > 256,
-            "never rustc's default, which the main checkout uses"
-        );
-        units.push(cgu);
+        for unit in &ws_units {
+            assert!(!debug.join(unit).exists(), "{unit} not seeded");
+        }
     }
-    assert_ne!(units[0], units[1], "parallel worktrees never share crates");
     assert!(
         !home.path().join("worktrees/.cargo/config.toml").exists(),
         "no config shared by every worktree"

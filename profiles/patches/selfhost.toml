@@ -6,12 +6,14 @@
 # on the trusted eval suite (this checkout's evals/), self.merge and
 # self.upgrade always need a human. The tools refuse unless the agent is a
 # self-improvement agent (hard per-task and per-day budgets).
-# Worktree builds share this checkout's compiled dependencies (Cargo
-# build-dir = target/) but put their binaries in target/selfhost, so they never
-# replace the running target/debug/pdh. Kept builds go to
-# $PDH_HOME/builds/<commit>/. Every self.check links a new set of test
-# binaries into the shared target/, so `just sweep` runs first (stale units,
-# then least recently used ones while under 20 GB are free).
+# Each agent.run worktree has its own target/, seeded with this checkout's
+# compiled dependencies by copy-on-write clone (APFS/reflink), so it never
+# waits on this checkout's build lock and never writes to its files.
+# self.eval builds keep their intermediates in the worktree's target/ and put
+# their binaries in target/selfhost, so they never replace the running
+# target/debug/pdh. Kept builds go to $PDH_HOME/builds/<commit>/. `just sweep`
+# runs first (stale units in target/, then least recently used ones while
+# under 20 GB are free).
 
 # ui.screenshot: builds the worktree's pdh-gui and shows the model a
 # screenshot of it (macOS; Screen Recording permission for the app that
@@ -23,4 +25,4 @@ wasm = "../../plugins-dist/tool-ui"
 [[plugin]]
 slot = "selfhost"
 native = "selfhost"
-config = { repo = "../..", evals = "../../evals", dist = "../../plugins-dist", target_dir = "../../target/selfhost", build_dir = "../../target", sweep = [["just", "sweep"]] }
+config = { repo = "../..", evals = "../../evals", dist = "../../plugins-dist", target_dir = "../../target/selfhost", sweep = [["just", "sweep"]] }
