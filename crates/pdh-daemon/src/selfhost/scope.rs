@@ -1,0 +1,386 @@
+//! What `self.check` tests: the crates a commit changed and every crate that
+//! depends on them, or the whole workspace when the change reaches beyond
+//! one crate (the root manifest, the lock file, `.config/`, or any file
+//! outside a workspace member).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+/// A workspace member: its name, its directory relative to the workspace
+/// root, and the workspace members it depends on (normal, dev and build).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub name: String,
+    pub dir: String,
+    pub deps: BTreeSet<String>,
+}
+
+/// The workspace's members and their internal dependencies.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Graph {
+    pub members: Vec<Member>,
+}
+
+/// What to test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    /// Everything, and why.
+    Workspace { reason: String },
+    /// These crates; for each, `changed` or `depends on <crate>`.
+    Crates {
+        crates: Vec<String>,
+        why: BTreeMap<String, String>,
+    },
+}
+
+impl Scope {
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Workspace { reason } => json!({ "kind": "workspace", "reason": reason }),
+            Self::Crates { crates, why } => {
+                json!({ "kind": "crates", "crates": crates, "why": why })
+            }
+        }
+    }
+}
+
+/// The files `commit` changes since it left the repo's HEAD:
+/// `git diff --name-only <merge-base HEAD commit> <commit>`.
+pub fn changed_files(repo: &Path, wt: &Path, commit: &str) -> Result<Vec<String>, String> {
+    let base = crate::git::git(repo, &["merge-base", "HEAD", commit])?;
+    let diff = crate::git::git(wt, &["diff", "--name-only", base.trim(), commit])?;
+    Ok(diff
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The workspace graph of `wt`, from `cargo metadata` (offline when that
+/// works).
+pub fn workspace_graph(wt: &Path) -> Result<Graph, String> {
+    let metadata = |offline: bool| {
+        let mut cmd = std::process::Command::new("cargo");
+        cmd.args(["metadata", "--format-version", "1"]);
+        if offline {
+            cmd.arg("--offline");
+        }
+        cmd.current_dir(wt)
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .output()
+    };
+    let out = match metadata(true) {
+        Ok(o) if o.status.success() => o,
+        _ => metadata(false).map_err(|e| format!("cargo metadata: {e}"))?,
+    };
+    if !out.status.success() {
+        return Err(format!(
+            "cargo metadata: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let value: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    graph_from_metadata(&value)
+}
+
+/// Reads [`Graph`] from `cargo metadata --format-version 1` output.
+pub fn graph_from_metadata(metadata: &Value) -> Result<Graph, String> {
+    let root = PathBuf::from(
+        metadata["workspace_root"]
+            .as_str()
+            .ok_or("cargo metadata: no workspace_root")?,
+    );
+    let ids: BTreeSet<&str> = metadata["workspace_members"]
+        .as_array()
+        .ok_or("cargo metadata: no workspace_members")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut names = BTreeMap::new();
+    let mut dirs = BTreeMap::new();
+    for p in metadata["packages"].as_array().into_iter().flatten() {
+        let (Some(id), Some(name), Some(manifest)) = (
+            p["id"].as_str(),
+            p["name"].as_str(),
+            p["manifest_path"].as_str(),
+        ) else {
+            continue;
+        };
+        if !ids.contains(id) {
+            continue;
+        }
+        let dir = Path::new(manifest).parent().unwrap_or(Path::new(""));
+        let rel = dir.strip_prefix(&root).unwrap_or(dir);
+        names.insert(id, name.to_owned());
+        dirs.insert(id, rel.to_string_lossy().into_owned());
+    }
+    let mut deps: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for node in metadata["resolve"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = node["id"].as_str().filter(|id| ids.contains(id)) else {
+            continue;
+        };
+        let entry = deps.entry(id).or_default();
+        for d in node["deps"].as_array().into_iter().flatten() {
+            if let Some(name) = d["pkg"].as_str().and_then(|p| names.get(p)) {
+                entry.insert(name.clone());
+            }
+        }
+    }
+    Ok(Graph {
+        members: names
+            .iter()
+            .map(|(id, name)| Member {
+                name: name.clone(),
+                dir: dirs[id].clone(),
+                deps: deps.remove(id).unwrap_or_default(),
+            })
+            .collect(),
+    })
+}
+
+/// The member whose directory holds `file` (the deepest one).
+fn owner<'g>(file: &str, graph: &'g Graph) -> Option<&'g Member> {
+    graph
+        .members
+        .iter()
+        .filter(|m| {
+            m.dir.is_empty()
+                || file
+                    .strip_prefix(m.dir.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|m| m.dir.len())
+}
+
+/// What a change to `changed` (paths relative to the workspace root) needs
+/// tested.
+pub fn scope_for(changed: &[String], graph: &Graph) -> Scope {
+    let workspace = |reason: String| Scope::Workspace { reason };
+    if changed.is_empty() {
+        return workspace("no changed files against the main branch".into());
+    }
+    let mut why = BTreeMap::new();
+    let mut queue = VecDeque::new();
+    for file in changed {
+        if file == "Cargo.toml" || file == "Cargo.lock" {
+            return workspace(format!("{file} changed"));
+        }
+        if file.starts_with(".config/") {
+            return workspace(format!("{file} changed (cargo/nextest config)"));
+        }
+        let Some(member) = owner(file, graph) else {
+            return workspace(format!("{file} is outside every workspace crate"));
+        };
+        if why
+            .insert(member.name.clone(), "changed".to_owned())
+            .is_none()
+        {
+            queue.push_back(member.name.clone());
+        }
+    }
+    while let Some(name) = queue.pop_front() {
+        for m in &graph.members {
+            if m.deps.contains(&name) && !why.contains_key(&m.name) {
+                why.insert(m.name.clone(), format!("depends on {name}"));
+                queue.push_back(m.name.clone());
+            }
+        }
+    }
+    Scope::Crates {
+        crates: why.keys().cloned().collect(),
+        why,
+    }
+}
+
+/// The test commands for `scope`: with crates, each `--workspace` becomes
+/// `-p a -p b …`; other commands, and the workspace scope, stay as they are.
+pub fn apply_scope(commands: &[Vec<String>], scope: &Scope) -> Vec<Vec<String>> {
+    let Scope::Crates { crates, .. } = scope else {
+        return commands.to_vec();
+    };
+    commands
+        .iter()
+        .map(|command| {
+            command
+                .iter()
+                .flat_map(|arg| {
+                    if arg == "--workspace" {
+                        crates
+                            .iter()
+                            .flat_map(|c| ["-p".to_owned(), c.clone()])
+                            .collect()
+                    } else {
+                        vec![arg.clone()]
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member(name: &str, dir: &str, deps: &[&str]) -> Member {
+        Member {
+            name: name.into(),
+            dir: dir.into(),
+            deps: deps.iter().map(|d| (*d).to_owned()).collect(),
+        }
+    }
+
+    /// pdh-gui → pdh-client → pdh-protocol; pdh-daemon → pdh-protocol.
+    fn graph() -> Graph {
+        Graph {
+            members: vec![
+                member("pdh-protocol", "crates/pdh-protocol", &[]),
+                member("pdh-client", "crates/pdh-client", &["pdh-protocol"]),
+                member("pdh-gui", "clients/gui", &["pdh-client"]),
+                member("pdh-daemon", "crates/pdh-daemon", &["pdh-protocol"]),
+            ],
+        }
+    }
+
+    fn files(f: &[&str]) -> Vec<String> {
+        f.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_leaf_crate_runs_alone() {
+        let scope = scope_for(&files(&["clients/gui/src/main.rs"]), &graph());
+        let Scope::Crates { crates, why } = scope else {
+            panic!("{scope:?}")
+        };
+        assert_eq!(crates, ["pdh-gui"]);
+        assert_eq!(why["pdh-gui"], "changed");
+    }
+
+    #[test]
+    fn a_shared_crate_pulls_in_its_reverse_dependencies() {
+        let scope = scope_for(&files(&["crates/pdh-protocol/src/lib.rs"]), &graph());
+        let Scope::Crates { crates, why } = scope else {
+            panic!("{scope:?}")
+        };
+        assert_eq!(
+            crates,
+            ["pdh-client", "pdh-daemon", "pdh-gui", "pdh-protocol"]
+        );
+        assert_eq!(why["pdh-protocol"], "changed");
+        assert_eq!(why["pdh-client"], "depends on pdh-protocol");
+        assert_eq!(why["pdh-daemon"], "depends on pdh-protocol");
+        assert_eq!(why["pdh-gui"], "depends on pdh-client");
+    }
+
+    #[test]
+    fn workspace_wide_files_fall_back_with_a_reason() {
+        for file in [
+            "Cargo.lock",
+            "Cargo.toml",
+            ".config/nextest.toml",
+            "docs/x.md",
+        ] {
+            let changed = files(&["crates/pdh-daemon/src/lib.rs", file]);
+            match scope_for(&changed, &graph()) {
+                Scope::Workspace { reason } => assert!(reason.contains(file), "{reason}"),
+                other => panic!("{file}: {other:?}"),
+            }
+        }
+        assert!(matches!(scope_for(&[], &graph()), Scope::Workspace { .. }));
+        // A crate's own manifest is just a change to that crate.
+        assert!(matches!(
+            scope_for(&files(&["clients/gui/Cargo.toml"]), &graph()),
+            Scope::Crates { .. }
+        ));
+    }
+
+    #[test]
+    fn workspace_flags_become_package_flags() {
+        let commands = vec![
+            files(&["cargo", "nextest", "run", "--workspace"]),
+            files(&["cargo", "test", "--doc", "-p", "x"]),
+        ];
+        let scope = scope_for(&files(&["clients/gui/src/a.rs"]), &graph());
+        assert_eq!(
+            apply_scope(&commands, &scope),
+            vec![
+                files(&["cargo", "nextest", "run", "-p", "pdh-gui"]),
+                files(&["cargo", "test", "--doc", "-p", "x"]),
+            ]
+        );
+        let all = Scope::Workspace {
+            reason: "asked".into(),
+        };
+        assert_eq!(apply_scope(&commands, &all), commands);
+    }
+
+    #[test]
+    fn metadata_gives_members_and_internal_deps() {
+        let metadata = json!({
+            "workspace_root": "/w",
+            "workspace_members": ["a 0.1", "b 0.1"],
+            "packages": [
+                { "id": "a 0.1", "name": "a", "manifest_path": "/w/crates/a/Cargo.toml" },
+                { "id": "b 0.1", "name": "b", "manifest_path": "/w/clients/b/Cargo.toml" },
+                { "id": "serde 1", "name": "serde", "manifest_path": "/reg/serde/Cargo.toml" },
+            ],
+            "resolve": { "nodes": [
+                { "id": "a 0.1", "deps": [{ "pkg": "serde 1" }] },
+                { "id": "b 0.1", "deps": [{ "pkg": "a 0.1" }, { "pkg": "serde 1" }] },
+            ] },
+        });
+        assert_eq!(
+            graph_from_metadata(&metadata).unwrap(),
+            Graph {
+                members: vec![
+                    member("a", "crates/a", &[]),
+                    member("b", "clients/b", &["a"]),
+                ]
+            }
+        );
+    }
+
+    #[test]
+    fn changed_files_are_relative_to_the_merge_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let sh = |d: &Path, script: &str| {
+            let ok = std::process::Command::new("sh")
+                .args(["-c", script])
+                .current_dir(d)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(ok, "{script}");
+        };
+        sh(
+            &repo,
+            "git init -q -b main && mkdir -p crates/a && echo 1 > crates/a/x && git add . \
+             && git commit -qm init && git worktree add -q -b work ../wt",
+        );
+        let wt = dir.path().join("wt");
+        sh(
+            &wt,
+            "mkdir -p docs && echo d > docs/x.md && echo 2 > crates/a/x && git add . && git commit -qm w",
+        );
+        // main moves on too: its changes are not the worktree's.
+        sh(&repo, "echo m > other && git add other && git commit -qm m");
+        let commit = crate::git::git(&wt, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(
+            changed_files(&repo, &wt, commit.trim()).unwrap(),
+            ["crates/a/x", "docs/x.md"]
+        );
+    }
+}

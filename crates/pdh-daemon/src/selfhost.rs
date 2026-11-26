@@ -2,13 +2,18 @@
 //! change PDH safely. Work happens in a git worktree (from `agent.run
 //! {worktree: true}`); then:
 //!
-//! - `self.check {worktree}`: the test commands, in the worktree. The
-//!   result is recorded by commit in `$PDH_HOME/selfhost/checks/<commit>.json`
-//!   (passes and failures alike, keyed by a hash of the test and sweep
-//!   commands); checking the same commit with the same commands again
-//!   returns that record (`cached: true`) without running anything, and
-//!   `fresh: true` reruns. Uncommitted changes are refused, so they never
-//!   get a cached result;
+//! - `self.check {worktree}`: the test commands, in the worktree, scoped
+//!   to what the commit changed (since it left the repo's HEAD): the
+//!   touched crates and their reverse dependencies, `--workspace` in a test
+//!   command becoming `-p a -p b …` ([`scope`]). The root `Cargo.toml`,
+//!   `Cargo.lock`, `.config/`, any file outside a workspace crate, or
+//!   `scope: "workspace"` run everything. The result is recorded by commit
+//!   in `$PDH_HOME/selfhost/checks/<commit>.json` (passes and failures
+//!   alike, keyed by a hash of the scoped test commands and the sweep);
+//!   checking the same commit with the same commands again returns that
+//!   record (`cached: true`) without running anything, and `fresh: true`
+//!   reruns. Uncommitted changes are refused, so they never get a cached
+//!   result;
 //! - `self.eval {worktree}`: build the worktree's HEAD, run the candidate's
 //!   `eval run --json` against the *trusted* suite, gate it (ADR 0012); a
 //!   pass is recorded for that commit and binary hash, in memory;
@@ -75,6 +80,9 @@ use serde_json::{Value, json};
 pub trait Upgrader: Send + Sync {
     fn schedule(&self, req: proto::DaemonUpgrade) -> Result<(), String>;
 }
+
+mod scope;
+pub use scope::{Graph, Member, Scope, apply_scope, changed_files, scope_for, workspace_graph};
 
 fn svc(name: &str) -> ServiceName {
     ServiceName::new(name).unwrap_or_else(|e| unreachable!("{e}"))
@@ -757,14 +765,42 @@ async fn run_commands(
 pub struct CheckOptions {
     /// Run even when a result for this commit and these commands is recorded.
     pub fresh: bool,
+    /// Run every test command as configured, never scoped to what changed.
+    pub workspace: bool,
 }
 
 impl CheckOptions {
     fn from_input(input: &Value) -> Self {
         Self {
             fresh: input["fresh"].as_bool().unwrap_or(false),
+            workspace: input["scope"] == "workspace",
         }
     }
+}
+
+/// What checking `commit` in `wt` covers (see [`scope`]); the workspace
+/// when the change cannot be scoped.
+async fn resolve_scope(config: &Config, wt: &Path, commit: &str, options: &CheckOptions) -> Scope {
+    if options.workspace {
+        return Scope::Workspace {
+            reason: "scope: workspace was asked for".into(),
+        };
+    }
+    let (repo, wt, commit) = (config.repo.clone(), wt.to_path_buf(), commit.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let changed = changed_files(&repo, &wt, &commit)?;
+        let scope = scope_for(&changed, &Graph::default());
+        if matches!(scope, Scope::Workspace { .. }) {
+            return Ok(scope);
+        }
+        Ok::<_, String>(scope_for(&changed, &workspace_graph(&wt)?))
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r)
+    .unwrap_or_else(|e| Scope::Workspace {
+        reason: format!("could not scope the change: {e}"),
+    })
 }
 
 /// Where the result of checking `commit` is recorded.
@@ -780,7 +816,9 @@ fn check_record(config: &Config, commit: &str) -> PathBuf {
 /// test commands that run.
 fn check_key(config: &Config, commands: &[Vec<String>]) -> String {
     let what = json!({ "sweep": config.sweep, "test": commands });
-    blake3::hash(what.to_string().as_bytes()).to_hex().to_string()
+    blake3::hash(what.to_string().as_bytes())
+        .to_hex()
+        .to_string()
 }
 
 /// `self.check` without the kernel: refuses a dirty or foreign worktree
@@ -805,7 +843,8 @@ pub async fn checked(
     options: &CheckOptions,
     sink: Sink<'_>,
 ) -> Value {
-    let commands = config.test.clone();
+    let scope = resolve_scope(config, wt, commit, options).await;
+    let commands = apply_scope(&config.test, &scope);
     let key = check_key(config, &commands);
     let record = check_record(config, commit);
     if !options.fresh
@@ -817,15 +856,19 @@ pub async fn checked(
         let ran_at = old["ran_at"].as_str().unwrap_or("an earlier check");
         let note = format!(
             "{} for {commit} recorded at {ran_at}; fresh: true reruns",
-            if old["passed"] == true { "passed" } else { "failed" }
+            if old["passed"] == true {
+                "passed"
+            } else {
+                "failed"
+            }
         );
         sink("stdout", &format!("{note}\n"));
         return json!({ "passed": old["passed"], "commit": commit, "results": old["results"],
-                       "cached": true, "note": note });
+                       "scope": scope.to_json(), "cached": true, "note": note });
     }
     let (passed, results) = run_commands(config, wt, &commands, sink).await;
     let entry = json!({ "commit": commit, "key": key, "passed": passed, "results": results,
-                        "scope": { "kind": "workspace" },
+                        "scope": scope.to_json(),
                         "ran_at": chrono::Utc::now().to_rfc3339() });
     let written = record
         .parent()
@@ -834,7 +877,8 @@ pub async fn checked(
     if let Err(error) = written {
         tracing::warn!(%error, record = %record.display(), "selfhost: could not record a check");
     }
-    json!({ "passed": passed, "commit": commit, "results": results, "cached": false })
+    json!({ "passed": passed, "commit": commit, "results": results, "scope": scope.to_json(),
+            "cached": false })
 }
 
 fn specs() -> Value {
@@ -842,9 +886,10 @@ fn specs() -> Value {
     let check = json!({ "type": "object", "properties": {
         "worktree": wt["properties"]["worktree"],
         "fresh": { "type": "boolean", "default": false, "description": "rerun even when this commit's result is recorded" },
+        "scope": { "type": "string", "enum": ["changed", "workspace"], "default": "changed", "description": "changed: the crates the commit touches and their reverse dependencies (workspace-wide files run everything); workspace: every test" },
     } });
     json!([
-        { "name": "self.check", "description": "Run PDH's tests in a worktree (its HEAD, committed). Returns pass/fail and the end of each command's output. self.check is cached per commit; fresh: true reruns.", "input_schema": check },
+        { "name": "self.check", "description": "Run PDH's tests in a worktree (its HEAD, committed). Returns pass/fail, the scope and the end of each command's output. self.check is cached and scoped: it tests the crates the commit changed and their reverse dependencies, and reuses the recorded result for the same commit; fresh: true reruns, scope: \"workspace\" runs everything.", "input_schema": check },
         { "name": "self.eval", "description": "Build the worktree's HEAD and run the eval suite with that build against the trusted baseline (the eval gate). A pass is required before self.merge or self.upgrade.", "input_schema": wt },
         { "name": "self.merge", "description": "Fast-forward the main checkout's branch to the worktree's HEAD. Uncommitted work in the main checkout is kept unless it touches the same files. Needs a passing self.eval for that commit; a human must approve.", "input_schema": wt, "requires_approval": true },
         { "name": "self.upgrade", "description": "Hand the running daemon over to the worktree's evaluated build when this turn ends; every session, this one included, resumes there with its history. Needs a passing self.eval; a human must approve.", "input_schema": wt, "requires_approval": true },
@@ -1189,6 +1234,8 @@ mod tests {
         let first = self_check(&config, &wt, &options, &quiet).await.unwrap();
         assert_eq!(first["passed"], true, "{first}");
         assert_eq!(first["cached"], false);
+        // Not a cargo workspace, nothing changed: the whole (unscoped) set.
+        assert_eq!(first["scope"]["kind"], "workspace", "{first}");
         assert_eq!(runs(&counter), 1);
         let commit = first["commit"].as_str().unwrap().to_owned();
         let record: Value = serde_json::from_str(
@@ -1206,12 +1253,20 @@ mod tests {
         assert_eq!(second["cached"], true, "{second}");
         assert_eq!(second["passed"], true);
         assert_eq!(second["results"], first["results"]);
-        assert!(second["note"].as_str().unwrap().contains("fresh: true reruns"));
+        assert!(
+            second["note"]
+                .as_str()
+                .unwrap()
+                .contains("fresh: true reruns")
+        );
         assert!(seen.into_inner().unwrap().contains("recorded at"));
         assert_eq!(runs(&counter), 1);
 
         // fresh: true reruns.
-        let fresh = CheckOptions { fresh: true };
+        let fresh = CheckOptions {
+            fresh: true,
+            ..CheckOptions::default()
+        };
         let third = self_check(&config, &wt, &fresh, &quiet).await.unwrap();
         assert_eq!(third["cached"], false);
         assert_eq!(runs(&counter), 2);
