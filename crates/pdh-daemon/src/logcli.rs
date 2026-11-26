@@ -700,7 +700,7 @@ fn breakdown(events: &[Event]) -> Breakdown {
     }
     let tools_ms = tools.values().map(|t| t.total_ms).sum();
     let covered = overlap(&merge(busy), &turns);
-    calls.sort_by(|a, b| b.ms.cmp(&a.ms));
+    calls.sort_by_key(|a| std::cmp::Reverse(a.ms));
     calls.truncate(SLOWEST);
     Breakdown {
         wall_ms: end,
@@ -879,7 +879,7 @@ fn children_json(kids: &[ChildTime]) -> Vec<Value> {
 fn combined(own: &Breakdown, kids: &[ChildTime]) -> Vec<SlowCall> {
     let mut all = own.slowest.clone();
     child_calls(kids, &mut all);
-    all.sort_by(|a, b| b.ms.cmp(&a.ms));
+    all.sort_by_key(|a| std::cmp::Reverse(a.ms));
     all.truncate(SLOWEST);
     all
 }

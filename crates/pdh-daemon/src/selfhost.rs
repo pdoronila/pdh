@@ -2,7 +2,13 @@
 //! change PDH safely. Work happens in a git worktree (from `agent.run
 //! {worktree: true}`); then:
 //!
-//! - `self.check {worktree}`: the test commands, in the worktree;
+//! - `self.check {worktree}`: the test commands, in the worktree. The
+//!   result is recorded by commit in `$PDH_HOME/selfhost/checks/<commit>.json`
+//!   (passes and failures alike, keyed by a hash of the test and sweep
+//!   commands); checking the same commit with the same commands again
+//!   returns that record (`cached: true`) without running anything, and
+//!   `fresh: true` reruns. Uncommitted changes are refused, so they never
+//!   get a cached result;
 //! - `self.eval {worktree}`: build the worktree's HEAD, run the candidate's
 //!   `eval run --json` against the *trusted* suite, gate it (ADR 0012); a
 //!   pass is recorded for that commit and binary hash, in memory;
@@ -353,8 +359,8 @@ impl Service {
         let seq = AtomicU64::new(0);
         let sink =
             |stream: &'static str, text: &str| self.output(call_id, cause, &seq, stream, text);
-        let (passed, results) = run_tests(&self.config, &wt, &sink).await;
-        Ok(json!({ "passed": passed, "commit": commit, "results": results }))
+        let options = CheckOptions::from_input(input);
+        Ok(checked(&self.config, &wt, &commit, &options, &sink).await)
     }
 
     async fn eval(&self, input: &Value, call_id: &str, cause: Option<u64>) -> Outcome {
@@ -724,9 +730,19 @@ async fn sweep(config: &Config, sink: Sink<'_>) {
 
 /// Runs the configured test commands in `wt`; stops at the first failure.
 pub async fn run_tests(config: &Config, wt: &Path, sink: Sink<'_>) -> (bool, Vec<Value>) {
+    run_commands(config, wt, &config.test, sink).await
+}
+
+/// Runs the sweep, then `commands` in `wt`; stops at the first failure.
+async fn run_commands(
+    config: &Config,
+    wt: &Path,
+    commands: &[Vec<String>],
+    sink: Sink<'_>,
+) -> (bool, Vec<Value>) {
     sweep(config, sink).await;
     let mut outputs = Vec::new();
-    for command in &config.test {
+    for command in commands {
         let r = run(command, wt, &config.test_env(wt), config.test_timeout, sink).await;
         outputs.push(json!({ "command": command.join(" "), "passed": r.ok, "output": tail(&r.output, 4000) }));
         if !r.ok {
@@ -736,10 +752,99 @@ pub async fn run_tests(config: &Config, wt: &Path, sink: Sink<'_>) -> (bool, Vec
     (true, outputs)
 }
 
+/// What a `self.check` call asks for.
+#[derive(Debug, Clone, Default)]
+pub struct CheckOptions {
+    /// Run even when a result for this commit and these commands is recorded.
+    pub fresh: bool,
+}
+
+impl CheckOptions {
+    fn from_input(input: &Value) -> Self {
+        Self {
+            fresh: input["fresh"].as_bool().unwrap_or(false),
+        }
+    }
+}
+
+/// Where the result of checking `commit` is recorded.
+fn check_record(config: &Config, commit: &str) -> PathBuf {
+    config
+        .home
+        .join("selfhost")
+        .join("checks")
+        .join(format!("{commit}.json"))
+}
+
+/// What a recorded check depends on besides the commit: the sweep and the
+/// test commands that run.
+fn check_key(config: &Config, commands: &[Vec<String>]) -> String {
+    let what = json!({ "sweep": config.sweep, "test": commands });
+    blake3::hash(what.to_string().as_bytes()).to_hex().to_string()
+}
+
+/// `self.check` without the kernel: refuses a dirty or foreign worktree
+/// (so uncommitted changes never get a cached result), then [`checked`].
+pub async fn self_check(
+    config: &Config,
+    wt: &Path,
+    options: &CheckOptions,
+    sink: Sink<'_>,
+) -> Result<Value, String> {
+    let (wt, commit) = worktree_head(&config.repo, wt)?;
+    Ok(checked(config, &wt, &commit, options, sink).await)
+}
+
+/// Checks the clean worktree `wt` at `commit`: the recorded result when
+/// there is one for this commit and these commands (and `fresh` is off),
+/// otherwise runs the tests and records the result, pass or fail.
+pub async fn checked(
+    config: &Config,
+    wt: &Path,
+    commit: &str,
+    options: &CheckOptions,
+    sink: Sink<'_>,
+) -> Value {
+    let commands = config.test.clone();
+    let key = check_key(config, &commands);
+    let record = check_record(config, commit);
+    if !options.fresh
+        && let Ok(text) = std::fs::read_to_string(&record)
+        && let Ok(old) = serde_json::from_str::<Value>(&text)
+        && old["commit"] == commit
+        && old["key"] == key.as_str()
+    {
+        let ran_at = old["ran_at"].as_str().unwrap_or("an earlier check");
+        let note = format!(
+            "{} for {commit} recorded at {ran_at}; fresh: true reruns",
+            if old["passed"] == true { "passed" } else { "failed" }
+        );
+        sink("stdout", &format!("{note}\n"));
+        return json!({ "passed": old["passed"], "commit": commit, "results": old["results"],
+                       "cached": true, "note": note });
+    }
+    let (passed, results) = run_commands(config, wt, &commands, sink).await;
+    let entry = json!({ "commit": commit, "key": key, "passed": passed, "results": results,
+                        "scope": { "kind": "workspace" },
+                        "ran_at": chrono::Utc::now().to_rfc3339() });
+    let written = record
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&record, entry.to_string()));
+    if let Err(error) = written {
+        tracing::warn!(%error, record = %record.display(), "selfhost: could not record a check");
+    }
+    json!({ "passed": passed, "commit": commit, "results": results, "cached": false })
+}
+
 fn specs() -> Value {
     let wt = json!({ "type": "object", "properties": { "worktree": { "type": "string", "description": "the worktree path agent.run returned (workspace); default: this session's most recent agent.run worktree" } } });
+    let check = json!({ "type": "object", "properties": {
+        "worktree": wt["properties"]["worktree"],
+        "fresh": { "type": "boolean", "default": false, "description": "rerun even when this commit's result is recorded" },
+    } });
     json!([
-        { "name": "self.check", "description": "Run PDH's tests in a worktree (its HEAD, committed). Returns pass/fail and the end of each command's output.", "input_schema": wt },
+        { "name": "self.check", "description": "Run PDH's tests in a worktree (its HEAD, committed). Returns pass/fail and the end of each command's output. self.check is cached per commit; fresh: true reruns.", "input_schema": check },
         { "name": "self.eval", "description": "Build the worktree's HEAD and run the eval suite with that build against the trusted baseline (the eval gate). A pass is required before self.merge or self.upgrade.", "input_schema": wt },
         { "name": "self.merge", "description": "Fast-forward the main checkout's branch to the worktree's HEAD. Uncommitted work in the main checkout is kept unless it touches the same files. Needs a passing self.eval for that commit; a human must approve.", "input_schema": wt, "requires_approval": true },
         { "name": "self.upgrade", "description": "Hand the running daemon over to the worktree's evaluated build when this turn ends; every session, this one included, resumes there with its history. Needs a passing self.eval; a human must approve.", "input_schema": wt, "requires_approval": true },
@@ -1046,5 +1151,111 @@ mod tests {
         .await;
         assert!(!r.ok);
         assert!(r.output.starts_with("/nonexistent/pdh-selfhost-test: "));
+    }
+
+    /// A repo and a worktree of it, on a branch with one commit.
+    fn repo_and_worktree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(
+            &repo,
+            "git init -q -b main && echo a > a && git add a && git commit -qm init \
+             && git worktree add -q -b work ../wt",
+        );
+        let wt = dir.path().join("wt");
+        (dir, repo, wt)
+    }
+
+    fn counting_config(repo: &Path, home: &Path, counter: &Path, tag: &str) -> Config {
+        Config::from_json(
+            &json!({ "repo": repo,
+                     "test": [["sh", "-c", format!("echo {tag} >> '{}'", counter.display())]] }),
+            home.to_path_buf(),
+        )
+    }
+
+    fn runs(counter: &Path) -> usize {
+        std::fs::read_to_string(counter).map_or(0, |s| s.lines().count())
+    }
+
+    #[tokio::test]
+    async fn checks_are_recorded_by_commit_and_reused() {
+        let (dir, repo, wt) = repo_and_worktree();
+        let home = dir.path().join("home");
+        let counter = dir.path().join("counter");
+        let config = counting_config(&repo, &home, &counter, "one");
+        let options = CheckOptions::default();
+        let first = self_check(&config, &wt, &options, &quiet).await.unwrap();
+        assert_eq!(first["passed"], true, "{first}");
+        assert_eq!(first["cached"], false);
+        assert_eq!(runs(&counter), 1);
+        let commit = first["commit"].as_str().unwrap().to_owned();
+        let record: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(format!("selfhost/checks/{commit}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["commit"], commit.as_str());
+        assert!(record["key"].as_str().is_some_and(|k| !k.is_empty()));
+        assert!(record["ran_at"].as_str().is_some());
+
+        // Same commit, same commands: served from the record, nothing runs.
+        let seen = Mutex::new(String::new());
+        let sink = |_: &'static str, text: &str| seen.lock().unwrap().push_str(text);
+        let second = self_check(&config, &wt, &options, &sink).await.unwrap();
+        assert_eq!(second["cached"], true, "{second}");
+        assert_eq!(second["passed"], true);
+        assert_eq!(second["results"], first["results"]);
+        assert!(second["note"].as_str().unwrap().contains("fresh: true reruns"));
+        assert!(seen.into_inner().unwrap().contains("recorded at"));
+        assert_eq!(runs(&counter), 1);
+
+        // fresh: true reruns.
+        let fresh = CheckOptions { fresh: true };
+        let third = self_check(&config, &wt, &fresh, &quiet).await.unwrap();
+        assert_eq!(third["cached"], false);
+        assert_eq!(runs(&counter), 2);
+
+        // Different test commands: a miss.
+        let other = counting_config(&repo, &home, &counter, "two");
+        let fourth = self_check(&other, &wt, &options, &quiet).await.unwrap();
+        assert_eq!(fourth["cached"], false);
+        assert_eq!(runs(&counter), 3);
+
+        // A dirty tree is refused, never answered from the record.
+        std::fs::write(wt.join("a"), "changed").unwrap();
+        let dirty = self_check(&other, &wt, &options, &quiet).await;
+        assert!(
+            dirty.as_ref().is_err_and(|e| e.contains("uncommitted")),
+            "{dirty:?}"
+        );
+        assert_eq!(runs(&counter), 3);
+
+        // A new commit: a miss.
+        sh(&wt, "git commit -qam change");
+        let fifth = self_check(&other, &wt, &options, &quiet).await.unwrap();
+        assert_eq!(fifth["cached"], false);
+        assert_ne!(fifth["commit"], first["commit"]);
+        assert_eq!(runs(&counter), 4);
+    }
+
+    #[tokio::test]
+    async fn failures_are_recorded_too() {
+        let (dir, repo, wt) = repo_and_worktree();
+        let home = dir.path().join("home");
+        let counter = dir.path().join("counter");
+        let config = Config::from_json(
+            &json!({ "repo": repo,
+                     "test": [["sh", "-c", format!("echo x >> '{}'; exit 1", counter.display())]] }),
+            home,
+        );
+        let options = CheckOptions::default();
+        let first = self_check(&config, &wt, &options, &quiet).await.unwrap();
+        assert_eq!(first["passed"], false);
+        let second = self_check(&config, &wt, &options, &quiet).await.unwrap();
+        assert_eq!(second["passed"], false);
+        assert_eq!(second["cached"], true);
+        assert!(second["note"].as_str().unwrap().starts_with("failed"));
+        assert_eq!(runs(&counter), 1);
     }
 }
