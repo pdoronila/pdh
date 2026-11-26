@@ -1,7 +1,9 @@
 //! What `self.check` tests: the crates a commit changed and every crate that
 //! depends on them, or the whole workspace when the change reaches beyond
-//! one crate (the root manifest, the lock file, `.config/`, or any file
-//! outside a workspace member).
+//! one crate (the root manifest, the lock file, `.config/`, any file
+//! outside a workspace member, or any file inside one that is neither
+//! Rust source nor its own `Cargo.toml`: other crates may read it with
+//! `include_str!`, which no dependency edge records).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -64,7 +66,9 @@ pub fn changed_files(repo: &Path, wt: &Path, commit: &str) -> Result<Vec<String>
 pub fn workspace_graph(wt: &Path) -> Result<Graph, String> {
     let metadata = |offline: bool| {
         let mut cmd = std::process::Command::new("cargo");
-        cmd.args(["metadata", "--format-version", "1"]);
+        // `--locked`: never write a Cargo.lock into the worktree; a
+        // failure falls back to the workspace scope.
+        cmd.args(["metadata", "--format-version", "1", "--locked"]);
         if offline {
             cmd.arg("--offline");
         }
@@ -192,6 +196,14 @@ pub fn scope_for(changed: &[String], graph: &Graph) -> Scope {
         let Some(member) = owner(file, graph) else {
             return workspace(format!("{file} is outside every workspace crate"));
         };
+        let own_manifest = file
+            .strip_prefix(member.dir.as_str())
+            .is_some_and(|rest| rest == "/Cargo.toml");
+        if !file.ends_with(".rs") && !own_manifest {
+            return workspace(format!(
+                "{file} is not Rust source; other crates may read it (include_str!)"
+            ));
+        }
         if why
             .insert(member.name.clone(), "changed".to_owned())
             .is_none()
@@ -328,6 +340,26 @@ mod tests {
             Scope::Crates { .. }
         ));
         assert_eq!(workspace_wide(&files(&["docs/x.md"])), None);
+    }
+
+    #[test]
+    fn non_rust_files_in_a_crate_reach_the_whole_workspace() {
+        // pdh-templates include_str!s pdh-wit's core.wit without depending on it.
+        let mut g = graph();
+        g.members.push(member("pdh-wit", "crates/pdh-wit", &[]));
+        let file = "crates/pdh-wit/wit/core.wit";
+        match scope_for(&files(&[file]), &g) {
+            Scope::Workspace { reason } => {
+                assert!(reason.contains(file), "{reason}");
+                assert!(reason.contains("include_str!"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // A nested Cargo.toml that is not the member's own is not exempt.
+        assert!(matches!(
+            scope_for(&files(&["clients/gui/fixtures/Cargo.toml"]), &graph()),
+            Scope::Workspace { .. }
+        ));
     }
 
     #[test]

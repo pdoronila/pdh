@@ -6,8 +6,9 @@
 //!   to what the commit changed (since it left the repo's HEAD): the
 //!   touched crates and their reverse dependencies, `--workspace` in a test
 //!   command becoming `-p a -p b …` ([`scope`]). The root `Cargo.toml`,
-//!   `Cargo.lock`, `.config/`, any file outside a workspace crate, or
-//!   `scope: "workspace"` run everything. The result is recorded by commit
+//!   `Cargo.lock`, `.config/`, any file outside a workspace crate, any
+//!   file inside one that is neither `.rs` nor its own `Cargo.toml` (other
+//!   crates may `include_str!` it), or `scope: "workspace"` run everything. The result is recorded by commit
 //!   in `$PDH_HOME/selfhost/checks/<commit>.json` (passes and failures
 //!   alike, keyed by a hash of the scoped test commands, their environment
 //!   and timeout, and the sweep);
@@ -970,6 +971,7 @@ mod tests {
              && printf '[workspace]\\nmembers = [\"crates/a\", \"crates/b\"]\\nresolver = \"2\"\\n' > Cargo.toml \
              && printf '[package]\\nname = \"a\"\\nversion = \"0.1.0\"\\nedition = \"2021\"\\n' > crates/a/Cargo.toml \
              && printf '[package]\\nname = \"b\"\\nversion = \"0.1.0\"\\nedition = \"2021\"\\n[dependencies]\\na = { path = \"../a\" }\\n' > crates/b/Cargo.toml \
+             && cargo generate-lockfile --offline -q \
              && git init -q -b main && git add . && git commit -qm init && git worktree add -q -b work ../wt",
         );
         let wt = dir.path().join("wt");
@@ -983,7 +985,7 @@ mod tests {
             Scope::Crates { crates, .. } => crates,
             other => panic!("{other:?}"),
         };
-        // Only the crate's files: cargo metadata may leave an untracked Cargo.lock.
+        // The lock file is committed: cargo metadata runs `--locked`.
         sh(
             &wt,
             "echo '// b' > crates/b/src/lib.rs && git add crates/b && git commit -qm b",
@@ -996,6 +998,16 @@ mod tests {
         );
         let scope = scope_of(&repo, &wt, &head(&wt)).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(crates(scope), ["a", "b"]);
+    }
+
+    #[test]
+    fn check_options_read_fresh_and_scope() {
+        let o = CheckOptions::from_input(&json!({}));
+        assert!(!o.fresh && !o.workspace);
+        let o = CheckOptions::from_input(&json!({ "fresh": true, "scope": "workspace" }));
+        assert!(o.fresh && o.workspace);
+        let o = CheckOptions::from_input(&json!({ "scope": "changed" }));
+        assert!(!o.workspace);
     }
 
     /// A repo with files a, b, c on main and a worktree branch that changes a.
