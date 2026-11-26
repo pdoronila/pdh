@@ -19,6 +19,7 @@
 //! the [`Natives`] it assembles. The daemon knows no plugin by name; what a
 //! factory needs from the session comes from the [`NativeHost`], by type.
 
+mod catalog;
 mod exec;
 mod registry;
 

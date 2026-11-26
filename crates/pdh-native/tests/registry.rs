@@ -64,6 +64,37 @@ fn policy() -> Arc<dyn Plugin> {
     ))
 }
 
+/// The schema `t.ok` declares: a nested object, an array, an enum, a union
+/// type array, optional keys and an odd key name.
+fn t_ok_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string" },
+            "mode": { "enum": ["r", "w"] },
+            "tags": { "type": "array", "items": { "type": "string" } },
+            "limit": { "type": ["integer", "null"] },
+            "opts": { "type": "object", "properties": { "deep": { "type": "boolean" } }, "required": ["deep"] },
+            "odd-key": { "type": "number" },
+        },
+        "required": ["path"],
+    })
+}
+
+/// What `t.ok`'s schema renders as in the catalog.
+const T_OK_DECL: &str = r#"t.ok(i:{limit?:number|null,mode?:"r"|"w","odd-key"?:number,opts?:{deep:boolean},path:string,tags?:string[]}):Promise<any>"#;
+
+fn tool_specs() -> Value {
+    let mut specs: Vec<Value> = ["t.fail", "t.deny", "t.ask"]
+        .map(|n| json!({ "name": n, "description": n, "input_schema": {} }))
+        .to_vec();
+    specs.push(json!({ "name": "t.ok", "description": "t.ok", "input_schema": t_ok_schema() }));
+    specs.push(json!({ "name": "t.direct", "description": "d", "input_schema": {}, "callers": ["direct"] }));
+    specs.push(json!({ "name": "t.guarded", "description": "g", "input_schema": {}, "requires_approval": true }));
+    specs.push(json!({ "name": "code.run", "description": "Run a script.", "input_schema": {}, "catalog": true }));
+    Value::Array(specs)
+}
+
 /// Tool provider: emits one output chunk caused by `cause`, then succeeds,
 /// except `t.fail`, which reports an error.
 fn tools() -> Arc<dyn Plugin> {
@@ -71,10 +102,7 @@ fn tools() -> Arc<dyn Plugin> {
         Manifest::new("test.tools", "1").provides(svc("tool@1")),
         Box::new(|ctx| {
             let service = FnService(ctx.clone(), |ctx, method, args| match method {
-                "specs" => Ok(json!(
-                    ["t.ok", "t.fail", "t.deny", "t.ask"]
-                        .map(|n| json!({ "name": n, "description": n, "input_schema": {} }))
-                )),
+                "specs" => Ok(tool_specs()),
                 "invoke" => {
                     let payload = json!({ "call_id": args["call_id"], "text": "working" });
                     ctx.emit_caused("tool.call.output", payload, args["cause"].as_u64().unwrap())
@@ -105,6 +133,15 @@ async fn rig() -> Rig {
 }
 
 async fn rig_with(extra: Vec<Arc<dyn Plugin>>) -> Rig {
+    mount(extra, &json!({})).await
+}
+
+/// A rig whose registry has `config` (`tools`, `callable`).
+async fn rig_with_config(config: Value) -> Rig {
+    mount(Vec::new(), &config).await
+}
+
+async fn mount(extra: Vec<Arc<dyn Plugin>>, config: &Value) -> Rig {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("log.jsonl");
     let mut builder = KernelBuilder::new(&path);
@@ -117,7 +154,10 @@ async fn rig_with(extra: Vec<Arc<dyn Plugin>>) -> Rig {
     for plugin in extra {
         kernel.mount(plugin).await.unwrap();
     }
-    kernel.mount(Arc::new(ToolRegistry::new())).await.unwrap();
+    kernel
+        .mount(Arc::new(ToolRegistry::new().with_config(config)))
+        .await
+        .unwrap();
     let slot: Arc<Mutex<Option<Context>>> = Arc::default();
     let s = Arc::clone(&slot);
     let probe = FnPlugin(
@@ -377,4 +417,199 @@ async fn no_hooks_no_hook_time() {
     let rig = rig().await;
     rig.dispatch("h2", "t.ok").await;
     assert!(rig.finished("h2").get("hooks_ms").is_none());
+}
+
+// Code mode (ADR 0030 phase 1): nested calls from a `code.run` script.
+
+impl Rig {
+    async fn call(&self, method: &str, args: Value) -> Value {
+        let ctx = self.ctx.lock().unwrap().clone().unwrap();
+        let registry = ctx.inject(&svc("tool-registry@1")).unwrap().unwrap();
+        registry.call(method, args).await.unwrap()
+    }
+
+    /// A nested dispatch: `parent` set, caused by `cause`.
+    async fn nested(&self, call_id: &str, name: &str, cause: u64) -> Value {
+        self.call(
+            "dispatch",
+            json!({ "call_id": call_id, "name": name, "input": { "x": 1 },
+                    "parent": "run1", "cause": cause }),
+        )
+        .await
+    }
+
+    /// Stands in for `code.run`'s `tool.call.started`.
+    fn script_started(&self) -> u64 {
+        let ctx = self.ctx.lock().unwrap().clone().unwrap();
+        ctx.emit("test.script.started", json!({})).unwrap()
+    }
+
+    fn event(&self, call_id: &str, topic: &str) -> Event {
+        self.kernel.flush_log().unwrap();
+        pdh_log::Reader::open(&self.path)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|e: &Event| e.topic == topic && e.payload["call_id"] == call_id)
+            .unwrap()
+    }
+}
+
+/// Answers the next approval request with `approved`, after `delay`.
+fn answer_approvals_after(kernel: &Kernel, approved: bool, delay: std::time::Duration) {
+    let mut asks = kernel.subscribe("tool.call.approval.requested", 8).unwrap();
+    let kernel = kernel.clone();
+    tokio::spawn(async move {
+        let ask = asks.recv().await.unwrap();
+        tokio::time::sleep(delay).await;
+        let payload = json!({ "call_id": ask.payload["call_id"], "approved": approved });
+        kernel.emit("tool.call.approval.resolved", payload).unwrap();
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_lifecycle_carries_parent_and_cause() {
+    let rig = rig().await;
+    let cause = rig.script_started();
+    let out = rig.nested("run1:1", "t.ok", cause).await;
+    assert_eq!(out["status"], "ok", "{out}");
+    let requested = rig.event("run1:1", "tool.call.requested");
+    assert_eq!(requested.payload["parent"], "run1");
+    assert_eq!(requested.cause, Some(cause));
+    assert_eq!(
+        rig.lifecycle("run1:1"),
+        [
+            "tool.call.requested",
+            "tool.call.policy",
+            "tool.call.started",
+            "tool.call.output",
+            "tool.call.finished",
+            "context.injected",
+        ]
+    );
+    // A direct call has no parent.
+    rig.dispatch("d1", "t.ok").await;
+    assert!(rig.event("d1", "tool.call.requested").payload.get("parent").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_approval_carries_parent_and_reports_approval_ms() {
+    let rig = rig().await;
+    let cause = rig.script_started();
+    answer_approvals_after(&rig.kernel, true, std::time::Duration::from_millis(150));
+    let out = rig.nested("run1:1", "t.ask", cause).await;
+    assert_eq!(out["status"], "ok", "{out}");
+    let ask = rig.event("run1:1", "tool.call.approval.requested");
+    assert_eq!(ask.payload["parent"], "run1");
+    let ms = out["approval_ms"].as_u64().unwrap();
+    assert!((150..5000).contains(&ms), "{out}");
+
+    // A nested call that asked nobody waited 0 ms.
+    let out = rig.nested("run1:2", "t.ok", cause).await;
+    assert_eq!(out["approval_ms"], 0, "{out}");
+
+    // A direct ask's result is unchanged.
+    answer_approvals(&rig.kernel, true);
+    let out = rig.dispatch("d1", "t.ask").await;
+    assert_eq!(out["status"], "ok");
+    assert!(out.get("approval_ms").is_none(), "{out}");
+    assert!(rig.event("d1", "tool.call.approval.requested").payload.get("parent").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn non_callable_nested_calls_are_refused() {
+    let rig = rig().await;
+    let cause = rig.script_started();
+    for (i, name) in ["t.direct", "t.guarded", "code.run"].iter().enumerate() {
+        let id = format!("run1:{i}");
+        let out = rig.nested(&id, name, cause).await;
+        assert_eq!(out["status"], "denied", "{name}: {out}");
+        assert!(out["message"].as_str().unwrap().contains(name), "{out}");
+        assert_eq!(
+            rig.lifecycle(&id),
+            [
+                "tool.call.requested",
+                "tool.call.finished",
+                "context.injected"
+            ],
+            "{name}"
+        );
+    }
+
+    // Called directly, the same tools behave as before.
+    let out = rig.dispatch("d1", "t.direct").await;
+    assert_eq!(out["status"], "ok", "{out}");
+    answer_approvals(&rig.kernel, true);
+    let out = rig.dispatch("d2", "t.guarded").await;
+    assert_eq!(out["status"], "ok", "{out}");
+    let topics = rig.lifecycle_unchecked("d2");
+    assert!(topics.contains(&"tool.call.approval.requested".to_owned()), "{topics:?}");
+
+    // Excluded by the `callable` config.
+    let rig = rig_with_config(json!({ "callable": ["t.ok"] })).await;
+    let cause = rig.script_started();
+    let out = rig.nested("run1:9", "t.fail", cause).await;
+    assert_eq!(out["status"], "denied", "{out}");
+    assert_eq!(
+        rig.lifecycle("run1:9"),
+        [
+            "tool.call.requested",
+            "tool.call.finished",
+            "context.injected"
+        ]
+    );
+    assert_eq!(rig.nested("run1:10", "t.ok", cause).await["status"], "ok");
+    let out = rig.dispatch("d3", "t.fail").await;
+    assert_eq!(out["message"], "boom", "direct calls ignore `callable`");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn callable_method_answers() {
+    let rig = rig_with_config(json!({ "callable": ["t.*"] })).await;
+    let ask = |name: &str| rig.call("callable", json!({ "name": name }));
+    assert_eq!(ask("t.ok").await, json!({ "callable": true }));
+    for name in ["t.direct", "t.guarded", "code.run", "t.nope"] {
+        let out = ask(name).await;
+        assert_eq!(out["callable"], false, "{name}: {out}");
+        assert!(out["reason"].is_string(), "{name}: {out}");
+    }
+    let rig = rig_with_config(json!({ "callable": ["t.ok"] })).await;
+    let out = rig.call("callable", json!({ "name": "t.fail" })).await;
+    assert_eq!(out["callable"], false, "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn catalog_description_lists_callable_tools() {
+    async fn catalog(rig: &Rig) -> Vec<String> {
+        let specs = rig.call("specs", json!({})).await;
+        let run = specs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "code.run")
+            .unwrap()
+            .clone();
+        let description = run["description"].as_str().unwrap();
+        assert!(description.starts_with("Run a script.\n\n"), "{description}");
+        description.lines().skip(3).map(str::to_owned).collect()
+    }
+    let rig = rig().await;
+    assert_eq!(
+        catalog(&rig).await,
+        [
+            "t.ask(i:any):Promise<any>",
+            "t.deny(i:any):Promise<any>",
+            "t.fail(i:any):Promise<any>",
+            T_OK_DECL,
+        ]
+    );
+    // Other specs keep their descriptions.
+    let specs = rig.call("specs", json!({})).await;
+    let ok = specs.as_array().unwrap().iter().find(|s| s["name"] == "t.ok").unwrap();
+    assert_eq!(ok["description"], "t.ok");
+
+    let rig = rig_with_config(json!({ "callable": ["t.ok", "t.fail"] })).await;
+    assert_eq!(
+        catalog(&rig).await,
+        ["t.fail(i:any):Promise<any>", T_OK_DECL]
+    );
 }

@@ -6,6 +6,7 @@ use pdh_kernel::{BoxError, BoxFuture, Context, Manifest, Plugin, ServiceError, S
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
+use crate::catalog;
 use crate::svc;
 
 /// `tool-registry@1`: the one path every tool call takes.
@@ -14,11 +15,22 @@ use crate::svc;
 /// (`tool.call.approval.requested` … `tool.call.approval.resolved`) →
 /// `tool.call.started` → `tool.call.output`* → `tool.call.finished` →
 /// `context.injected`, all sharing a `call_id`, each caused by the one before.
+///
+/// Code mode (ADR 0030): a nested call (made by a `code.run` script) passes
+/// `parent` (the script's call id). `parent` rides on `tool.call.requested`
+/// and `tool.call.approval.requested`; a nested call to a tool that isn't
+/// callable from scripts finishes `denied` before policy runs; and a nested
+/// call's result carries `approval_ms` (time spent waiting for a human, 0 if
+/// none asked). Methods: `specs` (a `catalog: true` spec's description gets
+/// the callable tools' TypeScript declarations), `dispatch`, `ask`, and
+/// `callable {name}` → `{callable, reason?}`.
 pub struct ToolRegistry {
     manifest: Manifest,
     replay: Option<Recording>,
     /// The active agent's tool allowlist (globs); empty or `*` = every tool.
     tools: Vec<String>,
+    /// Globs of the tools scripts may call (config `callable`, default `*`).
+    callable: Vec<String>,
 }
 
 /// Recorded calls, each with whether replay has used it yet.
@@ -43,11 +55,13 @@ impl ToolRegistry {
                 .optionally(svc("hook@1")),
             replay: None,
             tools: Vec::new(),
+            callable: vec!["*".into()],
         }
     }
 
     /// Config `tools = ["fs.*", "agent.run"]`: only these tools are offered
-    /// and dispatched (an agent's allowlist).
+    /// and dispatched (an agent's allowlist). Config `callable = ["fs.*"]`:
+    /// the tools a `code.run` script may call (default every tool).
     pub fn with_config(mut self, config: &Value) -> Self {
         self.tools = config["tools"]
             .as_array()
@@ -56,6 +70,12 @@ impl ToolRegistry {
             .filter_map(|t| t.as_str().map(str::to_owned))
             .filter(|t| t != "*")
             .collect();
+        if let Some(globs) = config["callable"].as_array() {
+            self.callable = globs
+                .iter()
+                .filter_map(|t| t.as_str().map(str::to_owned))
+                .collect();
+        }
         self
     }
 
@@ -142,6 +162,7 @@ impl Plugin for ToolRegistry {
             pending,
             replay: self.replay.clone(),
             tools: self.tools.clone(),
+            callable: self.callable.clone(),
         });
         ctx.provide(svc("tool-registry@1"), service)?;
         Ok(())
@@ -153,6 +174,7 @@ struct Registry {
     pending: Pending,
     replay: Option<Recording>,
     tools: Vec<String>,
+    callable: Vec<String>,
 }
 
 impl ServiceObj for Registry {
@@ -163,11 +185,10 @@ impl ServiceObj for Registry {
     ) -> BoxFuture<'a, Result<Value, ServiceError>> {
         Box::pin(async move {
             match method {
-                "specs" => Ok(Value::Array(
-                    self.specs().await?.into_iter().map(|(_, s)| s).collect(),
-                )),
+                "specs" => self.offered_specs().await,
                 "dispatch" => self.dispatch(args).await,
                 "ask" => self.ask(args).await,
+                "callable" => self.callable(&args).await,
                 other => Err(ServiceError::UnknownMethod(other.to_owned())),
             }
         })
@@ -254,6 +275,48 @@ impl Registry {
         self.tools.is_empty() || self.tools.iter().any(|g| glob(g, name))
     }
 
+    /// Whether a script may call the tool `spec` describes.
+    fn script_callable(&self, spec: &Value) -> Result<(), String> {
+        catalog::callable(spec, &self.tools, &self.callable)
+    }
+
+    /// `specs`: what the agent is offered. A `catalog: true` spec (`code.run`)
+    /// gets the callable tools' declarations appended to its description.
+    async fn offered_specs(&self) -> Result<Value, ServiceError> {
+        let mut specs: Vec<Value> = self.specs().await?.into_iter().map(|(_, s)| s).collect();
+        if specs.iter().any(|s| s["catalog"] == true) {
+            let callable: Vec<Value> = specs
+                .iter()
+                .filter(|s| self.script_callable(s).is_ok())
+                .cloned()
+                .collect();
+            let lines = catalog::declarations(&callable);
+            for spec in specs.iter_mut().filter(|s| s["catalog"] == true) {
+                let description = spec["description"].as_str().unwrap_or_default();
+                spec["description"] = Value::String(format!(
+                    "{description}\n\nTools a script can call (as `await tools.<name>(input)`):\n{lines}"
+                ));
+            }
+        }
+        Ok(Value::Array(specs))
+    }
+
+    /// `callable {name}` → `{callable: true}` or `{callable: false, reason}`.
+    async fn callable(&self, args: &Value) -> Result<Value, ServiceError> {
+        let name = args["name"]
+            .as_str()
+            .ok_or_else(|| ServiceError::Failed("callable needs a string `name`".into()))?;
+        let all = self.all_specs().await?;
+        let verdict = match all.iter().find(|(_, s)| s["name"] == name) {
+            Some((_, spec)) => self.script_callable(spec),
+            None => Err(format!("unknown tool {name}")),
+        };
+        Ok(match verdict {
+            Ok(()) => json!({ "callable": true }),
+            Err(reason) => json!({ "callable": false, "reason": reason }),
+        })
+    }
+
     /// The specs the active agent may use.
     async fn specs(&self) -> Result<Vec<(usize, Value)>, ServiceError> {
         let all = self.all_specs().await?;
@@ -295,8 +358,14 @@ impl Registry {
         let (call_id, name) = (field("call_id")?, field("name")?);
         let input = args.get("input").cloned().unwrap_or(Value::Null);
         let call = json!({ "call_id": call_id, "name": name, "input": input });
+        // Set on a call a `code.run` script makes: the script's call id.
+        let parent = args["parent"].as_str().map(str::to_owned);
 
-        let requested = self.emit("tool.call.requested", call.clone(), args["cause"].as_u64())?;
+        let mut request = call.clone();
+        if let Some(parent) = &parent {
+            request["parent"] = json!(parent);
+        }
+        let requested = self.emit("tool.call.requested", request, args["cause"].as_u64())?;
         // If this future is dropped before `finish` (the turn was cancelled),
         // the guard still closes the call in the log.
         let unfinished = Unfinished {
@@ -309,6 +378,9 @@ impl Registry {
         // Time spent in hook@1.before / .after (ms), recorded on `finished`
         // (not in the result the model sees) so stats can tell it apart.
         let hook_ms = [AtomicU64::new(0), AtomicU64::new(0)];
+        // Time spent waiting for a human's answer; a nested call reports it
+        // so the script's deadline can leave it out (ADR 0030, decision 5).
+        let approval_ms = AtomicU64::new(0);
         let finish = |status: &str, detail: Value, cause: u64| -> Result<Value, ServiceError> {
             unfinished
                 .armed
@@ -328,6 +400,9 @@ impl Registry {
                     p.insert(k.clone(), v.clone());
                     r.insert(k.clone(), v.clone());
                 }
+            }
+            if parent.is_some() {
+                result["approval_ms"] = json!(approval_ms.load(Ordering::Relaxed));
             }
             let finished = self.emit("tool.call.finished", payload, Some(cause))?;
             let bytes = result.to_string().len();
@@ -377,11 +452,7 @@ impl Registry {
         }
 
         let specs = self.specs().await?;
-        let Some((provider, guarded, untrusted)) = specs
-            .iter()
-            .find(|(_, s)| s["name"] == name.as_str())
-            .map(|(i, s)| (*i, s["requires_approval"] == true, s["untrusted"] == true))
-        else {
+        let Some((provider, spec)) = specs.iter().find(|(_, s)| s["name"] == name.as_str()) else {
             let message = if self.allowed(&name) {
                 format!("unknown tool {name}")
             } else {
@@ -389,6 +460,17 @@ impl Registry {
             };
             return finish("error", json!({ "message": message }), requested);
         };
+        let (provider, guarded, untrusted) = (
+            *provider,
+            spec["requires_approval"] == true,
+            spec["untrusted"] == true,
+        );
+        // A script may call only callable tools: enforced, not just offered.
+        if parent.is_some()
+            && let Err(reason) = self.script_callable(spec)
+        {
+            return finish("denied", json!({ "message": reason }), requested);
+        }
 
         let Some(policy) = self.ctx.inject(&svc("policy@1")).ok().flatten() else {
             return finish(
@@ -437,13 +519,18 @@ impl Registry {
                     if guarded {
                         obj.insert("guarded".into(), json!(true));
                     }
+                    if let Some(parent) = &parent {
+                        obj.insert("parent".into(), json!(parent));
+                    }
                 }
                 unfinished.at(self.emit("tool.call.approval.requested", ask, Some(decided))?);
+                let asked = std::time::Instant::now();
                 let cancel = self.ctx.cancel_token();
                 let answer = tokio::select! {
                     () = cancel.cancelled() => None,
                     answer = rx => answer.ok(),
                 };
+                approval_ms.store(elapsed_ms(asked), Ordering::Relaxed);
                 match answer {
                     Some((true, resolved)) => resolved,
                     Some((false, resolved)) => {
@@ -586,7 +673,7 @@ fn add_notes(detail: &mut Value, notes: Vec<Value>) {
 
 /// Tool-name glob: `**` spans `/`, `*` doesn't cross `/`, `?` is one
 /// character. A pattern without `/` matches the last `/`-separated part.
-fn glob(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob(pattern: &str, text: &str) -> bool {
     fn go(p: &[u8], t: &[u8]) -> bool {
         match (p.first(), t.first()) {
             (None, None) => true,
