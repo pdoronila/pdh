@@ -42,10 +42,11 @@ pub type Dispatch = Rc<dyn Fn(Json_) -> Pin<Box<dyn Future<Output = Result<Strin
 /// The QuickJS heap cap, under the manifest's `memory_mb = 256` so the
 /// plugin's own allocations (results, logs) still fit.
 const HEAP_BYTES: usize = 192 * 1024 * 1024;
-/// QuickJS's stack check, on the C (shadow) stack in linear memory. Each JS
-/// call frame also takes wasm-native stack, which wasmtime caps (512 KiB by
-/// default) with a trap; this limit makes deep recursion a catchable
-/// RangeError long before that.
+/// QuickJS's stack check, for native builds (the host-target tests). Under
+/// `__wasi__` QuickJS-ng ignores it (`update_stack_limit` forces no limit),
+/// so in the plugin runaway recursion hits wasmtime's native stack cap: the
+/// call traps, the host fails the invoke and discards the instance, and the
+/// next call gets a fresh one (ADR 0030 open questions).
 const STACK_BYTES: usize = 32 * 1024;
 
 const PRELUDE: &str = r#"(() => {

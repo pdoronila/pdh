@@ -44,14 +44,18 @@ fn plugin_dir() -> &'static Path {
         assert!(status.success(), "building code-mode failed");
         let dir = target.join("code-mode-plugin");
         std::fs::create_dir_all(&dir).unwrap();
+        // nextest runs each test in its own process, all sharing `dir`: a
+        // plain copy truncates a file another process may be loading, so
+        // copy to a per-process name and rename it into place.
+        let place = |from: PathBuf, name: &str| {
+            let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+            std::fs::copy(from, &tmp).unwrap();
+            std::fs::rename(&tmp, dir.join(name)).unwrap();
+        };
         for file in ["pdh-plugin.toml", "config.schema.json"] {
-            std::fs::copy(root.join("plugins/code-mode").join(file), dir.join(file)).unwrap();
+            place(root.join("plugins/code-mode").join(file), file);
         }
-        std::fs::copy(
-            target.join("wasm32-wasip2/release/code_mode.wasm"),
-            dir.join("code_mode.wasm"),
-        )
-        .unwrap();
+        place(target.join("wasm32-wasip2/release/code_mode.wasm"), "code_mode.wasm");
         dir
     })
 }
@@ -175,9 +179,9 @@ impl World {
         }
     }
 
-    /// Runs `script` as call `run1`, caused by a fresh event; returns the
-    /// result JSON and whether the tool reported it as ok.
-    async fn run(&self, input: Value) -> (Value, bool, u64) {
+    /// Invokes `code.run` as call `run1`, caused by a fresh event; returns
+    /// the raw `invoke` answer and the cause.
+    async fn invoke(&self, input: Value) -> (Result<Value, ServiceError>, u64) {
         let cause = self.kernel.emit("tool.call.started", json!({})).unwrap();
         let ctx = self.slot.lock().unwrap().clone().unwrap();
         let tool = ctx
@@ -192,8 +196,15 @@ impl World {
             ),
         )
         .await
-        .expect("code.run hung")
-        .unwrap();
+        .expect("code.run hung");
+        (out, cause)
+    }
+
+    /// Runs `script` as call `run1`, caused by a fresh event; returns the
+    /// result JSON and whether the tool reported it as ok.
+    async fn run(&self, input: Value) -> (Value, bool, u64) {
+        let (out, cause) = self.invoke(input).await;
+        let out = out.unwrap();
         let result = &out["result"];
         match result["status"].as_str() {
             Some("ok") => (result["output"].clone(), true, cause),
@@ -341,10 +352,15 @@ async fn an_uncaught_throw_keeps_the_partial_results() {
     assert_eq!(out["error"]["kind"], "syntax", "{out}");
     assert_eq!(out["error"]["line"], 1, "{out}");
 
-    // Runaway recursion is an error, not a crash.
-    let (out, ok, _) = w.run(json!({ "script": "function f() { return f() + 1 } return f()" })).await;
-    assert!(!ok);
-    assert_eq!(out["error"]["kind"], "runtime", "{out}");
+    // Runaway recursion is an error, not a crash. QuickJS-ng has no stack
+    // limit under WASI, so it traps on wasmtime's stack cap: the invoke
+    // fails, the host drops the instance, and the next script still runs.
+    let (out, _) = w.invoke(json!({ "script": "function f() { return f() + 1 } return f()" })).await;
+    let err = out.expect_err("runaway recursion should fail the invoke");
+    assert!(err.to_string().contains("call stack exhausted"), "{err}");
+    let (out, ok, _) = w.run(json!({ "script": "return 1 + 1" })).await;
+    assert!(ok, "{out}");
+    assert_eq!(out["value"], 2, "{out}");
     w.kernel.shutdown().await.unwrap();
 }
 

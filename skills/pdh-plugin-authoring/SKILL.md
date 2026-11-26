@@ -200,13 +200,17 @@ string is fine), `Error`/`Denied` a message. To show the model images
 store moves them out of the text into image parts that follow the result,
 and every model provider attaches them to it (see `plugins/tool-ui`).
 
-Two spec flags ride in the input schema as `"x-pdh": {...}` (the host lifts
+Four spec flags ride in the input schema as `"x-pdh": {...}` (the host lifts
 them out before the model sees the schema):
 - `"requires_approval": true`: a human must approve every call, whatever
   the policy says (used by `git.push`, `plugin_promote`).
 - `"untrusted": true`: the output is outside content (web pages, search
   results); the registry wraps it in `<untrusted source="...">` so the model
   treats it as data.
+- `"catalog": true`: the registry appends the callable tools' TypeScript
+  declarations to the description (used by `code.run`, ADR 0030).
+- `"callers": ["direct", "code"]`: who may call the tool, the model directly
+  and/or a `code.run` script; `["direct"]` keeps it out of scripts.
 
 A tool that needs a process (cargo, git, rg) declares `exec = true` and
 `require = ["exec@1"]`, then calls `exec@1.run {cmd, call_id, timeout_s,
