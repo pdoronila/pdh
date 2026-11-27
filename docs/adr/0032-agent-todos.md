@@ -1,0 +1,59 @@
+# 0032: Agent todos: agents propose work, people triage it in the task panel
+
+Status: proposed (2026-11-27). Builds on ADR 0022 (task list), 0023 (main session, `sessions.start`), 0018 (session modes), 0026 (factory). Part of PDH improving itself, and the repos it works on.
+
+## Context
+- Agents notice things outside their task: a regression unrelated to the change (the Apple container test failing under load), a follow-up worth doing, a finding that needs more thought. Today that lands in a closing message and is lost, or in `memory.save`, which is for facts, not work.
+- **What exists** (ADR 0022, `crates/pdh-daemon/src/tasks.rs`):
+  - `Task` (:86) with `kind` Subagent | Agent and `Status` pending, done, failed, merging, merged, discarded. One JSON file per task in `$PDH_HOME/tasks/<id>.json`; every session watches the folder and redraws the global `pdh.tasks` view.
+  - `task.add {title}` (:1426) already makes a free-standing `Agent` task: a title only, no context, no repo; its card offers only Dismiss.
+  - Buttons are view-tree `button` nodes; `Ui::command` (:1506) answers `{note}`, `{submit}`, `{action: {kind: "open-session"}}` or null.
+  - Starting work: `DaemonOrchestrator::start` (`server/sessions.rs:684`, the `sessions.start` tool) creates a child session and submits a task, but takes no mode. `session.mode_submit {session_id, mode, text}` starts a turn in `ask | auto | plan`; the GUI uses it for `/plan`.
+  - Memory's `project` scope keys by workspace path (`plugins/memory/src/lib.rs`, `project_key`).
+
+## Decisions
+1. **A todo is a task of a new kind.** `kind: Todo` in the same store and panel, so there is one place for work. New fields (all optional except title and context):
+   - `context`: Markdown. What was seen, where (files, test names, log excerpts), why it matters.
+   - `prompt`: a ready-to-run prompt for the session that will do it.
+   - `category`: `regression | finding | follow_up | idea`.
+   - `repo`: the git root of the proposing session's workspace (PDH's own repo for self-improvement). `source_session` and `source_turn` link back.
+   - `occurrences`: how many times it was proposed (decision 3).
+   - `resolution`: who triaged it, when, and the reason (for Deny).
+   - Statuses for todos: `proposed` → `accepted` (a session was started; `child_session` set) → `done`; or `researching` (a plan-mode session was started); or `denied`; `deleted` removes the file.
+2. **`task.propose` is the agent's tool.**
+   - Input: `{title, context, prompt?, category, repo?}`. Without `repo`, the session's workspace git root.
+   - Allowed for every agent in the coding and main profiles, including the factory reviewer (read-only agents may propose; proposing changes nothing but the task store).
+   - Limits: at most 3 proposals per turn and a 4 KB `context` cap (longer context is cut with a marker); over the limit the tool answers with an error the model can read.
+   - Tool guidance (prompt section) says when to propose: a failure unrelated to the current task, work the user set aside, a follow-up the agent would otherwise only mention in its closing message. Not for the task in hand.
+   - `task.add` stays as it is (a note for the current session's own work).
+3. **Duplicates merge.** A proposal whose normalised title matches an open todo (`proposed` or `researching`) in the same repo is not a new todo: `occurrences` goes up, the new context is appended under a dated heading, and the tool answers with the existing id. A `denied` todo with the same title answers "denied before: <reason>" so agents stop re-proposing it.
+4. **Triage in the task panel.**
+   - A **Todos** section (above Done) shows proposed and researching todos for the current session's repo first, then other repos, newest first; the header count includes proposed todos.
+   - A card shows: title, category badge, repo, occurrences when above 1, source session (link), age, the context (collapsed, expandable) and the prompt.
+   - Buttons:
+     - **Start**: starts a new session in the todo's repo with the prompt (or title and context when there is no prompt), in the user's default mode; status `accepted`, `child_session` set; the GUI opens it.
+     - **Plan**: the same, in plan mode, with "Research this before anything is built" ahead of the prompt; status `researching`. The plan session's `plan.submit` shows in its Plan tab as usual.
+     - **Edit**: a form to change the title and prompt before Start or Plan.
+     - **Deny**: asks for an optional reason; status `denied`.
+     - **Delete**: removes it (asks once, like Discard).
+   - A todo's session finishing doesn't close the todo; the user marks it **Done** (or the agent with `task.done`).
+5. **The daemon starts the session.** `Ui::command` gains a `start` result: the tasks plugin asks the daemon (through the orchestrator service) to create a session with `{workspace, title, prompt, mode, agent?}`; `DaemonOrchestrator::start` gains an optional `mode` and uses `session.mode_submit` semantics for the first turn. The UI then gets `{action: {kind: "open-session", session_id}}`. No client creates the session itself, so the TUI and GUI behave the same.
+6. **Events and visibility.** `task.proposed`, `task.triaged {action, reason?}` go on the proposing or triaging session's log. `task.list {todos: true}` returns open todos for the session's repo, so the main session (ADR 0023) can triage on request. The TUI lists todos in its Panels tab with the same buttons (its existing button handling).
+7. **Self-improvement and other repos are the same feature.** A todo's `repo` decides where its session runs; PDH's own regressions are todos with PDH's repo. Nothing is special-cased.
+
+## Consequences
+- One store and one panel for all work; the panel grows a section, and the header count includes proposals.
+- Agents get a cheap way to hand work forward instead of drifting into it, which also keeps turns on task.
+- Spam is bounded by the per-turn limit and duplicate merging; denied todos stay on disk so the "denied before" answer works.
+- Old task files stay valid (new fields optional, `kind` defaults as before).
+
+## Phases
+1. **Store and tool.** Decision 1, 2 and 3: `Todo` kind and fields, `task.propose` with limits, duplicate merging, "denied before", `task.list {todos}`, events, policy entries, tool guidance. *Done when:* unit tests cover propose, limits, duplicates, denied, list by repo, and old task files still load.
+2. **Starting sessions.** Decision 5: `DaemonOrchestrator::start` with `mode`, the tasks plugin's `start` path. *Done when:* a test starts a todo in plan mode and in the default mode and the new session's first turn has the prompt and mode.
+3. **Panel.** Decision 4 in the tasks view tree, the GUI and the TUI: Todos section, card, Start, Plan, Edit, Deny (with reason), Delete, Done. *Done when:* view-tree tests for each button's result, GUI tests that Start opens the new session, and the TUI lists todos.
+4. **Wrap-up.** Status accepted with an "As built" section, CLAUDE.md line, plugin-authoring skill (`cargo pdh gen-skill`), and an eval task where an agent meets an unrelated failing test and proposes a todo instead of fixing it.
+
+## Open questions
+- Should todos expire (e.g. proposed and untouched for 30 days)?
+- Should the main session triage automatically (e.g. merge near-duplicates with a model), or only on request?
+- Priority or severity field, or let the category and occurrences do that?
