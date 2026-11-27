@@ -25,6 +25,19 @@ impl Service<ToolPlugin> {
         let Pre::Tool(pre) = &self.loaded.pre else {
             return Err(bad_args("not a tool plugin"));
         };
+        // While an `invoke` holds the instance (a `code.run` script whose
+        // nested calls go back through the registry, which lists every
+        // tool's specs), answer from the last list rather than wait on it.
+        if method == "specs" && self.instance.try_lock().is_err() {
+            let cached = self
+                .specs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(specs) = cached {
+                return Ok(specs);
+            }
+        }
         let mut slot = instance!(self, pre);
         let Some(crate::runtime::Instance { store, bindings }) = slot.as_mut() else {
             return Err(bad_args("instance unavailable"));
@@ -37,7 +50,12 @@ impl Service<ToolPlugin> {
                     .await
                     .map_err(failed("specs"))?;
                 slot.done();
-                Ok(Value::Array(specs.iter().map(spec_json).collect()))
+                let specs = Value::Array(specs.iter().map(spec_json).collect());
+                *self
+                    .specs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(specs.clone());
+                Ok(specs)
             }
             "invoke" => {
                 let call = tool_call(&args)?;
