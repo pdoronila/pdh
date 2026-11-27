@@ -102,6 +102,7 @@ Each phase is one or a few commits; each goes through `self.check` and `self.eva
 - Resolved (phase 3): deny-vs-stop is `ApprovalRespond.stop`; a stopped nested call finishes `denied` with `stop: true`, and the script ends with error kind `stopped`.
 - Resolved (phase 4): the GUI and TUI send `stop` (Deny and stop) and render "from script `<first line>`" on a nested approval.
 - Deferred: approvals answered on stdin (`pdh run`) have no deny-and-stop answer; only a plain deny. No GUI or TUI path depends on it.
+- Open: the GUI's Deny and stop is a button only (Y/N answer the bar); the TUI has `s`. A GUI shortcut for it is a small follow-up, not needed by any phase.
 - Later: a hung nested call that is not awaiting an approval is not bounded by the script deadline; the script waits on it.
 - Later: QuickJS-ng has no stack limit under WASI, so runaway recursion traps on wasmtime's stack cap: the invoke fails (the instance is discarded) instead of the script getting a catchable RangeError with its partial results.
 - Phase 6: a nested call still emits `context.injected` even though its result goes to the script, not the context, so stats overcount.
