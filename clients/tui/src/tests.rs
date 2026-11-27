@@ -119,7 +119,8 @@ fn a_pending_approval_pops_up_and_y_answers_it() {
         vec![Action::Approve {
             session: ID.into(),
             call_id: call_id.clone(),
-            approved: true
+            approved: true,
+            stop: false
         }]
     );
     // Esc puts it off; it no longer captures keys.
@@ -436,7 +437,8 @@ fn a_subagent_approval_pops_up_in_its_parent() {
         vec![Action::Approve {
             session: CHILD.into(),
             call_id,
-            approved: true
+            approved: true,
+            stop: false
         }]
     );
 }
@@ -688,4 +690,112 @@ fn slash_settings_asks_for_the_page_and_sums_it_up() {
         crate::app::parse_slash("/codemax"),
         Some(crate::app::Slash::Codemax(None))
     );
+}
+
+/// A code-mode turn (ADR 0030): code.run run1 with nested run1:1 (fs.read,
+/// done) and run1:2 (shell.exec, asking, with the script). The same shape
+/// as pdh-client's `code_mode_log` and the GUI's `code_mode`.
+fn code_mode_log() -> Vec<Event> {
+    use serde_json::json;
+    let script =
+        "const a = await tools.fs.read({path: \"a\"});\nawait tools.shell.exec({cmd: \"ls\"});";
+    let base = fixture().remove(0);
+    let steps = [
+        ("session.user", json!({ "text": "count it" })),
+        ("model.request", json!({ "model": "m" })),
+        (
+            "session.assistant",
+            json!({ "text": "", "tool_calls": [{ "call_id": "run1", "name": "code.run" }] }),
+        ),
+        (
+            "tool.call.requested",
+            json!({ "call_id": "run1", "name": "code.run", "input": { "script": script } }),
+        ),
+        ("tool.call.started", json!({ "call_id": "run1" })),
+        (
+            "tool.call.requested",
+            json!({ "call_id": "run1:1", "name": "fs.read", "input": { "path": "a" }, "parent": "run1" }),
+        ),
+        ("tool.call.started", json!({ "call_id": "run1:1" })),
+        (
+            "tool.call.finished",
+            json!({ "call_id": "run1:1", "status": "ok", "output": "a\nb" }),
+        ),
+        (
+            "tool.call.requested",
+            json!({ "call_id": "run1:2", "name": "shell.exec", "input": { "cmd": "ls" }, "parent": "run1" }),
+        ),
+        (
+            "tool.call.approval.requested",
+            json!({ "call_id": "run1:2", "name": "shell.exec", "input": { "cmd": "ls" }, "parent": "run1", "script": script }),
+        ),
+    ];
+    steps
+        .into_iter()
+        .enumerate()
+        .map(|(i, (topic, payload))| {
+            let mut e = base.clone();
+            e.seq = i as u64 + 1;
+            e.ts = base.ts + chrono::Duration::milliseconds(i as i64 * 100);
+            e.topic = topic.into();
+            e.payload = payload;
+            e
+        })
+        .collect()
+}
+
+#[test]
+fn a_script_call_folds_its_nested_calls_until_expanded() {
+    let mut app = app_with(&code_mode_log());
+    // Put the approval off so the transcript is not under the modal.
+    app.on_key(key(KeyCode::Esc));
+    assert!(app.approval().is_none());
+    let s = screen(&app, 120, 40);
+    assert!(s.contains("▸ code.run script · 2 calls"), "{s}");
+    assert!(!s.contains("fs.read"), "nested calls hidden:\n{s}");
+    app.expanded.insert("run1".into());
+    let s = screen(&app, 120, 40);
+    assert!(s.contains("▾ code.run script · 2 calls"), "{s}");
+    assert!(s.contains("  ▸ fs.read"), "{s}");
+    assert!(s.contains("  ▸ shell.exec"), "{s}");
+}
+
+#[test]
+fn a_nested_approval_shows_the_script_and_s_denies_and_stops() {
+    let mut app = app_with(&code_mode_log());
+    let s = screen(&app, 120, 40);
+    assert!(s.contains("Approval needed"), "{s}");
+    assert!(s.contains("from script `const a = await"), "{s}");
+    assert!(s.contains("deny and stop"), "{s}");
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('s'))),
+        vec![Action::Approve {
+            session: ID.into(),
+            call_id: "run1:2".into(),
+            approved: false,
+            stop: true
+        }]
+    );
+}
+
+#[test]
+fn a_plain_approval_has_no_deny_and_stop() {
+    let events = fixture();
+    let ask = events
+        .iter()
+        .position(|e| e.topic == "tool.call.approval.requested")
+        .unwrap();
+    let mut app = app_with(&events[..=ask]);
+    let s = screen(&app, 120, 40);
+    assert!(s.contains("Approval needed"), "{s}");
+    assert!(!s.contains("deny and stop"), "{s}");
+    assert!(!s.contains("from script"), "{s}");
+    let actions = app.on_key(key(KeyCode::Char('s')));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Approve { stop: true, .. })),
+        "{actions:?}"
+    );
+    assert!(app.approval().is_some(), "s does not answer a plain approval");
 }
