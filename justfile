@@ -142,9 +142,9 @@ build what="all":
     #!/usr/bin/env bash
     set -euo pipefail
     case "{{what}}" in
-      all) just plugins >/dev/null; cargo build -p pdh-daemon -p pdh-gui -p pdh-tui --bin pdh --bin pdh-gui --bin pdh-tui ;;
-      gui) cargo build -p pdh-daemon -p pdh-gui --bin pdh --bin pdh-gui ;;
-      tui) cargo build -p pdh-daemon -p pdh-tui --bin pdh --bin pdh-tui ;;
+      all) just plugins >/dev/null; cargo build -q -p pdh-daemon --bin pdh; cargo build -q -p pdh-gui -p pdh-tui --bin pdh-gui --bin pdh-tui ;;
+      gui) cargo build -q -p pdh-daemon --bin pdh; cargo build -q -p pdh-gui --bin pdh-gui ;;
+      tui) cargo build -q -p pdh-daemon --bin pdh; cargo build -q -p pdh-tui --bin pdh-tui ;;
       daemon) cargo build -p pdh-daemon --bin pdh ;;
       plugins) just plugins ;;
       *) echo "just build [all|gui|tui|daemon|plugins] (got '{{what}}')"; exit 1 ;;

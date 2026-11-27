@@ -2,7 +2,7 @@
 # Tiny calculator library used as an agent acceptance fixture.
 
 add() {
-  echo $(( $1 - $2 ))
+  echo $(( $1 + $2 ))
 }
 
 mul() {
