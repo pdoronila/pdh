@@ -13,6 +13,7 @@ pub const TOPICS: &[&str] = &[
     "model.request",
     "model.response",
     "session.assistant",
+    "tool.call.requested",
     "tool.call.approval.requested",
     "tool.call.approval.resolved",
     "tool.call.started",
@@ -148,6 +149,10 @@ struct Call {
     name: String,
     input: String,
     approval: String,
+    /// The `code.run` call whose script made this one (ADR 0030).
+    parent: Option<String>,
+    /// Calls this one's script made.
+    nested: u64,
 }
 
 #[derive(Debug, Default)]
@@ -259,6 +264,7 @@ impl Fold {
                     self.push_row(Kind::Assistant, 0, &text, meta);
                 }
             }
+            "tool.call.requested" => self.tool_requested(p),
             "tool.call.approval.requested" => {
                 let call = self.call(p);
                 let reason = str_of(&p["reason"]);
@@ -518,9 +524,30 @@ impl Fold {
         self.calls.entry(id).or_default()
     }
 
+    /// A call a script made sits one deeper, under its `code.run` row,
+    /// which counts it.
+    fn tool_requested(&mut self, p: &Value) {
+        let parent = p["parent"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let call = self.call(p);
+        let row = call.row;
+        let Some(parent) = parent else {
+            return;
+        };
+        call.parent = Some(parent.clone());
+        if let Some(r) = self.row_mut(row) {
+            r.indent = 2;
+        }
+        if let Some(up) = self.calls.get_mut(&parent) {
+            up.nested += 1;
+        }
+    }
+
     fn tool_finished(&mut self, p: &Value, ts: i64) {
         let call = self.call(p);
-        let (row, span, started) = (call.row, call.span.take(), call.started);
+        let (row, span, started, nested) = (call.row, call.span.take(), call.started, call.nested);
         let status = p["status"].as_str().unwrap_or("ok").to_owned();
         let output = summarize(&p["output"]);
         let mut text = format!(
@@ -551,9 +578,17 @@ impl Fold {
                 s.tone = "error";
             }
         }
-        let meta = started
+        let mut meta = started
             .map(|s| duration((ts - s).max(0) as u64))
             .unwrap_or_default();
+        if nested > 0 {
+            let calls = format!("{nested} call{}", if nested == 1 { "" } else { "s" });
+            meta = if meta.is_empty() {
+                calls
+            } else {
+                format!("{meta} · {calls}")
+            };
+        }
         if let Some(r) = self.row_mut(row) {
             r.text = one_line(&text, TEXT_CAP);
             r.detail = detail;
@@ -1273,6 +1308,83 @@ mod tests {
             golden["tree"],
             "update fixtures/views/trajectory.json"
         );
+    }
+
+    #[test]
+    fn nested_calls_sit_under_their_script() {
+        let mut f = Fold::default();
+        let script =
+            "const a = await tools.fs.read({path: \"a\"});\nawait tools.shell.exec({cmd: \"ls\"});";
+        let events = [
+            ev(1, 0, "session.user", json!({ "text": "count it" })),
+            ev(
+                2,
+                100,
+                "tool.call.requested",
+                json!({ "call_id": "run1", "name": "code.run", "input": { "script": script } }),
+            ),
+            ev(3, 200, "tool.call.started", json!({ "call_id": "run1" })),
+            ev(
+                4,
+                300,
+                "tool.call.requested",
+                json!({ "call_id": "run1:1", "name": "fs.read", "input": { "path": "a" }, "parent": "run1" }),
+            ),
+            ev(5, 400, "tool.call.started", json!({ "call_id": "run1:1" })),
+            ev(
+                6,
+                500,
+                "tool.call.finished",
+                json!({ "call_id": "run1:1", "status": "ok", "output": "a" }),
+            ),
+            ev(
+                7,
+                600,
+                "tool.call.requested",
+                json!({ "call_id": "run1:2", "name": "shell.exec", "input": { "cmd": "ls" }, "parent": "run1" }),
+            ),
+            ev(
+                8,
+                700,
+                "tool.call.approval.requested",
+                json!({ "call_id": "run1:2", "name": "shell.exec", "input": { "cmd": "ls" }, "parent": "run1", "script": script }),
+            ),
+            ev(
+                9,
+                800,
+                "tool.call.approval.resolved",
+                json!({ "call_id": "run1:2", "approved": true }),
+            ),
+            ev(10, 900, "tool.call.started", json!({ "call_id": "run1:2" })),
+            ev(
+                11,
+                1000,
+                "tool.call.finished",
+                json!({ "call_id": "run1:2", "status": "ok", "output": "x" }),
+            ),
+            ev(
+                12,
+                1200,
+                "tool.call.finished",
+                json!({ "call_id": "run1", "status": "ok", "output": { "value": 2 } }),
+            ),
+        ];
+        for e in &events {
+            f.apply(e);
+        }
+        let rows: Vec<_> = entries(&f.render())
+            .into_iter()
+            .filter(|r| r.0 == "TOOL")
+            .collect();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows[0].2.starts_with("code.run"), "{}", rows[0].2);
+        assert_eq!((rows[0].3, rows[0].5.as_str()), (1, "1.0s · 2 calls"));
+        assert!(rows[1].2.starts_with("fs.read"), "{}", rows[1].2);
+        assert_eq!((rows[1].3, rows[1].5.as_str()), (2, "100ms"));
+        assert!(rows[2].2.starts_with("shell.exec"), "{}", rows[2].2);
+        assert_eq!(rows[2].3, 2);
+        assert_eq!(f.calls["run1:2"].parent.as_deref(), Some("run1"));
+        assert_eq!(f.calls["run1"].nested, 2);
     }
 
     #[test]
