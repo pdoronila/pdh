@@ -1503,12 +1503,15 @@ impl Root {
             .map(|(s, a)| (s.to_owned(), a.clone()))
     }
 
-    pub(crate) fn answer(&mut self, approved: bool) {
+    /// Answers the shown approval; `stop` (with a deny) also ends the
+    /// script that made the call.
+    pub(crate) fn answer(&mut self, approved: bool, stop: bool) {
         if let Some((session, a)) = self.approval() {
             self.send(Cmd::Approve {
                 session,
                 call_id: a.call_id,
                 approved,
+                stop: stop && !approved,
             });
         }
     }
@@ -1646,8 +1649,8 @@ impl Root {
             return;
         }
         match k.key.as_str() {
-            "y" => self.answer(true),
-            "n" => self.answer(false),
+            "y" => self.answer(true, false),
+            "n" => self.answer(false, false),
             _ => return,
         }
         cx.stop_propagation();
@@ -2140,6 +2143,56 @@ impl Root {
         let from_subagent = self.current.as_deref() != Some(session.as_str());
         let input = serde_json::to_string(&a.input).unwrap_or_default();
         let input: String = input.chars().take(400).collect();
+        // A call made by a code.run script (ADR 0030).
+        let nested = a.parent.is_some();
+        let script_key = format!("script-{}", a.call_id);
+        let script_open = self.expanded.contains(&script_key);
+        let from_script = a.script.as_deref().map(|script| {
+            let first = a.script_first_line().unwrap_or_default().to_owned();
+            let key = script_key.clone();
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .debug_selector(|| "approval-from-script".into())
+                                .text_xs()
+                                .text_color(theme::dim())
+                                .child(format!("from script `{first}`")),
+                        )
+                        .child(
+                            div()
+                                .id("approval-script-toggle")
+                                .debug_selector(|| "approval-script-toggle".into())
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(theme::accent())
+                                .child(if script_open {
+                                    "hide script"
+                                } else {
+                                    "show script"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.expanded.remove(&key) {
+                                        this.expanded.insert(key.clone());
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .when(script_open, |d| {
+                    d.child(crate::markdown::code_block(
+                        "js",
+                        script,
+                        &format!("approval-script-{}", a.call_id),
+                    ))
+                })
+        });
         Some(
             div()
                 .mx_3()
@@ -2183,6 +2236,7 @@ impl Root {
                         .text_color(theme::dim())
                         .child(input),
                 )
+                .children(from_script)
                 .children(a.reason.clone().map(|r| {
                     div()
                         .text_xs()
@@ -2195,18 +2249,32 @@ impl Root {
                         .gap_2()
                         .child(button("approve", "Approve (Y)", theme::green()).on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.answer(true);
+                                this.answer(true, false);
                                 cx.notify();
                             }),
                         ))
                         .child(
-                            button("deny", "Deny (N)", theme::red()).on_click(cx.listener(
+                            button("deny", "Deny (N)", theme::red())
+                                .debug_selector(|| "approval-deny".into())
+                                .on_click(cx.listener(
                                 |this, _, _, cx| {
-                                    this.answer(false);
+                                    this.answer(false, false);
                                     cx.notify();
                                 },
                             )),
-                        ),
+                        )
+                        .when(nested, |d| {
+                            d.child(
+                                button("deny-stop", "Deny and stop", theme::red())
+                                    .debug_selector(|| "approval-deny-stop".into())
+                                    .on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.answer(false, true);
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                        }),
                 )
                 .into_any_element(),
         )
@@ -2956,7 +3024,8 @@ mod tests {
             [Cmd::Approve {
                 session: "s".into(),
                 call_id: "c1".into(),
-                approved: true
+                approved: true,
+                stop: false
             }]
         );
         assert!(
@@ -3039,9 +3108,11 @@ mod tests {
                 .iter()
                 .flat_map(|t| &t.items)
                 .filter_map(|i| match i {
-                    pdh_client::Item::Tool(c) => Some(c.call_id.clone()),
+                    pdh_client::Item::Tool(c) => Some(c),
                     _ => None,
                 })
+                .flat_map(|c| std::iter::once(&**c).chain(&c.children))
+                .map(|c| c.call_id.clone())
                 .collect();
             root.expanded.extend(ids);
         });
@@ -4226,6 +4297,98 @@ mod tests {
             h.root
                 .read_with(cx, |r, _| r.live_scroll.borrow().is_empty())
         );
+    }
+
+    /// A code-mode turn (ADR 0030): code.run run1 with nested run1:1
+    /// (done) and run1:2 (asking, with the script).
+    fn code_mode(h: &Harness, cx: &mut VisualTestContext) {
+        let script = "const a = await tools.fs.read({path: \"a\"});\nawait tools.shell.exec({cmd: \"ls\"});";
+        let events = [
+            ("tool.call.requested", json!({ "call_id": "run1", "name": "code.run", "input": { "script": script } })),
+            ("tool.call.started", json!({ "call_id": "run1" })),
+            ("tool.call.requested", json!({ "call_id": "run1:1", "name": "fs.read", "input": { "path": "a" }, "parent": "run1" })),
+            ("tool.call.finished", json!({ "call_id": "run1:1", "status": "ok", "output": "a" })),
+            ("tool.call.requested", json!({ "call_id": "run1:2", "name": "shell.exec", "input": { "cmd": "ls" }, "parent": "run1" })),
+            ("tool.call.approval.requested", json!({ "call_id": "run1:2", "name": "shell.exec", "input": { "cmd": "ls" }, "parent": "run1", "script": script })),
+        ];
+        h.root.update(cx, |root, cx| {
+            for (i, (topic, payload)) in events.into_iter().enumerate() {
+                root.receive(Update::Event("s".into(), event(i as u64 + 2, topic, payload)), cx);
+            }
+        });
+        paint(cx);
+    }
+
+    #[gpui::test]
+    fn nested_calls_show_under_their_script_when_expanded(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        running(&h.root, cx);
+        code_mode(&h, cx);
+        let label = h.root.read_with(cx, |r, _| {
+            let turn = r.transcript().unwrap().turns.last().unwrap();
+            match &turn.items[..] {
+                [pdh_client::Item::Tool(c)] => c.calls_label(),
+                other => panic!("one top-level call, got {other:?}"),
+            }
+        });
+        assert_eq!(label, "script · 2 calls");
+        assert!(cx.debug_bounds("calls-run1").is_some(), "the collapsed row reads the label");
+        assert!(cx.debug_bounds("call-run1:1").is_none(), "nested rows hidden");
+        assert!(cx.debug_bounds("call-run1:2").is_none());
+        let row = cx.debug_bounds("call-run1").unwrap();
+        cx.simulate_click(row.center(), Modifiers::none());
+        paint(cx);
+        assert!(cx.debug_bounds("call-run1:1").is_some(), "expanded: run1:1 shows");
+        assert!(cx.debug_bounds("call-run1:2").is_some(), "expanded: run1:2 shows");
+        let child = cx.debug_bounds("call-run1:1").unwrap();
+        cx.simulate_click(child.center(), Modifiers::none());
+        paint(cx);
+        assert!(h.root.read_with(cx, |r, _| r.expanded.contains("run1:1")), "a child expands");
+    }
+
+    #[gpui::test]
+    fn a_nested_approval_offers_deny_and_stop(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        running(&h.root, cx);
+        code_mode(&h, cx);
+        assert!(cx.debug_bounds("approval-from-script").is_some(), "from script line");
+        let toggle = cx.debug_bounds("approval-script-toggle").unwrap();
+        cx.simulate_click(toggle.center(), Modifiers::none());
+        paint(cx);
+        assert!(h.root.read_with(cx, |r, _| r.expanded.contains("script-run1:2")));
+        h.sent();
+        let stop = cx.debug_bounds("approval-deny-stop").expect("Deny and stop");
+        cx.simulate_click(stop.center(), Modifiers::none());
+        assert_eq!(
+            h.sent(),
+            [Cmd::Approve {
+                session: "s".into(),
+                call_id: "run1:2".into(),
+                approved: false,
+                stop: true
+            }]
+        );
+    }
+
+    #[gpui::test]
+    fn a_plain_approval_has_no_deny_and_stop(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        running(&h.root, cx);
+        h.root.update(cx, |root, cx| {
+            for (seq, topic) in [(2, "tool.call.requested"), (3, "tool.call.approval.requested")] {
+                root.apply(
+                    Update::Event(
+                        "s".into(),
+                        event(seq, topic, json!({ "call_id": "c1", "name": "shell.exec", "input": { "cmd": "ls" } })),
+                    ),
+                    cx,
+                );
+            }
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("approval-deny").is_some());
+        assert!(cx.debug_bounds("approval-deny-stop").is_none());
+        assert!(cx.debug_bounds("approval-from-script").is_none());
     }
 
     #[gpui::test]

@@ -401,6 +401,13 @@ impl Root {
         let took = call.duration_ms().map(short_ms).unwrap_or_default();
         let hooks = call.hooks_ms.map(|ms| format!("hooks {}", short_ms(ms)));
         let id = call.call_id.clone();
+        let script = call.script();
+        let summary = if script.is_some() {
+            call.calls_label()
+        } else {
+            call.summary()
+        };
+        let selector = format!("call-{id}");
         let mut el = div()
             .flex()
             .flex_col()
@@ -411,6 +418,7 @@ impl Root {
             .child(
                 div()
                     .id(SharedString::from(format!("call-{id}")))
+                    .debug_selector(move || selector)
                     .flex()
                     .gap_2()
                     .px_2()
@@ -429,7 +437,11 @@ impl Root {
                             .min_w_0()
                             .truncate()
                             .text_color(theme::dim())
-                            .child(call.summary()),
+                            .when(script.is_some(), |d| {
+                                let selector = format!("calls-{id}");
+                                d.debug_selector(move || selector)
+                            })
+                            .child(summary),
                     )
                     .child(div().text_xs().text_color(theme::dim()).child(took))
                     .children(hooks.map(|hooks| {
@@ -459,12 +471,32 @@ impl Root {
                     reason.as_deref().map(|r| format!(" — {r}")).unwrap_or_default()
                 )));
             }
-            let input = serde_json::to_string_pretty(&call.input).unwrap_or_default();
-            body = body.child(markdown::code_block(
-                "input",
-                &input,
-                &format!("in-{}", call.call_id),
-            ));
+            match script {
+                // A script call: its script, then each call it made
+                // (indented, each one collapsible), then its result.
+                Some(script) => {
+                    body = body.child(markdown::code_block(
+                        "js",
+                        script,
+                        &format!("in-{}", call.call_id),
+                    ));
+                    if !call.children.is_empty() {
+                        body = body.child(
+                            div().pl_4().flex().flex_col().gap_1().children(
+                                call.children.iter().map(|c| self.tool_view(c, cx)),
+                            ),
+                        );
+                    }
+                }
+                None => {
+                    let input = serde_json::to_string_pretty(&call.input).unwrap_or_default();
+                    body = body.child(markdown::code_block(
+                        "input",
+                        &input,
+                        &format!("in-{}", call.call_id),
+                    ));
+                }
+            }
             let output = if call.output.is_empty() {
                 match &call.result {
                     serde_json::Value::Null => String::new(),

@@ -81,6 +81,8 @@ pub enum Cmd {
         session: String,
         call_id: String,
         approved: bool,
+        /// With `approved: false`: deny and stop the calling script.
+        stop: bool,
     },
     Cancel(String),
     UiCommand {
@@ -509,13 +511,14 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
             session,
             call_id,
             approved,
+            stop,
         } => {
             if let Err(e) = client
                 .call(proto::ApprovalRespond {
                     session_id: session,
                     call_id,
                     approved,
-                    stop: false,
+                    stop,
                 })
                 .await
             {
