@@ -6,6 +6,7 @@
 //! evals/
 //!   tasks/<name>.toml          [task] fixture, overlay, prompt, check, kind, mock, mock_profile, max_steps
 //!                              [task.codemax] plan_mock + Settings → Codemax values (ADR 0029)
+//!                              [task.code_mode] compare, mock_off (ADR 0030)
 //!   checks/                    acceptance scripts and held-out tests (`{evals}` in `check`)
 //!   tasks/<name>.mock.json     model-mock script for the deterministic suite
 //!   golden/<name>/session.jsonl (+ blobs/, golden.toml: task = "<name>")
@@ -25,6 +26,23 @@
 //! Settings → Codemax values (`handback`, `review`, `friction`, ...). The
 //! turns the guard queues (reviews, fixes) run after the task's own, as
 //! the daemon's queue would run them.
+//!
+//! A task with `[task.code_mode]` runs with code mode on (ADR 0030): the
+//! `profiles/patches/code-mode.toml` patch is mounted after the run's own
+//! patches and `code.run` is allowed first in the policy, as the Code mode
+//! switch does for a session. With `compare = true` the task becomes two,
+//! `<name>-on` (code mode on, `mock`) and `<name>-off` (code mode off,
+//! `mock_off`: the same work with direct tools), and the table adds a
+//! `code mode on/off` section comparing each pair's turns, steps, tokens
+//! and wall time. `--task <name>` selects both halves; goldens name the
+//! expanded task (`task = "<name>-on"`).
+//!
+//! A golden replay also compares the call tree: every `tool.call.requested`
+//! in order, with the request its `parent` names (the code.run that made a
+//! nested call) and whether its `cause` is that parent's
+//! `tool.call.started`. Call ids don't matter, so sessions without nested
+//! calls compare as before; a script that nests calls differently diverges
+//! ("call tree differs").
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -61,12 +79,64 @@ pub struct Task {
     /// Codemax (ADR 0029): Settings → Codemax values, and the plan model's
     /// script for the mock suite.
     pub codemax: Option<CodemaxTask>,
+    /// `[task.code_mode]` as written (ADR 0030).
+    pub code_mode: Option<CodeModeTask>,
+    /// Whether this (expanded) task runs with code mode on.
+    pub code_mode_on: bool,
+    /// The task file's name when this task is one half of a code-mode
+    /// on/off pair (`<base>-on`, `<base>-off`).
+    pub base: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct CodemaxTask {
     pub settings: Value,
     pub plan_mock: Option<Value>,
+}
+
+/// `[task.code_mode]`: code mode on, and with `compare` also a code-mode-off
+/// twin playing `mock_off` (the direct-tools script).
+#[derive(Debug, Clone, Default)]
+pub struct CodeModeTask {
+    pub compare: bool,
+    pub mock_off: Option<Value>,
+}
+
+impl Task {
+    /// The concrete tasks this one runs as: itself, or with
+    /// `[task.code_mode] compare = true` its `-on` and `-off` halves.
+    fn expand(self) -> Result<Vec<Task>, DaemonError> {
+        let Some(cm) = self.code_mode.clone().filter(|cm| cm.compare) else {
+            return Ok(vec![self]);
+        };
+        let mock_off = cm.mock_off.clone().ok_or_else(|| {
+            err(format!(
+                "task {}: [task.code_mode] compare = true needs mock_off",
+                self.name
+            ))
+        })?;
+        let base = self.name.clone();
+        let on = Task {
+            name: format!("{base}-on"),
+            code_mode_on: true,
+            base: Some(base.clone()),
+            ..self.clone()
+        };
+        let off = Task {
+            name: format!("{base}-off"),
+            mock: Some(mock_off),
+            code_mode_on: false,
+            base: Some(base),
+            ..self
+        };
+        Ok(vec![on, off])
+    }
+
+    /// Whether `--task <pattern>` selects this task: by its own name or,
+    /// for an on/off half, by the task file's name.
+    pub fn matches(&self, pattern: &str) -> bool {
+        glob(pattern, &self.name) || self.base.as_deref().is_some_and(|b| glob(pattern, b))
+    }
 }
 
 /// Turns queued in one eval session (the guard's reviews and fixes) run
@@ -98,7 +168,7 @@ impl Suite {
         let repo = dir.parent().map(Path::to_owned).unwrap_or_default();
         let mut tasks = Vec::new();
         for path in sorted(&dir.join("tasks"), "toml")? {
-            tasks.push(load_task(&path, &repo)?);
+            tasks.extend(load_task(&path, &repo)?.expand()?);
         }
         let mut golden = Vec::new();
         if let Ok(entries) = std::fs::read_dir(dir.join("golden")) {
@@ -199,6 +269,20 @@ fn load_task(path: &Path, repo: &Path) -> Result<Task, DaemonError> {
         }
         None => None,
     };
+    let code_mode = match t["code_mode"].as_object() {
+        Some(table) => Some(CodeModeTask {
+            compare: table
+                .get("compare")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            mock_off: table
+                .get("mock_off")
+                .and_then(Value::as_str)
+                .map(script)
+                .transpose()?,
+        }),
+        None => None,
+    };
     // `{evals}` is the suite directory, so a check can use scripts and
     // held-out tests the agent never sees in its workspace.
     let evals = path
@@ -229,6 +313,9 @@ fn load_task(path: &Path, repo: &Path) -> Result<Task, DaemonError> {
         mock_profile: t["mock_profile"].as_str().unwrap_or("mock").to_owned(),
         max_steps: t["max_steps"].as_u64(),
         codemax,
+        code_mode_on: code_mode.is_some(),
+        code_mode,
+        base: None,
     })
 }
 
@@ -355,6 +442,7 @@ impl Report {
                 out.push_str(&format!("  error: {e}\n"));
             }
         }
+        out.push_str(&self.code_mode_pairs());
         for (name, g) in &self.golden {
             out.push_str(&format!(
                 "golden {:<15} {:<9} {:>5} {:>6} {:>6} {:>9}\n",
@@ -377,6 +465,41 @@ impl Report {
                 b.pass_rate() * 100.0
             ))
         ));
+        out
+    }
+}
+
+impl Report {
+    /// The `code mode on/off` section: one row per `<base>-on` /
+    /// `<base>-off` pair in the report, on vs off; empty without pairs.
+    fn code_mode_pairs(&self) -> String {
+        let pairs: Vec<(&str, &TaskScore, &TaskScore)> = self
+            .tasks
+            .iter()
+            .filter_map(|(name, on)| {
+                let base = name.strip_suffix("-on")?;
+                let off = self.tasks.get(&format!("{base}-off"))?;
+                Some((base, on, off))
+            })
+            .collect();
+        if pairs.is_empty() {
+            return String::new();
+        }
+        let mut out = format!(
+            "code mode on/off\n{:<22} {:>9} {:>9} {:>13} {:>13}\n",
+            "task", "turns", "steps", "tokens", "ms"
+        );
+        let vs = |on: u64, off: u64| format!("{on}/{off}");
+        for (base, on, off) in pairs {
+            out.push_str(&format!(
+                "{:<22} {:>9} {:>9} {:>13} {:>13}\n",
+                base,
+                vs(on.turns, off.turns),
+                vs(on.steps, off.steps),
+                vs(on.tokens, off.tokens),
+                vs(on.millis, off.millis),
+            ));
+        }
         out
     }
 }
@@ -442,7 +565,7 @@ pub async fn run(options: EvalOptions) -> Result<Report, DaemonError> {
     let selected: Vec<&Task> = suite
         .tasks
         .iter()
-        .filter(|t| filter.as_deref().is_none_or(|f| glob(f, &t.name)))
+        .filter(|t| filter.as_deref().is_none_or(|f| t.matches(f)))
         .collect();
     let jobs: Vec<(&Task, PathBuf)> = selected
         .iter()
@@ -472,11 +595,13 @@ pub async fn run(options: EvalOptions) -> Result<Report, DaemonError> {
 
     let mut golden = BTreeMap::new();
     if agent.is_none() {
-        for g in suite
-            .golden
-            .iter()
-            .filter(|g| filter.as_deref().is_none_or(|f| glob(f, &g.name)))
-        {
+        for g in suite.golden.iter().filter(|g| {
+            // By its own name, or by its task's (so a code-mode base
+            // name also replays its halves' goldens).
+            filter.as_deref().is_none_or(|f| {
+                glob(f, &g.name) || suite.task(&g.task).is_some_and(|t| t.matches(f))
+            })
+        }) {
             let dir = work_dir.join(format!("golden-{}", g.name));
             golden.insert(g.name.clone(), ctx.replay_golden(g, &dir).await);
         }
@@ -618,8 +743,27 @@ impl RunCtx<'_> {
                 .join("profiles/test")
                 .join(format!("{}.toml", task.mock_profile)),
         };
-        let mut composed = profile::compose_with(&path, self.home, self.patches, false)?;
+        // Code mode (ADR 0030): its patch after the run's own, as the Code
+        // mode switch mounts it.
+        let mut patches = self.patches.to_vec();
+        if task.code_mode_on {
+            let dirs = [self.suite.repo.join("profiles/patches")];
+            let patch = crate::settings::find_patch(crate::settings::CODE_MODE_PATCH, &dirs)
+                .map_err(|e| {
+                    err(format!(
+                        "task {}: code mode needs the {}.toml patch in {}: {e}",
+                        task.name,
+                        crate::settings::CODE_MODE_PATCH,
+                        dirs[0].display()
+                    ))
+                })?;
+            patches.push(patch);
+        }
+        let mut composed = profile::compose_with(&path, self.home, &patches, false)?;
         let p = &mut composed.profile;
+        if task.code_mode_on {
+            crate::settings::code_mode(p);
+        }
         match self.agent {
             // `default`: the coding profile as it is.
             Some("default") => {}
@@ -847,12 +991,14 @@ impl RunCtx<'_> {
         match report {
             Ok(r) => {
                 let m = metrics(&r.log);
+                // Nested calls (code mode) must keep their shape too.
+                let same_tree = call_tree(&golden.log) == call_tree(&r.log);
                 GoldenScore {
-                    identical: r.identical && m.diverged == 0,
+                    identical: r.identical && m.diverged == 0 && same_tree,
                     diverged: m.diverged,
                     steps: m.steps,
                     tokens: m.tokens,
-                    error: None,
+                    error: (!same_tree).then(|| "call tree differs".into()),
                 }
             }
             Err(e) => failed(e.to_string()),
@@ -1009,6 +1155,63 @@ fn metrics(log: &Path) -> Metrics {
         }
     }
     m
+}
+
+/// One `tool.call.requested` in a session's call tree (ADR 0030): the
+/// tool, the index of the request its `parent` names (the code.run that
+/// made it), and whether its `cause` is that parent's `tool.call.started`.
+/// No call ids, so two sessions compare by shape alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CallNode {
+    name: String,
+    parent: Option<usize>,
+    caused_by_parent: bool,
+}
+
+/// The call tree of the log at `log` (empty if it can't be read).
+fn call_tree(log: &Path) -> Vec<CallNode> {
+    let Ok(reader) = pdh_log::Reader::open(log) else {
+        return Vec::new();
+    };
+    let events: Vec<pdh_log::Event> = reader.hydrated().flatten().collect();
+    fold_call_tree(
+        events
+            .iter()
+            .map(|e| (e.topic.as_str(), e.seq, e.cause, &e.payload)),
+    )
+}
+
+/// The call tree of `(topic, seq, cause, payload)` events, in log order.
+fn fold_call_tree<'a>(
+    events: impl Iterator<Item = (&'a str, u64, Option<u64>, &'a Value)>,
+) -> Vec<CallNode> {
+    let mut tree = Vec::new();
+    // call_id → index of its (latest) request, and seq of its start.
+    let mut requested: BTreeMap<String, usize> = BTreeMap::new();
+    let mut started: BTreeMap<String, u64> = BTreeMap::new();
+    for (topic, seq, cause, p) in events {
+        let id = p["call_id"].as_str().unwrap_or_default().to_owned();
+        match topic {
+            "tool.call.started" => {
+                started.insert(id, seq);
+            }
+            "tool.call.requested" => {
+                let parent = p["parent"].as_str().filter(|s| !s.is_empty());
+                let index = parent.and_then(|pid| requested.get(pid).copied());
+                let caused_by_parent = parent
+                    .and_then(|pid| started.get(pid))
+                    .is_some_and(|s| cause == Some(*s));
+                requested.insert(id, tree.len());
+                tree.push(CallNode {
+                    name: p["name"].as_str().unwrap_or_default().to_owned(),
+                    parent: index,
+                    caused_by_parent,
+                });
+            }
+            _ => {}
+        }
+    }
+    tree
 }
 
 pub(crate) fn copy_dir(from: &Path, to: &Path) -> Result<(), DaemonError> {
@@ -1327,6 +1530,296 @@ mod tests {
         assert_eq!(
             cm.settings,
             json!({ "review": false, "friction": { "repeat": 2 } })
+        );
+    }
+
+    /// A tasks dir with `code.toml` (the given `[task.code_mode]` body) and
+    /// its on and off mock scripts.
+    fn code_mode_suite(code_mode: &str) -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        let tasks = repo.path().join("evals/tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::write(
+            tasks.join("code.mock.json"),
+            r#"{ "responses": [{ "text": "on" }] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tasks.join("code-off.mock.json"),
+            r#"{ "responses": [{ "text": "off" }] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tasks.join("code.toml"),
+            format!(
+                "[task]\nfixture = \"f\"\nprompt = \"p\"\ncheck = [\"true\"]\nmock = \"code.mock.json\"\n\n[task.code_mode]\n{code_mode}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            tasks.join("plain.toml"),
+            "[task]\nfixture = \"f\"\nprompt = \"p\"\ncheck = [\"true\"]\n",
+        )
+        .unwrap();
+        repo
+    }
+
+    #[test]
+    fn tasks_read_their_code_mode_table() {
+        let repo = code_mode_suite("compare = true\nmock_off = \"code-off.mock.json\"\n");
+        let tasks = repo.path().join("evals/tasks");
+        let t = load_task(&tasks.join("code.toml"), repo.path()).unwrap();
+        let cm = t.code_mode.unwrap();
+        assert!(cm.compare && t.code_mode_on);
+        assert_eq!(cm.mock_off, Some(json!([{ "text": "off" }])));
+        assert_eq!(t.base, None);
+
+        // An empty table: code mode on, no twin.
+        std::fs::write(
+            tasks.join("code.toml"),
+            "[task]\nfixture = \"f\"\nprompt = \"p\"\ncheck = [\"true\"]\n\n[task.code_mode]\n",
+        )
+        .unwrap();
+        let t = load_task(&tasks.join("code.toml"), repo.path()).unwrap();
+        let cm = t.code_mode.unwrap();
+        assert!(!cm.compare && cm.mock_off.is_none() && t.code_mode_on);
+
+        // Without the table: off, and codemax untouched.
+        let t = load_task(&tasks.join("plain.toml"), repo.path()).unwrap();
+        assert!(t.code_mode.is_none() && !t.code_mode_on && t.codemax.is_none());
+    }
+
+    #[test]
+    fn code_mode_compare_expands_into_on_and_off_halves() {
+        let repo = code_mode_suite("compare = true\nmock_off = \"code-off.mock.json\"\n");
+        let suite = Suite::load(&repo.path().join("evals")).unwrap();
+        let names: Vec<&str> = suite.tasks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["code-on", "code-off", "plain"]);
+        let on = suite.task("code-on").unwrap();
+        let off = suite.task("code-off").unwrap();
+        assert!(on.code_mode_on && !off.code_mode_on);
+        assert_eq!(on.mock, Some(json!([{ "text": "on" }])));
+        assert_eq!(off.mock, Some(json!([{ "text": "off" }])));
+        assert_eq!(
+            (on.base.as_deref(), off.base.as_deref()),
+            (Some("code"), Some("code"))
+        );
+        assert!(suite.task("code").is_none());
+
+        // `--task`: the base name selects both halves, an expanded name one.
+        let selected = |f: &str| -> Vec<&str> {
+            suite
+                .tasks
+                .iter()
+                .filter(|t| t.matches(f))
+                .map(|t| t.name.as_str())
+                .collect()
+        };
+        assert_eq!(selected("code"), ["code-on", "code-off"]);
+        assert_eq!(selected("code-off"), ["code-off"]);
+        assert_eq!(selected("code*"), ["code-on", "code-off"]);
+        assert_eq!(selected("plain"), ["plain"]);
+
+        // Without compare: one task, on, under its own name.
+        let repo = code_mode_suite("");
+        let suite = Suite::load(&repo.path().join("evals")).unwrap();
+        let t = suite.task("code").unwrap();
+        assert!(t.code_mode_on && t.base.is_none());
+        assert!(suite.task("code-on").is_none());
+
+        // compare without mock_off is an error.
+        let repo = code_mode_suite("compare = true\n");
+        let e = Suite::load(&repo.path().join("evals")).unwrap_err();
+        assert!(e.to_string().contains("mock_off"), "{e}");
+    }
+
+    #[test]
+    fn code_mode_tasks_compose_the_code_mode_patch() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let repo = std::path::absolute(repo).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let suite = Suite {
+            dir: repo.join("evals"),
+            repo: repo.clone(),
+            tasks: Vec::new(),
+            golden: Vec::new(),
+        };
+        let ctx = RunCtx {
+            suite: &suite,
+            agent: None,
+            dist: None,
+            patches: &[],
+            home: home.path(),
+            credentials: None,
+        };
+        let task = |on: bool| Task {
+            name: "t".into(),
+            fixture: repo.join("fixtures/sample-repo"),
+            overlay: None,
+            prompt: "p".into(),
+            check: vec!["true".into()],
+            kind: "task".into(),
+            mock: Some(json!([])),
+            mock_profile: "mock".into(),
+            max_steps: None,
+            codemax: None,
+            code_mode: None,
+            code_mode_on: on,
+            base: None,
+        };
+        let composed = |on: bool, dir: &str| -> Profile {
+            let path = ctx.profile(&task(on), &out.path().join(dir)).unwrap();
+            toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        };
+        let slot = |p: &Profile, s: &str| p.plugins.iter().find(|e| e.slot == s).cloned();
+        let prompt_base = |p: &Profile| {
+            p.plugins
+                .iter()
+                .find(|e| e.wasm.as_ref().is_some_and(|w| w.ends_with("prompt-base")))
+                .cloned()
+        };
+
+        // profiles/test/mock.toml has a policy and a prompt-base slot, so
+        // all three effects apply.
+        let p = composed(true, "on");
+        assert!(slot(&p, "code").is_some(), "no code slot");
+        assert_eq!(
+            slot(&p, "policy").unwrap().config["rules"][0],
+            json!({ "tool": "code.run", "action": "allow" })
+        );
+        assert_eq!(prompt_base(&p).unwrap().config["code_mode"], json!(true));
+
+        let p = composed(false, "off");
+        assert!(slot(&p, "code").is_none());
+        assert_ne!(
+            slot(&p, "policy").unwrap().config["rules"][0]["tool"],
+            json!("code.run")
+        );
+        assert_ne!(prompt_base(&p).unwrap().config["code_mode"], json!(true));
+    }
+
+    type Ev = (&'static str, u64, Option<u64>, Value);
+
+    fn tree(events: &[Ev]) -> Vec<CallNode> {
+        fold_call_tree(events.iter().map(|(t, s, c, p)| (*t, *s, *c, p)))
+    }
+
+    /// code.run (`run`) with two nested calls, each with parent and cause.
+    fn nested(parent: &str, cause: u64) -> Vec<Ev> {
+        vec![
+            (
+                "tool.call.requested",
+                1,
+                None,
+                json!({ "call_id": "run", "name": "code.run" }),
+            ),
+            (
+                "tool.call.started",
+                2,
+                Some(1),
+                json!({ "call_id": "run", "name": "code.run" }),
+            ),
+            (
+                "tool.call.requested",
+                3,
+                Some(cause),
+                json!({ "call_id": "n1", "name": "fs.read", "parent": parent }),
+            ),
+            (
+                "tool.call.requested",
+                4,
+                Some(2),
+                json!({ "call_id": "n2", "name": "fs.write", "parent": "run" }),
+            ),
+            (
+                "tool.call.finished",
+                5,
+                Some(2),
+                json!({ "call_id": "run" }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn call_trees_compare_nesting_not_ids() {
+        let good = tree(&nested("run", 2));
+        assert_eq!(good, tree(&nested("run", 2)));
+        assert_eq!(
+            good[1],
+            CallNode {
+                name: "fs.read".into(),
+                parent: Some(0),
+                caused_by_parent: true,
+            }
+        );
+        // A wrong parent, a wrong cause, or no nesting at all differ.
+        assert_ne!(good, tree(&nested("other", 2)));
+        assert_ne!(good, tree(&nested("run", 1)));
+        let mut flat = nested("run", 2);
+        for e in &mut flat {
+            if let Some(m) = e.3.as_object_mut() {
+                m.remove("parent");
+            }
+        }
+        assert_ne!(good, tree(&flat));
+        // Top-level calls only: ids don't matter (an empty parent is none).
+        let top = |a: &str, b: &str| -> Vec<Ev> {
+            vec![
+                (
+                    "tool.call.requested",
+                    1,
+                    None,
+                    json!({ "call_id": a, "name": "fs.read" }),
+                ),
+                (
+                    "tool.call.started",
+                    2,
+                    Some(1),
+                    json!({ "call_id": a, "name": "fs.read" }),
+                ),
+                (
+                    "tool.call.requested",
+                    3,
+                    None,
+                    json!({ "call_id": b, "name": "shell.exec", "parent": "" }),
+                ),
+            ]
+        };
+        assert_eq!(tree(&top("a1", "b1")), tree(&top("x9", "y9")));
+        assert!(tree(&top("a1", "b1")).iter().all(|n| n.parent.is_none()));
+    }
+
+    #[test]
+    fn the_table_compares_code_mode_pairs() {
+        let mut r = report(&[
+            ("code-on", true, 3, 900, None),
+            ("code-off", true, 4, 1400, None),
+            ("plain", true, 2, 100, None),
+        ]);
+        let on = r.tasks.get_mut("code-on").unwrap();
+        (on.turns, on.millis) = (2, 120);
+        let off = r.tasks.get_mut("code-off").unwrap();
+        (off.turns, off.millis) = (4, 150);
+        let table = r.table(None);
+        assert!(table.contains("code mode on/off"), "{table}");
+        let row = table
+            .lines()
+            .find(|l| l.starts_with("code ") && !l.starts_with("code mode"))
+            .unwrap_or_else(|| panic!("{table}"));
+        let cols: Vec<&str> = row.split_whitespace().collect();
+        assert_eq!(cols, ["code", "2/4", "3/4", "900/1400", "120/150"]);
+
+        // An unpaired half (or none) has no section.
+        let r = report(&[
+            ("code-on", true, 3, 900, None),
+            ("plain", true, 2, 100, None),
+        ]);
+        assert!(!r.table(None).contains("code mode on/off"));
+        assert!(
+            !report(&[("plain", true, 2, 100, None)])
+                .table(None)
+                .contains("code mode on/off")
         );
     }
 
