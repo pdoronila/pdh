@@ -4,12 +4,15 @@
 # subfolder so the agent picker doesn't list it; `.pdh/project.toml`'s
 # `[review] agent` can name another. It runs on the reviewer session's
 # profile's models (coding: Opus 5.5 on your plan first); pick another with
-# `[review] profile`.
+# `[review] profile`. The step budget is generous — 80, matching the
+# self-improvement agent — because a reviewer reads a diff plus the code
+# around it read-only, and reviews of large diffs were dying at max_steps,
+# which made the eval gate's review stage flaky.
 
 [agent]
 description = "Reviews a task's change before it merges (read-only)"
 tools = ["fs.read", "fs.list", "fs.search", "search.*", "git.diff", "git.log", "git.status"]
-max_steps = 40
+max_steps = 80
 policy = [
   { tool = "fs.read", action = "allow" },
   { tool = "fs.list", action = "allow" },
