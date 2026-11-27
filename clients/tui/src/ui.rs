@@ -782,6 +782,9 @@ fn status(f: &mut Frame, app: &App, area: Rect) {
                 Style::new().fg(Color::Yellow),
             ));
         }
+        if app.code_mode.get(cur).copied().unwrap_or(false) {
+            spans.push(Span::styled("[code mode] ", Style::new().fg(Color::Yellow)));
+        }
         let queued = app.transcripts.get(cur).map_or(0, |t| t.queued.len());
         if queued > 0 {
             spans.push(Span::styled(

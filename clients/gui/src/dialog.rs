@@ -163,6 +163,7 @@ impl NewSession {
             title: (!title.is_empty()).then_some(title),
             patches: self.patches.clone(),
             codemax: Some(self.codemax),
+            code_mode: None,
         })
     }
 }

@@ -100,6 +100,8 @@ pub enum Cmd {
         patches: Vec<PathBuf>,
         /// Codemax (ADR 0025); `None` takes Settings' default.
         codemax: Option<bool>,
+        /// Code mode (ADR 0030); `None` takes Settings' default.
+        code_mode: Option<bool>,
     },
     /// Stop the session and remove it (and its subagents) from disk.
     Delete(String),
@@ -127,6 +129,8 @@ pub enum Cmd {
         toggle_patch: Option<String>,
         /// Codemax on or off (ADR 0025).
         codemax: Option<bool>,
+        /// Code mode on or off (ADR 0030).
+        code_mode: Option<bool>,
         refresh: bool,
     },
     /// `session.mode_submit`: set the mode, then send `text`, as one step
@@ -672,6 +676,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
             title,
             patches,
             codemax,
+            code_mode,
         } => {
             let env = pdh_client::granted_env(&profile);
             match client
@@ -684,7 +689,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                     safe: false,
                     agent,
                     codemax,
-                    code_mode: None,
+                    code_mode,
                 })
                 .await
             {
@@ -781,6 +786,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
             mode,
             toggle_patch,
             codemax,
+            code_mode,
             refresh,
         } => match client
             .call(proto::SessionConfigure {
@@ -788,6 +794,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 mode,
                 toggle_patch,
                 codemax,
+                code_mode,
                 refresh,
                 ..Default::default()
             })

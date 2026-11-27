@@ -692,6 +692,57 @@ fn slash_settings_asks_for_the_page_and_sums_it_up() {
     );
 }
 
+/// `/codemode [on|off]` (ADR 0030): no argument flips the session's code
+/// mode, as does commands-core's `code_mode` action; the status line shows
+/// it.
+#[test]
+fn slash_codemode_switches_code_mode() {
+    use serde_json::json;
+    assert_eq!(
+        crate::app::parse_slash("/codemode off"),
+        Some(crate::app::Slash::CodeMode(Some(false)))
+    );
+    assert_eq!(
+        crate::app::parse_slash("/codemode"),
+        Some(crate::app::Slash::CodeMode(None))
+    );
+    assert_eq!(crate::app::parse_slash("/codemode maybe"), None);
+    let configure = |on: bool| Action::Configure {
+        session: ID.into(),
+        mode: None,
+        toggle_patch: None,
+        codemax: None,
+        code_mode: Some(on),
+        refresh: false,
+    };
+    let mut app = app_with(&fixture());
+    let send = |app: &mut App, text: &str| {
+        for c in text.chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        app.on_key(key(KeyCode::Enter))
+    };
+    assert_eq!(send(&mut app, "/codemode"), vec![configure(true)]);
+    assert!(!screen(&app, 120, 40).contains("[code mode]"));
+    let mut e = fixture().remove(0);
+    e.topic = "session.settings.changed".into();
+    e.seq = 10_000;
+    e.payload = json!({ "mode": "ask", "patches": [], "code_mode": true });
+    app.apply(ID, &e);
+    let s = screen(&app, 120, 40);
+    assert!(s.contains("[code mode]"), "{s}");
+    assert_eq!(send(&mut app, "/codemode"), vec![configure(false)]);
+    assert_eq!(send(&mut app, "/codemode on"), vec![configure(true)]);
+    assert_eq!(
+        app.command_result(&json!({ "action": { "kind": "code_mode" } })),
+        vec![configure(false)]
+    );
+    assert_eq!(
+        app.command_result(&json!({ "action": { "kind": "code_mode", "on": true } })),
+        vec![configure(true)]
+    );
+}
+
 /// A code-mode turn (ADR 0030): code.run run1 with nested run1:1 (fs.read,
 /// done) and run1:2 (shell.exec, asking, with the script). The same shape
 /// as pdh-client's `code_mode_log` and the GUI's `code_mode`.

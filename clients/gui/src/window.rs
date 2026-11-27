@@ -1446,6 +1446,46 @@ impl Root {
             toggle_patch: None,
             refresh: false,
             codemax: Some(on),
+            code_mode: None,
+        });
+    }
+
+    /// Whether the current session is in code mode (ADR 0030).
+    pub(crate) fn code_mode_on(&self) -> bool {
+        self.current
+            .as_deref()
+            .and_then(|c| self.settings.get(c))
+            .is_some_and(|s| s.code_mode)
+    }
+
+    /// The header's Code mode chip.
+    pub(crate) fn code_mode_chip(&self) -> &'static str {
+        if self.code_mode_on() {
+            "code mode: on"
+        } else {
+            "code mode: off"
+        }
+    }
+
+    /// Turns code mode on or off for the current session (the header chip,
+    /// `/codemode`); `None` switches it.
+    pub(crate) fn set_code_mode(&mut self, on: Option<bool>) {
+        let Some(session) = self.current.clone() else {
+            return;
+        };
+        let on = on.unwrap_or(!self.code_mode_on());
+        self.status = if on {
+            "code mode on: tool calls batch in code.run".into()
+        } else {
+            "code mode off".into()
+        };
+        self.send(Cmd::Configure {
+            session,
+            mode: None,
+            toggle_patch: None,
+            refresh: false,
+            codemax: None,
+            code_mode: Some(on),
         });
     }
 
@@ -1468,6 +1508,7 @@ impl Root {
             toggle_patch: None,
             refresh: false,
             codemax: None,
+            code_mode: None,
         });
     }
 
@@ -1884,6 +1925,14 @@ impl Root {
                         })),
                 )
                 .child(
+                    chip("code-mode-chip", self.code_mode_chip())
+                        .debug_selector(|| "code-mode-chip".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_code_mode(None);
+                            cx.notify();
+                        })),
+                )
+                .child(
                     chip(
                         "patches-chip",
                         &format!(
@@ -2115,6 +2164,7 @@ impl Root {
                                     toggle_patch: (!refresh).then(|| name.to_owned()),
                                     refresh,
                                     codemax: None,
+                                    code_mode: None,
                                 });
                             }
                             Picker::Model => {
@@ -2766,6 +2816,7 @@ mod tests {
                 title: None,
                 patches: Vec::new(),
                 codemax: Some(false),
+                code_mode: None,
             }
         );
         h.root.update(cx, |root, cx| {
@@ -3389,6 +3440,7 @@ mod tests {
             toggle_patch: None,
             refresh: false,
             codemax: None,
+            code_mode: None,
         };
         assert!(h.sent().contains(&configure("ask")));
         // A plan's Approve: the mode and the plan as one step, nothing else.
@@ -3505,6 +3557,7 @@ mod tests {
                 toggle_patch: None,
                 refresh: false,
                 codemax: None,
+                code_mode: None,
             }),
             "{sent:?}"
         );
@@ -5023,6 +5076,84 @@ mod tests {
         assert!(!h.root.read_with(cx, |r, _| r.prefs.open));
     }
 
+    /// ADR 0030: Settings → General sets code mode for new sessions, the
+    /// header chip shows and switches the session's, and `/codemode`
+    /// (commands-core's `code_mode` action) switches or sets it.
+    #[gpui::test]
+    fn code_mode_chip_and_setting_switch_code_mode(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let mut page = settings_page();
+        page["general"]["code_mode"] = json!(false);
+        h.root.update(cx, |root, cx| {
+            root.open_settings(cx);
+            root.apply(Update::SettingsPage(page), cx);
+            root.prefs.section = 5;
+        });
+        paint(cx);
+        h.sent();
+        let toggle = cx
+            .debug_bounds("toggle-code-mode-default")
+            .expect("Code mode for new sessions");
+        cx.simulate_click(toggle.center(), Modifiers::none());
+        assert!(
+            h.sent()
+                .contains(&Cmd::SettingsGeneral(json!({ "code_mode": true })))
+        );
+        h.root.update(cx, |root, cx| {
+            root.close_settings(cx);
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.current = Some("s".into());
+        });
+        paint(cx);
+        h.sent();
+        let configure = |on: bool| Cmd::Configure {
+            session: "s".into(),
+            mode: None,
+            toggle_patch: None,
+            refresh: false,
+            codemax: None,
+            code_mode: Some(on),
+        };
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r.code_mode_chip()),
+            "code mode: off"
+        );
+        let chip = cx
+            .debug_bounds("code-mode-chip")
+            .expect("the Code mode chip");
+        cx.simulate_click(chip.center(), Modifiers::none());
+        assert!(h.sent().contains(&configure(true)));
+        // The daemon's answer turns the chip on; a click turns it off.
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Settings {
+                    session: "s".into(),
+                    settings: json!({ "mode": "ask", "patches": [], "code_mode": true }),
+                },
+                cx,
+            )
+        });
+        paint(cx);
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r.code_mode_chip()),
+            "code mode: on"
+        );
+        let chip = cx
+            .debug_bounds("code-mode-chip")
+            .expect("the Code mode chip");
+        cx.simulate_click(chip.center(), Modifiers::none());
+        assert!(h.sent().contains(&configure(false)));
+        // `/codemode`: no `on` switches it, `on` sets it.
+        h.root.update(cx, |root, cx| {
+            root.command_result(json!({ "action": { "kind": "code_mode" } }), cx);
+        });
+        assert!(h.sent().contains(&configure(false)));
+        h.root.update(cx, |root, cx| {
+            root.command_result(json!({ "action": { "kind": "code_mode", "on": true } }), cx);
+        });
+        assert!(h.sent().contains(&configure(true)));
+    }
+
     /// ADR 0025: a provider's Models list ticks models for the pickers,
     /// the Models section picks codemax's models, and the dialog and the
     /// header switch codemax.
@@ -5130,6 +5261,7 @@ mod tests {
             toggle_patch: None,
             refresh: false,
             codemax: Some(true),
+            code_mode: None,
         }));
         assert_eq!(short_model("claude-plan/claude-opus-5-5"), "Opus 5.5");
         let models = ("Opus 5.5".to_owned(), "inkling".to_owned());

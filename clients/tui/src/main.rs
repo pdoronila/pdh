@@ -315,6 +315,7 @@ async fn perform(
             mode,
             toggle_patch,
             codemax,
+            code_mode,
             refresh,
         } => {
             // Awaited, not spawned: a following Submit (plan approval: mode,
@@ -325,6 +326,7 @@ async fn perform(
                     mode,
                     toggle_patch,
                     codemax,
+                    code_mode,
                     refresh,
                     ..Default::default()
                 })

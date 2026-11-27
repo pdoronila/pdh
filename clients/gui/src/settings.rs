@@ -988,6 +988,24 @@ impl Root {
             );
         }
         profiles = profiles.child(row);
+        // Code mode (ADR 0030): new sessions start with it; the header's
+        // chip and `/codemode` switch one session.
+        let code_mode = page["general"]["code_mode"] == true;
+        let code = card("Code mode").child(dim(
+            "The agent batches tool calls in one code.run script instead of calling them one by one. Switch it per session with the header's Code mode chip or /codemode.",
+        )).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(toggle("code-mode-default", code_mode, true).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.send(Cmd::SettingsGeneral(json!({ "code_mode": !code_mode })));
+                        cx.notify();
+                    },
+                )))
+                .child(line("Code mode for new sessions")),
+        );
         let notify = self.ui.notify;
         let restart = self.ui.auto_restart;
         let window = card("This window")
@@ -1029,6 +1047,7 @@ impl Root {
             .flex_col()
             .gap_3()
             .child(profiles)
+            .child(code)
             .child(window)
             .child(file)
             .into_any_element()

@@ -152,6 +152,8 @@ pub enum Action {
         toggle_patch: Option<String>,
         /// Codemax on or off (ADR 0025).
         codemax: Option<bool>,
+        /// Code mode on or off (ADR 0030).
+        code_mode: Option<bool>,
         refresh: bool,
     },
     /// `/agent <name>`.
@@ -189,6 +191,8 @@ pub enum Slash {
     Settings,
     /// `/codemax [on|off]` (ADR 0025); no argument switches it.
     Codemax(Option<bool>),
+    /// `/codemode [on|off]` (ADR 0030); no argument switches it.
+    CodeMode(Option<bool>),
 }
 
 /// `/agent planner`, `/model openrouter/deepseek/deepseek-v4-flash`, ...;
@@ -223,6 +227,9 @@ pub fn parse_slash(text: &str) -> Option<Slash> {
         ("/codemax", "") => Some(Slash::Codemax(None)),
         ("/codemax", "on") => Some(Slash::Codemax(Some(true))),
         ("/codemax", "off") => Some(Slash::Codemax(Some(false))),
+        ("/codemode", "") => Some(Slash::CodeMode(None)),
+        ("/codemode", "on") => Some(Slash::CodeMode(Some(true))),
+        ("/codemode", "off") => Some(Slash::CodeMode(Some(false))),
         ("/unqueue", n) => n.parse().ok().map(|n| Slash::Unqueue(n, false)),
         ("/send", n) => n.parse().ok().map(|n| Slash::Unqueue(n, true)),
         _ => None,
@@ -269,6 +276,8 @@ pub struct App {
     pub mode: BTreeMap<String, String>,
     /// Sessions codemaxing (ADR 0025).
     pub codemax: BTreeMap<String, bool>,
+    /// Sessions in code mode (ADR 0030).
+    pub code_mode: BTreeMap<String, bool>,
     pub connected: bool,
     pub focused: bool,
     pub defaults: (String, String),
@@ -309,6 +318,7 @@ impl App {
             agent: BTreeMap::new(),
             mode: BTreeMap::new(),
             codemax: BTreeMap::new(),
+            code_mode: BTreeMap::new(),
             model: BTreeMap::new(),
             connected: false,
             focused: true,
@@ -445,6 +455,7 @@ impl App {
                     toggle_patch: None,
                     refresh: false,
                     codemax: None,
+                    code_mode: None,
                 }]
             }
             "patch" => text("name")
@@ -455,6 +466,7 @@ impl App {
                         toggle_patch: Some(name),
                         refresh: false,
                         codemax: None,
+                        code_mode: None,
                     }]
                 })
                 .unwrap_or_default(),
@@ -464,7 +476,10 @@ impl App {
                 toggle_patch: None,
                 refresh: true,
                 codemax: None,
+                code_mode: None,
             }],
+            // `/codemode` from commands-core (ADR 0030).
+            "code_mode" => self.set_code_mode(session, a["on"].as_bool()),
             "open" => {
                 self.status = format!("open {}", a["path"].as_str().unwrap_or("?"));
                 Vec::new()
@@ -477,6 +492,25 @@ impl App {
     }
 
     /// After a command's fork exists: resend or prefill.
+    /// `/codemode [on|off]` (ADR 0030): code mode on or off for `session`;
+    /// `None` switches it.
+    fn set_code_mode(&mut self, session: String, on: Option<bool>) -> Vec<Action> {
+        let on = on.unwrap_or_else(|| !self.code_mode.get(&session).copied().unwrap_or(false));
+        self.status = if on {
+            "code mode on: tool calls batch in code.run".into()
+        } else {
+            "code mode off".into()
+        };
+        vec![Action::Configure {
+            session,
+            mode: None,
+            toggle_patch: None,
+            codemax: None,
+            code_mode: Some(on),
+            refresh: false,
+        }]
+    }
+
     pub fn forked(&mut self, id: &str) -> Vec<Action> {
         match self.after_fork.take() {
             Some((Some(text), _)) => vec![Action::Submit {
@@ -519,6 +553,7 @@ impl App {
                 self.agent.insert(session.to_owned(), st.agent);
                 self.mode.insert(session.to_owned(), st.mode);
                 self.codemax.insert(session.to_owned(), st.codemax);
+                self.code_mode.insert(session.to_owned(), st.code_mode);
             }
             None => {}
         }
@@ -859,9 +894,11 @@ impl App {
                                 mode: None,
                                 toggle_patch: None,
                                 codemax: Some(on),
+                                code_mode: None,
                                 refresh: false,
                             }];
                         }
+                        Slash::CodeMode(on) => return self.set_code_mode(session, on),
                         _ => {}
                     }
                     return vec![match slash {
@@ -870,7 +907,8 @@ impl App {
                         | Slash::Tasks
                         | Slash::Main
                         | Slash::Settings
-                        | Slash::Codemax(_) => {
+                        | Slash::Codemax(_)
+                        | Slash::CodeMode(_) => {
                             unreachable!("handled above")
                         }
                         Slash::Agents => Action::ListAgents(session),

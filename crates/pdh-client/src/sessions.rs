@@ -220,6 +220,8 @@ pub struct SessionSettings {
     /// Codemax (ADR 0025): plan on the plan model, implement on the
     /// implement model.
     pub codemax: bool,
+    /// Code mode (ADR 0030): the agent batches tool calls in `code.run`.
+    pub code_mode: bool,
 }
 
 impl SessionSettings {
@@ -236,6 +238,7 @@ impl SessionSettings {
                 .collect(),
             agent: p["agent"].as_str().unwrap_or("default").to_owned(),
             codemax: p["codemax"] == true,
+            code_mode: p["code_mode"] == true,
         }
     }
 }

@@ -308,6 +308,7 @@ impl Root {
                             title: text("title"),
                             patches: Vec::new(),
                             codemax: self.settings.get(&session).map(|s| s.codemax),
+                            code_mode: self.settings.get(&session).map(|s| s.code_mode),
                         });
                         self.status = "starting a new session…".into();
                     }
@@ -369,6 +370,7 @@ impl Root {
                     toggle_patch: None,
                     refresh: false,
                     codemax: None,
+                    code_mode: None,
                 }),
                 None => self.cycle_mode(),
             },
@@ -379,6 +381,7 @@ impl Root {
                     toggle_patch: Some(name),
                     refresh: false,
                     codemax: None,
+                    code_mode: None,
                 }),
                 None => {
                     self.picker = Some(Picker::Patches);
@@ -392,7 +395,10 @@ impl Root {
                 toggle_patch: None,
                 refresh: true,
                 codemax: None,
+                code_mode: None,
             }),
+            // `/codemode [on|off]` (ADR 0030); no `on` switches it.
+            "code_mode" => self.set_code_mode(a["on"].as_bool()),
             "open" => {
                 if let Some(path) = text("path") {
                     cx.open_with_system(std::path::Path::new(&path));

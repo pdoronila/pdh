@@ -1,7 +1,8 @@
 //! The built-in composer commands (world `command-plugin`, docs/adr/0014):
 //! session commands (`/new`, `/title`, `/fork`, `/retry`, `/undo`,
 //! `/rewind`, `/agent`, `/model`, `/stop`, `/copy`, `/clear`, `/panels`),
-//! settings (`/mode`, `/patch`, `/refresh`, docs/adr/0018), plan mode
+//! settings (`/mode`, `/patch`, `/refresh`, docs/adr/0018; `/codemode`,
+//! docs/adr/0030), plan mode
 //! (`/plan`), `/memory`, prompt shortcuts (`/review`, `/diff`, `/init`),
 //! every skill as `/<skill>`, `/help`, and `@file` completion over the
 //! workspace.
@@ -116,6 +117,13 @@ const BUILT_IN: &[(&str, &[&str], &str, &str, &str)] = &[
         &[],
         "[task]",
         "Plan mode: read-only until you approve a plan (with a task: plan it)",
+        "settings",
+    ),
+    (
+        "codemode",
+        &[],
+        "[on|off]",
+        "Code mode: batch tool calls in one code.run script (no argument: switch it)",
         "settings",
     ),
     (
@@ -294,6 +302,12 @@ fn run_built_in(name: &str, args: &str, context: &Value) -> Result<Value, String
             name => action("patch", json!({ "name": name })),
         },
         "refresh" => action("refresh", json!({})),
+        "codemode" => match args {
+            "" => action("code_mode", json!({})),
+            "on" => action("code_mode", json!({ "on": true })),
+            "off" => action("code_mode", json!({ "on": false })),
+            other => return Err(format!("unknown argument {other:?}: /codemode [on|off]")),
+        },
         "plan" => {
             let mode = action("mode", json!({ "mode": "plan" }));
             if args.is_empty() {
@@ -575,6 +589,24 @@ mod tests {
             run_built_in("refresh", "", &c).unwrap()["action"]["kind"],
             "refresh"
         );
+    }
+
+    #[test]
+    fn codemode_switches_or_sets_code_mode() {
+        let c = ctx();
+        assert_eq!(
+            run_built_in("codemode", "", &c).unwrap(),
+            json!({ "action": { "kind": "code_mode" } })
+        );
+        assert_eq!(
+            run_built_in("codemode", "on", &c).unwrap(),
+            json!({ "action": { "kind": "code_mode", "on": true } })
+        );
+        assert_eq!(
+            run_built_in("codemode", "off", &c).unwrap(),
+            json!({ "action": { "kind": "code_mode", "on": false } })
+        );
+        assert!(run_built_in("codemode", "maybe", &c).is_err());
     }
 
     #[test]
