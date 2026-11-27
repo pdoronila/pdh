@@ -36,7 +36,14 @@ fn plugin_dir() -> &'static Path {
         assert!(sdk.success(), "scripts/wasi-sdk.sh failed");
         let status = Command::new(env!("CARGO"))
             .current_dir(root.join("plugins"))
-            .args(["build", "--release", "-q", "-p", "code-mode", "--target-dir"])
+            .args([
+                "build",
+                "--release",
+                "-q",
+                "-p",
+                "code-mode",
+                "--target-dir",
+            ])
             .arg(&target)
             .env_remove("CARGO_TARGET_DIR")
             .status()
@@ -55,7 +62,10 @@ fn plugin_dir() -> &'static Path {
         for file in ["pdh-plugin.toml", "config.schema.json"] {
             place(root.join("plugins/code-mode").join(file), file);
         }
-        place(target.join("wasm32-wasip2/release/code_mode.wasm"), "code_mode.wasm");
+        place(
+            target.join("wasm32-wasip2/release/code_mode.wasm"),
+            "code_mode.wasm",
+        );
         dir
     })
 }
@@ -99,7 +109,11 @@ impl ServiceObj for Registry {
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             let approval_ms = input["approval_ms"].as_u64().unwrap_or(0);
             if input["specs"] == true {
-                let tool = self.ctx.get().unwrap().inject(&ServiceName::new("tool@1").unwrap());
+                let tool = self
+                    .ctx
+                    .get()
+                    .unwrap()
+                    .inject(&ServiceName::new("tool@1").unwrap());
                 let specs = tokio::time::timeout(
                     Duration::from_secs(10),
                     tool.unwrap().unwrap().call("specs", json!({})),
@@ -187,7 +201,10 @@ impl World {
         kernel.mount(loaded.into_plugin()).await.unwrap();
         let slot = Arc::new(Mutex::new(None));
         let tool = ServiceName::new("tool@1").unwrap();
-        let caller = Caller(Manifest::new("caller", "1").optionally(tool), Arc::clone(&slot));
+        let caller = Caller(
+            Manifest::new("caller", "1").optionally(tool),
+            Arc::clone(&slot),
+        );
         kernel.mount(Arc::new(caller)).await.unwrap();
         World {
             kernel,
@@ -274,7 +291,10 @@ async fn chained_and_parallel_calls_nest_under_the_script() {
     );
     let args = w.dispatched();
     assert_eq!(args.len(), 3);
-    let mut ids: Vec<&str> = args.iter().map(|a| a["call_id"].as_str().unwrap()).collect();
+    let mut ids: Vec<&str> = args
+        .iter()
+        .map(|a| a["call_id"].as_str().unwrap())
+        .collect();
     ids.sort_unstable();
     assert_eq!(ids, ["run1:1", "run1:2", "run1:3"]);
     for a in &args {
@@ -357,11 +377,16 @@ async fn an_uncaught_throw_keeps_the_partial_results() {
     );
 
     // An uncaught failed call rejects with {status, message}.
-    let (out, ok, _) = w.run(json!({ "script": "await tools.t.x({ fail: 'nope' })" })).await;
+    let (out, ok, _) = w
+        .run(json!({ "script": "await tools.t.x({ fail: 'nope' })" }))
+        .await;
     assert!(!ok);
     assert_eq!(out["error"]["kind"], "runtime");
     let message = out["error"]["message"].as_str().unwrap();
-    assert!(message.contains(r#""status":"error""#) && message.contains("nope"), "{message}");
+    assert!(
+        message.contains(r#""status":"error""#) && message.contains("nope"),
+        "{message}"
+    );
     assert_eq!(out["calls"][0]["status"], "error");
 
     // A script that doesn't compile.
@@ -373,7 +398,9 @@ async fn an_uncaught_throw_keeps_the_partial_results() {
     // Runaway recursion is an error, not a crash. QuickJS-ng has no stack
     // limit under WASI, so it traps on wasmtime's stack cap: the invoke
     // fails, the host drops the instance, and the next script still runs.
-    let (out, _) = w.invoke(json!({ "script": "function f() { return f() + 1 } return f()" })).await;
+    let (out, _) = w
+        .invoke(json!({ "script": "function f() { return f() + 1 } return f()" }))
+        .await;
     let err = out.expect_err("runaway recursion should fail the invoke");
     assert!(err.to_string().contains("call stack exhausted"), "{err}");
     let (out, ok, _) = w.run(json!({ "script": "return 1 + 1" })).await;
@@ -385,7 +412,7 @@ async fn an_uncaught_throw_keeps_the_partial_results() {
 /// A nested call that lists specs while the script holds the instance gets
 /// an answer, even before any `specs` call filled the cache.
 #[tokio::test(flavor = "multi_thread")]
-async fn specs_while_busy_answer_without_waiting() {
+async fn specs_during_an_invoke_answer_without_waiting() {
     let w = world().await;
     let script = "return await tools.t.list({ specs: true })";
     let (out, ok, _) = w.run(json!({ "script": script })).await;
@@ -394,12 +421,32 @@ async fn specs_while_busy_answer_without_waiting() {
 
     // Once `specs` has answered, the busy path gives that list.
     let ctx = w.slot.lock().unwrap().clone().unwrap();
-    let tool = ctx.inject(&ServiceName::new("tool@1").unwrap()).unwrap().unwrap();
+    let tool = ctx
+        .inject(&ServiceName::new("tool@1").unwrap())
+        .unwrap()
+        .unwrap();
     let specs = tool.call("specs", json!({})).await.unwrap();
     assert_eq!(specs[0]["name"], "code.run", "{specs}");
     let (out, ok, _) = w.run(json!({ "script": script })).await;
     assert!(ok, "{out}");
     assert_eq!(out["value"], specs);
+    w.kernel.shutdown().await.unwrap();
+}
+
+/// Only an `invoke` answers `specs` early: two first `specs` calls racing
+/// on a fresh instance (nothing cached) both wait and get the real list.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_first_specs_calls_both_get_the_list() {
+    let w = world().await;
+    let ctx = w.slot.lock().unwrap().clone().unwrap();
+    let tool = ctx
+        .inject(&ServiceName::new("tool@1").unwrap())
+        .unwrap()
+        .unwrap();
+    let (a, b) = tokio::join!(tool.call("specs", json!({})), tool.call("specs", json!({})));
+    for specs in [a.unwrap(), b.unwrap()] {
+        assert_eq!(specs[0]["name"], "code.run", "{specs}");
+    }
     w.kernel.shutdown().await.unwrap();
 }
 
@@ -441,12 +488,21 @@ async fn deny_and_stop_ends_the_script() {
     "#;
     let started = std::time::Instant::now();
     let (out, ok, _) = w.run(json!({ "script": script })).await;
-    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
     assert!(!ok, "{out}");
     assert_eq!(out["ok"], false);
     assert!(out.get("value").is_none(), "not caught: {out}");
     assert_eq!(out["error"]["kind"], "stopped", "{out}");
-    assert!(out["error"]["message"].as_str().unwrap().contains("stopped by the user"));
+    assert!(
+        out["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("stopped by the user")
+    );
     let calls = out["calls"].as_array().unwrap();
     assert_eq!(
         calls[..2],
@@ -476,7 +532,16 @@ async fn a_script_sees_no_clock_entropy_network_or_modules() {
     let (out, ok, _) = w.run(json!({ "script": script })).await;
     assert!(ok, "{out}");
     let v = &out["value"];
-    for name in ["Date", "performance", "random", "fetch", "require", "setTimeout", "process", "hidden"] {
+    for name in [
+        "Date",
+        "performance",
+        "random",
+        "fetch",
+        "require",
+        "setTimeout",
+        "process",
+        "hidden",
+    ] {
         assert_eq!(v[name], "undefined", "{name}: {v}");
     }
     assert_eq!(v["tools"], "function");

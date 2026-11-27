@@ -38,7 +38,9 @@ pub(crate) fn callable(
         return Err(format!("{name} runs scripts; a script can't call it"));
     }
     if spec["requires_approval"] == true {
-        return Err(format!("{name} is guarded (needs a human's approval); call it directly"));
+        return Err(format!(
+            "{name} is guarded (needs a human's approval); call it directly"
+        ));
     }
     if let Some(callers) = spec["callers"].as_array()
         && !callers.iter().any(|c| c == "code")
@@ -63,12 +65,20 @@ pub(crate) fn declarations(specs: &[Value]) -> String {
         .iter()
         .filter_map(|s| {
             let name = s["name"].as_str()?;
-            let line = format!("{}(i:{}):Promise<any>", path(name), ts(&s["input_schema"], 0));
+            let line = format!(
+                "{}(i:{}):Promise<any>",
+                path(name),
+                ts(&s["input_schema"], 0)
+            );
             Some((name.to_owned(), line))
         })
         .collect();
     lines.sort();
-    lines.into_iter().map(|(_, l)| l).collect::<Vec<_>>().join("\n")
+    lines
+        .into_iter()
+        .map(|(_, l)| l)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `fs.read` → `fs.read`; `web-search` → `["web-search"]`.
@@ -142,7 +152,10 @@ fn ts(schema: &Value, depth: usize) -> String {
         Value::Array(types) => union(
             types
                 .iter()
-                .map(|t| t.as_str().map_or_else(|| "any".into(), |t| typed(t, schema, depth)))
+                .map(|t| {
+                    t.as_str()
+                        .map_or_else(|| "any".into(), |t| typed(t, schema, depth))
+                })
                 .collect(),
         ),
         _ => "any".into(),
@@ -187,7 +200,11 @@ fn object(schema: &Value, depth: usize) -> String {
         .into_iter()
         .map(|k| {
             let key = if is_ident(k) { k.clone() } else { quote(k) };
-            let opt = if required.contains(&k.as_str()) { "" } else { "?" };
+            let opt = if required.contains(&k.as_str()) {
+                ""
+            } else {
+                "?"
+            };
             format!("{key}{opt}:{}", ts(&props[k], depth + 1))
         })
         .collect();
@@ -268,15 +285,39 @@ mod tests {
         };
         assert!(refused(ok.clone(), &["git.*".into()], &all()).contains("not available"));
         assert!(refused(ok.clone(), &[], &["git.*".into()]).contains("callable"));
-        assert!(refused(json!({ "name": "x", "callers": ["direct"] }), &[], &all()).contains("directly"));
+        assert!(
+            refused(json!({ "name": "x", "callers": ["direct"] }), &[], &all())
+                .contains("directly")
+        );
         assert_eq!(
-            callable(&json!({ "name": "x", "callers": ["direct", "code"] }), &[], &all(), None),
+            callable(
+                &json!({ "name": "x", "callers": ["direct", "code"] }),
+                &[],
+                &all(),
+                None
+            ),
             Ok(())
         );
-        assert!(refused(json!({ "name": "x", "requires_approval": true }), &[], &all()).contains("guarded"));
+        assert!(
+            refused(
+                json!({ "name": "x", "requires_approval": true }),
+                &[],
+                &all()
+            )
+            .contains("guarded")
+        );
         assert!(refused(json!({ "name": "x", "catalog": true }), &[], &all()).contains("scripts"));
-        for name in ["code.run", "agent.run", "plan.submit", "codemax.stop", "self.merge"] {
-            assert!(callable(&json!({ "name": name }), &[], &all(), None).is_err(), "{name}");
+        for name in [
+            "code.run",
+            "agent.run",
+            "plan.submit",
+            "codemax.stop",
+            "self.merge",
+        ] {
+            assert!(
+                callable(&json!({ "name": name }), &[], &all(), None).is_err(),
+                "{name}"
+            );
         }
         // A mode's globs narrow the callable ones; they never widen them.
         let plan: Vec<String> = vec!["fs.read".into(), "search.*".into()];
@@ -286,7 +327,11 @@ mod tests {
             callable(&edit, &[], &all(), Some(&plan)).unwrap_err(),
             "edit.replace can't be called from a script in this mode"
         );
-        assert!(callable(&ok, &[], &["git.*".into()], Some(&plan)).unwrap_err().contains("callable"));
+        assert!(
+            callable(&ok, &[], &["git.*".into()], Some(&plan))
+                .unwrap_err()
+                .contains("callable")
+        );
         assert!(callable(&json!({ "name": "code.run" }), &[], &all(), Some(&all())).is_err());
     }
 }

@@ -249,7 +249,10 @@ impl Unfinished {
 
     fn leave(&self) {
         let Some(token) = self.token else { return };
-        let mut in_flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(entries) = in_flight.get_mut(&self.call_id) {
             entries.retain(|(t, _)| *t != token);
             if entries.is_empty() {
@@ -587,13 +590,16 @@ impl Registry {
                     }
                     if let Some(parent) = &parent {
                         obj.insert("parent".into(), json!(parent));
-                        // The approval shows the script the call came from.
+                        // The approval shows the script the call came from:
+                        // the oldest still-running dispatch under that id
+                        // (finished ones have left), since a later duplicate
+                        // id can't have started the script already running.
                         let script = self
                             .in_flight
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .get(parent)
-                            .and_then(|entries| entries.last())
+                            .and_then(|entries| entries.first())
                             .map(|(_, script)| script.clone());
                         if let Some(script) = script {
                             obj.insert("script".into(), json!(script));

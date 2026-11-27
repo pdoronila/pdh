@@ -4,6 +4,7 @@ use pdh_kernel::{BoxFuture, ServiceError, ServiceObj};
 use pdh_wit::tool::ToolPlugin;
 use pdh_wit::types::{ToolCall, ToolResult, ToolSpec};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::load::Pre;
@@ -30,8 +31,9 @@ impl Service<ToolPlugin> {
         // tool's specs), answer from the last list rather than wait on it:
         // waiting would deadlock. With no list yet (`invoke` came before any
         // `specs`) the answer is empty; loading runs no guest code, so there
-        // is nothing to fill the cache with earlier.
-        if method == "specs" && self.instance.try_lock().is_err() {
+        // is nothing to fill the cache with earlier. Any other holder (a
+        // first `specs`, instantiation) finishes on its own, so callers wait.
+        if method == "specs" && self.invoking.load(Ordering::Acquire) {
             let cached = self
                 .specs
                 .lock()
@@ -64,6 +66,8 @@ impl Service<ToolPlugin> {
                 let call_id = call.call_id.clone();
                 let ctx = self.ctx.clone();
                 store.data_mut().cause = cause;
+                // Cleared on every way out, cancellation included.
+                let _invoking = Invoking::set(&self.invoking);
                 let output = store
                     .run_concurrent(async |accessor| {
                         let (stream, future) = tool
@@ -101,6 +105,22 @@ impl Service<ToolPlugin> {
             }
             other => Err(ServiceError::UnknownMethod(other.to_owned())),
         }
+    }
+}
+
+/// Holds [`Service::invoking`] set while an `invoke` runs.
+struct Invoking<'a>(&'a AtomicBool);
+
+impl<'a> Invoking<'a> {
+    fn set(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for Invoking<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -190,7 +210,12 @@ mod tests {
         for flag in ["catalog", "callers", "untrusted", "requires_approval"] {
             assert!(out.get(flag).is_none(), "{flag}: {out}");
         }
-        let out = spec_json(&spec(json!({ "x-pdh": { "catalog": false, "callers": "direct" } })));
-        assert!(out.get("catalog").is_none() && out.get("callers").is_none(), "{out}");
+        let out = spec_json(&spec(
+            json!({ "x-pdh": { "catalog": false, "callers": "direct" } }),
+        ));
+        assert!(
+            out.get("catalog").is_none() && out.get("callers").is_none(),
+            "{out}"
+        );
     }
 }

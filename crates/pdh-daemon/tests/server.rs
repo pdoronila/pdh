@@ -260,17 +260,14 @@ async fn an_unknown_method_is_method_not_found() {
     let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":1,"token":TOKEN,"client":{"name":"x","version":"0"}}});
     let unknown = json!({"jsonrpc":"2.0","id":2,"method":"session.nope","params":{}});
     let bad = json!({"jsonrpc":"2.0","id":3,"method":"turn.submit","params":{"session_id":1}});
-    // Deny-and-stop can't approve.
-    let approve_and_stop = json!({"jsonrpc":"2.0","id":4,"method":"approval.respond",
-        "params":{"session_id":"s","call_id":"c","approved":true,"stop":true}});
-    for req in [init, unknown, bad, approve_and_stop] {
+    for req in [init, unknown, bad] {
         write
             .write_all(format!("{req}\n").as_bytes())
             .await
             .unwrap();
     }
     let mut codes = std::collections::BTreeMap::new();
-    for _ in 0..4 {
+    for _ in 0..3 {
         let reply: serde_json::Value =
             serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         codes.insert(
@@ -280,7 +277,42 @@ async fn an_unknown_method_is_method_not_found() {
     }
     assert_eq!(codes[&2], proto::code::METHOD_NOT_FOUND);
     assert_eq!(codes[&3], proto::code::INVALID_PARAMS);
-    assert_eq!(codes[&4], proto::code::INVALID_PARAMS);
+    h.stop().await;
+}
+
+/// Deny-and-stop can't approve: `approved: true` with `stop: true` is
+/// rejected before any session is looked up.
+#[tokio::test(flavor = "multi_thread")]
+async fn approve_and_stop_is_invalid_params() {
+    let h = Harness::start().await;
+    let stream = tokio::net::UnixStream::connect(&h.socket).await.unwrap();
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":1,"token":TOKEN,"client":{"name":"x","version":"0"}}});
+    let approve_and_stop = json!({"jsonrpc":"2.0","id":2,"method":"approval.respond",
+        "params":{"session_id":"s","call_id":"c","approved":true,"stop":true}});
+    for req in [init, approve_and_stop] {
+        write
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    let reply = loop {
+        let reply: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        if reply["id"] == 2 {
+            break reply;
+        }
+    };
+    assert_eq!(
+        reply["error"]["code"],
+        proto::code::INVALID_PARAMS,
+        "{reply}"
+    );
+    assert!(
+        reply["error"]["message"].as_str().unwrap().contains("stop"),
+        "{reply}"
+    );
     h.stop().await;
 }
 

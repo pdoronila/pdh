@@ -135,9 +135,7 @@ impl Rig {
     }
 }
 
-async fn done(
-    turn: tokio::task::JoinHandle<Result<Value, pdh_daemon::DaemonError>>,
-) -> Value {
+async fn done(turn: tokio::task::JoinHandle<Result<Value, pdh_daemon::DaemonError>>) -> Value {
     tokio::time::timeout(Duration::from_secs(60), turn)
         .await
         .expect("the turn hung")
@@ -206,7 +204,11 @@ async fn an_ask_pauses_the_script_and_an_approval_resumes_it() {
     let events = rig.finish().await;
     let (status, outcome) = outcome(&events);
     assert_eq!(status, "ok", "{outcome}");
-    assert_eq!(outcome["value"], json!({ "read": true, "shell": true }), "{outcome}");
+    assert_eq!(
+        outcome["value"],
+        json!({ "read": true, "shell": true }),
+        "{outcome}"
+    );
 
     // Every nested call hangs under code.run's `tool.call.started`.
     let started = find(&events, "tool.call.started", "run1").unwrap().seq;
@@ -220,7 +222,10 @@ async fn an_ask_pauses_the_script_and_an_approval_resumes_it() {
         let id = r.payload["call_id"].as_str().unwrap();
         let s = find(&events, "tool.call.started", id).expect("nested call started");
         assert!(caused_by(&events, s, started), "{:?}", s.payload);
-        assert_eq!(find(&events, "tool.call.finished", id).unwrap().payload["status"], "ok");
+        assert_eq!(
+            find(&events, "tool.call.finished", id).unwrap().payload["status"],
+            "ok"
+        );
     }
 }
 
@@ -251,7 +256,11 @@ async fn a_deny_is_caught_and_deny_and_stop_ends_the_script() {
             assert!(out.get("value").is_none(), "{out}");
         } else {
             assert_eq!(status, "ok", "{out}");
-            assert_eq!(out["value"], json!({ "denied": "denied", "after": true }), "{out}");
+            assert_eq!(
+                out["value"],
+                json!({ "denied": "denied", "after": true }),
+                "{out}"
+            );
         }
     }
 }
@@ -302,7 +311,8 @@ async fn cancelling_the_turn_closes_every_nested_call() {
             .chain(["run1".to_owned()])
             .collect();
         ids.iter().all(|id| {
-            find(events, "tool.call.finished", id).is_some_and(|f| f.payload["status"] == "cancelled")
+            find(events, "tool.call.finished", id)
+                .is_some_and(|f| f.payload["status"] == "cancelled")
         })
     };
     let ok = tokio::time::timeout(Duration::from_secs(5), async {
@@ -337,7 +347,10 @@ async fn plan_mode_limits_what_a_script_calls_and_sees() {
         Err(_) => panic!("the turn hung: {}", rig.dump()),
     };
     assert_eq!(out["text"], "done");
-    assert!(!rig.ws.path().join("new.txt").exists(), "plan mode wrote a file");
+    assert!(
+        !rig.ws.path().join("new.txt").exists(),
+        "plan mode wrote a file"
+    );
     let events = rig.finish().await;
     let (status, out) = outcome(&events);
     assert_eq!(status, "ok", "{out}");
@@ -357,6 +370,9 @@ async fn plan_mode_limits_what_a_script_calls_and_sees() {
     let description = run["description"].as_str().unwrap();
     assert!(description.contains("fs.read"), "{description}");
     for hidden in ["fs.write", "shell.exec"] {
-        assert!(!description.contains(hidden), "{hidden} listed: {description}");
+        assert!(
+            !description.contains(hidden),
+            "{hidden} listed: {description}"
+        );
     }
 }
