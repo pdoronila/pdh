@@ -443,6 +443,7 @@ async fn perform(
             session,
             call_id,
             approved,
+            stop,
         } => {
             tokio::spawn(async move {
                 let r = client
@@ -450,7 +451,7 @@ async fn perform(
                         session_id: session,
                         call_id,
                         approved,
-                        stop: false,
+                        stop,
                     })
                     .await;
                 if let Err(e) = r {

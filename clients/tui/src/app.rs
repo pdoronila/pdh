@@ -102,6 +102,8 @@ pub enum Action {
         session: String,
         call_id: String,
         approved: bool,
+        /// With `approved: false`: deny and stop the calling script.
+        stop: bool,
     },
     Cancel(String),
     Attach(String),
@@ -595,6 +597,16 @@ impl App {
         )
     }
 
+    /// A call, then (while it is expanded) the calls its script made.
+    fn call_picks(&self, c: &pdh_client::ToolCall, out: &mut Vec<Pick>) {
+        out.push(Pick::Call(c.call_id.clone()));
+        if self.expanded.contains(&c.call_id) {
+            for child in &c.children {
+                self.call_picks(child, out);
+            }
+        }
+    }
+
     pub fn picks(&self) -> Vec<Pick> {
         let mut out = Vec::new();
         if let Some(t) = self.transcript() {
@@ -604,7 +616,7 @@ impl App {
                 }
                 for item in &turn.items {
                     if let pdh_client::Item::Tool(c) = item {
-                        out.push(Pick::Call(c.call_id.clone()));
+                        self.call_picks(c, &mut out);
                     }
                 }
             }
@@ -652,6 +664,7 @@ impl App {
                         session,
                         call_id: approval.call_id,
                         approved: true,
+                        stop: false,
                     }];
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') => {
@@ -659,6 +672,16 @@ impl App {
                         session,
                         call_id: approval.call_id,
                         approved: false,
+                        stop: false,
+                    }];
+                }
+                // Deny and stop: only for a call a script made.
+                KeyCode::Char('s') | KeyCode::Char('S') if approval.parent.is_some() => {
+                    return vec![Action::Approve {
+                        session,
+                        call_id: approval.call_id,
+                        approved: false,
+                        stop: true,
                     }];
                 }
                 KeyCode::Esc => {
@@ -1029,7 +1052,8 @@ impl App {
             .find(|t| {
                 t.items
                     .iter()
-                    .any(|i| matches!(i, pdh_client::Item::Tool(c) if c.call_id == call_id))
+                    .any(|i| matches!(i, pdh_client::Item::Tool(c)
+                        if c.call_id == call_id || c.children.iter().any(|k| k.call_id == call_id)))
             })
             .map(|t| t.number)
     }

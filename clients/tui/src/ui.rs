@@ -293,16 +293,7 @@ pub fn transcript_lines(app: &App, t: &Transcript, width: u16) -> (Vec<Line<'sta
                     lines.extend(body.into_iter().map(Line::from));
                 }
                 Item::Tool(call) => {
-                    starts.push(lines.len());
-                    let sel = selected == Some(&Pick::Call(call.call_id.clone()))
-                        && app.focus == Focus::Main;
-                    tool_lines(
-                        &mut lines,
-                        call,
-                        app.expanded.contains(&call.call_id),
-                        sel,
-                        width,
-                    );
+                    tool_lines(&mut lines, &mut starts, app, selected, call, 0, width);
                 }
                 Item::Note(n) => lines.push(Line::from(Span::styled(n.clone(), DIM))),
                 Item::Codemax(n) => lines.push(Line::from(Span::styled(
@@ -343,13 +334,26 @@ pub fn transcript_lines(app: &App, t: &Transcript, width: u16) -> (Vec<Line<'sta
     (lines, starts)
 }
 
+/// Script lines shown under an expanded `code.run`.
+const SCRIPT_LINES: usize = 20;
+
+/// A call's lines at `depth` (nested calls of a script are one deeper).
+/// Pushes where each pick starts: the call, then (expanded) its children,
+/// in the order [`App::picks`] lists them.
 fn tool_lines(
     lines: &mut Vec<Line<'static>>,
+    starts: &mut Vec<usize>,
+    app: &App,
+    selected: Option<&Pick>,
     call: &ToolCall,
-    open: bool,
-    selected: bool,
+    depth: usize,
     width: u16,
 ) {
+    starts.push(lines.len());
+    let open = app.expanded.contains(&call.call_id);
+    let sel = selected == Some(&Pick::Call(call.call_id.clone())) && app.focus == Focus::Main;
+    let pad = "  ".repeat(depth);
+    let inner = (width as usize).saturating_sub(6 + pad.len()).max(10);
     let (mark, color) = match call.status.as_deref() {
         None if call.approval.as_ref().is_some_and(|a| a.approved.is_none()) => {
             ("?", Color::Yellow)
@@ -360,9 +364,14 @@ fn tool_lines(
         Some(_) => ("✗", Color::Red),
     };
     let arrow = if open { "▾" } else { "▸" };
-    let summary = truncate(&call.summary(), width.saturating_sub(30) as usize);
+    let script = call.script();
+    let summary = match script {
+        Some(_) => call.calls_label(),
+        None => call.summary(),
+    };
+    let summary = truncate(&summary, (width as usize).saturating_sub(30 + pad.len()));
     let mut spans = vec![
-        Span::styled(format!("{arrow} "), DIM),
+        Span::styled(format!("{pad}{arrow} "), DIM),
         Span::styled(call.name.clone(), Style::new().fg(Color::Magenta).bold()),
         Span::raw(format!(" {summary}  ")),
         Span::styled(mark.to_string(), Style::new().fg(color).bold()),
@@ -377,23 +386,23 @@ fn tool_lines(
         spans.push(Span::styled(" (replayed)", DIM));
     }
     let mut line = Line::from(spans);
-    if selected {
+    if sel {
         line = line.style(Style::new().bg(Color::Rgb(40, 44, 52)));
     }
     lines.push(line);
+    let indent = |s: String| format!("{pad}    {s}");
     if !open {
         // Collapsed shell output: its last line, if still running.
         if call.status.is_none()
             && let Some(last) = call.output.lines().last()
         {
             lines.push(Line::from(Span::styled(
-                format!("    {}", truncate(last, width as usize - 4)),
+                indent(truncate(last, inner + 2)),
                 DIM,
             )));
         }
         return;
     }
-    let indent = |s: String| format!("    {s}");
     if let Some((decision, reason)) = &call.policy {
         lines.push(Line::from(Span::styled(
             indent(format!(
@@ -417,29 +426,49 @@ fn tool_lines(
             DIM,
         )));
     }
-    for l in wrap(&pretty(&call.input), width as usize - 6)
-        .into_iter()
-        .take(20)
-    {
-        lines.push(Line::from(Span::styled(
-            indent(l),
-            Style::new().fg(Color::Gray),
-        )));
+    match script {
+        // A script call: its script (capped), then the calls it made.
+        Some(script) => {
+            let all: Vec<String> = script.lines().map(str::to_owned).collect();
+            for l in all.iter().take(SCRIPT_LINES) {
+                lines.push(Line::from(Span::styled(
+                    indent(truncate(l, inner)),
+                    Style::new().fg(Color::Gray),
+                )));
+            }
+            if all.len() > SCRIPT_LINES {
+                lines.push(Line::from(Span::styled(
+                    indent(format!("… {} more lines", all.len() - SCRIPT_LINES)),
+                    DIM,
+                )));
+            }
+            for child in &call.children {
+                tool_lines(lines, starts, app, selected, child, depth + 1, width);
+            }
+        }
+        None => {
+            for l in wrap(&pretty(&call.input), inner).into_iter().take(20) {
+                lines.push(Line::from(Span::styled(
+                    indent(l),
+                    Style::new().fg(Color::Gray),
+                )));
+            }
+        }
     }
     if !call.output.is_empty() {
-        lines.push(Line::from(Span::styled("    ┌ output", DIM)));
-        for l in vt::render(&call.output, 30, width.saturating_sub(6)) {
-            let mut spans = vec![Span::styled("    │ ", DIM)];
+        lines.push(Line::from(Span::styled(indent("┌ output".into()), DIM)));
+        for l in vt::render(&call.output, 30, inner as u16) {
+            let mut spans = vec![Span::styled(indent("│ ".into()), DIM)];
             spans.extend(l.spans);
             lines.push(Line::from(spans));
         }
-        lines.push(Line::from(Span::styled("    └", DIM)));
+        lines.push(Line::from(Span::styled(indent("└".into()), DIM)));
     } else if !call.result.is_null() {
         let text = match &call.result {
             serde_json::Value::String(s) => s.clone(),
             other => pretty(other),
         };
-        for l in wrap(&text, width as usize - 6).into_iter().take(30) {
+        for l in wrap(&text, inner).into_iter().take(30) {
             lines.push(Line::from(Span::styled(indent(l), DIM)));
         }
     }
@@ -776,7 +805,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 fn approval_modal(f: &mut Frame, a: &pdh_client::Approval, from: Option<&str>, area: Rect) {
-    let r = centered(area, 70, 12);
+    let r = centered(area, 70, if a.parent.is_some() { 13 } else { 12 });
     f.render_widget(Clear, r);
     let who = match from {
         Some(sub) => format!("Subagent {sub} wants to run "),
@@ -795,6 +824,14 @@ fn approval_modal(f: &mut Frame, a: &pdh_client::Approval, from: Option<&str>, a
             Style::new().fg(Color::Gray),
         )));
     }
+    // A call made by a code.run script (ADR 0030).
+    let nested = a.parent.is_some();
+    if let Some(first) = a.script_first_line() {
+        lines.push(Line::from(Span::styled(
+            format!("from script `{}`", truncate(first, 60)),
+            DIM,
+        )));
+    }
     if let Some(reason) = &a.reason {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(format!("policy: {reason}"), DIM)));
@@ -811,9 +848,23 @@ fn approval_modal(f: &mut Frame, a: &pdh_client::Approval, from: Option<&str>, a
         Span::raw(" approve   "),
         Span::styled(" n ", Style::new().bg(Color::Red).fg(Color::Black).bold()),
         Span::raw(" deny   "),
-        Span::styled(" Esc ", Style::new().bg(Color::DarkGray).fg(Color::Black)),
-        Span::raw(" later"),
     ]));
+    if let Some(last) = lines.last_mut()
+        && nested
+    {
+        last.spans.push(Span::styled(
+            " s ",
+            Style::new().bg(Color::Red).fg(Color::Black).bold(),
+        ));
+        last.spans.push(Span::raw(" deny and stop   "));
+    }
+    if let Some(last) = lines.last_mut() {
+        last.spans.push(Span::styled(
+            " Esc ",
+            Style::new().bg(Color::DarkGray).fg(Color::Black),
+        ));
+        last.spans.push(Span::raw(" later"));
+    }
     f.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
@@ -848,7 +899,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                 ("sessions", "j/k · Enter attach/resume · n new · x stop"),
                 ("plugins", "r reload · u unload · e edit config · l load"),
                 ("log", "j/k · / filter by topic glob · g/G ends"),
-                ("approval", "y approve · n deny · Esc later"),
+                ("approval", "y approve · n deny · s deny and stop a script · Esc later"),
             ];
             let lines: Vec<Line> = keys
                 .iter()
