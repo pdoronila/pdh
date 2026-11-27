@@ -174,16 +174,17 @@ impl Plugin {
         }
 
         let mut slot = self.session.lock().await;
-        let reuse = slot.as_ref().is_some_and(|s| {
-            s.system == system
-                && s.model == model
-                && s.tools_key == tools_key
-                && history.len() >= s.seen.len()
-                && history
-                    .iter()
-                    .zip(&s.seen)
-                    .all(|(a, b)| fingerprint(a) == fingerprint(b))
-        });
+        let same_setup = slot
+            .as_ref()
+            .is_some_and(|s| s.system == system && s.model == model && s.tools_key == tools_key);
+        let reuse = same_setup
+            && slot.as_ref().is_some_and(|s| {
+                history.len() >= s.seen.len()
+                    && history
+                        .iter()
+                        .zip(&s.seen)
+                        .all(|(a, b)| fingerprint(a) == fingerprint(b))
+            });
         // A compaction rewrites the history's old messages into a summary,
         // keeping a tail, and the turn after it adds new messages, so the
         // shape is `[summary, kept tail..., new messages...]`. Looked for
@@ -192,9 +193,9 @@ impl Plugin {
         // keeps its cache and its in-context memory, so the note carrying
         // the summary and the new messages around the kept tail are handed
         // over instead of killing and reseeding the whole conversation. A
-        // divergent history (a model swap, a different session) still
-        // restarts the process.
-        let compaction = (!reuse)
+        // changed setup (a model swap, a system or tools change) or another
+        // divergent history still restarts the process.
+        let compaction = (!reuse && same_setup)
             .then(|| {
                 slot.as_ref()
                     .map(|s| compaction_of(&history, &s.seen))
@@ -339,21 +340,26 @@ fn fingerprint(message: &Value) -> String {
 /// nothing was rewritten), when nothing was in fact replaced, when the head
 /// has no text to narrate, or when no such window exists — a different
 /// session or model leaves unseen messages in the middle or no window at
-/// all, where a restart is the only answer.
+/// all, where a restart is the only answer. Only the compactor produces the
+/// `[summary, kept tail...]` shape today; any other prefix rewrite falls back
+/// to a full reseed.
 fn compaction_of(history: &[Value], seen: &[Value]) -> Option<Compaction> {
     // Fresh process or resume: it seeds from the whole history, whatever it
     // looks like, and compaction has nothing to hand back to.
     if seen.is_empty() {
         return None;
     }
+    // A compaction leaves a summary head plus a kept tail behind, and the
+    // head needs text to narrate; anything smaller or textless reseeds.
+    if history.len() < 2 || text_of_value(&history[0]).is_none() {
+        return None;
+    }
     // Plain extension (the usual growth): `seen` is an unchanged prefix of
     // `history`, so the delta path sends the new messages and nothing was
     // rewritten.
-    if seen
-        .iter()
-        .zip(history)
-        .all(|(a, b)| fingerprint(a) == fingerprint(b))
-    {
+    let hf: Vec<String> = history.iter().map(fingerprint).collect();
+    let sf: Vec<String> = seen.iter().map(fingerprint).collect();
+    if sf.iter().zip(&hf).all(|(a, b)| a == b) {
         return None;
     }
     // The longest tail of `seen` that is a contiguous window of `history`
@@ -361,13 +367,9 @@ fn compaction_of(history: &[Value], seen: &[Value]) -> Option<Compaction> {
     // largest window start (the smallest resend) does.
     let mut best: Option<(usize, usize)> = None;
     'longest: for j in (1..=seen.len().min(history.len() - 1)).rev() {
-        let tail = &seen[seen.len() - j..];
+        let tail = &sf[seen.len() - j..];
         for i in (1..=history.len() - j).rev() {
-            if history[i..i + j]
-                .iter()
-                .zip(tail)
-                .all(|(a, b)| fingerprint(a) == fingerprint(b))
-            {
+            if hf[i..i + j].iter().eq(tail) {
                 best = Some((i, j));
                 break 'longest;
             }
@@ -386,9 +388,6 @@ fn compaction_of(history: &[Value], seen: &[Value]) -> Option<Compaction> {
     if start != 1 {
         return None;
     }
-    // The head of the history carries the summary; without text there is
-    // nothing to narrate, so the reseed path runs.
-    text_of_value(&history[0])?;
     Some(Compaction {
         replaced,
         after: start + j,
