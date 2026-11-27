@@ -175,7 +175,8 @@ Read docs/design.md and CLAUDE.md. Build the smallest useful agent, all as plugi
    imitate Claude Code. Check Anthropic's current terms for this path before relying on it.
 3. tool-registry (native, kernel-adjacent): collects tool@1 providers, runs policy@1, and emits
    the full lifecycle from the design doc (requested, approval.requested, started, output chunks,
-   finished with status, context.injected) linked by call_id and cause.
+   finished with status, context.injected) linked by call_id and cause. A nested call (made by a
+   code.run script) has no context.injected: its result goes to the script (ADR 0030).
 4. plugins/policy-basic (WASM): allow/deny/ask by tool name and glob rules from config.
 5. plugins/tool-fs (read, write, list, search within workspace) and plugins/tool-shell (exec in
    workspace, streaming output). Shell runs without a sandbox for now behind policy=ask.

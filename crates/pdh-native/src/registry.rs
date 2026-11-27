@@ -56,6 +56,10 @@ pub struct RecordedCall {
     /// same list, of the `code.run` recording it came from. Replaying that
     /// `code.run` uses up its nested calls too (ADR 0030, phase 6).
     pub parent: Option<usize>,
+    /// Whether a `code.run` script made the call (its `tool.call.requested`
+    /// had `parent`), linked to a parent or not. A nested recording can only
+    /// answer a nested dispatch.
+    pub nested: bool,
 }
 
 impl ToolRegistry {
@@ -107,7 +111,9 @@ impl ToolRegistry {
     /// result marked `diverged`. The lifecycle is still logged, marked
     /// `replayed`. A replayed `code.run` doesn't run its script, so using its
     /// recording also uses up the nested calls under it (their `parent`
-    /// chain leads to it): they can never answer a later dispatch.
+    /// chain leads to it): they can never answer a later dispatch. A nested
+    /// recording can only answer a nested dispatch, so one whose `code.run`
+    /// diverged (or that links to none) never answers a direct call.
     pub fn replaying(recorded: Vec<RecordedCall>) -> Self {
         let mut registry = Self::new();
         registry.replay = Some(Arc::new(Mutex::new(
@@ -138,6 +144,13 @@ pub fn recorded_calls(events: &[pdh_kernel::Event]) -> Vec<RecordedCall> {
                 result[key] = v.clone();
             }
         }
+        let nested = requested.payload["parent"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .is_some();
+        // Two in-flight dispatches with the same call id could link a nested
+        // call to the wrong run; harmless, since nested recordings only
+        // answer nested dispatches.
         let parent = requested.payload["parent"]
             .as_str()
             .filter(|p| !p.is_empty())
@@ -154,6 +167,7 @@ pub fn recorded_calls(events: &[pdh_kernel::Event]) -> Vec<RecordedCall> {
             input: requested.payload["input"].clone(),
             result,
             parent,
+            nested,
         });
     }
     out
@@ -511,9 +525,10 @@ impl Registry {
         if let Some(recording) = &self.replay {
             let found = {
                 let mut calls = recording.lock().unwrap_or_else(PoisonError::into_inner);
-                let found = calls
-                    .iter()
-                    .position(|(r, used)| !*used && r.name == name && r.input == input);
+                // A nested recording only answers a nested dispatch.
+                let found = calls.iter().position(|(r, used)| {
+                    !*used && r.name == name && r.input == input && (!r.nested || parent.is_some())
+                });
                 found.map(|i| {
                     calls[i].1 = true;
                     // The script isn't run again, so the calls it made are

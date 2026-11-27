@@ -21,7 +21,7 @@ make.
    - **`agent-loop@1.run_turn {session_id, input}`** returns `{text, steps}`.
 
 2. **Tool-call lifecycle.**
-   - **Records:** `tool.call.requested` → `tool.call.policy` → (`tool.call.approval.requested` → `tool.call.approval.resolved`) → `tool.call.started` → `tool.call.output`* → `tool.call.finished {status: ok|error|denied|aborted_by_reload}` → `context.injected`. All share a `call_id`.
+   - **Records:** `tool.call.requested` → `tool.call.policy` → (`tool.call.approval.requested` → `tool.call.approval.resolved`) → `tool.call.started` → `tool.call.output`* → `tool.call.finished {status: ok|error|denied|aborted_by_reload}` → `context.injected` (direct calls only: a nested call made by a `code.run` script has none, its result goes to the script; ADR 0030). All share a `call_id`.
    - **Causes form a tree, not a chain:** output chunks and `finished` both hang off `started`.
    - **Approvals:** answered by a UI emitting `tool.call.approval.resolved` (caused by the request), and the registry continues from that event. To make that possible, `Kernel::emit_caused` was added.
 

@@ -853,7 +853,72 @@ fn recorded(
         input,
         result: json!({ "status": "ok", "output": output }),
         parent,
+        nested: parent.is_some(),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_recordings_of_a_diverged_code_run_never_answer_a_direct_call() {
+    let rig = rig_replaying(vec![
+        recorded(
+            "run1",
+            "code.run",
+            json!({ "script": "return (await tools.t.ok({ x: 1 })).echo;" }),
+            json!({ "ok": true, "value": { "x": 1 } }),
+            None,
+        ),
+        recorded(
+            "run1:1",
+            "t.ok",
+            json!({ "x": 1 }),
+            json!({ "echo": { "x": 1 } }),
+            Some(0),
+        ),
+        recorded(
+            "d1",
+            "t.ok",
+            json!({ "x": 2 }),
+            json!({ "echo": { "x": 2 } }),
+            None,
+        ),
+    ])
+    .await;
+    // A different script: the code.run diverges, its recording stays unused.
+    let out = rig
+        .call(
+            "dispatch",
+            json!({ "call_id": "run1", "name": "code.run", "input": { "script": "return 2;" } }),
+        )
+        .await;
+    assert_eq!(out["status"], "error", "{out}");
+    assert_eq!(rig.finished("run1")["diverged"], true);
+
+    let out = rig
+        .call(
+            "dispatch",
+            json!({ "call_id": "d1", "name": "t.ok", "input": { "x": 2 } }),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({ "status": "ok", "replayed": true, "output": { "echo": { "x": 2 } } })
+    );
+
+    // Same input as the nested recording, but a direct call: it diverges.
+    let out = rig.dispatch("d2", "t.ok").await;
+    assert_eq!(out["status"], "error", "{out}");
+    assert_eq!(rig.finished("d2")["diverged"], true);
+
+    // A nested dispatch can still use the nested recording.
+    let out = rig
+        .call(
+            "dispatch",
+            json!({ "call_id": "run2:1", "name": "t.ok", "input": { "x": 1 }, "parent": "run2" }),
+        )
+        .await;
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(out["output"], json!({ "echo": { "x": 1 } }), "{out}");
+    assert!(rig.finished("run2:1").get("diverged").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -949,6 +1014,8 @@ async fn recorded_calls_link_nested_calls_to_their_code_run() {
         .iter()
         .map(|c| (c.call_id.as_str(), c.parent))
         .collect();
+    let nested: Vec<bool> = calls.iter().map(|c| c.nested).collect();
+    assert_eq!(nested, [false, true, false, true, false, true, true]);
     assert_eq!(
         links,
         [
