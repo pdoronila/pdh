@@ -185,14 +185,15 @@ impl Plugin {
                     .all(|(a, b)| fingerprint(a) == fingerprint(b))
         });
         // A compaction rewrites the history's old messages into a summary,
-        // keeping the tail: `history[..k]` is new (it carries the summary)
-        // and `history[k..]` is still what Claude has seen. Looked for
+        // keeping a tail, and the turn after it adds new messages, so the
+        // shape is `[summary, kept tail..., new messages...]`. Looked for
         // whenever the plain extension check failed, because the rewrite is
         // exactly what makes that check fail; when found, the claude process
-        // keeps its cache and its in-context memory, so hand the new prefix
-        // over as one user message instead of killing and reseeding the
-        // whole conversation. A divergent history (a model swap, a different
-        // session) still restarts the process.
+        // keeps its cache and its in-context memory, so the note carrying
+        // the summary and the new messages around the kept tail are handed
+        // over instead of killing and reseeding the whole conversation. A
+        // divergent history (a model swap, a different session) still
+        // restarts the process.
         let compaction = (!reuse)
             .then(|| {
                 slot.as_ref()
@@ -215,12 +216,12 @@ impl Plugin {
         };
         if reuse || compaction.is_some() {
             // On a plain extension everything after `seen` is new; on a
-            // compaction handback the note carries the summary and only the
-            // rest of the new prefix follows it.
+            // compaction handback the note carries the summary and the
+            // messages after the kept window follow it.
             let (new, note) = match &compaction {
                 Some(c) => {
-                    let (note, rest) = handback(&history, c);
-                    (rest, Some(note))
+                    let (note, delta) = handback(&history, c);
+                    (delta, Some(note))
                 }
                 None => (&history[session.seen.len()..], None),
             };
@@ -327,15 +328,18 @@ fn fingerprint(message: &Value) -> String {
 }
 
 /// The compaction in `history` against what the process has `seen`, if there
-/// is one. A compaction replaces everything before a kept tail with exactly
-/// one message — the summary, merged into the first kept message or standing
-/// alone before it — so the shape is `history[0]` new and `history[1..]`
-/// still a tail of `seen`. Returns `k = 1`, how many seen messages the
-/// summary replaced, and the summary, the text of the rewritten first
-/// message. `None` when the history only
-/// extends (the delta path covers it, nothing was rewritten), when nothing
-/// was in fact replaced, or when the tail does not match (a different
-/// session or model, where a restart is the only answer).
+/// is one. A compaction rewrites everything before a kept tail into a
+/// summary, and the turn after it adds new messages, so the shape is
+/// `[summary, kept tail..., new messages...]`. The matcher therefore looks
+/// for the longest tail of `seen` that appears as a contiguous window
+/// inside `history`, with the summary head before it and the delta after:
+/// `history[1..1+j] == seen[seen.len()-j..]`. Returns how many seen
+/// messages the summary replaced (`seen.len() - j`) and where the delta
+/// starts. `None` when the history only extends (the delta path covers it,
+/// nothing was rewritten), when nothing was in fact replaced, when the head
+/// has no text to narrate, or when no such window exists — a different
+/// session or model leaves unseen messages in the middle or no window at
+/// all, where a restart is the only answer.
 fn compaction_of(history: &[Value], seen: &[Value]) -> Option<Compaction> {
     // Fresh process or resume: it seeds from the whole history, whatever it
     // looks like, and compaction has nothing to hand back to.
@@ -345,62 +349,72 @@ fn compaction_of(history: &[Value], seen: &[Value]) -> Option<Compaction> {
     // Plain extension (the usual growth): `seen` is an unchanged prefix of
     // `history`, so the delta path sends the new messages and nothing was
     // rewritten.
-    if history.len() > seen.len()
-        && history[..seen.len()]
-            .iter()
-            .zip(seen)
-            .all(|(a, b)| fingerprint(a) == fingerprint(b))
-    {
-        return None;
-    }
-    let (head, tail) = history.split_first()?;
-    // The kept tail must be a proper tail of `seen`: at least one seen
-    // message was replaced.
-    if tail.len() >= seen.len() {
-        return None;
-    }
-    let start = seen.len() - tail.len();
-    if !tail
+    if seen
         .iter()
-        .zip(&seen[start..])
+        .zip(history)
         .all(|(a, b)| fingerprint(a) == fingerprint(b))
     {
         return None;
     }
-    // Nothing was rewritten when `head` is just the seen message ahead of
-    // the tail (an older conversation left intact behind a shorter view).
-    if start > 0 && fingerprint(head) == fingerprint(&seen[start - 1]) {
+    // The longest tail of `seen` that is a contiguous window of `history`
+    // directly behind the summary head wins; among equal lengths the
+    // largest window start (the smallest resend) does.
+    let mut best: Option<(usize, usize)> = None;
+    'longest: for j in (1..=seen.len().min(history.len() - 1)).rev() {
+        let tail = &seen[seen.len() - j..];
+        for i in (1..=history.len() - j).rev() {
+            if history[i..i + j]
+                .iter()
+                .zip(tail)
+                .all(|(a, b)| fingerprint(a) == fingerprint(b))
+            {
+                best = Some((i, j));
+                break 'longest;
+            }
+        }
+    }
+    let (start, j) = best?;
+    // Nothing was rewritten when the window is the whole of `seen`: the
+    // plain delta covers whatever stands around it.
+    let replaced = seen.len() - j;
+    if replaced == 0 {
         return None;
     }
-    let summary = text_of_value(head)?;
-    // Everything in `seen` ahead of the kept tail went into the summary.
+    // The summary head is the only message allowed before the kept window;
+    // anything else unseen in between is a different session, not a
+    // compaction.
+    if start != 1 {
+        return None;
+    }
+    // The head of the history carries the summary; without text there is
+    // nothing to narrate, so the reseed path runs.
+    text_of_value(&history[0])?;
     Some(Compaction {
-        k: 1,
-        replaced: start,
-        summary,
+        replaced,
+        after: start + j,
     })
 }
 
-/// A compaction found by `compaction_of`: `history[..k]` is new, its first
-/// message carries `summary`, which stands in for `replaced` seen messages.
+/// A compaction found by `compaction_of`: the summary head replaces
+/// `replaced` seen messages, and the handback delivers the delta starting
+/// at `after`.
 #[derive(Debug, PartialEq)]
 struct Compaction {
-    k: usize,
     replaced: usize,
-    summary: String,
+    after: usize,
 }
 
 /// What a compaction handback sends: one note carrying the summary, then the
-/// new messages other than the summary head (which the note already holds,
-/// so Claude reads the summary once).
+/// delta messages after the kept window (the head the note narrates is not
+/// sent again, so Claude reads the summary once).
 fn handback<'a>(history: &'a [Value], c: &Compaction) -> (String, &'a [Value]) {
     let n = c.replaced;
     let note = format!(
         "[Context was compacted: {n} earlier message{} replaced by a summary]\n{}",
         if n == 1 { "" } else { "s" },
-        c.summary
+        text_of(&history[0])
     );
-    (note, &history[1..c.k.max(1)])
+    (note, &history[c.after..])
 }
 
 /// The text parts of a message's content, or `None` when it has none.
@@ -994,9 +1008,10 @@ mod tests {
         // The first two messages become a summary; the tail still matches.
         let history = vec![user("Summary: read the file, then did."), user("run the tests"), assistant("green")];
         let c = compaction_of(&history, &seen).expect("compaction");
-        assert_eq!(c.k, 1);
         assert_eq!(c.replaced, 2);
-        assert_eq!(c.summary, "Summary: read the file, then did.");
+        let (note, delta) = handback(&history, &c);
+        assert_eq!(note, "[Context was compacted: 2 earlier messages replaced by a summary]\nSummary: read the file, then did.");
+        assert!(delta.is_empty());
     }
 
     #[test]
@@ -1045,9 +1060,8 @@ mod tests {
         // which is a different message than the seen one it replaces.
         let history = vec![user("rewritten"), assistant("four")];
         let c = compaction_of(&history, &seen).expect("compaction");
-        assert_eq!(c.k, 1);
         assert_eq!(c.replaced, 3);
-        assert_eq!(c.summary, "rewritten");
+        assert_eq!(handback(&history, &c).0, "[Context was compacted: 3 earlier messages replaced by a summary]\nrewritten");
     }
 
     #[test]
@@ -1066,14 +1080,14 @@ mod tests {
         let seen = vec![user("one"), assistant("two"), user("three"), assistant("four")];
         let history = vec![user("the summary text"), assistant("four")];
         let c = compaction_of(&history, &seen).expect("compaction");
-        let (note, rest) = handback(&history, &c);
+        let (note, delta) = handback(&history, &c);
         // The note carries the summary; the summary head is not sent again.
         let sent = std::iter::once(note.clone())
-            .chain(rest.iter().map(text_of))
+            .chain(delta.iter().map(text_of))
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(sent.matches("the summary text").count(), 1, "{sent}");
-        assert!(rest.is_empty());
+        assert!(delta.is_empty());
     }
 
     #[test]
@@ -1083,5 +1097,70 @@ mod tests {
         let c = compaction_of(&history, &seen).expect("compaction");
         let (note, _) = handback(&history, &c);
         assert_eq!(note, "[Context was compacted: 1 earlier message replaced by a summary]\nsum");
+    }
+
+    #[test]
+    fn a_handback_fires_with_new_messages_after_the_kept_tail() {
+        // The real compaction flow: the summary head, the kept tail, then
+        // the user's next turn — every candidate suffix of the history ends
+        // with a new message, so only the window matcher finds the handback.
+        let seen = vec![user("A1"), assistant("A2"), user("T1"), assistant("T2")];
+        let history = vec![user("Summary of A1 and A2."), user("T1"), assistant("T2"), user("U1")];
+        let c = compaction_of(&history, &seen).expect("compaction");
+        assert_eq!(c.replaced, 2);
+        let (note, delta) = handback(&history, &c);
+        assert_eq!(
+            note,
+            "[Context was compacted: 2 earlier messages replaced by a summary]\nSummary of A1 and A2."
+        );
+        // Only the new turn is delivered after the note; the summary head
+        // and the kept tail are not sent again.
+        assert_eq!(delta, &[user("U1")][..]);
+    }
+
+    #[test]
+    fn a_compaction_with_no_new_messages_still_fires() {
+        let seen = vec![user("A1"), assistant("A2"), user("T1"), assistant("T2")];
+        let history = vec![user("Summary of A1 and A2."), user("T1"), assistant("T2")];
+        let c = compaction_of(&history, &seen).expect("compaction");
+        assert_eq!(c.replaced, 2);
+        let (_, delta) = handback(&history, &c);
+        assert!(delta.is_empty());
+    }
+
+    #[test]
+    fn a_window_that_takes_in_the_whole_of_seen_is_not_a_compaction() {
+        // The kept window reaches back over all of `seen`, so nothing was
+        // replaced; the plain delta path covers the view that dropped
+        // messages without summarising them.
+        let seen = vec![user("one"), assistant("two"), user("three")];
+        let history = vec![user("a summary"), user("one"), assistant("two"), user("three")];
+        assert_eq!(compaction_of(&history, &seen), None);
+    }
+
+    #[test]
+    fn a_shorter_view_that_repeats_the_head_is_not_a_compaction() {
+        // The window is the whole of `seen`, so nothing was replaced; the
+        // head is just the message the compacted view dropped.
+        let seen = vec![user("one"), assistant("two")];
+        let history = vec![user("one"), assistant("two")];
+        assert_eq!(compaction_of(&history, &seen), None);
+    }
+
+    #[test]
+    fn a_partly_kept_tail_in_front_of_a_summary_is_not_a_compaction() {
+        // Two unseen messages stand between the summary head and the kept
+        // window: that is a different conversation bleeding through, not a
+        // compaction, and the handback would leave Claude with a hole.
+        let seen = vec![user("one"), assistant("two"), user("three"), assistant("four")];
+        let history = vec![
+            user("summary"),
+            user("one"),
+            assistant("two"),
+            user("three"),
+            assistant("four"),
+            user("five"),
+        ];
+        assert_eq!(compaction_of(&history, &seen), None);
     }
 }

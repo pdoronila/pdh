@@ -94,8 +94,9 @@ fn to_anthropic(messages: &[Message]) -> (String, Vec<Value>) {
 
 /// The outgoing Messages API request body. A `cache_control` breakpoint on
 /// the system prompt and on the last tool marks the stable prefix (system +
-/// tool definitions) for prompt caching; the cache is free to write, so this
-/// is set on every request.
+/// tool definitions) for prompt caching; a cache write costs a one-time 25%
+/// surcharge on the marked prefix, later turns read it at a tenth of the
+/// price, so this is set on every request.
 fn request_body(
     model: &str,
     max_tokens: u64,
