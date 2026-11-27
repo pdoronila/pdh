@@ -536,11 +536,13 @@ impl Fold {
         let Some(parent) = parent else {
             return;
         };
+        // A repeated request (a replay, an overlap) counts once.
+        let first = call.parent.is_none();
         call.parent = Some(parent.clone());
         if let Some(r) = self.row_mut(row) {
             r.indent = 2;
         }
-        if let Some(up) = self.calls.get_mut(&parent) {
+        if first && let Some(up) = self.calls.get_mut(&parent) {
             up.nested += 1;
         }
     }
@@ -1324,6 +1326,13 @@ mod tests {
                 json!({ "call_id": "run1", "name": "code.run", "input": { "script": script } }),
             ),
             ev(3, 200, "tool.call.started", json!({ "call_id": "run1" })),
+            ev(
+                4,
+                300,
+                "tool.call.requested",
+                json!({ "call_id": "run1:1", "name": "fs.read", "input": { "path": "a" }, "parent": "run1" }),
+            ),
+            // A repeated request (a replay) must not count twice.
             ev(
                 4,
                 300,
