@@ -2256,23 +2256,19 @@ impl Root {
                         .child(
                             button("deny", "Deny (N)", theme::red())
                                 .debug_selector(|| "approval-deny".into())
-                                .on_click(cx.listener(
-                                |this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.answer(false, false);
                                     cx.notify();
-                                },
-                            )),
+                                })),
                         )
                         .when(nested, |d| {
                             d.child(
                                 button("deny-stop", "Deny and stop", theme::red())
                                     .debug_selector(|| "approval-deny-stop".into())
-                                    .on_click(
-                                    cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, _, cx| {
                                         this.answer(false, true);
                                         cx.notify();
-                                    }),
-                                ),
+                                    })),
                             )
                         }),
                 )
@@ -4302,18 +4298,37 @@ mod tests {
     /// A code-mode turn (ADR 0030): code.run run1 with nested run1:1
     /// (done) and run1:2 (asking, with the script).
     fn code_mode(h: &Harness, cx: &mut VisualTestContext) {
-        let script = "const a = await tools.fs.read({path: \"a\"});\nawait tools.shell.exec({cmd: \"ls\"});";
+        let script =
+            "const a = await tools.fs.read({path: \"a\"});\nawait tools.shell.exec({cmd: \"ls\"});";
         let events = [
-            ("tool.call.requested", json!({ "call_id": "run1", "name": "code.run", "input": { "script": script } })),
+            (
+                "tool.call.requested",
+                json!({ "call_id": "run1", "name": "code.run", "input": { "script": script } }),
+            ),
             ("tool.call.started", json!({ "call_id": "run1" })),
-            ("tool.call.requested", json!({ "call_id": "run1:1", "name": "fs.read", "input": { "path": "a" }, "parent": "run1" })),
-            ("tool.call.finished", json!({ "call_id": "run1:1", "status": "ok", "output": "a" })),
-            ("tool.call.requested", json!({ "call_id": "run1:2", "name": "shell.exec", "input": { "cmd": "ls" }, "parent": "run1" })),
-            ("tool.call.approval.requested", json!({ "call_id": "run1:2", "name": "shell.exec", "input": { "cmd": "ls" }, "parent": "run1", "script": script })),
+            (
+                "tool.call.requested",
+                json!({ "call_id": "run1:1", "name": "fs.read", "input": { "path": "a" }, "parent": "run1" }),
+            ),
+            (
+                "tool.call.finished",
+                json!({ "call_id": "run1:1", "status": "ok", "output": "a" }),
+            ),
+            (
+                "tool.call.requested",
+                json!({ "call_id": "run1:2", "name": "shell.exec", "input": { "cmd": "ls" }, "parent": "run1" }),
+            ),
+            (
+                "tool.call.approval.requested",
+                json!({ "call_id": "run1:2", "name": "shell.exec", "input": { "cmd": "ls" }, "parent": "run1", "script": script }),
+            ),
         ];
         h.root.update(cx, |root, cx| {
             for (i, (topic, payload)) in events.into_iter().enumerate() {
-                root.receive(Update::Event("s".into(), event(i as u64 + 2, topic, payload)), cx);
+                root.receive(
+                    Update::Event("s".into(), event(i as u64 + 2, topic, payload)),
+                    cx,
+                );
             }
         });
         paint(cx);
@@ -4332,18 +4347,33 @@ mod tests {
             }
         });
         assert_eq!(label, "script · 2 calls");
-        assert!(cx.debug_bounds("calls-run1").is_some(), "the collapsed row reads the label");
-        assert!(cx.debug_bounds("call-run1:1").is_none(), "nested rows hidden");
+        assert!(
+            cx.debug_bounds("calls-run1").is_some(),
+            "the collapsed row reads the label"
+        );
+        assert!(
+            cx.debug_bounds("call-run1:1").is_none(),
+            "nested rows hidden"
+        );
         assert!(cx.debug_bounds("call-run1:2").is_none());
         let row = cx.debug_bounds("call-run1").unwrap();
         cx.simulate_click(row.center(), Modifiers::none());
         paint(cx);
-        assert!(cx.debug_bounds("call-run1:1").is_some(), "expanded: run1:1 shows");
-        assert!(cx.debug_bounds("call-run1:2").is_some(), "expanded: run1:2 shows");
+        assert!(
+            cx.debug_bounds("call-run1:1").is_some(),
+            "expanded: run1:1 shows"
+        );
+        assert!(
+            cx.debug_bounds("call-run1:2").is_some(),
+            "expanded: run1:2 shows"
+        );
         let child = cx.debug_bounds("call-run1:1").unwrap();
         cx.simulate_click(child.center(), Modifiers::none());
         paint(cx);
-        assert!(h.root.read_with(cx, |r, _| r.expanded.contains("run1:1")), "a child expands");
+        assert!(
+            h.root.read_with(cx, |r, _| r.expanded.contains("run1:1")),
+            "a child expands"
+        );
     }
 
     #[gpui::test]
@@ -4351,13 +4381,21 @@ mod tests {
         let (mut h, cx) = open(cx);
         running(&h.root, cx);
         code_mode(&h, cx);
-        assert!(cx.debug_bounds("approval-from-script").is_some(), "from script line");
+        assert!(
+            cx.debug_bounds("approval-from-script").is_some(),
+            "from script line"
+        );
         let toggle = cx.debug_bounds("approval-script-toggle").unwrap();
         cx.simulate_click(toggle.center(), Modifiers::none());
         paint(cx);
-        assert!(h.root.read_with(cx, |r, _| r.expanded.contains("script-run1:2")));
+        assert!(
+            h.root
+                .read_with(cx, |r, _| r.expanded.contains("script-run1:2"))
+        );
         h.sent();
-        let stop = cx.debug_bounds("approval-deny-stop").expect("Deny and stop");
+        let stop = cx
+            .debug_bounds("approval-deny-stop")
+            .expect("Deny and stop");
         cx.simulate_click(stop.center(), Modifiers::none());
         assert_eq!(
             h.sent(),

@@ -191,7 +191,10 @@ impl ToolCall {
 
 /// The first non-empty line of `s`, trimmed.
 pub fn first_line(s: &str) -> &str {
-    s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
 }
 
 #[derive(Debug, Clone, PartialEq)]

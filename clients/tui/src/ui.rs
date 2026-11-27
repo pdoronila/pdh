@@ -899,7 +899,10 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                 ("sessions", "j/k · Enter attach/resume · n new · x stop"),
                 ("plugins", "r reload · u unload · e edit config · l load"),
                 ("log", "j/k · / filter by topic glob · g/G ends"),
-                ("approval", "y approve · n deny · s deny and stop a script · Esc later"),
+                (
+                    "approval",
+                    "y approve · n deny · s deny and stop a script · Esc later",
+                ),
             ];
             let lines: Vec<Line> = keys
                 .iter()

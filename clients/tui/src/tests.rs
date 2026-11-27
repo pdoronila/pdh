@@ -797,5 +797,8 @@ fn a_plain_approval_has_no_deny_and_stop() {
             .any(|a| matches!(a, Action::Approve { stop: true, .. })),
         "{actions:?}"
     );
-    assert!(app.approval().is_some(), "s does not answer a plain approval");
+    assert!(
+        app.approval().is_some(),
+        "s does not answer a plain approval"
+    );
 }

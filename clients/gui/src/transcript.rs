@@ -482,9 +482,12 @@ impl Root {
                     ));
                     if !call.children.is_empty() {
                         body = body.child(
-                            div().pl_4().flex().flex_col().gap_1().children(
-                                call.children.iter().map(|c| self.tool_view(c, cx)),
-                            ),
+                            div()
+                                .pl_4()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .children(call.children.iter().map(|c| self.tool_view(c, cx))),
                         );
                     }
                 }

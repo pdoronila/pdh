@@ -191,7 +191,8 @@ fn codemax_handbacks_and_reviews_are_dividers_and_the_driver_follows() {
 /// run1:1 (fs.read, ok) and run1:2 (shell.exec, which asks).
 fn code_mode_log() -> Vec<Event> {
     use serde_json::json;
-    let script = "const a = await tools.fs.read({path: \"a\"});\nawait tools.shell.exec({cmd: \"ls\"});";
+    let script =
+        "const a = await tools.fs.read({path: \"a\"});\nawait tools.shell.exec({cmd: \"ls\"});";
     let base = fixture().remove(0);
     let steps = [
         ("session.user", json!({ "text": "count it" })),
@@ -231,7 +232,10 @@ fn code_mode_log() -> Vec<Event> {
             json!({ "call_id": "run1:2", "approved": true }),
         ),
         ("tool.call.started", json!({ "call_id": "run1:2" })),
-        ("tool.call.output", json!({ "call_id": "run1:2", "text": "x" })),
+        (
+            "tool.call.output",
+            json!({ "call_id": "run1:2", "text": "x" }),
+        ),
         (
             "tool.call.finished",
             json!({ "call_id": "run1:2", "status": "ok", "output": "x" }),
@@ -277,7 +281,11 @@ fn nested_calls_sit_under_their_code_run() {
     assert_eq!(run.call_id, "run1");
     let ids: Vec<_> = run.children.iter().map(|c| c.call_id.as_str()).collect();
     assert_eq!(ids, ["run1:1", "run1:2"]);
-    assert!(run.children.iter().all(|c| c.parent.as_deref() == Some("run1")));
+    assert!(
+        run.children
+            .iter()
+            .all(|c| c.parent.as_deref() == Some("run1"))
+    );
     assert!(
         run.children
             .iter()

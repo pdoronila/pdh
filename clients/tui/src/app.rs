@@ -1050,10 +1050,10 @@ impl App {
             .turns
             .iter()
             .find(|t| {
-                t.items
-                    .iter()
-                    .any(|i| matches!(i, pdh_client::Item::Tool(c)
-                        if c.call_id == call_id || c.children.iter().any(|k| k.call_id == call_id)))
+                t.items.iter().any(|i| {
+                    matches!(i, pdh_client::Item::Tool(c)
+                        if c.call_id == call_id || c.children.iter().any(|k| k.call_id == call_id))
+                })
             })
             .map(|t| t.number)
     }
