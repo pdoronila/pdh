@@ -442,9 +442,6 @@ fn tool_lines(
                     DIM,
                 )));
             }
-            for child in &call.children {
-                tool_lines(lines, starts, app, selected, child, depth + 1, width);
-            }
         }
         None => {
             for l in wrap(&pretty(&call.input), inner).into_iter().take(20) {
@@ -454,6 +451,11 @@ fn tool_lines(
                 )));
             }
         }
+    }
+    // The calls it made, whatever its input: App::picks lists them while
+    // the call is expanded, so they are drawn under the same rule.
+    for child in &call.children {
+        tool_lines(lines, starts, app, selected, child, depth + 1, width);
     }
     if !call.output.is_empty() {
         lines.push(Line::from(Span::styled(indent("┌ output".into()), DIM)));
@@ -805,8 +807,6 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 fn approval_modal(f: &mut Frame, a: &pdh_client::Approval, from: Option<&str>, area: Rect) {
-    let r = centered(area, 70, if a.parent.is_some() { 13 } else { 12 });
-    f.render_widget(Clear, r);
     let who = match from {
         Some(sub) => format!("Subagent {sub} wants to run "),
         None => "The agent wants to run ".to_owned(),
@@ -865,6 +865,10 @@ fn approval_modal(f: &mut Frame, a: &pdh_client::Approval, from: Option<&str>, a
         ));
         last.spans.push(Span::raw(" later"));
     }
+    // Tall enough for every line (a nested call's script line, a policy
+    // reason, the guard note), so the key line is never cut off.
+    let r = centered(area, 70, (lines.len() as u16 + 2).max(12));
+    f.render_widget(Clear, r);
     f.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
