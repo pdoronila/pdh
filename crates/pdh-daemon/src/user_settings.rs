@@ -9,6 +9,7 @@
 //! - `default_profile`, `aws` (Bedrock's region and profile), `clis` (a
 //!   command per CLI when it is not the one on `PATH`);
 //! - `models`: the `provider/model` ids model pickers show (none: all);
+//! - `code_mode`: new sessions start with code mode on (ADR 0030);
 //! - `[codemax]`: the plan, implement and review models, whether new
 //!   sessions start with codemax on (ADR 0025), its stages and limits, and
 //!   `[codemax.friction]` (ADR 0029).
@@ -37,6 +38,9 @@ pub struct UserSettings {
     /// auto; ADR 0027): the header's mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_mode: Option<String>,
+    /// Code mode on for new sessions (ADR 0030).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub code_mode: bool,
     /// Patch names (or paths) every new session starts with.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub patches: Vec<String>,
@@ -608,9 +612,11 @@ mod tests {
         s.pick(&["openrouter/a".into(), "openrouter/b".into()], true);
         s.codemax.on_by_default = true;
         s.codemax.implement = Some("openrouter/b".into());
+        s.code_mode = true;
         s.save(dir.path()).unwrap();
         let text = std::fs::read_to_string(path(dir.path())).unwrap();
         assert!(text.starts_with("# Written by PDH's Settings page"));
+        assert!(text.contains("code_mode = true"), "{text}");
         let back = UserSettings::load(dir.path()).unwrap();
         assert_eq!(back, s);
         assert_eq!(back.disabled(), ["web-search", "budgets"]);
@@ -624,6 +630,12 @@ mod tests {
         s.set_patch("rust-hooks", false);
         s.set_budgets(&json!({ "daily_budget": null, "ask_to_extend": null }));
         s.pick(&["openrouter/a".into(), "openrouter/b".into()], false);
+        s.code_mode = false;
+        s.codemax = Codemax::default();
+        s.default_profile = None;
+        s.aws = Aws::default();
+        let text = toml::to_string(&s).unwrap();
+        assert!(!text.contains("code_mode"), "off is not written: {text}");
         assert!(s.models.is_empty());
         assert!(s.plugins.is_empty(), "{:?}", s.plugins);
         assert!(s.patches.is_empty());

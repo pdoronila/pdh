@@ -77,6 +77,7 @@ async fn session(client: &Client, profile: &Path, ws: &Path) -> String {
             safe: false,
             agent: None,
             codemax: None,
+            code_mode: None,
         })
         .await
         .unwrap()

@@ -18,6 +18,11 @@
     "instructions": {
       "type": "string",
       "description": "An extra required section (the active agent's instructions)"
+    },
+    "code_mode": {
+      "type": "boolean",
+      "default": false,
+      "description": "Adds a section on batching tool calls with code.run (ADR 0030; set by the session's Code mode switch)"
     }
   }
 }

@@ -70,6 +70,31 @@ impl Run {
         self.event("tool.call.finished", done);
     }
 
+    /// A `code.run` whose script makes `nested` calls (name, input,
+    /// status, result), each with the script's call id as `parent`, then
+    /// finishes with `status`.
+    fn script(&mut self, nested: &[(&str, Value, &str, Value)], status: &str) {
+        self.calls += 1;
+        let id = format!("c{}", self.calls);
+        self.event(
+            "tool.call.requested",
+            json!({ "call_id": id, "name": "code.run", "input": { "script": "..." } }),
+        );
+        for (n, (name, input, st, result)) in nested.iter().enumerate() {
+            let child = format!("{id}:{n}");
+            self.event(
+                "tool.call.requested",
+                json!({ "call_id": child, "name": name, "input": input, "parent": id }),
+            );
+            let mut done = json!({ "call_id": child, "name": name, "status": st });
+            done[if *st == "ok" { "output" } else { "message" }] = result.clone();
+            self.event("tool.call.finished", done);
+        }
+        let mut done = json!({ "call_id": id, "name": "code.run", "status": status });
+        done[if status == "ok" { "output" } else { "message" }] = json!({ "ok": true });
+        self.event("tool.call.finished", done);
+    }
+
     fn edit(&mut self, path: &str, old: &str, new: &str) {
         let input = json!({ "path": path, "old": old, "new": new });
         self.call(
@@ -289,6 +314,73 @@ fn a_success_breaks_the_streak() {
         );
     }
     assert!(run.fired.is_empty());
+}
+
+/// Three missing files probed in one script (ADR 0030 decision 6).
+fn probing_script(run: &mut Run, round: u32) {
+    let nested: Vec<(&str, Value, &str, Value)> = (0..3)
+        .map(|n| {
+            (
+                "fs.read",
+                json!({ "path": format!("missing{round}{n}.rs") }),
+                "error",
+                json!("no such file"),
+            )
+        })
+        .collect();
+    run.script(&nested, "ok");
+}
+
+#[test]
+fn a_script_with_failing_nested_calls_is_one_error_streak_entry() {
+    let mut run = Run::new(json!({ "error_streak": 2, "repeat": 0 }));
+    probing_script(&mut run, 0);
+    assert!(run.fired.is_empty(), "three nested errors are one entry");
+    probing_script(&mut run, 1);
+    assert_eq!(run.signals(), ["error_streak"]);
+    assert_eq!(
+        run.fired[0].evidence["calls"],
+        json!(["code.run", "code.run"])
+    );
+}
+
+#[test]
+fn a_clean_script_breaks_the_streak_and_a_failed_one_counts() {
+    let mut run = Run::new(json!({ "error_streak": 2, "repeat": 0 }));
+    probing_script(&mut run, 0);
+    let read = (
+        "fs.read",
+        json!({ "path": "a.rs" }),
+        "ok",
+        json!("fn a() {}"),
+    );
+    run.script(&[read], "ok");
+    probing_script(&mut run, 1);
+    assert!(run.fired.is_empty(), "the clean script cleared the streak");
+    run.script(&[], "error");
+    assert_eq!(
+        run.signals(),
+        ["error_streak"],
+        "a failed script is an error"
+    );
+}
+
+#[test]
+fn nested_calls_still_count_toward_repeat() {
+    let mut run = Run::new(json!({ "error_streak": 0 }));
+    let same = || {
+        (
+            "fs.read",
+            json!({ "path": "missing.rs" }),
+            "error",
+            json!("no such file"),
+        )
+    };
+    run.script(&[same(), same()], "ok");
+    assert!(run.fired.is_empty());
+    run.script(&[same()], "ok");
+    assert_eq!(run.signals(), ["repeat"]);
+    assert_eq!(run.fired[0].evidence["tool"], "fs.read");
 }
 
 #[test]

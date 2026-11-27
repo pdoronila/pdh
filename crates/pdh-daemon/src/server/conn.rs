@@ -359,6 +359,7 @@ impl Connection {
                             agent: req.agent,
                             toggle_patch: req.toggle_patch,
                             codemax: req.codemax,
+                            code_mode: req.code_mode,
                         },
                     )
                     .await

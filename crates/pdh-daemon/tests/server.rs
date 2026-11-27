@@ -67,6 +67,7 @@ impl Harness {
                 safe: false,
                 agent: None,
                 codemax: None,
+                code_mode: None,
             })
             .await
             .unwrap()
@@ -728,6 +729,7 @@ async fn images_go_to_the_blob_store_and_the_model() {
             safe: false,
             agent: None,
             codemax: None,
+            code_mode: None,
         })
         .await
         .unwrap()
@@ -828,6 +830,7 @@ async fn subagent_sessions_are_listed_under_their_parent() {
             safe: false,
             agent: None,
             codemax: None,
+            code_mode: None,
         })
         .await
         .unwrap()
@@ -1005,6 +1008,7 @@ async fn commands_list_run_and_complete_through_a_wasm_plugin() {
             safe: false,
             agent: None,
             codemax: None,
+            code_mode: None,
         })
         .await
         .unwrap()
@@ -1114,6 +1118,7 @@ async fn the_session_list_answers_while_a_session_is_starting() {
                 safe: false,
                 agent: None,
                 codemax: None,
+                code_mode: None,
             })
             .await
     });
@@ -1345,6 +1350,7 @@ async fn mode_submit_switches_mode_then_runs_the_turn() {
             safe: false,
             agent: None,
             codemax: None,
+            code_mode: None,
         })
         .await
         .unwrap()
@@ -1531,6 +1537,7 @@ async fn plan_mode_plans_then_an_approved_plan_runs() {
             safe: false,
             agent: None,
             codemax: None,
+            code_mode: None,
         })
         .await
         .unwrap()

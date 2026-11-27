@@ -36,6 +36,10 @@ pub struct Settings {
     /// modes to the implement model (both from `settings.toml`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub codemax: bool,
+    /// Code mode (ADR 0030): the `code-mode` patch, `code.run` allowed and
+    /// the prompt hint. Not one of `patches`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub code_mode: bool,
 }
 
 fn ask() -> String {
@@ -53,6 +57,8 @@ pub struct Change {
     pub toggle_patch: Option<String>,
     /// Codemax on or off; turning it on also enters plan mode.
     pub codemax: Option<bool>,
+    /// Code mode on or off.
+    pub code_mode: Option<bool>,
 }
 
 /// Where patches are found by name, first wins: `$PDH_HOME/patches`, then
@@ -102,6 +108,7 @@ impl Settings {
             mode: ask(),
             safe: false,
             codemax: false,
+            code_mode: false,
         })
     }
 
@@ -128,6 +135,9 @@ impl Settings {
                 self.mode = "plan".into();
             }
             self.codemax = on;
+        }
+        if let Some(on) = change.code_mode {
+            self.code_mode = on;
         }
         if let Some(mode) = change.mode {
             if !crate::mode::MODES.contains(&mode.as_str()) {
@@ -163,6 +173,7 @@ impl Settings {
             "agent": self.agent.as_deref().unwrap_or("default"),
             "source": self.source,
             "codemax": self.codemax,
+            "code_mode": self.code_mode,
         })
     }
 }
@@ -204,10 +215,18 @@ pub fn compose(
     };
     // The agent's patches join while it is on (self-improve: selfhost); they
     // are not saved with the session's own patches.
+    // So does code mode's (ADR 0030).
     let mut patches = settings.patches.clone();
-    if let Some(a) = &agent {
+    let mut extra: Vec<&str> = agent
+        .as_ref()
+        .map(|a| a.patches.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    if settings.code_mode {
+        extra.push(CODE_MODE_PATCH);
+    }
+    if !extra.is_empty() {
         let dirs = patch_dirs(home, settings.source.as_deref());
-        for name in &a.patches {
+        for name in extra {
             let p = find_patch(name, &dirs)?;
             if !patches
                 .iter()
@@ -218,8 +237,8 @@ pub fn compose(
         }
     }
     let composed = crate::profile::compose_with(&source, home, &patches, settings.safe)?;
-    // The base is the session without its agent, so without the agent's
-    // patches too.
+    // The base is the session without its agent and code mode, so without
+    // their patches too.
     let base = if patches.len() == settings.patches.len() {
         composed.profile.clone()
     } else {
@@ -236,6 +255,9 @@ pub fn compose(
             crate::user_settings::UserSettings::load(home)?.codemax
         };
         codemax(&mut effective, &picks, home);
+    }
+    if settings.code_mode {
+        code_mode(&mut effective);
     }
     crate::mode::apply(&mut effective, &settings.mode)?;
     Ok(Built {
@@ -329,6 +351,36 @@ fn guard(profile: &mut Profile, picks: &crate::user_settings::Codemax, home: &Pa
     }
 }
 
+/// The patch the Code mode switch mounts (`profiles/patches/code-mode.toml`).
+pub const CODE_MODE_PATCH: &str = "code-mode";
+
+/// Code mode's profile edits (ADR 0030): `code.run` is allowed first in the
+/// policy (decision 4: each nested call is decided on its own), and
+/// prompt-base adds its hint.
+pub fn code_mode(profile: &mut Profile) {
+    if let Some(policy) = profile.plugins.iter_mut().find(|e| e.slot == "policy") {
+        if !policy.config.is_object() {
+            policy.config = json!({});
+        }
+        let mut rules = policy.config["rules"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        rules.insert(0, json!({ "tool": "code.run", "action": "allow" }));
+        policy.config["rules"] = json!(rules);
+    }
+    if let Some(e) = profile
+        .plugins
+        .iter_mut()
+        .find(|e| e.wasm.as_ref().is_some_and(|w| w.ends_with("prompt-base")))
+    {
+        if !e.config.is_object() {
+            e.config = json!({});
+        }
+        e.config["code_mode"] = json!(true);
+    }
+}
+
 /// The guard's slot.
 pub const GUARD: &str = "codemax_guard";
 
@@ -374,6 +426,7 @@ mod tests {
             mode: ask(),
             safe: false,
             codemax: false,
+            code_mode: false,
         };
         let home = dir.path();
         s.apply(
@@ -383,6 +436,7 @@ mod tests {
                 agent: Some("selfhost".into()),
                 toggle_patch: None,
                 codemax: None,
+                code_mode: None,
             },
             home,
         )
@@ -442,6 +496,106 @@ mod tests {
         assert_eq!(s.json()["codemax"], true);
         s.apply(codemax(false), home).unwrap();
         assert_eq!((s.codemax, s.mode.as_str()), (false, "plan"));
+        // Code mode on and off, saved and shown.
+        s.apply(
+            Change {
+                code_mode: Some(true),
+                ..Change::default()
+            },
+            home,
+        )
+        .unwrap();
+        assert!(s.code_mode);
+        assert_eq!(s.json()["code_mode"], true);
+        s.save(dir.path()).unwrap();
+        assert_eq!(Settings::load(dir.path()).unwrap(), s);
+        s.apply(
+            Change {
+                code_mode: Some(false),
+                ..Change::default()
+            },
+            home,
+        )
+        .unwrap();
+        assert_eq!(s.json()["code_mode"], false);
+        s.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+        assert!(!text.contains("code_mode"), "off is not written");
+    }
+
+    /// The Code mode switch (ADR 0030): the code-mode patch while it is on,
+    /// `code.run` allowed first, prompt-base's hint; none of it in the base
+    /// or among the session's own patches.
+    #[test]
+    fn code_mode_mounts_its_patch_while_it_is_on() {
+        let home = tempfile::TempDir::new().unwrap();
+        let dir = home.path();
+        std::fs::create_dir_all(dir.join("patches")).unwrap();
+        std::fs::write(
+            dir.join("patches/code-mode.toml"),
+            "[[plugin]]\nslot = \"code\"\nwasm = \"/d/code-mode\"\n\n\
+             [[plugin]]\nslot = \"registry\"\nconfig = { callable = [\"*\"] }\n",
+        )
+        .unwrap();
+        let source = dir.join("p.toml");
+        std::fs::write(
+            &source,
+            "[[plugin]]\nslot = \"registry\"\nnative = \"tool-registry\"\nconfig = { tools = [\"*\"] }\n\n\
+             [[plugin]]\nslot = \"policy\"\nnative = \"policy\"\n\
+             config = { rules = [{ tool = \"fs.read\", action = \"allow\" }] }\n\n\
+             [[plugin]]\nslot = \"prompt-base\"\nwasm = \"/d/prompt-base\"\n",
+        )
+        .unwrap();
+        let session = dir.join("s");
+        std::fs::create_dir_all(&session).unwrap();
+        let mut s = Settings {
+            source: Some(source),
+            patches: vec![],
+            agent: None,
+            mode: "auto".into(),
+            safe: false,
+            codemax: false,
+            code_mode: true,
+        };
+        let built = compose(&s, &session, dir, None).unwrap();
+        let p = &built.effective;
+        assert_eq!(
+            p.entry("code").unwrap().wasm.as_deref(),
+            Some(Path::new("/d/code-mode"))
+        );
+        let registry = p.entry("registry").unwrap();
+        assert_eq!(registry.native.as_deref(), Some("tool-registry"), "merged");
+        assert_eq!(registry.config["callable"], json!(["*"]));
+        assert_eq!(registry.config["tools"], json!(["*"]));
+        let rules = p.entry("policy").unwrap().config["rules"].clone();
+        assert_eq!(rules[0], json!({ "tool": "code.run", "action": "allow" }));
+        assert_eq!(rules[1]["tool"], "fs.read");
+        assert_eq!(p.entry("prompt-base").unwrap().config["code_mode"], true);
+        assert!(built.base.entry("code").is_none(), "not in the base");
+        assert!(s.patches.is_empty(), "not saved as the session's own");
+
+        s.code_mode = false;
+        let built = compose(&s, &session, dir, None).unwrap();
+        let p = &built.effective;
+        assert!(p.entry("code").is_none());
+        assert!(
+            p.entry("registry")
+                .unwrap()
+                .config
+                .get("callable")
+                .is_none()
+        );
+        assert_eq!(
+            p.entry("policy").unwrap().config["rules"][0]["tool"],
+            "fs.read"
+        );
+        assert!(
+            p.entry("prompt-base")
+                .unwrap()
+                .config
+                .get("code_mode")
+                .is_none()
+        );
     }
 
     #[test]
@@ -564,6 +718,7 @@ config = { models = ["claude-plan/claude-opus-5-5", "commandcode/x"] }
             mode: ask(),
             safe: false,
             codemax: false,
+            code_mode: false,
         };
         let built = compose(&s, &session, dir, None).unwrap();
         assert!(

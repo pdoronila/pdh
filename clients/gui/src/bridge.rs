@@ -653,6 +653,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                         toggle_patch: None,
                         refresh: true,
                         codemax: None,
+                        code_mode: None,
                     })
                     .await;
             }
@@ -683,6 +684,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                     safe: false,
                     agent,
                     codemax,
+                    code_mode: None,
                 })
                 .await
             {

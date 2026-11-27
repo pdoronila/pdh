@@ -424,6 +424,10 @@ pub struct SessionCreate {
     /// on the implement model. `None` takes Settings' default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codemax: Option<bool>,
+    /// Code mode (ADR 0030): `code.run` beside the direct tools. `None`
+    /// takes Settings' default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_mode: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1048,6 +1052,9 @@ pub struct SessionConfigure {
     /// Codemax on or off (ADR 0025); on also enters plan mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codemax: Option<bool>,
+    /// Code mode on or off (ADR 0030).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refresh: bool,
 }

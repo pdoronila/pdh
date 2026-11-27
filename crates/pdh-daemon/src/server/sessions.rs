@@ -722,6 +722,7 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
                         safe: false,
                         agent: spec.agent.clone(),
                         codemax: None,
+                        code_mode: None,
                     },
                     parent,
                 )
@@ -1010,6 +1011,7 @@ impl Sessions {
                 safe: false,
                 agent: None,
                 codemax: None,
+                code_mode: None,
             })
             .await?;
         std::fs::write(
@@ -1213,6 +1215,8 @@ impl Sessions {
             crate::user_settings::UserSettings::load(&self.config.home)?
         };
         let codemax = req.codemax.unwrap_or(user.codemax.on_by_default);
+        // Code mode (ADR 0030) mounts a patch, so `--safe` leaves it off.
+        let code_mode = !safe && req.code_mode.unwrap_or(user.code_mode);
         // Patches switched on in Settings (ADR 0024) join every new session.
         let mut patches = req.patches.clone();
         if !safe {
@@ -1246,6 +1250,7 @@ impl Sessions {
             },
             safe,
             codemax,
+            code_mode,
         };
         let mut built =
             crate::settings::compose(&settings, &dir, &self.config.home, Some(&req.workspace))?;

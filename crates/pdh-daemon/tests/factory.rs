@@ -157,6 +157,7 @@ async fn checks_and_a_review_gate_the_merge() {
             safe: false,
             agent: None,
             codemax: None,
+            code_mode: None,
         })
         .await
         .unwrap()

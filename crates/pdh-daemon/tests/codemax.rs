@@ -140,6 +140,7 @@ impl Rig {
                 safe: false,
                 agent: None,
                 codemax: Some(true),
+                code_mode: None,
             })
             .await
             .unwrap();
@@ -152,6 +153,7 @@ impl Rig {
                 agent: None,
                 toggle_patch: None,
                 codemax: None,
+                code_mode: None,
                 refresh: false,
             })
             .await

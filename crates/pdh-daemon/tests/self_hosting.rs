@@ -375,6 +375,7 @@ async fn pdh_blocks_a_worse_change_then_ships_a_kernel_feature_and_survives_its_
             safe: false,
             agent: None,
             codemax: None,
+            code_mode: None,
         })
         .await
         .unwrap()

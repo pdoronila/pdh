@@ -532,6 +532,7 @@ async fn perform(
                         safe: std::env::var("PDH_SAFE").is_ok_and(|v| v == "1"),
                         agent: None,
                         codemax: None,
+                        code_mode: None,
                     })
                     .await;
                 let _ = tx.send(match r {

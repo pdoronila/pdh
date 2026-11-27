@@ -228,6 +228,11 @@ struct Turn {
     budget_fired: bool,
     /// call_id → (name, input, watched)
     calls: HashMap<String, (String, Value, bool)>,
+    /// A nested call's `code.run` (ADR 0030): call_id → parent call_id.
+    parents: HashMap<String, String>,
+    /// `code.run` calls with a nested call that errored; one error_streak
+    /// entry when the script finishes (ADR 0030 decision 6).
+    nested_errors: HashSet<String>,
     /// (name, input hash, result hash) → times, since the last edit
     results: HashMap<(String, u64, u64), u32>,
     changes: Vec<Change>,
@@ -244,6 +249,7 @@ impl Turn {
         self.edits_since_pass.clear();
         self.failures.clear();
         self.errors.clear();
+        self.nested_errors.clear();
     }
 }
 
@@ -741,6 +747,9 @@ impl Guard {
             self.proposed = Some(plan.to_owned());
         }
         let t = self.turn.as_mut()?;
+        if let Some(parent) = p["parent"].as_str() {
+            t.parents.insert(id.clone(), parent.to_owned());
+        }
         t.calls.insert(id, (name.clone(), input.clone(), watched));
         if !watched || !self.watching_open() {
             return None;
@@ -758,19 +767,34 @@ impl Guard {
 
     fn finished(&mut self, seq: u64, p: &Value) -> Option<Escalation> {
         let id = p["call_id"].as_str().unwrap_or("");
-        let (name, input, watched) = self.turn.as_mut()?.calls.remove(id)?;
+        let status = p["status"].as_str().unwrap_or("error");
+        let failed = matches!(status, "error" | "blocked");
+        let t = self.turn.as_mut()?;
+        let (name, input, watched) = t.calls.remove(id)?;
+        // A script's nested calls are one error_streak entry, its own
+        // (ADR 0030 decision 6): a nested error marks the script, and the
+        // script's finish counts it.
+        let parent = t.parents.remove(id);
+        if let Some(parent) = &parent
+            && failed
+        {
+            t.nested_errors.insert(parent.clone());
+        }
+        let failed = t.nested_errors.remove(id) || failed;
         if !watched || !self.watching_open() || name == "codemax.escalate" {
             return None;
         }
-        let status = p["status"].as_str().unwrap_or("error");
         let result = if p.get("output").is_some_and(|o| !o.is_null()) {
             &p["output"]
         } else {
             &p["message"]
         };
         // The first signal to fire hands back.
-        let fired = self
-            .error_streak(&name, status, result)
+        let streak = match parent {
+            Some(_) => None,
+            None => self.error_streak(&name, failed, result),
+        };
+        let fired = streak
             .or_else(|| self.repeat(&name, &input, status, result))
             .or_else(|| self.churn(&name, &input, status))
             .or_else(|| self.check(&name, &input, status, result));
@@ -778,15 +802,17 @@ impl Guard {
         self.fire(signal, evidence, seq)
     }
 
+    /// `failed`: the call ended in an error or was blocked, or (a script)
+    /// one of its nested calls did.
     fn error_streak(
         &mut self,
         name: &str,
-        status: &str,
+        failed: bool,
         result: &Value,
     ) -> Option<(&'static str, Value)> {
         let limit = self.cfg.error_streak;
         let t = self.turn.as_mut()?;
-        if !matches!(status, "error" | "blocked") {
+        if !failed {
             t.errors.clear();
             return None;
         }

@@ -52,6 +52,7 @@ fn every_method_round_trips() {
                 safe: false,
                 agent: None,
                 codemax: None,
+                code_mode: None,
             }
             .into(),
             json!({"method":"session.create","params":{"profile":"profiles/test/mock.toml","workspace":"/ws","env":{"K":"v"}}}),

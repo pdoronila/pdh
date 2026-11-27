@@ -86,6 +86,7 @@ impl Rig {
                 safe: false,
                 agent: None,
                 codemax: None,
+                code_mode: None,
             })
             .await
             .unwrap()

@@ -18,7 +18,7 @@ const USAGE: &str = "usage:
   pdh [--safe] <command>    (--safe: built-in plugins only)
   pdh daemon [stop|status|info]   (env PDH_DAEMON_PARENT_PID=<pid>: stop when that process ends; for tests)
   pdh version [--json]
-  pdh run --profile <name|path> [--agent <name>] [--codemax] [--workspace <dir>] [--patch <file>]... [--resume <id>] [--yes] \"prompt\"
+  pdh run --profile <name|path> [--agent <name>] [--codemax] [--code-mode] [--workspace <dir>] [--patch <file>]... [--resume <id>] [--yes] \"prompt\"
   pdh run --in-process [--session <dir> | --resume <dir>] ...   (no daemon)
   pdh tui | pdh gui           (clients; cargo build -p pdh-tui / -p pdh-gui first)
   pdh log tail|tree|list|search|stats|verify|export [<session>|last] ...   (pdh log help)
@@ -109,6 +109,8 @@ struct RunArgs {
     agent: Option<String>,
     /// Codemax (ADR 0025); `--profile codemaxing` is `coding` with it on.
     codemax: Option<bool>,
+    /// Code mode (ADR 0030): `code.run` beside the direct tools.
+    code_mode: Option<bool>,
     prompt: String,
 }
 
@@ -123,6 +125,7 @@ fn run_args(args: &[String]) -> Result<RunArgs> {
         patches: Vec::new(),
         agent: None,
         codemax: None,
+        code_mode: None,
         prompt: String::new(),
     };
     let mut prompt = None;
@@ -141,6 +144,7 @@ fn run_args(args: &[String]) -> Result<RunArgs> {
             "--yes" => out.yes = true,
             "--agent" => out.agent = Some(value()?.clone()),
             "--codemax" => out.codemax = Some(true),
+            "--code-mode" => out.code_mode = Some(true),
             "--in-process" => out.in_process = true,
             "--patch" => out.patches.push(std::path::absolute(value()?)?),
             flag if flag.starts_with("--") => bail!("unknown flag {flag}\n{USAGE}"),
@@ -279,6 +283,7 @@ async fn run_client(args: RunArgs) -> Result<()> {
                     safe: profile::safe_mode(),
                     agent: args.agent.clone(),
                     codemax: args.codemax,
+                    code_mode: args.code_mode,
                 })
                 .await?;
             created.session_id

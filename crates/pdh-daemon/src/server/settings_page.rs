@@ -106,6 +106,7 @@ impl Sessions {
             "codemax_stats": crate::settings::codemax_stats(home, None),
             "general": { "default_profile": s.default_profile.clone().unwrap_or_else(|| "coding".into()),
                          "default_mode": s.default_mode.clone().unwrap_or_else(|| "ask".into()),
+                         "code_mode": s.code_mode,
                          "profiles": profiles, "aws": s.aws, "clis": s.clis, "local": s.local },
             "file": crate::user_settings::path(home),
         }))
@@ -197,6 +198,11 @@ impl Sessions {
             if let Some(p) = aws.get("profile") {
                 s.aws.profile = text(p);
             }
+        }
+        if let Some(on) = general.get("code_mode") {
+            s.code_mode = on.as_bool().ok_or_else(|| {
+                DaemonError::Profile(format!("code_mode is true or false, not {on}"))
+            })?;
         }
         let codemax_changed = match general.get("codemax") {
             Some(c) => {
@@ -434,7 +440,8 @@ fn patches_of(home: &Path, profile: Option<&Path>, s: &UserSettings) -> Vec<Valu
             let Some(name) = f.file_stem().map(|n| n.to_string_lossy().into_owned()) else {
                 continue;
             };
-            if !seen.insert(name.clone()) {
+            // Code mode has its own switch (`general.code_mode`).
+            if name == crate::settings::CODE_MODE_PATCH || !seen.insert(name.clone()) {
                 continue;
             }
             let about = std::fs::read_to_string(&f)

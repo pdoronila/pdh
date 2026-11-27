@@ -1,0 +1,22 @@
+# Code mode (ADR 0030): code.run beside the direct tools. The model writes a
+# short JavaScript script whose tools.* calls go back through the registry
+# (policy, approvals and the log as for any call); only the script's final
+# value returns to the model.
+#
+# Turned on per session by the Code mode switch (Settings, the header chip),
+# /codemode, or `pdh run --code-mode`; a session doesn't save it among its
+# own patches. code.run itself is allowed: each nested call is decided on its
+# own.
+
+[[plugin]]
+slot = "code"
+wasm = "../../plugins-dist/code-mode"
+# Defaults:
+# config = { timeout_s = 120, max_calls = 50, parallel = 8, max_output_bytes = 32768 }
+
+# The tools a script may call (globs; the registry's config, merged into its
+# slot). Guarded tools, code.run, agent.run, plan.submit, codemax.* and self.*
+# are never callable.
+[[plugin]]
+slot = "registry"
+config = { callable = ["*"] }

@@ -260,6 +260,7 @@ async fn codemax_routes_by_mode_and_pickers_show_ticked_models() {
             safe: false,
             agent: None,
             codemax: Some(true),
+            code_mode: None,
         })
         .await
         .unwrap();
@@ -300,6 +301,7 @@ async fn codemax_routes_by_mode_and_pickers_show_ticked_models() {
             agent: None,
             toggle_patch: None,
             codemax: None,
+            code_mode: None,
             refresh: false,
         })
         .await
@@ -315,6 +317,7 @@ async fn codemax_routes_by_mode_and_pickers_show_ticked_models() {
             agent: None,
             toggle_patch: None,
             codemax: Some(false),
+            code_mode: None,
             refresh: false,
         })
         .await
@@ -437,6 +440,7 @@ async fn codemax_stages_reach_new_and_open_sessions() {
             safe: false,
             agent: None,
             codemax: Some(true),
+            code_mode: None,
         })
         .await
         .unwrap();
@@ -514,6 +518,7 @@ async fn the_default_mode_applies_to_open_and_new_sessions() {
         safe: false,
         agent: None,
         codemax: None,
+        code_mode: None,
     };
     let mode = |id: String| {
         let client = &client;
@@ -605,5 +610,128 @@ async fn a_local_model_server_becomes_a_provider_for_new_sessions() {
             .any(|m| m["provider"] == "local" && m["context_window"] == 128_000),
         "{models:?}"
     );
+    daemon.shutdown().await;
+}
+
+/// Code mode (ADR 0030): on in `settings.toml`, a new session starts with
+/// it and its profile mounts the code-mode patch; `session.configure
+/// {code_mode: false}` takes it out again. The page shows and saves it.
+#[tokio::test(flavor = "multi_thread")]
+async fn code_mode_from_settings_mounts_the_patch_and_configure_removes_it() {
+    let home = TempDir::new().unwrap();
+    let ws = workspace("sample-repo");
+    // The repo's patch, pointed at the test build.
+    let patch = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles/patches/code-mode.toml"),
+    )
+    .unwrap()
+    .replace("../../plugins-dist", &dist().display().to_string());
+    std::fs::create_dir_all(home.path().join("patches")).unwrap();
+    std::fs::write(home.path().join("patches/code-mode.toml"), patch).unwrap();
+    std::fs::write(home.path().join("settings.toml"), "code_mode = true\n").unwrap();
+    let socket = home.path().join("d.sock");
+    let daemon = Daemon::serve(ServeOptions {
+        config: DaemonConfig {
+            home: home.path().to_owned(),
+            token: TOKEN.into(),
+            redaction_key: Some([9; 32]),
+            safe: false,
+            credentials: None,
+        },
+        socket: Some(socket.clone()),
+        websocket: false,
+        write_runtime_info: false,
+    })
+    .await
+    .unwrap();
+    let (client, _notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
+    let page = client.call(proto::SettingsGet {}).await.unwrap();
+    assert_eq!(page["general"]["code_mode"], true);
+    assert!(
+        !page["patches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "code-mode"),
+        "its own switch, not a patch to tick"
+    );
+
+    let created = client
+        .call(proto::SessionCreate {
+            profile: mock_profile(home.path()),
+            workspace: ws.path().to_owned(),
+            env: Default::default(),
+            title: None,
+            patches: Vec::new(),
+            safe: false,
+            agent: None,
+            codemax: None,
+            code_mode: None,
+        })
+        .await
+        .unwrap();
+    let id = created.session_id.clone();
+    let settings = client
+        .call(proto::SessionSettings {
+            session_id: id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(settings["code_mode"], true);
+    assert_eq!(settings["patches"], json!([]), "not one of its own patches");
+    let profile = || -> pdh_daemon::profile::Profile {
+        let path = created.log.parent().unwrap().join("profile.toml");
+        toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let p = profile();
+    assert!(
+        p.entry("code")
+            .and_then(|e| e.wasm.as_ref())
+            .is_some_and(|w| w.ends_with("code-mode")),
+        "the code slot"
+    );
+    assert_eq!(
+        p.entry("registry").unwrap().config["callable"],
+        json!(["*"])
+    );
+    assert_eq!(
+        p.entry("policy").unwrap().config["rules"][0],
+        json!({ "tool": "code.run", "action": "allow" })
+    );
+    assert_eq!(p.entry("prompt-base").unwrap().config["code_mode"], true);
+
+    let settings = client
+        .call(proto::SessionConfigure {
+            session_id: id.clone(),
+            code_mode: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(settings["code_mode"], false);
+    let p = profile();
+    assert!(p.entry("code").is_none(), "unmounted");
+    assert_ne!(
+        p.entry("policy").unwrap().config["rules"][0]["tool"],
+        "code.run"
+    );
+    assert!(
+        p.entry("prompt-base")
+            .unwrap()
+            .config
+            .get("code_mode")
+            .is_none()
+    );
+
+    // Off for new sessions from the page.
+    let page = client
+        .call(proto::SettingsGeneral {
+            general: json!({ "code_mode": false }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(page["general"]["code_mode"], false);
+    let saved = std::fs::read_to_string(home.path().join("settings.toml")).unwrap();
+    assert!(!saved.contains("code_mode"), "{saved}");
     daemon.shutdown().await;
 }
