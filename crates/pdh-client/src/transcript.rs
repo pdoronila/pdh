@@ -28,8 +28,9 @@ pub struct Transcript {
     pub view_meta: BTreeMap<(String, String), ViewMeta>,
     /// Messages waiting for the next turn: (queue id, text), oldest first.
     pub queued: Vec<(String, String)>,
-    /// Where each call sits: (turn index, item index).
-    calls: HashMap<String, (usize, usize)>,
+    /// Where each call sits: (turn index, item index, index among the
+    /// item's children for a call nested under a `code.run`).
+    calls: HashMap<String, (usize, usize, Option<usize>)>,
     /// Who drives the turn under codemax (ADR 0029), for the header chip.
     pub codemax: Driver,
     /// The model the last request went to, as `provider/model`.
@@ -147,6 +148,10 @@ pub struct ToolCall {
     pub replayed: bool,
     /// Time in the call's `hook@1` hooks (before + after, ms), when any ran.
     pub hooks_ms: Option<i64>,
+    /// The `code.run` call this one was made from (ADR 0030), if any.
+    pub parent: Option<String>,
+    /// The calls a `code.run` script made, in request order.
+    pub children: Vec<ToolCall>,
 }
 
 impl ToolCall {
@@ -163,6 +168,30 @@ impl ToolCall {
             .map(str::to_owned)
             .unwrap_or_else(|| self.input.to_string())
     }
+
+    /// The script of a `code.run` call (or of any call with nested calls).
+    pub fn script(&self) -> Option<&str> {
+        if self.children.is_empty() && self.name != "code.run" {
+            return None;
+        }
+        self.input.get("script").and_then(Value::as_str)
+    }
+
+    /// The script's first non-empty line.
+    pub fn script_first_line(&self) -> Option<&str> {
+        self.script().map(first_line)
+    }
+
+    /// "script · N calls", the collapsed summary of a script call.
+    pub fn calls_label(&self) -> String {
+        let n = self.children.len();
+        format!("script · {n} call{}", if n == 1 { "" } else { "s" })
+    }
+}
+
+/// The first non-empty line of `s`, trimmed.
+pub fn first_line(s: &str) -> &str {
+    s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("")
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -177,6 +206,17 @@ pub struct Approval {
     pub approved: Option<bool>,
     /// Changes PDH itself (promote, rollback): only a person may approve.
     pub guarded: bool,
+    /// The `code.run` call a nested call came from (ADR 0030).
+    pub parent: Option<String>,
+    /// That call's script, while it runs.
+    pub script: Option<String>,
+}
+
+impl Approval {
+    /// The script's first non-empty line, for "from script `…`".
+    pub fn script_first_line(&self) -> Option<&str> {
+        self.script.as_deref().map(first_line)
+    }
 }
 
 /// A handback's evidence on one line: `key value` pairs by key (the same
@@ -205,6 +245,17 @@ fn clip(s: &str, max: usize) -> String {
         s.to_owned()
     } else {
         format!("{}…", s.chars().take(max).collect::<String>())
+    }
+}
+
+/// Marks a call and its nested calls cancelled if they are still open.
+fn cancel_open(call: &mut ToolCall, ts: DateTime<Utc>) {
+    if call.status.is_none() {
+        call.status = Some("cancelled".into());
+        call.finished = Some(ts);
+    }
+    for c in &mut call.children {
+        cancel_open(c, ts);
     }
 }
 
@@ -340,15 +391,37 @@ impl Transcript {
                     finished: None,
                     replayed: false,
                     hooks_ms: None,
+                    parent: str_of(&p["parent"]),
+                    children: Vec::new(),
                 };
                 let id = call.call_id.clone();
+                // A nested call goes under its (known, top-level) parent.
+                let parent_at = call
+                    .parent
+                    .as_deref()
+                    .and_then(|p| self.calls.get(p))
+                    .filter(|at| at.2.is_none())
+                    .copied();
+                if let Some((t, i, _)) = parent_at
+                    && let Some(Item::Tool(parent)) =
+                        self.turns.get_mut(t).and_then(|turn| turn.items.get_mut(i))
+                {
+                    parent.children.push(call);
+                    let at = (t, i, Some(parent.children.len() - 1));
+                    self.calls.insert(id, at);
+                    return true;
+                }
                 // A step's streaming text ends where its tool calls begin.
                 if let Some(Item::Text { streaming, .. }) = self.streaming_text() {
                     *streaming = false;
                 }
                 let items = self.items();
                 items.push(Item::Tool(Box::new(call)));
-                let at = (self.turns.len().saturating_sub(1), self.items().len() - 1);
+                let at = (
+                    self.turns.len().saturating_sub(1),
+                    self.items().len() - 1,
+                    None,
+                );
                 self.calls.insert(id, at);
             }
             "tool.call.policy" => {
@@ -368,6 +441,8 @@ impl Transcript {
                     seq: event.seq,
                     approved: None,
                     guarded: p["guarded"] == true,
+                    parent: str_of(&p["parent"]),
+                    script: str_of(&p["script"]),
                 };
                 self.pending
                     .insert(approval.call_id.clone(), approval.clone());
@@ -463,10 +538,7 @@ impl Transcript {
                     turn.finished = Some(event.ts);
                     for item in &mut turn.items {
                         match item {
-                            Item::Tool(call) if call.status.is_none() => {
-                                call.status = Some("cancelled".into());
-                                call.finished = Some(event.ts);
-                            }
+                            Item::Tool(call) => cancel_open(call, event.ts),
                             Item::Text { streaming, .. } => *streaming = false,
                             _ => {}
                         }
@@ -610,9 +682,12 @@ impl Transcript {
     }
 
     fn call(&mut self, call_id: &Value) -> Option<&mut ToolCall> {
-        let (t, i) = *self.calls.get(call_id.as_str()?)?;
+        let (t, i, child) = *self.calls.get(call_id.as_str()?)?;
         match self.turns.get_mut(t)?.items.get_mut(i)? {
-            Item::Tool(call) => Some(call),
+            Item::Tool(call) => match child {
+                None => Some(call),
+                Some(c) => call.children.get_mut(c),
+            },
             _ => None,
         }
     }

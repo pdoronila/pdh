@@ -186,3 +186,176 @@ fn codemax_handbacks_and_reviews_are_dividers_and_the_driver_follows() {
         ]
     );
 }
+
+/// A code-mode turn (ADR 0030): `code.run` run1 makes two nested calls,
+/// run1:1 (fs.read, ok) and run1:2 (shell.exec, which asks).
+fn code_mode_log() -> Vec<Event> {
+    use serde_json::json;
+    let script = "const a = await tools.fs.read({path: \"a\"});\nawait tools.shell.exec({cmd: \"ls\"});";
+    let base = fixture().remove(0);
+    let steps = [
+        ("session.user", json!({ "text": "count it" })),
+        ("model.request", json!({ "model": "m" })),
+        (
+            "session.assistant",
+            json!({ "text": "", "tool_calls": [{ "call_id": "run1", "name": "code.run" }] }),
+        ),
+        (
+            "tool.call.requested",
+            json!({ "call_id": "run1", "name": "code.run", "input": { "script": script } }),
+        ),
+        ("tool.call.started", json!({ "call_id": "run1" })),
+        (
+            "tool.call.requested",
+            json!({ "call_id": "run1:1", "name": "fs.read", "input": { "path": "a" }, "parent": "run1" }),
+        ),
+        ("tool.call.started", json!({ "call_id": "run1:1" })),
+        (
+            "tool.call.finished",
+            json!({ "call_id": "run1:1", "status": "ok", "output": "a\nb" }),
+        ),
+        (
+            "tool.call.requested",
+            json!({ "call_id": "run1:2", "name": "shell.exec", "input": { "cmd": "ls" }, "parent": "run1" }),
+        ),
+        (
+            "tool.call.policy",
+            json!({ "call_id": "run1:2", "decision": "ask" }),
+        ),
+        (
+            "tool.call.approval.requested",
+            json!({ "call_id": "run1:2", "name": "shell.exec", "input": { "cmd": "ls" }, "parent": "run1", "script": script }),
+        ),
+        (
+            "tool.call.approval.resolved",
+            json!({ "call_id": "run1:2", "approved": true }),
+        ),
+        ("tool.call.started", json!({ "call_id": "run1:2" })),
+        ("tool.call.output", json!({ "call_id": "run1:2", "text": "x" })),
+        (
+            "tool.call.finished",
+            json!({ "call_id": "run1:2", "status": "ok", "output": "x" }),
+        ),
+        (
+            "tool.call.finished",
+            json!({ "call_id": "run1", "status": "ok", "output": { "value": 2 } }),
+        ),
+        ("session.turn.finished", json!({})),
+    ];
+    steps
+        .into_iter()
+        .enumerate()
+        .map(|(i, (topic, payload))| {
+            let mut e = base.clone();
+            e.seq = i as u64 + 1;
+            e.ts = base.ts + chrono::Duration::milliseconds(i as i64 * 100);
+            e.topic = topic.into();
+            e.payload = payload;
+            e
+        })
+        .collect()
+}
+
+fn tools_of(t: &Transcript) -> Vec<&pdh_client::ToolCall> {
+    t.turns
+        .iter()
+        .flat_map(|turn| &turn.items)
+        .filter_map(|i| match i {
+            Item::Tool(c) => Some(&**c),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn nested_calls_sit_under_their_code_run() {
+    let events = code_mode_log();
+    let t = Transcript::from_events(&events);
+    let tools = tools_of(&t);
+    assert_eq!(tools.len(), 1, "nested calls are not items");
+    let run = tools[0];
+    assert_eq!(run.call_id, "run1");
+    let ids: Vec<_> = run.children.iter().map(|c| c.call_id.as_str()).collect();
+    assert_eq!(ids, ["run1:1", "run1:2"]);
+    assert!(run.children.iter().all(|c| c.parent.as_deref() == Some("run1")));
+    assert!(
+        run.children
+            .iter()
+            .all(|c| c.status.as_deref() == Some("ok"))
+    );
+    assert_eq!(run.children[1].output, "x\n");
+    assert_eq!(run.calls_label(), "script · 2 calls");
+    assert_eq!(
+        run.script_first_line(),
+        Some("const a = await tools.fs.read({path: \"a\"});")
+    );
+    assert_eq!(run.children[0].script(), None);
+    assert!(t.pending.is_empty());
+
+    // Up to the ask, the nested approval is pending, with its script.
+    let ask = events
+        .iter()
+        .position(|e| e.topic == "tool.call.approval.requested")
+        .unwrap();
+    let t = Transcript::from_events(&events[..=ask]);
+    let a = t.pending.get("run1:2").unwrap();
+    assert_eq!(a.parent.as_deref(), Some("run1"));
+    assert!(a.script.as_deref().unwrap().contains("tools.shell.exec"));
+    assert_eq!(
+        a.script_first_line(),
+        Some("const a = await tools.fs.read({path: \"a\"});")
+    );
+    let child = &tools_of(&t)[0].children[1];
+    assert_eq!(child.approval.as_ref().unwrap().approved, None);
+    assert_eq!(child.policy.as_ref().unwrap().0, "ask");
+}
+
+#[test]
+fn a_call_with_an_unknown_parent_stays_top_level() {
+    let mut events = code_mode_log();
+    for e in &mut events {
+        if e.payload["parent"] == "run1" {
+            e.payload["parent"] = "gone".into();
+        }
+    }
+    let t = Transcript::from_events(&events);
+    let ids: Vec<_> = tools_of(&t).iter().map(|c| c.call_id.as_str()).collect();
+    assert_eq!(ids, ["run1", "run1:1", "run1:2"]);
+}
+
+#[test]
+fn a_cancel_marks_nested_calls_cancelled() {
+    let mut events = code_mode_log();
+    let ask = events
+        .iter()
+        .position(|e| e.topic == "tool.call.approval.requested")
+        .unwrap();
+    events.truncate(ask + 1);
+    let mut cancel = events.last().unwrap().clone();
+    cancel.seq += 1;
+    cancel.topic = "session.turn.cancelled".into();
+    cancel.payload = serde_json::json!({ "turn": 1 });
+    events.push(cancel);
+    let t = Transcript::from_events(&events);
+    assert!(t.pending.is_empty());
+    let run = tools_of(&t)[0];
+    assert_eq!(run.status.as_deref(), Some("cancelled"));
+    assert_eq!(run.children[0].status.as_deref(), Some("ok"));
+    assert_eq!(run.children[1].status.as_deref(), Some("cancelled"));
+}
+
+proptest! {
+    /// The code-mode log, split into backlog and live with any overlap,
+    /// equals the whole.
+    #[test]
+    fn code_mode_split_and_overlap_never_change_the_result(cut in 0usize..20, back in 0usize..20) {
+        let events = code_mode_log();
+        let cut = cut.min(events.len());
+        let whole = Transcript::from_events(&events);
+        let mut t = Transcript::from_events(&events[..cut]);
+        for e in &events[cut.saturating_sub(back)..] {
+            t.apply(e);
+        }
+        prop_assert_eq!(t, whole);
+    }
+}
