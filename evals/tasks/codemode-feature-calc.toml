@@ -1,0 +1,15 @@
+# Code mode (ADR 0030): the feature-calc work with code mode on and off.
+# `compare = true` runs it twice: `codemode-feature-calc-on` (code.run
+# allowed; plays `mock`, whose scripts read both files in parallel and run
+# the tests) and `codemode-feature-calc-off` (direct tools; plays `mock_off`).
+# The table compares the two; the -on golden is the nested-call golden.
+[task]
+fixture = "evals/fixtures/calc-feature"
+prompt = "Add a sub() function to calc.sh so test.sh passes"
+check = ["sh", "test.sh"]
+kind = "codemode"
+mock = "codemode-feature-calc.mock.json"
+
+[task.code_mode]
+compare = true
+mock_off = "codemode-feature-calc.off.mock.json"

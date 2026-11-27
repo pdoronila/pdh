@@ -1,0 +1,47 @@
+{
+  "responses": [
+    {
+      "text": "Reading calc.sh and the test.",
+      "tool_calls": [
+        {
+          "name": "fs.read",
+          "input": {
+            "path": "calc.sh"
+          }
+        },
+        {
+          "name": "fs.read",
+          "input": {
+            "path": "test.sh"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Adding sub().",
+      "tool_calls": [
+        {
+          "name": "fs.write",
+          "input": {
+            "path": "calc.sh",
+            "content": "#!/bin/sh\n# Tiny calculator library (eval fixture: a missing feature).\n\nadd() {\n  echo $(( $1 + $2 ))\n}\n\nsub() {\n  echo $(( $1 - $2 ))\n}\n"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Running the tests.",
+      "tool_calls": [
+        {
+          "name": "shell.exec",
+          "input": {
+            "cmd": "sh test.sh"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Added sub() to calc.sh; sh test.sh passes."
+    }
+  ]
+}

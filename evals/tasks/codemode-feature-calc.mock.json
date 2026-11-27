@@ -1,0 +1,41 @@
+{
+  "responses": [
+    {
+      "text": "Reading calc.sh and the test in one script.",
+      "tool_calls": [
+        {
+          "name": "code.run",
+          "input": {
+            "script": "const [c, t] = await Promise.all([tools.fs.read({ path: \"calc.sh\" }), tools.fs.read({ path: \"test.sh\" })]);\nreturn { has_sub: c.content.includes(\"sub()\"), tests: t.content.split(\"\\n\").filter(l => l.startsWith(\"check \")) };"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Adding sub().",
+      "tool_calls": [
+        {
+          "name": "fs.write",
+          "input": {
+            "path": "calc.sh",
+            "content": "#!/bin/sh\n# Tiny calculator library (eval fixture: a missing feature).\n\nadd() {\n  echo $(( $1 + $2 ))\n}\n\nsub() {\n  echo $(( $1 - $2 ))\n}\n"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Running the tests.",
+      "tool_calls": [
+        {
+          "name": "code.run",
+          "input": {
+            "script": "const r = await tools.shell.exec({ cmd: \"sh test.sh\" });\nreturn { exit: r.exit_code };"
+          }
+        }
+      ]
+    },
+    {
+      "text": "Added sub() to calc.sh; sh test.sh passes."
+    }
+  ]
+}
