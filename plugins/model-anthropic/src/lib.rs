@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 use exports::pdh::core::model_provider::{Chunk, Guest, Request};
 use pdh::core::host;
-use pdh::core::types::{ContentPart, Message, Usage};
+use pdh::core::types::{ContentPart, Message, ToolSpec, Usage};
 use pdh_guest::{http, sse};
 use serde_json::{Map, Value, json};
 
@@ -92,6 +92,51 @@ fn to_anthropic(messages: &[Message]) -> (String, Vec<Value>) {
     (system.join("\n\n"), turns)
 }
 
+/// The outgoing Messages API request body. A `cache_control` breakpoint on
+/// the system prompt and on the last tool marks the stable prefix (system +
+/// tool definitions) for prompt caching; the cache is free to write, so this
+/// is set on every request.
+fn request_body(
+    model: &str,
+    max_tokens: u64,
+    system: &str,
+    messages: Vec<Value>,
+    tools: &[ToolSpec],
+) -> Map<String, Value> {
+    let mut body = Map::new();
+    body.insert("model".into(), model.into());
+    body.insert("max_tokens".into(), max_tokens.into());
+    body.insert("messages".into(), messages.into());
+    if !system.is_empty() {
+        // The API takes `system` as a string or as content blocks; as
+        // blocks, the breakpoint rides on the text block.
+        body.insert(
+            "system".into(),
+            json!([{ "type": "text", "text": system, "cache_control": { "type": "ephemeral" } }]),
+        );
+    }
+    if !tools.is_empty() {
+        let mut tools: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                let schema: Value =
+                    serde_json::from_str(&t.input_schema).unwrap_or_else(|_| json!({ "type": "object" }));
+                json!({ "name": encode_name(&t.name), "description": t.description, "input_schema": schema })
+            })
+            .collect();
+        // The tool block list is cached up to and including the marked tool,
+        // so one breakpoint on the last one covers every tool.
+        if let Some(last) = tools.last_mut() {
+            last["cache_control"] = json!({ "type": "ephemeral" });
+        }
+        body.insert("tools".into(), tools.into());
+    }
+    body
+}
+
+/// Anthropic content blocks from a PDH message. An image following a tool
+/// result belongs to it (a screenshot tool's output): Anthropic takes images
+/// inside tool_result.
 fn block_of(part: &ContentPart) -> Option<Value> {
     match part {
         ContentPart::Text(t) if !t.is_empty() => Some(json!({ "type": "text", "text": t })),
@@ -158,30 +203,13 @@ impl Guest for Anthropic {
             .map_err(|_| format!("{var} is not set or not granted in the profile's env"))?;
 
         let (system, messages) = to_anthropic(&req.messages);
-        let mut body = Map::new();
-        body.insert("model".into(), model.into());
-        body.insert(
-            "max_tokens".into(),
-            config["max_tokens"]
-                .as_u64()
-                .unwrap_or(DEFAULT_MAX_TOKENS)
-                .into(),
+        let mut body = request_body(
+            &model,
+            config["max_tokens"].as_u64().unwrap_or(DEFAULT_MAX_TOKENS),
+            &system,
+            messages,
+            &req.tools,
         );
-        body.insert("messages".into(), messages.into());
-        if !system.is_empty() {
-            body.insert("system".into(), system.into());
-        }
-        if !req.tools.is_empty() {
-            let tools: Vec<Value> = req
-                .tools
-                .iter()
-                .map(|t| {
-                    let schema: Value = serde_json::from_str(&t.input_schema).unwrap_or_else(|_| json!({ "type": "object" }));
-                    json!({ "name": encode_name(&t.name), "description": t.description, "input_schema": schema })
-                })
-                .collect();
-            body.insert("tools".into(), tools.into());
-        }
         body.insert("stream".into(), true.into());
         for params in [
             &config["params"],
@@ -317,3 +345,59 @@ impl Guest for Anthropic {
 }
 
 export!(Anthropic);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(name: &str, schema: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.to_owned(),
+            description: format!("the {name} tool"),
+            input_schema: schema.to_owned(),
+        }
+    }
+
+    fn message(role: &str, text: &str) -> Message {
+        Message {
+            role: role.to_owned(),
+            content: vec![ContentPart::Text(text.to_owned())],
+        }
+    }
+
+    #[test]
+    fn the_stable_prefix_is_marked_for_caching() {
+        let req = request_body(
+            "claude-sonnet-5",
+            1024,
+            "You are PDH.",
+            vec![
+                to_anthropic(&[message("user", "hi")]).1.remove(0),
+                to_anthropic(&[message("assistant", "hello")]).1.remove(0),
+            ],
+            &[
+                tool("fs.read", "{ \"type\": \"object\" }"),
+                tool("fs.write", "{}"),
+            ],
+        );
+        let system = &req["system"].as_array().expect("system as blocks")[0];
+        assert_eq!(system["type"], "text");
+        assert_eq!(system["text"], "You are PDH.");
+        assert_eq!(system["cache_control"]["type"], "ephemeral");
+        let tools = req["tools"].as_array().expect("tools");
+        assert_eq!(tools.len(), 2);
+        // Only the last tool carries the breakpoint: the tool block list is
+        // cached up to and including it, which covers them all.
+        assert!(tools[0].get("cache_control").is_none());
+        assert_eq!(tools[1]["cache_control"]["type"], "ephemeral");
+        assert_eq!(tools[1]["name"], "fs__write");
+    }
+
+    #[test]
+    fn no_system_prompt_means_no_system_breakpoint() {
+        let req = request_body("claude-sonnet-5", 1024, "", vec![], &[]);
+        assert!(req.get("system").is_none());
+        assert!(req.get("tools").is_none());
+        assert_eq!(req["max_tokens"], 1024);
+    }
+}

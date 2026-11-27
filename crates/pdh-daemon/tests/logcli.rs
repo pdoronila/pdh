@@ -4,6 +4,8 @@
 
 use std::path::PathBuf;
 
+use serde_json::json;
+
 use pdh_daemon::logcli::{TreeRoot, read, stats, stats_json, tree, verify};
 
 fn fixture() -> PathBuf {
@@ -83,7 +85,7 @@ fn stats_and_verify_summarise_the_session() {
     let events = read(&log).unwrap();
     let text = stats(&log, &events).unwrap();
     assert!(text.contains("turn 1   events=87"), "{text}");
-    assert!(text.contains("model=4 (1027 in / 36 out"), "{text}");
+    assert!(text.contains("model=4 (1027 in / 0 cached / 36 out"), "{text}");
     assert!(text.contains("tools=3 (0 not ok)"), "{text}");
     assert!(
         verify(&log)
@@ -93,7 +95,7 @@ fn stats_and_verify_summarise_the_session() {
 }
 
 /// The numbers in one `stats` text row, in order: events, log bytes, chunks,
-/// model calls, tokens in, tokens out, model ms, tool calls, tool errors
+/// model calls, tokens in, tokens cached, tokens out, model ms, tool calls, tool errors
 /// (and blob bytes on the total row).
 fn row_numbers(line: &str) -> Vec<u64> {
     let body = &line[line.find("events=").unwrap()..];
@@ -114,17 +116,19 @@ fn stats_json_matches_the_text_numbers() {
     assert_eq!(turn1["events"], 87);
     assert_eq!(turn1["model_calls"], 4);
     assert_eq!(turn1["tokens_in"], 1027);
+    assert_eq!(turn1["tokens_cached"], 0);
     assert_eq!(turn1["tokens_out"], 36);
     assert_eq!(turn1["tool_calls"], 3);
     assert_eq!(turn1["tool_errors"], 0);
     assert_eq!(json["total"]["events"], 109);
 
-    const ROW: [&str; 9] = [
+    const ROW: [&str; 10] = [
         "events",
         "log_bytes",
         "chunks",
         "model_calls",
         "tokens_in",
+        "tokens_cached",
         "tokens_out",
         "model_ms",
         "tool_calls",
@@ -155,4 +159,34 @@ fn stats_json_matches_the_text_numbers() {
         .collect();
     from_json.push(json["total"]["blob_bytes"].as_u64().unwrap());
     assert_eq!(row_numbers(total_line), from_json, "{total_line}");
+}
+
+#[test]
+fn stats_totals_carry_the_cached_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("session.jsonl");
+    let mut sink = pdh_log::JsonlSink::create(&log, pdh_log::SessionId::new()).unwrap();
+    for payload in [
+        json!({ "text": "go" }),
+        json!({ "usage": { "input_tokens": 100, "output_tokens": 10, "cached_tokens": 80 } }),
+        json!({ "usage": { "input_tokens": 50, "output_tokens": 2 } }),
+    ] {
+        sink
+            .append(pdh_log::EventDraft::new(
+                if payload.get("text").is_some() { "session.user" } else { "model.response" },
+                pdh_log::PluginRef::new("test", "0"),
+                pdh_log::ScopeId(0),
+                payload,
+            ))
+            .unwrap();
+    }
+    sink.close().unwrap();
+    let events = read(&log).unwrap();
+    let json = stats_json(&log, &events).unwrap();
+    let turn = &json["turns"][0];
+    assert_eq!(turn["tokens_in"], 150);
+    assert_eq!(turn["tokens_cached"], 80);
+    assert_eq!(turn["tokens_out"], 12);
+    let text = stats(&log, &events).unwrap();
+    assert!(text.contains("model=2 (150 in / 80 cached / 12 out"), "{text}");
 }

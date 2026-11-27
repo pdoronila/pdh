@@ -561,6 +561,8 @@ struct Totals {
     chunks: u64,
     model_calls: u64,
     tokens_in: u64,
+    /// Tokens read from the model's prompt cache (`cached_tokens`).
+    tokens_cached: u64,
     tokens_out: u64,
     model_ms: u64,
     tool_calls: u64,
@@ -576,6 +578,7 @@ impl Totals {
             "model.response" => {
                 self.model_calls += 1;
                 self.tokens_in += e.payload["usage"]["input_tokens"].as_u64().unwrap_or(0);
+                self.tokens_cached += e.payload["usage"]["cached_tokens"].as_u64().unwrap_or(0);
                 self.tokens_out += e.payload["usage"]["output_tokens"].as_u64().unwrap_or(0);
                 self.model_ms += e.payload["latency_ms"].as_u64().unwrap_or(0);
             }
@@ -596,6 +599,7 @@ impl Totals {
             "chunks": self.chunks,
             "model_calls": self.model_calls,
             "tokens_in": self.tokens_in,
+            "tokens_cached": self.tokens_cached,
             "tokens_out": self.tokens_out,
             "model_ms": self.model_ms,
             "tool_calls": self.tool_calls,
@@ -608,12 +612,13 @@ impl std::fmt::Display for Totals {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "events={:<4} log={:>7}B chunks={:<4} model={} ({} in / {} out, {}ms) tools={} ({} not ok)",
+            "events={:<4} log={:>7}B chunks={:<4} model={} ({} in / {} cached / {} out, {}ms) tools={} ({} not ok)",
             self.events,
             self.bytes,
             self.chunks,
             self.model_calls,
             self.tokens_in,
+            self.tokens_cached,
             self.tokens_out,
             self.model_ms,
             self.tool_calls,
