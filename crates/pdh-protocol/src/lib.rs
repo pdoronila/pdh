@@ -780,6 +780,7 @@ pub struct ApprovalRespond {
     pub approved: bool,
     /// With `approved: false`: deny and stop. A call made by a `code.run`
     /// script ends the script instead of handing it an error (ADR 0030).
+    /// `stop: true` with `approved: true` is rejected as invalid params.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop: bool,
 }

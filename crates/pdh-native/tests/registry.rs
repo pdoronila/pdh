@@ -635,6 +635,10 @@ async fn nested_approval_shows_the_parents_script() {
     let first = asks.recv().await.unwrap();
     assert_eq!(first.payload["call_id"], "run1");
     assert!(first.payload.get("script").is_none(), "{}", first.payload);
+    // Another dispatch with the same call id comes and goes; it must not
+    // take the parent's script with it.
+    let args = json!({ "call_id": "run1", "name": "t.ok", "input": { "script": "other" } });
+    assert_eq!(registry.call("dispatch", args).await.unwrap()["status"], "ok");
     let cause = rig.script_started();
     let nested = tokio::spawn({
         let registry = Arc::clone(&registry);

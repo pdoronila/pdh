@@ -152,8 +152,14 @@ type Answer = (bool, bool, u64);
 /// Approvals waiting for a `tool.call.approval.resolved`, by call id.
 type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Answer>>>>;
 
-/// Dispatches between `tool.call.requested` and `finished`: call id → input.
-type InFlight = Arc<Mutex<HashMap<String, Value>>>;
+/// Scripts of dispatches between `tool.call.requested` and `finished`, by
+/// call id: `(dispatch token, input.script)`, newest last. Each dispatch
+/// removes only its own entry, so two with the same call id don't clear
+/// each other's.
+type InFlight = Arc<Mutex<HashMap<String, Vec<(u64, String)>>>>;
+
+/// Tokens telling apart dispatches that share a call id.
+static DISPATCHES: AtomicU64 = AtomicU64::new(0);
 
 impl Plugin for ToolRegistry {
     fn manifest(&self) -> &Manifest {
@@ -229,6 +235,8 @@ struct Unfinished {
     call_id: String,
     name: String,
     in_flight: InFlight,
+    /// This dispatch's [`DISPATCHES`] token, if it entered `in_flight`.
+    token: Option<u64>,
     /// Seq of the call's latest lifecycle event (the cause of `finished`).
     last: std::sync::atomic::AtomicU64,
     armed: std::sync::atomic::AtomicBool,
@@ -240,10 +248,14 @@ impl Unfinished {
     }
 
     fn leave(&self) {
-        self.in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.call_id);
+        let Some(token) = self.token else { return };
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entries) = in_flight.get_mut(&self.call_id) {
+            entries.retain(|(t, _)| *t != token);
+            if entries.is_empty() {
+                in_flight.remove(&self.call_id);
+            }
+        }
     }
 }
 
@@ -407,10 +419,16 @@ impl Registry {
             request["parent"] = json!(parent);
         }
         let requested = self.emit("tool.call.requested", request, args["cause"].as_u64())?;
-        self.in_flight
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(call_id.clone(), input.clone());
+        let token = input["script"].as_str().map(|script| {
+            let token = DISPATCHES.fetch_add(1, Ordering::Relaxed);
+            self.in_flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(call_id.clone())
+                .or_default()
+                .push((token, script.to_owned()));
+            token
+        });
         // If this future is dropped before `finish` (the turn was cancelled),
         // the guard still closes the call in the log.
         let unfinished = Unfinished {
@@ -418,6 +436,7 @@ impl Registry {
             call_id: call_id.clone(),
             name: name.clone(),
             in_flight: Arc::clone(&self.in_flight),
+            token,
             last: std::sync::atomic::AtomicU64::new(requested),
             armed: std::sync::atomic::AtomicBool::new(true),
         };
@@ -574,7 +593,8 @@ impl Registry {
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .get(parent)
-                            .and_then(|i| i["script"].as_str().map(str::to_owned));
+                            .and_then(|entries| entries.last())
+                            .map(|(_, script)| script.clone());
                         if let Some(script) = script {
                             obj.insert("script".into(), json!(script));
                         }

@@ -255,6 +255,13 @@ impl Connection {
                 })
             }
             Call::ApprovalRespond(req) => {
+                // `stop` is deny-and-stop: an approval can't also stop.
+                if req.stop && req.approved {
+                    return Err(RpcError::new(
+                        code::INVALID_PARAMS,
+                        "approval.respond: `stop: true` needs `approved: false`",
+                    ));
+                }
                 let running = s.running(&req.session_id).await?;
                 let session = &running.session;
                 let seq = if req.stop {

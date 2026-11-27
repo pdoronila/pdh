@@ -27,16 +27,17 @@ impl Service<ToolPlugin> {
         };
         // While an `invoke` holds the instance (a `code.run` script whose
         // nested calls go back through the registry, which lists every
-        // tool's specs), answer from the last list rather than wait on it.
+        // tool's specs), answer from the last list rather than wait on it:
+        // waiting would deadlock. With no list yet (`invoke` came before any
+        // `specs`) the answer is empty; loading runs no guest code, so there
+        // is nothing to fill the cache with earlier.
         if method == "specs" && self.instance.try_lock().is_err() {
             let cached = self
                 .specs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            if let Some(specs) = cached {
-                return Ok(specs);
-            }
+            return Ok(cached.unwrap_or_else(|| Value::Array(Vec::new())));
         }
         let mut slot = instance!(self, pre);
         let Some(crate::runtime::Instance { store, bindings }) = slot.as_mut() else {

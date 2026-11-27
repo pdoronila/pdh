@@ -63,10 +63,12 @@ fn plugin_dir() -> &'static Path {
 /// A mock registry. `dispatch` answers by the call's input: `delay_ms`
 /// sleeps first, `fail` finishes `error` with that message, `deny`
 /// finishes `denied`, `stop` finishes `denied` with `stop: true` (deny and
-/// stop), `approval_ms` sleeps that long and reports it as approval time;
-/// anything else is `ok` with `{name, input, n}`.
+/// stop), `approval_ms` sleeps that long and reports it as approval time,
+/// `specs` asks `tool@1` for its specs (as the real registry does) and
+/// answers them; anything else is `ok` with `{name, input, n}`.
 #[derive(Default)]
 struct Registry {
+    ctx: OnceLock<Context>,
     args: Mutex<Vec<Value>>,
     in_flight: AtomicUsize,
     peak: AtomicUsize,
@@ -96,6 +98,16 @@ impl ServiceObj for Registry {
             }
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             let approval_ms = input["approval_ms"].as_u64().unwrap_or(0);
+            if input["specs"] == true {
+                let tool = self.ctx.get().unwrap().inject(&ServiceName::new("tool@1").unwrap());
+                let specs = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tool.unwrap().unwrap().call("specs", json!({})),
+                )
+                .await
+                .expect("specs waited on the busy instance")?;
+                return Ok(json!({ "status": "ok", "output": specs, "approval_ms": 0 }));
+            }
             Ok(if let Some(message) = input["fail"].as_str() {
                 json!({ "status": "error", "message": message, "approval_ms": 0 })
             } else if input["stop"] == true {
@@ -120,6 +132,7 @@ impl Plugin for Mock {
         &self.0
     }
     fn apply(&self, ctx: &Context) -> Result<(), BoxError> {
+        let _ = self.1.ctx.set(ctx.clone());
         ctx.provide(
             ServiceName::new("tool-registry@1").unwrap(),
             Arc::clone(&self.1) as Arc<dyn ServiceObj>,
@@ -157,7 +170,9 @@ impl World {
         let registry = Arc::new(Registry::default());
         let name = ServiceName::new("tool-registry@1").unwrap();
         let mock = Mock(
-            Manifest::new("mock.registry", "1").provides(name),
+            Manifest::new("mock.registry", "1")
+                .provides(name)
+                .optionally(ServiceName::new("tool@1").unwrap()),
             Arc::clone(&registry),
         );
         kernel.mount(Arc::new(mock)).await.unwrap();
@@ -364,6 +379,27 @@ async fn an_uncaught_throw_keeps_the_partial_results() {
     let (out, ok, _) = w.run(json!({ "script": "return 1 + 1" })).await;
     assert!(ok, "{out}");
     assert_eq!(out["value"], 2, "{out}");
+    w.kernel.shutdown().await.unwrap();
+}
+
+/// A nested call that lists specs while the script holds the instance gets
+/// an answer, even before any `specs` call filled the cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn specs_while_busy_answer_without_waiting() {
+    let w = world().await;
+    let script = "return await tools.t.list({ specs: true })";
+    let (out, ok, _) = w.run(json!({ "script": script })).await;
+    assert!(ok, "{out}");
+    assert_eq!(out["value"], json!([]), "nothing cached yet: {out}");
+
+    // Once `specs` has answered, the busy path gives that list.
+    let ctx = w.slot.lock().unwrap().clone().unwrap();
+    let tool = ctx.inject(&ServiceName::new("tool@1").unwrap()).unwrap().unwrap();
+    let specs = tool.call("specs", json!({})).await.unwrap();
+    assert_eq!(specs[0]["name"], "code.run", "{specs}");
+    let (out, ok, _) = w.run(json!({ "script": script })).await;
+    assert!(ok, "{out}");
+    assert_eq!(out["value"], specs);
     w.kernel.shutdown().await.unwrap();
 }
 

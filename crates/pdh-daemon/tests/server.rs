@@ -260,14 +260,17 @@ async fn an_unknown_method_is_method_not_found() {
     let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":1,"token":TOKEN,"client":{"name":"x","version":"0"}}});
     let unknown = json!({"jsonrpc":"2.0","id":2,"method":"session.nope","params":{}});
     let bad = json!({"jsonrpc":"2.0","id":3,"method":"turn.submit","params":{"session_id":1}});
-    for req in [init, unknown, bad] {
+    // Deny-and-stop can't approve.
+    let approve_and_stop = json!({"jsonrpc":"2.0","id":4,"method":"approval.respond",
+        "params":{"session_id":"s","call_id":"c","approved":true,"stop":true}});
+    for req in [init, unknown, bad, approve_and_stop] {
         write
             .write_all(format!("{req}\n").as_bytes())
             .await
             .unwrap();
     }
     let mut codes = std::collections::BTreeMap::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         let reply: serde_json::Value =
             serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
         codes.insert(
@@ -277,6 +280,7 @@ async fn an_unknown_method_is_method_not_found() {
     }
     assert_eq!(codes[&2], proto::code::METHOD_NOT_FOUND);
     assert_eq!(codes[&3], proto::code::INVALID_PARAMS);
+    assert_eq!(codes[&4], proto::code::INVALID_PARAMS);
     h.stop().await;
 }
 
