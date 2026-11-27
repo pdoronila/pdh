@@ -491,7 +491,6 @@ impl App {
         }
     }
 
-    /// After a command's fork exists: resend or prefill.
     /// `/codemode [on|off]` (ADR 0030): code mode on or off for `session`;
     /// `None` switches it.
     fn set_code_mode(&mut self, session: String, on: Option<bool>) -> Vec<Action> {
@@ -511,6 +510,7 @@ impl App {
         }]
     }
 
+    /// After a command's fork exists: resend or prefill.
     pub fn forked(&mut self, id: &str) -> Vec<Action> {
         match self.after_fork.take() {
             Some((Some(text), _)) => vec![Action::Submit {

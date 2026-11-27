@@ -137,7 +137,8 @@ impl Settings {
             self.codemax = on;
         }
         if let Some(on) = change.code_mode {
-            self.code_mode = on;
+            // Safe sessions mount no patches, so code mode stays off there.
+            self.code_mode = on && !self.safe;
         }
         if let Some(mode) = change.mode {
             if !crate::mode::MODES.contains(&mode.as_str()) {
@@ -217,23 +218,29 @@ pub fn compose(
     // are not saved with the session's own patches.
     // So does code mode's (ADR 0030).
     let mut patches = settings.patches.clone();
-    let mut extra: Vec<&str> = agent
+    let extra: Vec<&str> = agent
         .as_ref()
         .map(|a| a.patches.iter().map(String::as_str).collect())
         .unwrap_or_default();
-    if settings.code_mode {
-        extra.push(CODE_MODE_PATCH);
+    let dirs = patch_dirs(home, settings.source.as_deref());
+    let mut found = Vec::new();
+    for name in extra {
+        found.push(find_patch(name, &dirs)?);
     }
-    if !extra.is_empty() {
-        let dirs = patch_dirs(home, settings.source.as_deref());
-        for name in extra {
-            let p = find_patch(name, &dirs)?;
-            if !patches
-                .iter()
-                .any(|q| q == &p || q.file_stem() == p.file_stem())
-            {
-                patches.push(p);
-            }
+    // Code mode's effects (rule, hint) follow its patch: only when mounted.
+    let code_mode_on = match code_mode_patch(settings, &dirs) {
+        Some(p) => {
+            found.push(p);
+            true
+        }
+        None => false,
+    };
+    for p in found {
+        if !patches
+            .iter()
+            .any(|q| q == &p || q.file_stem() == p.file_stem())
+        {
+            patches.push(p);
         }
     }
     let composed = crate::profile::compose_with(&source, home, &patches, settings.safe)?;
@@ -256,7 +263,7 @@ pub fn compose(
         };
         codemax(&mut effective, &picks, home);
     }
-    if settings.code_mode {
+    if code_mode_on {
         code_mode(&mut effective);
     }
     crate::mode::apply(&mut effective, &settings.mode)?;
@@ -353,6 +360,22 @@ fn guard(profile: &mut Profile, picks: &crate::user_settings::Codemax, home: &Pa
 
 /// The patch the Code mode switch mounts (`profiles/patches/code-mode.toml`).
 pub const CODE_MODE_PATCH: &str = "code-mode";
+
+/// The code-mode patch to mount, if code mode is on and can be: not in
+/// safe sessions (they mount no patches), and not when no patch dir has it
+/// (warned and skipped, so sessions still start).
+fn code_mode_patch(settings: &Settings, dirs: &[PathBuf]) -> Option<PathBuf> {
+    if !settings.code_mode || settings.safe {
+        return None;
+    }
+    match find_patch(CODE_MODE_PATCH, dirs) {
+        Ok(p) => Some(p),
+        Err(error) => {
+            tracing::warn!(%error, "the code-mode patch is missing; code mode is off");
+            None
+        }
+    }
+}
 
 /// Code mode's profile edits (ADR 0030): `code.run` is allowed first in the
 /// policy (decision 4: each nested call is decided on its own), and
@@ -596,6 +619,101 @@ mod tests {
                 .get("code_mode")
                 .is_none()
         );
+    }
+
+    /// A source profile with a policy and prompt-base, in `dir`.
+    fn code_mode_source(dir: &Path) -> PathBuf {
+        let source = dir.join("p.toml");
+        std::fs::write(
+            &source,
+            "[[plugin]]\nslot = \"policy\"\nnative = \"policy\"\n\
+             config = { rules = [{ tool = \"fs.read\", action = \"allow\" }] }\n\n\
+             [[plugin]]\nslot = \"prompt-base\"\nwasm = \"/d/prompt-base\"\n",
+        )
+        .unwrap();
+        source
+    }
+
+    fn assert_no_code_mode(p: &Profile) {
+        assert!(p.entry("code").is_none(), "no code slot");
+        assert_eq!(
+            p.entry("policy").unwrap().config["rules"][0]["tool"],
+            "fs.read",
+            "no code.run rule"
+        );
+        assert!(
+            p.entry("prompt-base")
+                .unwrap()
+                .config
+                .get("code_mode")
+                .is_none(),
+            "no prompt hint"
+        );
+    }
+
+    /// Safe sessions mount no patches, so code mode stays off: `apply`
+    /// refuses it and `compose` adds none of its effects.
+    #[test]
+    fn code_mode_stays_off_in_safe_sessions() {
+        let home = tempfile::TempDir::new().unwrap();
+        let dir = home.path();
+        std::fs::create_dir_all(dir.join("patches")).unwrap();
+        std::fs::write(
+            dir.join("patches/code-mode.toml"),
+            "[[plugin]]\nslot = \"code\"\nwasm = \"/d/code-mode\"\n",
+        )
+        .unwrap();
+        let session = dir.join("s");
+        std::fs::create_dir_all(&session).unwrap();
+        let mut s = Settings {
+            source: Some(code_mode_source(dir)),
+            patches: vec![],
+            agent: None,
+            mode: "auto".into(),
+            safe: true,
+            codemax: false,
+            code_mode: false,
+        };
+        s.apply(
+            Change {
+                code_mode: Some(true),
+                ..Change::default()
+            },
+            dir,
+        )
+        .unwrap();
+        assert!(!s.code_mode);
+        assert_eq!(s.json()["code_mode"], false, "the chip shows off");
+        // Even if a saved settings.json says on.
+        s.code_mode = true;
+        let built = compose(&s, &session, dir, None).unwrap();
+        assert_no_code_mode(&built.effective);
+    }
+
+    /// A missing code-mode patch is warned about and skipped, with its rule
+    /// and hint, so the session still starts.
+    #[test]
+    fn a_missing_code_mode_patch_composes_without_it() {
+        let home = tempfile::TempDir::new().unwrap();
+        let src = tempfile::TempDir::new().unwrap();
+        let session = home.path().join("s");
+        std::fs::create_dir_all(&session).unwrap();
+        let s = Settings {
+            source: Some(code_mode_source(src.path())),
+            patches: vec![],
+            agent: None,
+            mode: "auto".into(),
+            safe: false,
+            codemax: false,
+            code_mode: true,
+        };
+        // The deciding helper, with dirs that surely lack the patch.
+        assert_eq!(code_mode_patch(&s, &[home.path().join("patches")]), None);
+        // compose, when cwd-relative profiles/ can't supply it either.
+        if !Path::new("profiles/patches/code-mode.toml").exists() {
+            let built = compose(&s, &session, home.path(), None).unwrap();
+            assert_no_code_mode(&built.effective);
+        }
     }
 
     #[test]
