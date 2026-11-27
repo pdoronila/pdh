@@ -113,7 +113,10 @@ impl ToolRegistry {
     /// recording also uses up the nested calls under it (their `parent`
     /// chain leads to it): they can never answer a later dispatch. A nested
     /// recording can only answer a nested dispatch, so one whose `code.run`
-    /// diverged (or that links to none) never answers a direct call.
+    /// diverged (or that links to none) never answers a direct call. A
+    /// nested dispatch can still use a direct recording with the same name
+    /// and input; code.run scripts don't re-run under replay, so this is
+    /// rare and not blocked.
     pub fn replaying(recorded: Vec<RecordedCall>) -> Self {
         let mut registry = Self::new();
         registry.replay = Some(Arc::new(Mutex::new(
@@ -449,7 +452,11 @@ impl Registry {
         let input = args.get("input").cloned().unwrap_or(Value::Null);
         let call = json!({ "call_id": call_id, "name": name, "input": input });
         // Set on a call a `code.run` script makes: the script's call id.
-        let parent = args["parent"].as_str().map(str::to_owned);
+        // Empty counts as nothing, the same way recorded_calls reads it.
+        let parent = args["parent"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
 
         let mut request = call.clone();
         if let Some(parent) = &parent {

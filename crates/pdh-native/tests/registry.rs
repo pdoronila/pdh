@@ -922,6 +922,42 @@ async fn nested_recordings_of_a_diverged_code_run_never_answer_a_direct_call() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_nested_recording_with_no_parent_never_answers_a_direct_call() {
+    // A recording can be nested and link to no parent (its parent isn't a
+    // code.run, or it couldn't be linked): the helper sets nested = parent.is_some(),
+    // so build the recording and set the flag directly.
+    let mut orphan = recorded(
+        "orphan",
+        "t.ok",
+        json!({ "x": 3 }),
+        json!({ "echo": { "x": 3 } }),
+        None,
+    );
+    orphan.nested = true;
+    let rig = rig_replaying(vec![orphan]).await;
+
+    // The same input, direct: it diverges rather than taking the nested result.
+    let out = rig
+        .call(
+            "dispatch",
+            json!({ "call_id": "d", "name": "t.ok", "input": { "x": 3 } }),
+        )
+        .await;
+    assert_eq!(out["status"], "error", "{out}");
+    assert_eq!(rig.finished("d")["diverged"], true);
+
+    // A nested dispatch still answers it.
+    let out = rig
+        .call(
+            "dispatch",
+            json!({ "call_id": "d:1", "name": "t.ok", "input": { "x": 3 }, "parent": "run" }),
+        )
+        .await;
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(out["output"], json!({ "echo": { "x": 3 } }), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn replayed_code_run_uses_up_its_nested_calls() {
     let script = json!({ "script": "return (await tools.t.ok({ x: 1 })).echo;" });
     let rig = rig_replaying(vec![
