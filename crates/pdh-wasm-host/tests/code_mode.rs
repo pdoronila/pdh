@@ -62,8 +62,9 @@ fn plugin_dir() -> &'static Path {
 
 /// A mock registry. `dispatch` answers by the call's input: `delay_ms`
 /// sleeps first, `fail` finishes `error` with that message, `deny`
-/// finishes `denied`, `approval_ms` sleeps that long and reports it as
-/// approval time; anything else is `ok` with `{name, input, n}`.
+/// finishes `denied`, `stop` finishes `denied` with `stop: true` (deny and
+/// stop), `approval_ms` sleeps that long and reports it as approval time;
+/// anything else is `ok` with `{name, input, n}`.
 #[derive(Default)]
 struct Registry {
     args: Mutex<Vec<Value>>,
@@ -97,6 +98,8 @@ impl ServiceObj for Registry {
             let approval_ms = input["approval_ms"].as_u64().unwrap_or(0);
             Ok(if let Some(message) = input["fail"].as_str() {
                 json!({ "status": "error", "message": message, "approval_ms": 0 })
+            } else if input["stop"] == true {
+                json!({ "status": "denied", "message": "stopped by the user", "stop": true, "approval_ms": 0 })
             } else if input["deny"] == true {
                 json!({ "status": "denied", "message": "denied by the user", "approval_ms": 0 })
             } else {
@@ -385,6 +388,39 @@ async fn a_caught_rejection_lets_the_script_go_on() {
     assert_eq!(out["calls"][0]["status"], "denied");
     assert_eq!(out["calls"][1]["status"], "ok");
     assert_eq!(w.dispatched().len(), 2);
+    w.kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deny_and_stop_ends_the_script() {
+    let w = world().await;
+    let script = r#"
+      await tools.fs.read({ path: "a" });
+      try {
+        await Promise.all([tools.fs.write({ stop: true }), tools.t.slow({ delay_ms: 5000 })]);
+      } catch (e) {
+        return "caught";
+      }
+      return "went on";
+    "#;
+    let started = std::time::Instant::now();
+    let (out, ok, _) = w.run(json!({ "script": script })).await;
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert!(!ok, "{out}");
+    assert_eq!(out["ok"], false);
+    assert!(out.get("value").is_none(), "not caught: {out}");
+    assert_eq!(out["error"]["kind"], "stopped", "{out}");
+    assert!(out["error"]["message"].as_str().unwrap().contains("stopped by the user"));
+    let calls = out["calls"].as_array().unwrap();
+    assert_eq!(
+        calls[..2],
+        [
+            json!({ "call_id": "run1:1", "name": "fs.read", "status": "ok" }),
+            json!({ "call_id": "run1:2", "name": "fs.write", "status": "denied" }),
+        ]
+    );
+    assert_eq!(calls[2]["name"], "t.slow");
+    assert_eq!(calls[2]["status"], "cancelled", "{out}");
     w.kernel.shutdown().await.unwrap();
 }
 

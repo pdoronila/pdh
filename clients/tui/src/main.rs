@@ -450,6 +450,7 @@ async fn perform(
                         session_id: session,
                         call_id,
                         approved,
+                        stop: false,
                     })
                     .await;
                 if let Err(e) = r {

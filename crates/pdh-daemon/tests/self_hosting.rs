@@ -299,6 +299,7 @@ async fn turn(client: &Client, notices: &mut Notices, id: &str, text: &str) -> V
                         session_id: id.into(),
                         call_id: event.payload["call_id"].as_str().unwrap().into(),
                         approved: true,
+                        stop: false,
                     })
                     .await
                     .unwrap();

@@ -15,9 +15,17 @@ const MAX_DEPTH: usize = 4;
 
 /// Whether a script may call the tool `spec` describes; `Err` says why not.
 /// `allowlisted` is the agent's allowlist (empty or `*` = every tool),
-/// `globs` the code-mode `callable` globs. Flags come from the spec itself
-/// (`callers`, `requires_approval`, `catalog`).
-pub(crate) fn callable(spec: &Value, allowlisted: &[String], globs: &[String]) -> Result<(), String> {
+/// `globs` the code-mode `callable` globs, `mode` the session mode's
+/// narrower globs (plan mode: the plan-allowed tools), if any. Flags come
+/// from the spec itself (`callers`, `requires_approval`, `catalog`). The
+/// registry uses this one check for both the catalog it offers and the
+/// nested calls it refuses.
+pub(crate) fn callable(
+    spec: &Value,
+    allowlisted: &[String],
+    globs: &[String],
+    mode: Option<&[String]>,
+) -> Result<(), String> {
     let name = spec["name"].as_str().unwrap_or_default();
     let everything = allowlisted.is_empty() || allowlisted.iter().any(|g| g == "*");
     if !everything && !allowlisted.iter().any(|g| glob(g, name)) {
@@ -39,6 +47,11 @@ pub(crate) fn callable(spec: &Value, allowlisted: &[String], globs: &[String]) -
     }
     if !globs.iter().any(|g| glob(g, name)) {
         return Err(format!("{name} is not in code mode's `callable` list"));
+    }
+    if let Some(mode) = mode
+        && !mode.iter().any(|g| glob(g, name))
+    {
+        return Err(format!("{name} can't be called from a script in this mode"));
     }
     Ok(())
 }
@@ -248,22 +261,32 @@ mod tests {
     #[test]
     fn callable_refuses_with_a_reason() {
         let ok = json!({ "name": "fs.read" });
-        assert_eq!(callable(&ok, &[], &all()), Ok(()));
-        assert_eq!(callable(&ok, &["fs.*".into()], &all()), Ok(()));
+        assert_eq!(callable(&ok, &[], &all(), None), Ok(()));
+        assert_eq!(callable(&ok, &["fs.*".into()], &all(), None), Ok(()));
         let refused = |spec: Value, allow: &[String], globs: &[String]| {
-            callable(&spec, allow, globs).unwrap_err()
+            callable(&spec, allow, globs, None).unwrap_err()
         };
         assert!(refused(ok.clone(), &["git.*".into()], &all()).contains("not available"));
         assert!(refused(ok.clone(), &[], &["git.*".into()]).contains("callable"));
         assert!(refused(json!({ "name": "x", "callers": ["direct"] }), &[], &all()).contains("directly"));
         assert_eq!(
-            callable(&json!({ "name": "x", "callers": ["direct", "code"] }), &[], &all()),
+            callable(&json!({ "name": "x", "callers": ["direct", "code"] }), &[], &all(), None),
             Ok(())
         );
         assert!(refused(json!({ "name": "x", "requires_approval": true }), &[], &all()).contains("guarded"));
         assert!(refused(json!({ "name": "x", "catalog": true }), &[], &all()).contains("scripts"));
         for name in ["code.run", "agent.run", "plan.submit", "codemax.stop", "self.merge"] {
-            assert!(callable(&json!({ "name": name }), &[], &all()).is_err(), "{name}");
+            assert!(callable(&json!({ "name": name }), &[], &all(), None).is_err(), "{name}");
         }
+        // A mode's globs narrow the callable ones; they never widen them.
+        let plan: Vec<String> = vec!["fs.read".into(), "search.*".into()];
+        assert_eq!(callable(&ok, &[], &all(), Some(&plan)), Ok(()));
+        let edit = json!({ "name": "edit.replace" });
+        assert_eq!(
+            callable(&edit, &[], &all(), Some(&plan)).unwrap_err(),
+            "edit.replace can't be called from a script in this mode"
+        );
+        assert!(callable(&ok, &[], &["git.*".into()], Some(&plan)).unwrap_err().contains("callable"));
+        assert!(callable(&json!({ "name": "code.run" }), &[], &all(), Some(&all())).is_err());
     }
 }

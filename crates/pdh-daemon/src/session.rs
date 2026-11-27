@@ -505,17 +505,28 @@ impl Session {
     /// Answers a pending approval (recorded as `tool.call.approval.resolved`,
     /// caused by the request). Fails if `call_id` is not waiting.
     pub fn respond(&self, call_id: &str, approved: bool) -> Result<u64, DaemonError> {
+        self.resolve(call_id, json!({ "call_id": call_id, "approved": approved }))
+    }
+
+    /// Denies a pending approval and stops: `{approved: false, stop: true}`.
+    /// A call made by a `code.run` script ends the script (ADR 0030); any
+    /// other call is denied as by [`Session::respond`].
+    pub fn respond_and_stop(&self, call_id: &str) -> Result<u64, DaemonError> {
+        let answer = json!({ "call_id": call_id, "approved": false, "stop": true });
+        self.resolve(call_id, answer)
+    }
+
+    fn resolve(&self, call_id: &str, answer: Value) -> Result<u64, DaemonError> {
         let request = self
             .pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(call_id)
             .ok_or_else(|| DaemonError::NotReady(format!("no approval pending for {call_id}")))?;
-        Ok(self.inner.kernel.emit_caused(
-            "tool.call.approval.resolved",
-            json!({ "call_id": call_id, "approved": approved }),
-            request.seq,
-        )?)
+        Ok(self
+            .inner
+            .kernel
+            .emit_caused("tool.call.approval.resolved", answer, request.seq)?)
     }
 
     /// Artifact hash (hex) of each plugin loaded from an artifact, by id.

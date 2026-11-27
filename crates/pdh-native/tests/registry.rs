@@ -613,3 +613,92 @@ async fn catalog_description_lists_callable_tools() {
         ["t.fail(i:any):Promise<any>", T_OK_DECL]
     );
 }
+
+// Code mode (ADR 0030 phase 3): the script on nested approvals, deny-and-stop,
+// and the mode's narrower `mode_callable`.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_approval_shows_the_parents_script() {
+    let rig = rig().await;
+    let ctx = rig.ctx.lock().unwrap().clone().unwrap();
+    let registry = ctx.inject(&svc("tool-registry@1")).unwrap().unwrap();
+    let mut asks = rig.kernel.subscribe("tool.call.approval.requested", 8).unwrap();
+    // The parent stands in for `code.run`: in flight, waiting on its own ask.
+    let script = "await tools.t.ask({})";
+    let parent = tokio::spawn({
+        let registry = Arc::clone(&registry);
+        async move {
+            let args = json!({ "call_id": "run1", "name": "t.ask", "input": { "script": script } });
+            registry.call("dispatch", args).await.unwrap()
+        }
+    });
+    let first = asks.recv().await.unwrap();
+    assert_eq!(first.payload["call_id"], "run1");
+    assert!(first.payload.get("script").is_none(), "{}", first.payload);
+    let cause = rig.script_started();
+    let nested = tokio::spawn({
+        let registry = Arc::clone(&registry);
+        async move {
+            let args = json!({ "call_id": "run1:1", "name": "t.ask", "input": {},
+                               "parent": "run1", "cause": cause });
+            registry.call("dispatch", args).await.unwrap()
+        }
+    });
+    let ask = asks.recv().await.unwrap();
+    assert_eq!(ask.payload["call_id"], "run1:1");
+    assert_eq!(ask.payload["parent"], "run1");
+    assert_eq!(ask.payload["script"], script);
+    for id in ["run1:1", "run1"] {
+        let payload = json!({ "call_id": id, "approved": true });
+        rig.kernel.emit("tool.call.approval.resolved", payload).unwrap();
+    }
+    assert_eq!(nested.await.unwrap()["status"], "ok");
+    assert_eq!(parent.await.unwrap()["status"], "ok");
+
+    // Once the parent has finished there is no script to show.
+    answer_approvals(&rig.kernel, true);
+    rig.nested("run1:2", "t.ask", cause).await;
+    let ask = rig.event("run1:2", "tool.call.approval.requested");
+    assert!(ask.payload.get("script").is_none(), "{}", ask.payload);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deny_and_stop_finishes_denied_with_stop() {
+    let rig = rig().await;
+    let cause = rig.script_started();
+    let mut asks = rig.kernel.subscribe("tool.call.approval.requested", 8).unwrap();
+    let kernel = rig.kernel.clone();
+    tokio::spawn(async move {
+        let ask = asks.recv().await.unwrap();
+        let payload = json!({ "call_id": ask.payload["call_id"], "approved": false, "stop": true });
+        kernel.emit("tool.call.approval.resolved", payload).unwrap();
+    });
+    let out = rig.nested("run1:1", "t.ask", cause).await;
+    assert_eq!(out["status"], "denied", "{out}");
+    assert_eq!(out["stop"], true, "{out}");
+    let finished = rig.finished("run1:1");
+    assert_eq!(finished["status"], "denied");
+    assert_eq!(finished["stop"], true, "{finished}");
+
+    // A plain deny has no `stop`.
+    answer_approvals(&rig.kernel, false);
+    let out = rig.nested("run1:2", "t.ask", cause).await;
+    assert_eq!(out["status"], "denied", "{out}");
+    assert!(out.get("stop").is_none(), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mode_callable_narrows_the_catalog_and_nested_calls() {
+    let rig = rig_with_config(json!({ "mode_callable": ["t.ok"] })).await;
+    let cause = rig.script_started();
+    let out = rig.nested("run1:1", "t.fail", cause).await;
+    assert_eq!(out["status"], "denied", "{out}");
+    assert_eq!(out["message"], "t.fail can't be called from a script in this mode");
+    assert_eq!(rig.nested("run1:2", "t.ok", cause).await["status"], "ok");
+    let specs = rig.call("specs", json!({})).await;
+    let run = specs.as_array().unwrap().iter().find(|s| s["name"] == "code.run").unwrap();
+    let lines: Vec<&str> = run["description"].as_str().unwrap().lines().skip(3).collect();
+    assert_eq!(lines, [T_OK_DECL]);
+    let out = rig.call("callable", json!({ "name": "t.fail" })).await;
+    assert_eq!(out["callable"], false, "{out}");
+}

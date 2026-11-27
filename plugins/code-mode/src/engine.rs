@@ -13,6 +13,11 @@
 //! back, so time spent waiting for a human doesn't count. While the script
 //! awaits a dispatch no JS runs, so the deadline is checked again when it
 //! returns.
+//!
+//! A dispatch result with `stop: true` (the human chose "deny and stop")
+//! ends the script with a `stopped` error instead of rejecting its promise;
+//! the other in-flight dispatches are dropped, and the registry logs each
+//! one cancelled.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -344,7 +349,7 @@ impl Engine {
 
     /// A dispatch finished: record its status, give back the approval wait,
     /// and resolve its promise with the output or reject it with
-    /// `{status, message}`.
+    /// `{status, message}`. A `stop: true` result ends the script instead.
     fn settle(&self, id: usize, result: Result<String, String>) -> Result<(), ScriptError> {
         let result: Json_ = match result {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(
@@ -362,6 +367,10 @@ impl Engine {
             let call_id = names::call_id(&shared.parent, id);
             if let Some(call) = shared.calls.iter_mut().find(|c| c.call_id == call_id) {
                 call.status.clone_from(&status);
+            }
+            if result["stop"] == true {
+                // Its settlers stay in `pending`; the engine drops them.
+                return Err(ScriptError::new(Kind::Stopped, "stopped by the user"));
             }
             shared.pending.remove(&id)
         };

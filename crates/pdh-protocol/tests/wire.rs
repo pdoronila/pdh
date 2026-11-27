@@ -198,6 +198,7 @@ fn every_method_round_trips() {
                 session_id: s(),
                 call_id: "c1".into(),
                 approved: true,
+                stop: false,
             }
             .into(),
             json!({"method":"approval.respond","params":{"session_id":"0190-abc","call_id":"c1","approved":true}}),

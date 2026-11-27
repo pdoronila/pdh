@@ -186,6 +186,7 @@ async fn a_turn_streams_every_event_in_order() {
             session_id: id.clone(),
             call_id: ask["call_id"].as_str().unwrap().into(),
             approved: true,
+            stop: false,
         })
         .await
         .unwrap();
@@ -343,6 +344,7 @@ async fn a_new_client_reattaches_mid_turn_with_full_history() {
             session_id: id.clone(),
             call_id: pending.call_id.clone(),
             approved: true,
+            stop: false,
         })
         .await
         .unwrap();
@@ -433,6 +435,7 @@ async fn fork_keeps_the_chosen_turns_and_continues() {
             session_id: id.clone(),
             call_id,
             approved: true,
+            stop: false,
         })
         .await
         .unwrap();
@@ -1433,6 +1436,7 @@ async fn settings_changes_are_busy_while_a_turn_runs() {
             session_id: id.clone(),
             call_id: ask["call_id"].as_str().unwrap().into(),
             approved: false,
+            stop: false,
         })
         .await
         .unwrap();
@@ -1636,6 +1640,7 @@ async fn steered_and_queued_messages_reach_the_agent() {
             session_id: id.clone(),
             call_id,
             approved: true,
+            stop: false,
         })
         .await
         .unwrap();

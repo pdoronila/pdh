@@ -515,6 +515,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                     session_id: session,
                     call_id,
                     approved,
+                    stop: false,
                 })
                 .await
             {

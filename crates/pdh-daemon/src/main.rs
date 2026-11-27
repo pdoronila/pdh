@@ -528,6 +528,7 @@ async fn respond(client: &pdh_client::Client, session_id: &str, call_id: String,
         session_id: session_id.to_owned(),
         call_id,
         approved,
+        stop: false,
     };
     if let Err(error) = client.call(answer).await {
         tracing::warn!(%error, "answering an approval");

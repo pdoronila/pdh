@@ -15,6 +15,8 @@ pub enum Kind {
     Timeout,
     /// It tried more tool calls than `max_calls`.
     MaxCalls,
+    /// A human answered a nested call's approval with "deny and stop".
+    Stopped,
 }
 
 impl Kind {
@@ -24,6 +26,7 @@ impl Kind {
             Kind::Runtime => "runtime",
             Kind::Timeout => "timeout",
             Kind::MaxCalls => "max_calls",
+            Kind::Stopped => "stopped",
         }
     }
 }
@@ -203,8 +206,9 @@ mod tests {
 
     #[test]
     fn kinds_have_stable_names() {
-        let names = [Kind::Syntax, Kind::Runtime, Kind::Timeout, Kind::MaxCalls].map(Kind::as_str);
-        assert_eq!(names, ["syntax", "runtime", "timeout", "max_calls"]);
+        let names = [Kind::Syntax, Kind::Runtime, Kind::Timeout, Kind::MaxCalls, Kind::Stopped]
+            .map(Kind::as_str);
+        assert_eq!(names, ["syntax", "runtime", "timeout", "max_calls", "stopped"]);
     }
 
     #[test]

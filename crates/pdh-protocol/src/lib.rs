@@ -778,6 +778,10 @@ pub struct ApprovalRespond {
     pub session_id: SessionRef,
     pub call_id: String,
     pub approved: bool,
+    /// With `approved: false`: deny and stop. A call made by a `code.run`
+    /// script ends the script instead of handing it an error (ADR 0030).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop: bool,
 }
 method!(ApprovalRespond, ApprovalRespond, "approval.respond", Value);
 

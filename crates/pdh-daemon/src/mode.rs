@@ -22,7 +22,7 @@ use crate::profile::Profile;
 pub const MODES: [&str; 3] = ["ask", "auto", "plan"];
 
 /// Tools plan mode allows: they read, or record the plan.
-pub const PLAN_ALLOWED: [&str; 14] = [
+pub const PLAN_ALLOWED: [&str; 15] = [
     "fs.read",
     "fs.list",
     "fs.search",
@@ -37,6 +37,7 @@ pub const PLAN_ALLOWED: [&str; 14] = [
     "pdh_log_query",
     "plan.submit",
     "ui.screenshot",
+    "code.run",
 ];
 
 pub const PLAN_DENIED: &str =
@@ -64,8 +65,22 @@ pub fn apply(profile: &mut Profile, mode: &str) -> Result<(), DaemonError> {
             }
             _ => {}
         }
+        if e.native.as_deref() == Some("tool-registry") {
+            registry(&mut e.config, mode);
+        }
     }
     Ok(())
+}
+
+/// Scripts run by `code.run` may call only plan-allowed tools in plan mode:
+/// the registry filters its catalog and refuses nested calls by
+/// `mode_callable`. Other modes clear it, so switching back lifts it.
+fn registry(config: &mut Value, mode: &str) {
+    if mode == "plan" {
+        config["mode_callable"] = json!(PLAN_ALLOWED);
+    } else if let Some(c) = config.as_object_mut() {
+        c.remove("mode_callable");
+    }
 }
 
 fn policy(config: &mut Value, mode: &str) {
@@ -122,6 +137,11 @@ config = { models = ["p/sonnet"], mode_models = { plan = ["p/opus"] } }
 [[plugin]]
 slot = "plan"
 wasm = "/d/plan"
+
+[[plugin]]
+slot = "registry"
+native = "tool-registry"
+config = { callable = ["*"] }
 "#,
         )
         .unwrap()
@@ -180,5 +200,22 @@ wasm = "/d/plan"
         );
         assert_eq!(p.entry("plan").unwrap().config["mode"], "plan");
         assert!(apply(&mut p, "yolo").is_err());
+    }
+
+    #[test]
+    fn plan_allows_code_run_and_limits_what_scripts_call() {
+        let mut p = profile();
+        apply(&mut p, "plan").unwrap();
+        assert!(rules(&p).contains(&("code.run".into(), "allow".into())));
+        let reg = &p.entry("registry").unwrap().config;
+        assert_eq!(reg["mode_callable"], json!(PLAN_ALLOWED));
+        assert_eq!(reg["callable"], json!(["*"]));
+        for mode in ["ask", "auto"] {
+            let mut q = p.clone();
+            apply(&mut q, mode).unwrap();
+            let reg = &q.entry("registry").unwrap().config;
+            assert!(reg.get("mode_callable").is_none(), "{mode}");
+            assert_eq!(reg["callable"], json!(["*"]), "{mode}");
+        }
     }
 }

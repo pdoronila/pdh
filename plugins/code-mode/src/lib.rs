@@ -26,10 +26,11 @@ filter or summarize big outputs before they reach you. The script is the body of
 `await tools.<dotted.name>(input)`, e.g. `await tools.fs.read({path: \"a.txt\"})`, or with brackets for \
 other names: `await tools[\"web-search\"]({query})`. Each call resolves with the tool's output (JSON) \
 and rejects with `{status, message}` when the tool fails or is denied; catch it to carry on. Each call is \
-checked and approved like a direct one. `console.log` is captured. There is no Date, Math.random, \
+checked and approved like a direct one; if the user denies a call and stops, the script ends with \
+error kind stopped. `console.log` is captured. There is no Date, Math.random, \
 timers, fetch, require, filesystem or import. Result: `{ok, value | error: {kind, message, line}, \
-logs, truncated, calls: [{call_id, name, status}]}`; error kinds are syntax, runtime, timeout and \
-max_calls.";
+logs, truncated, calls: [{call_id, name, status}]}`; error kinds are syntax, runtime, timeout, \
+max_calls and stopped.";
 
 /// `code.run`'s input schema, with the flags the WASM host lifts out of
 /// `x-pdh`.
@@ -144,7 +145,7 @@ mod tests {
         let schema = super::input_schema();
         assert_eq!(schema["x-pdh"]["catalog"], true);
         assert_eq!(schema["required"], serde_json::json!(["script"]));
-        for word in ["tools.", "Promise.all", "{status, message}", "max_calls", "no Date"] {
+        for word in ["tools.", "Promise.all", "{status, message}", "max_calls", "stopped", "no Date"] {
             assert!(super::DESCRIPTION.contains(word), "{word}");
         }
     }

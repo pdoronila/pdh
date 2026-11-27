@@ -21,7 +21,11 @@ use crate::svc;
 /// and `tool.call.approval.requested`; a nested call to a tool that isn't
 /// callable from scripts finishes `denied` before policy runs; and a nested
 /// call's result carries `approval_ms` (time spent waiting for a human, 0 if
-/// none asked). Methods: `specs` (a `catalog: true` spec's description gets
+/// none asked). A nested call's `tool.call.approval.requested` also carries
+/// the parent's `script` while the parent is in flight. Config
+/// `mode_callable` (set by plan mode) narrows what scripts may call. A
+/// denial with `stop` (the human chose "deny and stop") finishes `denied`
+/// with `stop: true`, so the script ends instead of catching it. Methods: `specs` (a `catalog: true` spec's description gets
 /// the callable tools' TypeScript declarations), `dispatch`, `ask`, and
 /// `callable {name}` → `{callable, reason?}`.
 pub struct ToolRegistry {
@@ -31,6 +35,8 @@ pub struct ToolRegistry {
     tools: Vec<String>,
     /// Globs of the tools scripts may call (config `callable`, default `*`).
     callable: Vec<String>,
+    /// The session mode's narrower globs (config `mode_callable`, plan mode).
+    mode_callable: Option<Vec<String>>,
 }
 
 /// Recorded calls, each with whether replay has used it yet.
@@ -56,12 +62,15 @@ impl ToolRegistry {
             replay: None,
             tools: Vec::new(),
             callable: vec!["*".into()],
+            mode_callable: None,
         }
     }
 
     /// Config `tools = ["fs.*", "agent.run"]`: only these tools are offered
     /// and dispatched (an agent's allowlist). Config `callable = ["fs.*"]`:
-    /// the tools a `code.run` script may call (default every tool).
+    /// the tools a `code.run` script may call (default every tool). Config
+    /// `mode_callable`: the session mode's limit on top of that (plan mode
+    /// sets it to the plan-allowed tools).
     pub fn with_config(mut self, config: &Value) -> Self {
         self.tools = config["tools"]
             .as_array()
@@ -76,6 +85,12 @@ impl ToolRegistry {
                 .filter_map(|t| t.as_str().map(str::to_owned))
                 .collect();
         }
+        self.mode_callable = config["mode_callable"].as_array().map(|globs| {
+            globs
+                .iter()
+                .filter_map(|t| t.as_str().map(str::to_owned))
+                .collect()
+        });
         self
     }
 
@@ -130,8 +145,15 @@ impl Default for ToolRegistry {
     }
 }
 
+/// A human's answer: approved, stop (deny and end the script), and the
+/// `tool.call.approval.resolved` seq.
+type Answer = (bool, bool, u64);
+
 /// Approvals waiting for a `tool.call.approval.resolved`, by call id.
-type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<(bool, u64)>>>>;
+type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Answer>>>>;
+
+/// Dispatches between `tool.call.requested` and `finished`: call id → input.
+type InFlight = Arc<Mutex<HashMap<String, Value>>>;
 
 impl Plugin for ToolRegistry {
     fn manifest(&self) -> &Manifest {
@@ -148,21 +170,24 @@ impl Plugin for ToolRegistry {
                     return;
                 };
                 let approved = event.payload["approved"].as_bool().unwrap_or(false);
+                let stop = event.payload["stop"].as_bool().unwrap_or(false);
                 let tx = waiting
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(call_id);
                 if let Some(tx) = tx {
-                    let _ = tx.send((approved, event.seq));
+                    let _ = tx.send((approved, stop, event.seq));
                 }
             }
         })?;
         let service = Arc::new(Registry {
             ctx: ctx.clone(),
             pending,
+            in_flight: InFlight::default(),
             replay: self.replay.clone(),
             tools: self.tools.clone(),
             callable: self.callable.clone(),
+            mode_callable: self.mode_callable.clone(),
         });
         ctx.provide(svc("tool-registry@1"), service)?;
         Ok(())
@@ -172,9 +197,11 @@ impl Plugin for ToolRegistry {
 struct Registry {
     ctx: Context,
     pending: Pending,
+    in_flight: InFlight,
     replay: Option<Recording>,
     tools: Vec<String>,
     callable: Vec<String>,
+    mode_callable: Option<Vec<String>>,
 }
 
 impl ServiceObj for Registry {
@@ -201,6 +228,7 @@ struct Unfinished {
     ctx: Context,
     call_id: String,
     name: String,
+    in_flight: InFlight,
     /// Seq of the call's latest lifecycle event (the cause of `finished`).
     last: std::sync::atomic::AtomicU64,
     armed: std::sync::atomic::AtomicBool,
@@ -210,10 +238,18 @@ impl Unfinished {
     fn at(&self, seq: u64) {
         self.last.store(seq, std::sync::atomic::Ordering::SeqCst);
     }
+
+    fn leave(&self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.call_id);
+    }
 }
 
 impl Drop for Unfinished {
     fn drop(&mut self) {
+        self.leave();
         if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
@@ -268,7 +304,7 @@ impl Registry {
             () = cancel.cancelled() => None,
             answer = rx => answer.ok(),
         };
-        Ok(json!({ "approved": answer.is_some_and(|(approved, _)| approved) }))
+        Ok(json!({ "approved": answer.is_some_and(|(approved, _, _)| approved) }))
     }
 
     fn allowed(&self, name: &str) -> bool {
@@ -277,7 +313,12 @@ impl Registry {
 
     /// Whether a script may call the tool `spec` describes.
     fn script_callable(&self, spec: &Value) -> Result<(), String> {
-        catalog::callable(spec, &self.tools, &self.callable)
+        catalog::callable(
+            spec,
+            &self.tools,
+            &self.callable,
+            self.mode_callable.as_deref(),
+        )
     }
 
     /// `specs`: what the agent is offered. A `catalog: true` spec (`code.run`)
@@ -366,12 +407,17 @@ impl Registry {
             request["parent"] = json!(parent);
         }
         let requested = self.emit("tool.call.requested", request, args["cause"].as_u64())?;
+        self.in_flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(call_id.clone(), input.clone());
         // If this future is dropped before `finish` (the turn was cancelled),
         // the guard still closes the call in the log.
         let unfinished = Unfinished {
             ctx: self.ctx.clone(),
             call_id: call_id.clone(),
             name: name.clone(),
+            in_flight: Arc::clone(&self.in_flight),
             last: std::sync::atomic::AtomicU64::new(requested),
             armed: std::sync::atomic::AtomicBool::new(true),
         };
@@ -385,6 +431,7 @@ impl Registry {
             unfinished
                 .armed
                 .store(false, std::sync::atomic::Ordering::SeqCst);
+            unfinished.leave();
             let mut payload = json!({ "call_id": call_id, "name": name, "status": status });
             let [before, after] = hook_ms.each_ref().map(|t| t.load(Ordering::Relaxed));
             if before + after > 0 {
@@ -521,6 +568,16 @@ impl Registry {
                     }
                     if let Some(parent) = &parent {
                         obj.insert("parent".into(), json!(parent));
+                        // The approval shows the script the call came from.
+                        let script = self
+                            .in_flight
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .get(parent)
+                            .and_then(|i| i["script"].as_str().map(str::to_owned));
+                        if let Some(script) = script {
+                            obj.insert("script".into(), json!(script));
+                        }
                     }
                 }
                 unfinished.at(self.emit("tool.call.approval.requested", ask, Some(decided))?);
@@ -532,8 +589,16 @@ impl Registry {
                 };
                 approval_ms.store(elapsed_ms(asked), Ordering::Relaxed);
                 match answer {
-                    Some((true, resolved)) => resolved,
-                    Some((false, resolved)) => {
+                    Some((true, _, resolved)) => resolved,
+                    Some((false, true, resolved)) => {
+                        // "Deny and stop": the script ends rather than catching it.
+                        return finish(
+                            "denied",
+                            json!({ "message": "stopped by the user", "stop": true }),
+                            resolved,
+                        );
+                    }
+                    Some((false, false, resolved)) => {
                         return finish(
                             "denied",
                             json!({ "message": "rejected by user" }),

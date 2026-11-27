@@ -256,10 +256,13 @@ impl Connection {
             }
             Call::ApprovalRespond(req) => {
                 let running = s.running(&req.session_id).await?;
-                let seq = running
-                    .session
-                    .respond(&req.call_id, req.approved)
-                    .map_err(failed)?;
+                let session = &running.session;
+                let seq = if req.stop {
+                    session.respond_and_stop(&req.call_id)
+                } else {
+                    session.respond(&req.call_id, req.approved)
+                }
+                .map_err(failed)?;
                 serde_json::json!({ "seq": seq })
             }
             Call::PluginList(req) => {

@@ -91,15 +91,16 @@ Status: proposed (2026-11-26). Builds on ADR 0015 (service plugins, `call-servic
 | 6 | Replay: code.run replays from its recorded result; nested calls marked consumed | pdh replay last on a code-mode session shows no divergence |
 | 7 | Evals (separate reviewed commit): codemode-* on/off tasks plus nested-tree golden, baseline re-recorded | pdh eval run --task 'codemode-*' reports on/off turns, tokens and time; golden passes |
 
-Phase 0, phase 1 and phase 2 are done (the ADR and its bench for phase 0; the native registry tests for phase 1; plugins/code-mode, the `spec_json` lift of `catalog` and `callers`, and the wasm-host `code_mode` tests for phase 2).
+Phase 0 through phase 3 are done (the ADR and its bench for phase 0; the native registry tests for phase 1; plugins/code-mode, the `spec_json` lift of `catalog` and `callers`, and the wasm-host `code_mode` tests for phase 2). Phase 3: `code.run` joins `PLAN_ALLOWED`, and plan mode sets the registry's `mode_callable` to it (ask and auto clear it), so one check in `catalog::callable` filters the catalog and refuses nested calls ("can't be called from a script in this mode"); a nested call's `tool.call.approval.requested` carries the parent's `script` while the parent is in flight; deny-vs-stop is `ApprovalRespond.stop` → `Session::respond_and_stop` → `{approved: false, stop: true}` on `tool.call.approval.resolved` → a `denied` result with `stop: true` → the script ends with error kind `stopped`, its other in-flight calls dropped and logged cancelled. Tested by the registry, mode and wasm-host `code_mode` tests; the daemon test on the mock profile (`crates/pdh-daemon/tests/code_mode.rs`) follows in a separate commit on the same branch.
 Each phase is one or a few commits; each goes through `self.check` and `self.eval`, and each can be run on its own in codemax mode.
 
 ## Open questions
 
-- Phase 3: should the registry check that `parent` names an in-flight `code.run`? The catalog filter for plan mode is also still to do.
-- Phase 3: a hung nested call that is not awaiting an approval is not bounded by the script deadline; the script waits on it.
-- Phase 3: QuickJS-ng has no stack limit under WASI, so runaway recursion traps on wasmtime's stack cap: the invoke fails (the instance is discarded) instead of the script getting a catchable RangeError with its partial results.
-- Phase 3: deny-vs-stop needs the registry to signal "stop" (as distinct from a plain deny) so the script can be ended rather than handed an error.
+- Resolved (phase 3): the registry does not check that `parent` names an in-flight `code.run`. It doesn't need to: a forged `parent` only adds the `callable` restriction, and leaving `parent` off is always possible, so checking it would enforce nothing. What `parent` buys is display: a nested approval shows the parent's script when the parent is in flight. The plan-mode catalog filter is done (`mode_callable`).
+- Resolved (phase 3): deny-vs-stop is `ApprovalRespond.stop`; a stopped nested call finishes `denied` with `stop: true`, and the script ends with error kind `stopped`.
+- Phase 4: Deny and Deny-and-stop buttons in the GUI and TUI (the protocol has `stop`; no client sends it yet), and the "from script `<first line>`" rendering of a nested approval. Approvals answered on stdin (`pdh run`) have no stop answer.
+- Later: a hung nested call that is not awaiting an approval is not bounded by the script deadline; the script waits on it.
+- Later: QuickJS-ng has no stack limit under WASI, so runaway recursion traps on wasmtime's stack cap: the invoke fails (the instance is discarded) instead of the script getting a catchable RangeError with its partial results.
 - Phase 4/6: a nested call still emits `context.injected` even though its result goes to the script, not the context, so stats overcount.
 - Phase 4/6: keep the full, uncut value of a cut result in the blob store so it can be fetched later.
 - Phase 5: the `callable` globs live in the registry's config for now; the code-mode patch must set them there or move them.

@@ -345,6 +345,7 @@ async fn a_failed_check_loops_back_then_review_gate_restart_and_merge() {
             session_id: id.clone(),
             call_id,
             approved: true,
+            stop: false,
         })
         .await
         .unwrap();
@@ -417,6 +418,7 @@ async fn a_fan_out_makes_a_worktree_per_task_and_a_denied_gate_stops_the_run() {
             session_id: id.clone(),
             call_id,
             approved: false,
+            stop: false,
         })
         .await
         .unwrap();
