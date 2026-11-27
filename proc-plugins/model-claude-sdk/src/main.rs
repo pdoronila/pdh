@@ -215,15 +215,13 @@ impl Plugin {
         };
         if reuse || compaction.is_some() {
             // On a plain extension everything after `seen` is new; on a
-            // compaction handback the new prefix is, after the note.
+            // compaction handback the note carries the summary and only the
+            // rest of the new prefix follows it.
             let (new, note) = match &compaction {
-                Some((k, summary)) => (
-                    &history[..*k],
-                    Some(format!(
-                        "[Context was compacted: {k} earlier message{} replaced by a summary]\n{summary}",
-                        if *k == 1 { "" } else { "s" }
-                    )),
-                ),
+                Some(c) => {
+                    let (note, rest) = handback(&history, c);
+                    (rest, Some(note))
+                }
                 None => (&history[session.seen.len()..], None),
             };
             if let Some(note) = note {
@@ -332,12 +330,13 @@ fn fingerprint(message: &Value) -> String {
 /// is one. A compaction replaces everything before a kept tail with exactly
 /// one message — the summary, merged into the first kept message or standing
 /// alone before it — so the shape is `history[0]` new and `history[1..]`
-/// still a tail of `seen`. Returns `(1, summary)`, the summary being the
-/// text of the rewritten first message. `None` when the history only
+/// still a tail of `seen`. Returns `k = 1`, how many seen messages the
+/// summary replaced, and the summary, the text of the rewritten first
+/// message. `None` when the history only
 /// extends (the delta path covers it, nothing was rewritten), when nothing
 /// was in fact replaced, or when the tail does not match (a different
 /// session or model, where a restart is the only answer).
-fn compaction_of(history: &[Value], seen: &[Value]) -> Option<(usize, String)> {
+fn compaction_of(history: &[Value], seen: &[Value]) -> Option<Compaction> {
     // Fresh process or resume: it seeds from the whole history, whatever it
     // looks like, and compaction has nothing to hand back to.
     if seen.is_empty() {
@@ -374,7 +373,34 @@ fn compaction_of(history: &[Value], seen: &[Value]) -> Option<(usize, String)> {
         return None;
     }
     let summary = text_of_value(head)?;
-    Some((1, summary))
+    // Everything in `seen` ahead of the kept tail went into the summary.
+    Some(Compaction {
+        k: 1,
+        replaced: start,
+        summary,
+    })
+}
+
+/// A compaction found by `compaction_of`: `history[..k]` is new, its first
+/// message carries `summary`, which stands in for `replaced` seen messages.
+#[derive(Debug, PartialEq)]
+struct Compaction {
+    k: usize,
+    replaced: usize,
+    summary: String,
+}
+
+/// What a compaction handback sends: one note carrying the summary, then the
+/// new messages other than the summary head (which the note already holds,
+/// so Claude reads the summary once).
+fn handback<'a>(history: &'a [Value], c: &Compaction) -> (String, &'a [Value]) {
+    let n = c.replaced;
+    let note = format!(
+        "[Context was compacted: {n} earlier message{} replaced by a summary]\n{}",
+        if n == 1 { "" } else { "s" },
+        c.summary
+    );
+    (note, &history[1..c.k.max(1)])
 }
 
 /// The text parts of a message's content, or `None` when it has none.
@@ -967,9 +993,10 @@ mod tests {
         ];
         // The first two messages become a summary; the tail still matches.
         let history = vec![user("Summary: read the file, then did."), user("run the tests"), assistant("green")];
-        let (k, summary) = compaction_of(&history, &seen).expect("compaction");
-        assert_eq!(k, 1);
-        assert_eq!(summary, "Summary: read the file, then did.");
+        let c = compaction_of(&history, &seen).expect("compaction");
+        assert_eq!(c.k, 1);
+        assert_eq!(c.replaced, 2);
+        assert_eq!(c.summary, "Summary: read the file, then did.");
     }
 
     #[test]
@@ -1017,8 +1044,44 @@ mod tests {
         // The tail is kept; the earlier messages are rewritten into the head,
         // which is a different message than the seen one it replaces.
         let history = vec![user("rewritten"), assistant("four")];
-        let (k, summary) = compaction_of(&history, &seen).expect("compaction");
-        assert_eq!(k, 1);
-        assert_eq!(summary, "rewritten");
+        let c = compaction_of(&history, &seen).expect("compaction");
+        assert_eq!(c.k, 1);
+        assert_eq!(c.replaced, 3);
+        assert_eq!(c.summary, "rewritten");
+    }
+
+    #[test]
+    fn a_compaction_counts_every_replaced_message() {
+        let seen = vec![user("A1"), assistant("A2"), user("A3"), assistant("B")];
+        // Three seen messages went into the summary; only `B` is kept.
+        let history = vec![user("S"), assistant("B")];
+        let c = compaction_of(&history, &seen).expect("compaction");
+        assert_eq!(c.replaced, 3);
+        let (note, _) = handback(&history, &c);
+        assert!(note.starts_with("[Context was compacted: 3 earlier messages replaced"), "{note}");
+    }
+
+    #[test]
+    fn a_handback_sends_the_summary_once() {
+        let seen = vec![user("one"), assistant("two"), user("three"), assistant("four")];
+        let history = vec![user("the summary text"), assistant("four")];
+        let c = compaction_of(&history, &seen).expect("compaction");
+        let (note, rest) = handback(&history, &c);
+        // The note carries the summary; the summary head is not sent again.
+        let sent = std::iter::once(note.clone())
+            .chain(rest.iter().map(text_of))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(sent.matches("the summary text").count(), 1, "{sent}");
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn a_single_replaced_message_reads_singular() {
+        let seen = vec![user("one"), assistant("two")];
+        let history = vec![user("sum"), assistant("two")];
+        let c = compaction_of(&history, &seen).expect("compaction");
+        let (note, _) = handback(&history, &c);
+        assert_eq!(note, "[Context was compacted: 1 earlier message replaced by a summary]\nsum");
     }
 }
