@@ -41,8 +41,13 @@
 //! in order, with the request its `parent` names (the code.run that made a
 //! nested call) and whether its `cause` is that parent's
 //! `tool.call.started`. Call ids don't matter, so sessions without nested
-//! calls compare as before; a script that nests calls differently diverges
-//! ("call tree differs").
+//! calls compare as before. Replay answers a `code.run` from its recording
+//! without running its script (ADR 0030 phase 6), so its log has no nested
+//! calls: the replay is compared against the golden's top-level calls, and
+//! the golden's nested calls must be well-formed under their code.run (an
+//! earlier `code.run` request as parent, caused by its start). A replay
+//! that does have nested calls is compared in full, so a script that nests
+//! calls differently diverges ("call tree differs").
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -992,7 +997,7 @@ impl RunCtx<'_> {
             Ok(r) => {
                 let m = metrics(&r.log);
                 // Nested calls (code mode) must keep their shape too.
-                let same_tree = call_tree(&golden.log) == call_tree(&r.log);
+                let same_tree = trees_agree(&call_tree(&golden.log), &call_tree(&r.log));
                 GoldenScore {
                     identical: r.identical && m.diverged == 0 && same_tree,
                     diverged: m.diverged,
@@ -1159,16 +1164,41 @@ fn metrics(log: &Path) -> Metrics {
 
 /// One `tool.call.requested` in a session's call tree (ADR 0030): the
 /// tool, the index of the request its `parent` names (the code.run that
-/// made it), and whether its `cause` is that parent's `tool.call.started`.
-/// No call ids, so two sessions compare by shape alone.
+/// made it), whether its `cause` is that parent's `tool.call.started`, and
+/// whether the request carried a non-empty `parent` at all (`nested`; a
+/// nested call whose parent names no earlier request has `parent: None`).
+/// No call ids, so two sessions compare by shape alone (see
+/// [`trees_agree`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CallNode {
     name: String,
     parent: Option<usize>,
     caused_by_parent: bool,
+    nested: bool,
 }
 
-/// The call tree of the log at `log` (empty if it can't be read).
+/// Whether a replay's call tree agrees with its golden's. Replay answers a
+/// `code.run` from its recording without running its script, so a replay
+/// without nested calls is compared against the golden's top-level calls,
+/// and the golden's nested calls must be well-formed: each names an earlier
+/// `code.run` request as its parent and is caused by that call's start. A
+/// replay with nested calls (one that runs scripts) is compared in full.
+fn trees_agree(golden: &[CallNode], replay: &[CallNode]) -> bool {
+    if replay.iter().any(|n| n.parent.is_some()) {
+        return golden == replay;
+    }
+    let well_formed = golden.iter().enumerate().all(|(index, n)| {
+        if !n.nested {
+            return true;
+        }
+        n.parent
+            .is_some_and(|i| i < index && golden[i].name == "code.run" && n.caused_by_parent)
+    });
+    well_formed && golden.iter().filter(|n| !n.nested).eq(replay.iter())
+}
+
+/// The call tree of the log at `log` (empty if it can't be read); compare
+/// two with [`trees_agree`].
 fn call_tree(log: &Path) -> Vec<CallNode> {
     let Ok(reader) = pdh_log::Reader::open(log) else {
         return Vec::new();
@@ -1206,6 +1236,7 @@ fn fold_call_tree<'a>(
                     name: p["name"].as_str().unwrap_or_default().to_owned(),
                     parent: index,
                     caused_by_parent,
+                    nested: parent.is_some(),
                 });
             }
             _ => {}
@@ -1751,6 +1782,7 @@ mod tests {
                 name: "fs.read".into(),
                 parent: Some(0),
                 caused_by_parent: true,
+                nested: true,
             }
         );
         // A wrong parent, a wrong cause, or no nesting at all differ.
@@ -1788,6 +1820,66 @@ mod tests {
         };
         assert_eq!(tree(&top("a1", "b1")), tree(&top("x9", "y9")));
         assert!(tree(&top("a1", "b1")).iter().all(|n| n.parent.is_none()));
+        // Without nested calls, agreeing is plain equality.
+        assert!(trees_agree(
+            &tree(&top("a1", "b1")),
+            &tree(&top("x9", "y9"))
+        ));
+    }
+
+    /// A top-level request `name` (no parent) at `seq`.
+    fn top_call(seq: u64, id: &str, name: &str) -> Ev {
+        (
+            "tool.call.requested",
+            seq,
+            None,
+            json!({ "call_id": id, "name": name }),
+        )
+    }
+
+    #[test]
+    fn replayed_code_runs_agree_with_their_nested_golden() {
+        // Golden: code.run with two nested calls, then a top-level fs.write.
+        let golden_events = |parent: &str, cause: u64, run: &str| -> Vec<Ev> {
+            let mut ev = nested(parent, cause);
+            ev[0].3["name"] = json!(run);
+            ev[1].3["name"] = json!(run);
+            ev.push(top_call(6, "w", "fs.write"));
+            ev
+        };
+        let golden = tree(&golden_events("run", 2, "code.run"));
+        let replay = |names: &[&str]| -> Vec<CallNode> {
+            let ev: Vec<Ev> = names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| top_call(i as u64 + 10, &format!("r{i}"), n))
+                .collect();
+            tree(&ev)
+        };
+        assert!(trees_agree(&golden, &replay(&["code.run", "fs.write"])));
+        assert!(!trees_agree(&golden, &replay(&["code.run", "shell.exec"])));
+        assert!(!trees_agree(&golden, &replay(&["fs.write"])));
+        // A malformed golden: wrong cause, a parent that isn't code.run, or
+        // a parent id that names no earlier request.
+        let ok = replay(&["code.run", "fs.write"]);
+        let wrong_cause = tree(&golden_events("run", 1, "code.run"));
+        assert!(!trees_agree(&wrong_cause, &ok));
+        let not_code_run = tree(&golden_events("run", 2, "shell.exec"));
+        assert!(!trees_agree(
+            &not_code_run,
+            &replay(&["shell.exec", "fs.write"])
+        ));
+        let dangling = tree(&golden_events("ghost", 2, "code.run"));
+        assert!(dangling[1].nested && dangling[1].parent.is_none());
+        assert!(!trees_agree(&dangling, &ok));
+        // A replay with nested calls is compared in full.
+        assert!(trees_agree(&golden, &golden.clone()));
+        let mut renested = nested("run", 2);
+        renested[3].3["parent"] = json!("n1");
+        renested.push(top_call(6, "w", "fs.write"));
+        let renested = tree(&renested);
+        assert!(renested.iter().any(|n| n.parent.is_some()));
+        assert!(!trees_agree(&golden, &renested));
     }
 
     #[test]
