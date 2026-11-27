@@ -9,7 +9,7 @@ use pdh_kernel::{
     BoxError, BoxFuture, Context, Event, Kernel, KernelBuilder, Manifest, Plugin, ServiceError,
     ServiceName, ServiceObj,
 };
-use pdh_native::{ToolRegistry, collections};
+use pdh_native::{RecordedCall, ToolRegistry, collections, recorded_calls};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -142,6 +142,15 @@ async fn rig_with_config(config: Value) -> Rig {
 }
 
 async fn mount(extra: Vec<Arc<dyn Plugin>>, config: &Value) -> Rig {
+    mount_registry(extra, ToolRegistry::new().with_config(config)).await
+}
+
+/// A rig whose registry answers from `recorded` (replay mode).
+async fn rig_replaying(recorded: Vec<RecordedCall>) -> Rig {
+    mount_registry(Vec::new(), ToolRegistry::replaying(recorded)).await
+}
+
+async fn mount_registry(extra: Vec<Arc<dyn Plugin>>, registry: ToolRegistry) -> Rig {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("log.jsonl");
     let mut builder = KernelBuilder::new(&path);
@@ -154,10 +163,7 @@ async fn mount(extra: Vec<Arc<dyn Plugin>>, config: &Value) -> Rig {
     for plugin in extra {
         kernel.mount(plugin).await.unwrap();
     }
-    kernel
-        .mount(Arc::new(ToolRegistry::new().with_config(config)))
-        .await
-        .unwrap();
+    kernel.mount(Arc::new(registry)).await.unwrap();
     let slot: Arc<Mutex<Option<Context>>> = Arc::default();
     let s = Arc::clone(&slot);
     let probe = FnPlugin(
@@ -475,6 +481,7 @@ async fn nested_lifecycle_carries_parent_and_cause() {
     let requested = rig.event("run1:1", "tool.call.requested");
     assert_eq!(requested.payload["parent"], "run1");
     assert_eq!(requested.cause, Some(cause));
+    // No `context.injected`: a nested result goes to the script (phase 6).
     assert_eq!(
         rig.lifecycle("run1:1"),
         [
@@ -483,7 +490,6 @@ async fn nested_lifecycle_carries_parent_and_cause() {
             "tool.call.started",
             "tool.call.output",
             "tool.call.finished",
-            "context.injected",
         ]
     );
     // A direct call has no parent.
@@ -536,11 +542,7 @@ async fn non_callable_nested_calls_are_refused() {
         assert!(out["message"].as_str().unwrap().contains(name), "{out}");
         assert_eq!(
             rig.lifecycle(&id),
-            [
-                "tool.call.requested",
-                "tool.call.finished",
-                "context.injected"
-            ],
+            ["tool.call.requested", "tool.call.finished"],
             "{name}"
         );
     }
@@ -564,11 +566,7 @@ async fn non_callable_nested_calls_are_refused() {
     assert_eq!(out["status"], "denied", "{out}");
     assert_eq!(
         rig.lifecycle("run1:9"),
-        [
-            "tool.call.requested",
-            "tool.call.finished",
-            "context.injected"
-        ]
+        ["tool.call.requested", "tool.call.finished"]
     );
     assert_eq!(rig.nested("run1:10", "t.ok", cause).await["status"], "ok");
     let out = rig.dispatch("d3", "t.fail").await;
@@ -828,4 +826,142 @@ async fn mode_callable_narrows_the_catalog_and_nested_calls() {
     assert_eq!(lines, [T_OK_DECL]);
     let out = rig.call("callable", json!({ "name": "t.fail" })).await;
     assert_eq!(out["callable"], false, "{out}");
+}
+
+// Code mode (ADR 0030 phase 6): replaying a code-mode session.
+
+impl Rig {
+    fn events(&self) -> Vec<Event> {
+        self.kernel.flush_log().unwrap();
+        pdh_log::Reader::open(&self.path)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+}
+
+fn recorded(
+    call_id: &str,
+    name: &str,
+    input: Value,
+    output: Value,
+    parent: Option<usize>,
+) -> RecordedCall {
+    RecordedCall {
+        call_id: call_id.into(),
+        name: name.into(),
+        input,
+        result: json!({ "status": "ok", "output": output }),
+        parent,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_code_run_uses_up_its_nested_calls() {
+    let script = json!({ "script": "return (await tools.t.ok({ x: 1 })).echo;" });
+    let rig = rig_replaying(vec![
+        recorded(
+            "run1",
+            "code.run",
+            script.clone(),
+            json!({ "ok": true, "value": { "x": 1 } }),
+            None,
+        ),
+        recorded(
+            "run1:1",
+            "t.ok",
+            json!({ "x": 1 }),
+            json!({ "echo": { "x": 1 } }),
+            Some(0),
+        ),
+        recorded(
+            "d1",
+            "t.ok",
+            json!({ "x": 1 }),
+            json!({ "echo": { "x": 1, "extra": 2 } }),
+            None,
+        ),
+    ])
+    .await;
+    let out = rig
+        .call(
+            "dispatch",
+            json!({ "call_id": "run1", "name": "code.run", "input": script }),
+        )
+        .await;
+    assert_eq!(
+        out,
+        json!({ "status": "ok", "replayed": true, "output": { "ok": true, "value": { "x": 1 } } })
+    );
+    let events = rig.events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.topic == "tool.call.requested" && e.payload["call_id"] == "run1:1"),
+        "the script isn't run again"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.topic == "context.injected" && e.payload["call_id"] == "run1"),
+        "code.run's own result enters the context"
+    );
+
+    // The direct call gets its own recording, not the script's nested one.
+    let out = rig.dispatch("d1", "t.ok").await;
+    assert_eq!(
+        out,
+        json!({ "status": "ok", "replayed": true, "output": { "echo": { "x": 1, "extra": 2 } } })
+    );
+    let finished = rig.finished("d1");
+    assert_eq!(finished["replayed"], true, "{finished}");
+    assert!(finished.get("diverged").is_none(), "{finished}");
+
+    // Every recording is used now: another call diverges.
+    let out = rig.dispatch("d2", "t.ok").await;
+    assert_eq!(out["status"], "error", "{out}");
+    assert_eq!(rig.finished("d2")["diverged"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recorded_calls_link_nested_calls_to_their_code_run() {
+    let rig = rig().await;
+    let dispatch = |call_id: &str, name: &str, parent: Option<&str>| {
+        let mut args = json!({ "call_id": call_id, "name": name, "input": { "x": 1 } });
+        if let Some(parent) = parent {
+            args["parent"] = json!(parent);
+        }
+        rig.call("dispatch", args)
+    };
+    // Turn 1: a script and its nested call, a direct call, and a call whose
+    // parent isn't a `code.run`.
+    dispatch("run1", "code.run", None).await;
+    dispatch("run1:1", "t.ok", Some("run1")).await;
+    dispatch("d1", "t.ok", None).await;
+    dispatch("d1:1", "t.ok", Some("d1")).await;
+    // Turn 2 reuses the call id `run1`.
+    dispatch("run1", "code.run", None).await;
+    dispatch("run1:1", "t.ok", Some("run1")).await;
+    dispatch("run1:2", "t.ok", Some("run1")).await;
+
+    let calls = recorded_calls(&rig.events());
+    let links: Vec<(&str, Option<usize>)> = calls
+        .iter()
+        .map(|c| (c.call_id.as_str(), c.parent))
+        .collect();
+    assert_eq!(
+        links,
+        [
+            ("run1", None),
+            ("run1:1", Some(0)),
+            ("d1", None),
+            ("d1:1", None),
+            ("run1", None),
+            ("run1:1", Some(4)),
+            ("run1:2", Some(4)),
+        ]
+    );
+    assert_eq!(calls[1].name, "t.ok");
+    assert_eq!(calls[1].input, json!({ "x": 1 }));
+    assert_eq!(calls[1].result["status"], "ok");
 }

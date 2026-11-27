@@ -14,7 +14,8 @@ use crate::svc;
 /// `dispatch` logs `tool.call.requested` → `tool.call.policy` →
 /// (`tool.call.approval.requested` … `tool.call.approval.resolved`) →
 /// `tool.call.started` → `tool.call.output`* → `tool.call.finished` →
-/// `context.injected`, all sharing a `call_id`, each caused by the one before.
+/// `context.injected`, all sharing a `call_id`, each caused by the one before
+/// (a nested call has no `context.injected`: its result goes to the script).
 ///
 /// Code mode (ADR 0030): a nested call (made by a `code.run` script) passes
 /// `parent` (the script's call id). `parent` rides on `tool.call.requested`
@@ -45,10 +46,16 @@ type Recording = Arc<Mutex<Vec<(RecordedCall, bool)>>>;
 /// A tool call and its result, as recorded in an earlier session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordedCall {
+    /// The call id the original session gave it (`run1`, nested `run1:1`).
+    pub call_id: String,
     pub name: String,
     pub input: Value,
     /// `{status, output | message}` as `dispatch` returned it.
     pub result: Value,
+    /// For a nested call (made by a `code.run` script): the index, in the
+    /// same list, of the `code.run` recording it came from. Replaying that
+    /// `code.run` uses up its nested calls too (ADR 0030, phase 6).
+    pub parent: Option<usize>,
 }
 
 impl ToolRegistry {
@@ -98,7 +105,9 @@ impl ToolRegistry {
     /// tools (or asking policy). Each recorded call is used once, matched by
     /// tool name and input; a call that was never recorded gets an error
     /// result marked `diverged`. The lifecycle is still logged, marked
-    /// `replayed`.
+    /// `replayed`. A replayed `code.run` doesn't run its script, so using its
+    /// recording also uses up the nested calls under it (their `parent`
+    /// chain leads to it): they can never answer a later dispatch.
     pub fn replaying(recorded: Vec<RecordedCall>) -> Self {
         let mut registry = Self::new();
         registry.replay = Some(Arc::new(Mutex::new(
@@ -108,9 +117,11 @@ impl ToolRegistry {
     }
 }
 
-/// The tool calls of a session log (hydrated), with their results.
+/// The tool calls of a session log (hydrated), with their results. A nested
+/// call (its `tool.call.requested` has `parent`) links to the latest earlier
+/// `code.run` recording with that call id; any other parent links to none.
 pub fn recorded_calls(events: &[pdh_kernel::Event]) -> Vec<RecordedCall> {
-    let mut out = Vec::new();
+    let mut out: Vec<RecordedCall> = Vec::new();
     for requested in events.iter().filter(|e| e.topic == "tool.call.requested") {
         let call_id = &requested.payload["call_id"];
         let Some(finished) = events.iter().find(|e| {
@@ -127,13 +138,22 @@ pub fn recorded_calls(events: &[pdh_kernel::Event]) -> Vec<RecordedCall> {
                 result[key] = v.clone();
             }
         }
+        let parent = requested.payload["parent"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .and_then(|p| {
+                out.iter()
+                    .rposition(|r| r.call_id == p && r.name == "code.run")
+            });
         out.push(RecordedCall {
+            call_id: call_id.as_str().unwrap_or_default().to_owned(),
             name: requested.payload["name"]
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
             input: requested.payload["input"].clone(),
             result,
+            parent,
         });
     }
     out
@@ -474,6 +494,11 @@ impl Registry {
                 result["approval_ms"] = json!(approval_ms.load(Ordering::Relaxed));
             }
             let finished = self.emit("tool.call.finished", payload, Some(cause))?;
+            // A nested call's result goes to the script, not the model: only
+            // `code.run`'s own result enters the context.
+            if parent.is_some() {
+                return Ok(result);
+            }
             let bytes = result.to_string().len();
             self.emit(
                 "context.injected",
@@ -486,13 +511,27 @@ impl Registry {
         if let Some(recording) = &self.replay {
             let found = {
                 let mut calls = recording.lock().unwrap_or_else(PoisonError::into_inner);
-                calls
-                    .iter_mut()
-                    .find(|(r, used)| !*used && r.name == name && r.input == input)
-                    .map(|(r, used)| {
-                        *used = true;
-                        r.result.clone()
-                    })
+                let found = calls
+                    .iter()
+                    .position(|(r, used)| !*used && r.name == name && r.input == input);
+                found.map(|i| {
+                    calls[i].1 = true;
+                    // The script isn't run again, so the calls it made are
+                    // used up with it (a parent is always earlier in the list).
+                    let under: Vec<usize> = (i + 1..calls.len())
+                        .filter(|&r| {
+                            let mut up = calls[r].0.parent;
+                            while let Some(p) = up.filter(|&p| p > i) {
+                                up = calls[p].0.parent;
+                            }
+                            up == Some(i)
+                        })
+                        .collect();
+                    for r in under {
+                        calls[r].1 = true;
+                    }
+                    calls[i].0.result.clone()
+                })
             };
             let mut start = call.clone();
             start["replayed"] = true.into();

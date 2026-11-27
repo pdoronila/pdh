@@ -51,16 +51,21 @@ struct Rig {
 /// A session whose model calls `code.run` (call id `run1`) with `script`,
 /// then answers "done".
 async fn rig(script: &str, mode: Option<&str>) -> Rig {
+    let responses = json!([
+        { "text": "scripting", "tool_calls": [
+            { "call_id": "run1", "name": "code.run", "input": { "script": script } }
+        ] },
+        { "text": "done" },
+    ]);
+    rig_with(responses, mode).await
+}
+
+/// A session whose mock model gives `responses` in order.
+async fn rig_with(responses: Value, mode: Option<&str>) -> Rig {
     let ws = workspace("sample-repo");
     std::fs::write(
         ws.path().join(".pdh/mock-fix.json"),
-        json!({ "responses": [
-            { "text": "scripting", "tool_calls": [
-                { "call_id": "run1", "name": "code.run", "input": { "script": script } }
-            ] },
-            { "text": "done" },
-        ] })
-        .to_string(),
+        json!({ "responses": responses }).to_string(),
     )
     .unwrap();
     let dir = TempDir::new().unwrap();
@@ -375,4 +380,110 @@ async fn plan_mode_limits_what_a_script_calls_and_sees() {
             "{hidden} listed: {description}"
         );
     }
+}
+
+// Phase 6: replaying a code-mode session.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_code_mode_session_shows_no_divergence() {
+    let original_calc =
+        std::fs::read_to_string(workspace("sample-repo").path().join("calc.sh")).unwrap();
+    let fixed = original_calc.replace("$(( $1 - $2 ))", "$(( $1 + $2 ))");
+    assert_ne!(fixed, original_calc);
+    // The script reads calc.sh (nested), the model then fixes it and reads
+    // it again directly: same tool and input as the nested read.
+    let script = r#"const f = await tools.fs.read({ path: "calc.sh" }); return f.content.length;"#;
+    let responses = json!([
+        { "text": "scripting", "tool_calls": [
+            { "call_id": "run1", "name": "code.run", "input": { "script": script } }
+        ] },
+        { "text": "fixing", "tool_calls": [
+            { "call_id": "c2", "name": "fs.write", "input": { "path": "calc.sh", "content": fixed } }
+        ] },
+        { "text": "reading", "tool_calls": [
+            { "call_id": "c3", "name": "fs.read", "input": { "path": "calc.sh" } }
+        ] },
+        { "text": "done" },
+    ]);
+    let rig = rig_with(responses, None).await;
+    let out = match tokio::time::timeout(Duration::from_secs(60), rig.turn()).await {
+        Ok(out) => out.unwrap().unwrap(),
+        Err(_) => panic!("the turn hung: {}", rig.dump()),
+    };
+    assert_eq!(out["text"], "done");
+    let Rig {
+        session,
+        log,
+        ws,
+        _dir: dir,
+    } = rig;
+    Arc::try_unwrap(session)
+        .ok()
+        .expect("session still shared")
+        .shutdown()
+        .await
+        .unwrap();
+    let original = events_hydrated(&log);
+    let (status, original_out) = outcome(&original);
+    assert_eq!(status, "ok", "{original_out}");
+    assert!(
+        original
+            .iter()
+            .any(|e| e.topic == "tool.call.requested" && e.payload["parent"] == "run1"),
+        "the original script made a nested call"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("calc.sh")).unwrap(),
+        fixed
+    );
+
+    let out = TempDir::new().unwrap();
+    let report = pdh_daemon::replay::replay(pdh_daemon::replay::ReplayOptions {
+        original: log.clone(),
+        profile: None,
+        swaps: Vec::new(),
+        live_tools: false,
+        workspace: None,
+        session_dir: out.path().join("replay"),
+        approvals: Approvals::Always(true),
+        redaction_key: Some([1; 32]),
+    })
+    .await
+    .unwrap();
+    assert!(report.identical, "{}", report.diff);
+    assert!(
+        !report.diff.contains("had no recorded result"),
+        "{}",
+        report.diff
+    );
+    pdh_log::verify(&report.log).unwrap();
+
+    let replayed = events_hydrated(&report.log);
+    assert!(replayed.iter().any(|e| e.topic == "session.replay"));
+    let run = find(&replayed, "tool.call.finished", "run1").expect("code.run finished");
+    assert_eq!(run.payload["replayed"], true, "{}", run.payload);
+    assert_eq!(run.payload["status"], "ok", "{}", run.payload);
+    assert_eq!(run.payload["output"], original_out);
+    assert!(
+        !replayed
+            .iter()
+            .any(|e| e.topic == "tool.call.requested" && e.payload.get("parent").is_some()),
+        "a replayed code.run doesn't run its script"
+    );
+    // The direct read gets its own recording (the fixed file), not the
+    // script's nested read of the file before the fix.
+    let read = find(&replayed, "tool.call.finished", "c3").expect("c3 finished");
+    assert_eq!(read.payload["replayed"], true, "{}", read.payload);
+    assert!(read.payload.get("diverged").is_none(), "{}", read.payload);
+    let content = read.payload["output"]["content"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(content.contains("$(( $1 + $2 ))"), "{}", read.payload);
+    assert!(!content.contains("$(( $1 - $2 ))"), "{}", read.payload);
+    // The replay touched nothing in the workspace.
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("calc.sh")).unwrap(),
+        fixed
+    );
+    drop(dir);
 }
