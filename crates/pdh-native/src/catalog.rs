@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 
-use crate::registry::glob;
+use crate::registry::{allowed_by, glob};
 
 /// Tools a script may never call, whatever the config says.
 const NEVER: [&str; 3] = ["code.run", "agent.run", "plan.submit"];
@@ -27,8 +27,7 @@ pub(crate) fn callable(
     mode: Option<&[String]>,
 ) -> Result<(), String> {
     let name = spec["name"].as_str().unwrap_or_default();
-    let everything = allowlisted.is_empty() || allowlisted.iter().any(|g| g == "*");
-    if !everything && !allowlisted.iter().any(|g| glob(g, name)) {
+    if !allowed_by(allowlisted, name) {
         return Err(format!("{name} is not available to this agent"));
     }
     if NEVER.contains(&name) || NEVER_PREFIXES.iter().any(|p| name.starts_with(p)) {

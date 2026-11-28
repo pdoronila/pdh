@@ -740,6 +740,9 @@ async fn the_coding_profile_boots_with_every_tool() {
         json!({ "responses": [{ "text": "hello" }] }).to_string(),
     )
     .unwrap();
+    // Project rules the size of PDH's own CLAUDE.md (~16,000 characters).
+    let rules = "- Keep the kernel small; every side effect goes through Context.\n".repeat(250);
+    std::fs::write(ws.path().join("CLAUDE.md"), &rules).unwrap();
     let root = common::repo_root();
     let text = std::fs::read_to_string(root.join("profiles/coding.toml")).unwrap();
     let model_start = text.find("[[plugin]]\nslot = \"model\"").unwrap();
@@ -805,13 +808,27 @@ async fn the_coding_profile_boots_with_every_tool() {
         "web.search",
         "agent.run",
         "load_skill",
-        // terminal@1's tools: the profile mounts the terminal plugin.
-        "terminal.open",
-        "terminal.run",
-        "terminal.read",
     ] {
         assert!(tools.contains(&want), "{want} missing from {tools:?}");
     }
+    // The terminal plugin is mounted, but its tools (and ui.*) are left out
+    // of coding's tool list (ADR 0031 decision 7).
+    assert!(
+        !tools
+            .iter()
+            .any(|t| t.starts_with("terminal.") || t.starts_with("ui.")),
+        "{tools:?}"
+    );
+    let spec_bytes = request.payload["tools"].to_string().len();
+    eprintln!(
+        "coding profile: {} tools, {spec_bytes} bytes of specs",
+        tools.len()
+    );
+    // A CLAUDE.md of about 4,000 tokens is never dropped (decision 9).
+    assert!(
+        !events.iter().any(|e| e.topic == "prompt.section.dropped"),
+        "a section was dropped"
+    );
     // Spec flags are lifted out of the schema the model sees.
     let push = request.payload["tools"]
         .as_array()
@@ -824,6 +841,10 @@ async fn the_coding_profile_boots_with_every_tool() {
     assert!(
         system.contains("untrusted") && system.contains("pdh-plugin-authoring"),
         "skills index and marker note"
+    );
+    assert!(
+        system.contains("Project rules from CLAUDE.md"),
+        "rules kept"
     );
 }
 

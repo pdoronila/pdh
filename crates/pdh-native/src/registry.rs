@@ -373,7 +373,7 @@ impl Registry {
     }
 
     fn allowed(&self, name: &str) -> bool {
-        self.tools.is_empty() || self.tools.iter().any(|g| glob(g, name))
+        allowed_by(&self.tools, name)
     }
 
     /// Whether a script may call the tool `spec` describes.
@@ -393,17 +393,32 @@ impl Registry {
     async fn offered_specs(&self) -> Result<Value, ServiceError> {
         let mut specs: Vec<Value> = self.specs().await?.into_iter().map(|(_, s)| s).collect();
         if specs.iter().any(|s| s["catalog"] == true) {
-            let callable: Vec<Value> = specs
+            // Declarations only for the tools a script can call that are
+            // not also offered directly (whose schemas the model already
+            // has); the direct ones are named in one line (ADR 0031).
+            let (only, direct): (Vec<&Value>, Vec<&Value>) = specs
                 .iter()
                 .filter(|s| self.script_callable(s).is_ok())
-                .cloned()
-                .collect();
-            let lines = catalog::declarations(&callable);
+                .partition(|s| self.script_only(s));
+            let only: Vec<Value> = only.into_iter().cloned().collect();
+            let lines = catalog::declarations(&only);
+            let mut direct: Vec<&str> = direct.iter().filter_map(|s| s["name"].as_str()).collect();
+            direct.sort_unstable();
+            let mut extra = String::new();
+            if !only.is_empty() {
+                extra.push_str(&format!(
+                    "\n\nTools only a script can call (as `await tools.<name>(input)`):\n{lines}"
+                ));
+            }
+            if !direct.is_empty() {
+                extra.push_str(&format!(
+                    "\n\nThese direct tools can be called from a script too, with the input their own schema gives: {}.",
+                    direct.join(", ")
+                ));
+            }
             for spec in specs.iter_mut().filter(|s| s["catalog"] == true) {
                 let description = spec["description"].as_str().unwrap_or_default();
-                spec["description"] = Value::String(format!(
-                    "{description}\n\nTools a script can call (as `await tools.<name>(input)`):\n{lines}"
-                ));
+                spec["description"] = Value::String(format!("{description}{extra}"));
             }
             specs.retain(|s| !self.script_only(s));
         }
@@ -848,6 +863,18 @@ fn add_notes(detail: &mut Value, notes: Vec<Value>) {
 
 /// Tool-name glob: `**` spans `/`, `*` doesn't cross `/`, `?` is one
 /// character. A pattern without `/` matches the last `/`-separated part.
+/// Whether an allowlist (globs; `!glob` excludes, ADR 0031) lets `name`
+/// through: no positive globs (or `*`) allow every tool, and an exclusion
+/// wins over any match.
+pub(crate) fn allowed_by(list: &[String], name: &str) -> bool {
+    let (excluded, included): (Vec<&String>, Vec<&String>) =
+        list.iter().partition(|g| g.starts_with('!'));
+    if excluded.iter().any(|g| glob(&g[1..], name)) {
+        return false;
+    }
+    included.is_empty() || included.iter().any(|g| *g == "*" || glob(g, name))
+}
+
 pub(crate) fn glob(pattern: &str, text: &str) -> bool {
     fn go(p: &[u8], t: &[u8]) -> bool {
         match (p.first(), t.first()) {

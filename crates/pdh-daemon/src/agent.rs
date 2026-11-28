@@ -6,7 +6,7 @@
 //! [agent]
 //! description = "Plans and delegates; Claude first, Bedrock as fallback"
 //! models = ["anthropic/claude-opus-5-5", "bedrock/us.anthropic.claude-opus-5-5"]
-//! tools = ["fs.*", "search.*", "agent.run", "claude_code.task"]   # omit = all
+//! tools = ["fs.*", "search.*", "agent.run", "claude_code.task"]   # omit = the profile's; "!x.*" excludes
 //! persona = "You are the planner ..."     # replaces prompt-base's persona
 //! instructions = "Delegate ..."           # an extra prompt section
 //! policy = [{ tool = "agent.run", action = "allow" }]   # ahead of the profile's rules
@@ -245,10 +245,14 @@ pub fn apply(profile: &mut Profile, agent: &Agent) -> Result<(), DaemonError> {
         }
         _ => {}
     }
-    // Tools: the registry's allowlist.
-    if let Some(e) = profile.plugins.iter_mut().find(|e| e.slot == "registry") {
+    // Tools: the registry's allowlist; without one the profile's stays
+    // (coding's leaves out terminal.* and ui.*, ADR 0031).
+    if let (Some(tools), Some(e)) = (
+        &agent.tools,
+        profile.plugins.iter_mut().find(|e| e.slot == "registry"),
+    ) {
         ensure_object(&mut e.config);
-        e.config["tools"] = json!(agent.tools.clone().unwrap_or_else(|| vec!["*".into()]));
+        e.config["tools"] = json!(tools);
     }
     // Prompt: prompt-base's persona and an instructions section.
     if let Some(e) = profile

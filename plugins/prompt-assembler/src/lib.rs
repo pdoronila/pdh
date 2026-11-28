@@ -24,7 +24,7 @@ use exports::pdh::core::service::Guest;
 use pdh::core::host;
 use serde_json::{Value, json};
 
-pub const DEFAULT_BUDGET: u64 = 6_000;
+pub const DEFAULT_BUDGET: u64 = 12_000;
 
 /// The workspace as section plugins see it.
 const WORKSPACE: &str = "/workspace";

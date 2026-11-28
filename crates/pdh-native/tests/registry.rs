@@ -604,18 +604,30 @@ async fn catalog_description_lists_callable_tools() {
             description.starts_with("Run a script.\n\n"),
             "{description}"
         );
-        description.lines().skip(3).map(str::to_owned).collect()
+        description.lines().skip(2).map(str::to_owned).collect()
     }
+    // Every callable tool is also direct: no declarations, one line naming
+    // them (ADR 0031 decision 7).
     let rig = rig().await;
     assert_eq!(
         catalog(&rig).await,
         [
-            "t.ask(i:any):Promise<any>",
-            "t.deny(i:any):Promise<any>",
-            "t.fail(i:any):Promise<any>",
-            T_OK_DECL,
+            "These direct tools can be called from a script too, with the input their own schema gives: t.ask, t.deny, t.fail, t.ok."
         ]
     );
+    // Script-only tools get their declarations.
+    let rig = rig_with_config(json!({ "script_only": ["t.ok", "t.ask"] })).await;
+    assert_eq!(
+        catalog(&rig).await,
+        [
+            "Tools only a script can call (as `await tools.<name>(input)`):",
+            "t.ask(i:any):Promise<any>",
+            T_OK_DECL,
+            "",
+            "These direct tools can be called from a script too, with the input their own schema gives: t.deny, t.fail.",
+        ]
+    );
+    let rig = self::rig().await;
     // Other specs keep their descriptions.
     let specs = rig.call("specs", json!({})).await;
     let ok = specs
@@ -626,10 +638,37 @@ async fn catalog_description_lists_callable_tools() {
         .unwrap();
     assert_eq!(ok["description"], "t.ok");
 
-    let rig = rig_with_config(json!({ "callable": ["t.ok", "t.fail"] })).await;
+    let rig =
+        rig_with_config(json!({ "callable": ["t.ok", "t.fail"], "script_only": ["t.*"] })).await;
     assert_eq!(
         catalog(&rig).await,
-        ["t.fail(i:any):Promise<any>", T_OK_DECL]
+        [
+            "Tools only a script can call (as `await tools.<name>(input)`):",
+            "t.fail(i:any):Promise<any>",
+            T_OK_DECL,
+        ]
+    );
+}
+
+/// `!glob` in an agent's tool list excludes (ADR 0031 decision 7).
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_lists_exclude_with_bang_globs() {
+    let rig = rig_with_config(json!({ "tools": ["*", "!t.f*"] })).await;
+    let specs = rig.call("specs", json!({})).await;
+    let names: Vec<&str> = specs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"t.ok") && !names.contains(&"t.fail"),
+        "{names:?}"
+    );
+    let out = rig.dispatch("d1", "t.fail").await;
+    assert_ne!(
+        out["status"], "ok",
+        "an excluded tool isn't dispatched: {out}"
     );
 }
 
@@ -837,7 +876,7 @@ async fn deny_and_stop_finishes_denied_with_stop() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mode_callable_narrows_the_catalog_and_nested_calls() {
-    let rig = rig_with_config(json!({ "mode_callable": ["t.ok"] })).await;
+    let rig = rig_with_config(json!({ "mode_callable": ["t.ok"], "script_only": ["t.*"] })).await;
     let cause = rig.script_started();
     let out = rig.nested("run1:1", "t.fail", cause).await;
     assert_eq!(out["status"], "denied", "{out}");
@@ -859,6 +898,8 @@ async fn mode_callable_narrows_the_catalog_and_nested_calls() {
         .lines()
         .skip(3)
         .collect();
+    // Only t.ok is callable in this mode; the other script-only tools are
+    // neither declared nor hidden (a script can't call them).
     assert_eq!(lines, [T_OK_DECL]);
     let out = rig.call("callable", json!({ "name": "t.fail" })).await;
     assert_eq!(out["callable"], false, "{out}");

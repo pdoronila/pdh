@@ -18,6 +18,9 @@ task_budget = { tokens = 10_000_000, dollars = 20.0 }
 daily_budget = { tokens = 50_000_000, dollars = 60.0 }
 max_steps = 80
 patches = ["selfhost"]
+# Everything but the terminal and pipeline tools (ADR 0031); ui.screenshot
+# stays for checking the GUI.
+tools = ["*", "!terminal.*", "!pipeline.*"]
 # self.merge and self.upgrade stay guarded: a human approves them whatever this says.
 policy = [
   { tool = "self.check", action = "allow" },
