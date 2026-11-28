@@ -200,6 +200,25 @@ fn ensure_object(v: &mut Value) {
     }
 }
 
+/// Fills `key` on the router config from an agent's budget, field by field:
+/// fields already set (Settings → Budgets) are kept; an agent without the
+/// budget (`null`) leaves it as it is.
+fn fill_budget(obj: &mut serde_json::Map<String, Value>, key: &str, agent: &Value) {
+    let Some(from_agent) = agent.as_object() else {
+        return;
+    };
+    match obj.get_mut(key).and_then(Value::as_object_mut) {
+        Some(existing) => {
+            for (field, v) in from_agent {
+                existing.entry(field.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        None => {
+            obj.insert(key.into(), agent.clone());
+        }
+    }
+}
+
 /// Applies `agent` to `profile` in place.
 pub fn apply(profile: &mut Profile, agent: &Agent) -> Result<(), DaemonError> {
     let is_wasm =
@@ -213,28 +232,21 @@ pub fn apply(profile: &mut Profile, agent: &Agent) -> Result<(), DaemonError> {
             }
             e.config["agent"] = json!(agent.name);
             if let Some(obj) = e.config.as_object_mut() {
-                // TOML has no null: an agent without a budget removes it.
-                match agent.budget.is_null() {
-                    true => obj.remove("budget"),
-                    false => obj.insert("budget".into(), agent.budget.clone()),
-                };
-                if !agent.session_budget.is_null() {
-                    obj.insert("session_budget".into(), agent.session_budget.clone());
-                }
-                // Self-improvement: the task budget is the session budget,
-                // plus a per-day ledger; the router refuses without them.
+                // Budgets merge per field: what is already on the slot (the
+                // Settings layer, composed before agents) wins; the agent's
+                // values only fill the gaps.
+                fill_budget(obj, "budget", &agent.budget);
+                // Self-improvement: the task budget is the session budget
+                // (before the agent's own session_budget), plus a per-day
+                // ledger; the router refuses without them.
                 obj.remove("self_improvement");
-                obj.remove("daily_budget");
                 if agent.self_improvement() {
                     obj.insert("self_improvement".into(), json!(true));
                     obj.insert("ledger".into(), json!("self-improvement"));
-                    if !agent.task_budget.is_null() {
-                        obj.insert("session_budget".into(), agent.task_budget.clone());
-                    }
+                    fill_budget(obj, "session_budget", &agent.task_budget);
                 }
-                if !agent.daily_budget.is_null() {
-                    obj.insert("daily_budget".into(), agent.daily_budget.clone());
-                }
+                fill_budget(obj, "session_budget", &agent.session_budget);
+                fill_budget(obj, "daily_budget", &agent.daily_budget);
             }
         }
         _ if !agent.models.is_empty() => {
