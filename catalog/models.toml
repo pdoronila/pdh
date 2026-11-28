@@ -134,12 +134,9 @@ thinking = true
 input = 1.0
 output = 5.0
 
-
-# Claude on your plan (profiles/providers/claude-plan.toml, the coding
-# profile's default): `claude -p` runs on plan limits, not per-token billing,
-# so these cost $0 and don't count against dollar budgets (token budgets
-# still apply). Other models on claude-plan borrow API prices; add a $0
-# entry here or under the catalog slot's `models` config.
+# Claude on your plan (profiles/providers/claude-plan.toml): priced at API
+# rates for visibility (plan limits are not per-token billing). No prices
+# here: they come from the matching first-party entry by base name.
 
 [[model]]
 provider = "claude-plan"
@@ -148,9 +145,6 @@ context_window = 1_000_000
 max_output = 128_000
 tools = true
 thinking = true
-input = 0.0
-output = 0.0
-cached_input = 0.0
 
 [[model]]
 provider = "claude-plan"
@@ -159,9 +153,6 @@ context_window = 1_000_000
 max_output = 128_000
 tools = true
 thinking = true
-input = 0.0
-output = 0.0
-cached_input = 0.0
 
 [[model]]
 provider = "claude-plan"
@@ -170,9 +161,6 @@ context_window = 1_000_000
 max_output = 128_000
 tools = true
 thinking = true
-input = 0.0
-output = 0.0
-cached_input = 0.0
 
 [[model]]
 provider = "claude-plan"
@@ -181,6 +169,3 @@ context_window = 1_000_000
 max_output = 128_000
 tools = true
 thinking = true
-input = 0.0
-output = 0.0
-cached_input = 0.0

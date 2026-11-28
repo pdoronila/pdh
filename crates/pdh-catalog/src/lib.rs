@@ -423,14 +423,12 @@ mod tests {
     }
 
     #[test]
-    fn plan_usage_is_free_but_the_api_is_not() {
+    fn plan_entries_carry_no_price_of_their_own() {
         let c = Catalog::shipped();
-        let usage = serde_json::json!({ "input_tokens": 1_000_000, "output_tokens": 1_000_000 });
         for model in ["claude-opus-5-5", "claude-sonnet-5-5"] {
-            let plan = c.get("claude-plan", model).unwrap();
-            assert_eq!(plan.source, "shipped");
-            assert_eq!(plan.price(&usage), Some(0.0));
-            assert!(c.get("anthropic", model).unwrap().price(&usage).unwrap() > 0.0);
+            let plan = &c.models[&("claude-plan".to_owned(), model.to_owned())];
+            assert_eq!(plan.context_window, Some(1_000_000));
+            assert_eq!((plan.input, plan.output, plan.cached_input), (None, None, None));
         }
     }
 
