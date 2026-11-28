@@ -84,6 +84,9 @@ pub struct Task {
     /// More user turns after `prompt`, in order (`follow_ups = [...]`): a
     /// multi-turn task, such as ADR 0031's trimming fixture.
     pub follow_ups: Vec<String>,
+    /// `golden = false`: `--record-golden` skips it (the token fixtures,
+    /// whose recordings would be megabytes and which exist for numbers).
+    pub golden: bool,
     /// Codemax (ADR 0029): Settings → Codemax values, and the plan model's
     /// script for the mock suite.
     pub codemax: Option<CodemaxTask>,
@@ -326,6 +329,7 @@ fn load_task(path: &Path, repo: &Path) -> Result<Task, DaemonError> {
             .flatten()
             .filter_map(|s| s.as_str().map(str::to_owned))
             .collect(),
+        golden: t["golden"].as_bool().unwrap_or(true),
         codemax,
         code_mode_on: code_mode.is_some(),
         code_mode,
@@ -594,7 +598,13 @@ pub async fn run(options: EvalOptions) -> Result<Report, DaemonError> {
     let mut by_task: BTreeMap<String, Vec<TaskScore>> = BTreeMap::new();
     for (name, scored) in runs {
         let (score, session_dir) = scored?;
+        let wants_golden = suite
+            .tasks
+            .iter()
+            .find(|t| t.name == name)
+            .is_none_or(|t| t.golden);
         if record_golden
+            && wants_golden
             && !by_task.contains_key(&name)
             && let Some(dir) = &session_dir
         {
@@ -809,6 +819,14 @@ impl RunCtx<'_> {
             && let Some(e) = p.plugins.iter_mut().find(|e| e.slot == "loop")
         {
             e.config["max_steps"] = json!(n);
+        }
+        // The task list stays in the run's folder: todos an eval agent
+        // proposes (ADR 0032) never reach your task panel.
+        if let Some(e) = p.plugins.iter_mut().find(|e| e.slot == "tasks") {
+            if !e.config.is_object() {
+                e.config = json!({});
+            }
+            e.config["home"] = json!(dir.display().to_string());
         }
         if let Some(dist) = self.dist {
             redirect_dist(p, &self.suite.repo.join("plugins-dist"), dist);
@@ -1712,6 +1730,7 @@ mod tests {
             mock_profile: "mock".into(),
             max_steps: None,
             follow_ups: Vec::new(),
+            golden: true,
             codemax: None,
             code_mode: None,
             code_mode_on: on,
@@ -1746,6 +1765,18 @@ mod tests {
             json!("code.run")
         );
         assert_ne!(prompt_base(&p).unwrap().config["code_mode"], json!(true));
+
+        // ADR 0032: a profile with the task list keeps it in the run's
+        // folder (mock-coding has one).
+        let mut coding = task(false);
+        coding.mock_profile = "mock-coding".into();
+        let dir = out.path().join("tasks-run");
+        let path = ctx.profile(&coding, &dir).unwrap();
+        let p: Profile = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(
+            slot(&p, "tasks").unwrap().config["home"],
+            json!(dir.display().to_string())
+        );
     }
 
     type Ev = (&'static str, u64, Option<u64>, Value);

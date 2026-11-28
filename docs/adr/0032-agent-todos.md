@@ -1,6 +1,6 @@
 # 0032: Agent todos: agents propose work, people triage it in the task panel
 
-Status: proposed (2026-11-27). Builds on ADR 0022 (task list), 0023 (main session, `sessions.start`), 0018 (session modes), 0026 (factory). Part of PDH improving itself, and the repos it works on.
+Status: accepted (2026-11-28; proposed 2026-11-27). See **As built** at the end. Builds on ADR 0022 (task list), 0023 (main session, `sessions.start`), 0018 (session modes), 0026 (factory). Part of PDH improving itself, and the repos it works on.
 
 ## Context
 - Agents notice things outside their task: a regression unrelated to the change (the Apple container test failing under load), a follow-up worth doing, a finding that needs more thought. Today that lands in a closing message and is lost, or in `memory.save`, which is for facts, not work.
@@ -93,8 +93,21 @@ Status: proposed (2026-11-27). Builds on ADR 0022 (task list), 0023 (main sessio
    - the GUI test `a_todo_start_button_starts_and_opens_its_session`;
    - the TUI test `the_panels_tab_lists_todos`.
 4. **Wrap-up.** Status accepted with an "As built" section, CLAUDE.md line, plugin-authoring skill (`cargo pdh gen-skill`), and an eval task where an agent meets an unrelated failing test and proposes a todo instead of fixing it.
+   **Done.** The eval task `todo-propose-calc` (fixture `evals/fixtures/todo-calc`) asks the agent to fix `sum_to` and run all the tests. `mirror_test.sh` fails for an unrelated reason (no network), and the script files it with `task.propose` instead of touching it. The check: `test.sh` passes, and `mirror_test.sh` is unchanged and still fails. `profiles/test/mock-coding.toml` mounts the tasks plugin and allows `task.propose`. The eval points every run's tasks plugin at the run's folder (`config.home`), so an eval agent's todos never reach your task panel, live runs included. Re-recording goldens for the new task brought back the token fixtures' 5.6 MB goldens, so tasks can now say `golden = false` (ADR 0031's two fixtures do). CLAUDE.md has a todos line. The plugin-authoring skill covers view nodes and tool flags, not first-party tools, so it needed nothing new (`cargo pdh gen-skill --check` passes).
 
 ## Open questions
 - Should todos expire (e.g. proposed and untouched for 30 days)?
 - Should the main session triage automatically (e.g. merge near-duplicates with a model), or only on request?
 - Priority or severity field, or let the category and occurrences do that?
+- Should the Todos section show denied todos somewhere (a collapsed "Denied · n"), so a denial can be undone from the panel?
+- `task.propose` from a session without a git repo files the todo for the workspace folder; should such todos be refused instead?
+
+## As built
+All four phases are done; each phase's note above says what was built and how it was tested. Where the build departs from the decisions:
+- The proposer is the task's existing `session` field and the todo's repo is the existing `repo` field. There is no separate `source_session`.
+- The tool guidance is `task.propose`'s description, not a prompt section, so sessions don't pay for it on every call.
+- The tasks plugin holds the daemon's orchestrator directly instead of calling `sessions@1`, which the coding profile doesn't mount.
+- A form's submit names its todo in the command (`edit:<id>`, `deny:<id>`), because form args are only its fields.
+- Open forms (Edit, Deny) belong to the session whose panel opened them.
+- Delete reuses the task's `confirm_discard` flag to ask once.
+- Eval runs keep their task list in the run's folder.

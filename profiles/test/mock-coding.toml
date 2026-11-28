@@ -10,7 +10,7 @@ config = { fixture = ".pdh/mock-fix.json" }
 [[plugin]]
 slot = "policy"
 wasm = "../../plugins-dist/policy-basic"
-config = { rules = [{ tool = "fs.*", action = "allow" }, { tool = "edit.*", action = "allow" }, { tool = "search.*", action = "allow" }, { tool = "cargo.*", action = "allow" }, { tool = "git.*", action = "allow" }, { tool = "shell.*", action = "ask", reason = "runs a command without a sandbox" }], default = "deny" }
+config = { rules = [{ tool = "fs.*", action = "allow" }, { tool = "edit.*", action = "allow" }, { tool = "search.*", action = "allow" }, { tool = "cargo.*", action = "allow" }, { tool = "git.*", action = "allow" }, { tool = "task.propose", action = "allow" }, { tool = "shell.*", action = "ask", reason = "runs a command without a sandbox" }], default = "deny" }
 
 [[plugin]]
 slot = "fs"
@@ -49,6 +49,11 @@ native = "tool-registry"
 [[plugin]]
 slot = "session"
 wasm = "../../plugins-dist/session-store"
+
+# The task list, for task.propose (ADR 0032): todos land in $PDH_HOME/tasks.
+[[plugin]]
+slot = "tasks"
+native = "tasks"
 
 # As in coding, with truncate so it never needs a scripted summary; the
 # eval tasks stay far below its limits except tokens-calc-long (ADR 0031).

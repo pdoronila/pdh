@@ -10,3 +10,5 @@ check = ["sh", "test.sh"]
 kind = "tokens"
 mock = "tokens-calc.mock.json"
 mock_profile = "mock-coding"
+# No golden: its recording would be megabytes; it exists for its numbers.
+golden = false
