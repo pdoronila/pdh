@@ -1252,8 +1252,12 @@ pub struct SpendBucket {
     pub dollars: f64,
     /// Input plus output tokens.
     pub tokens: u64,
-    /// Priced model calls.
+    /// Model calls (`model.cost` events), priced or not.
     pub calls: u64,
+    /// Calls with token usage that no catalog layer could price (counted
+    /// as $0 in `dollars`).
+    #[serde(default)]
+    pub unpriced: u64,
 }
 
 /// What `spend.summary` answers. Lists are oldest first and end with the

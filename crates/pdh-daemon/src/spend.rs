@@ -1,6 +1,13 @@
 //! Spend across every session (ADR 0034 decision 4): `model.cost` events in
 //! `$PDH_HOME/sessions/*/session.jsonl`, summed per local day by an index
 //! that reads only what the logs gained since the last call.
+//!
+//! Every call is priced at API rates: an event logged without dollars
+//! (`null`, an unknown price at the time) or from the Claude plan at $0 (before
+//! plan usage was priced) is priced again from the catalog (shipped, plus the
+//! cached live and reference lists). One still without a price counts as
+//! `unpriced` and adds $0. The index lives in memory, so a new daemon
+//! re-reads every log with the current prices.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -10,6 +17,9 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Datelike, Days, Local, Months, NaiveDate, Utc};
 use pdh_protocol::{SpendBucket, SpendSummary};
 use serde::Deserialize;
+use serde_json::Value;
+
+use crate::catalog::{Catalog, cache_path, read_cache};
 
 /// The averages look back at most this many days.
 const AVG_WINDOW_DAYS: i64 = 90;
@@ -22,6 +32,8 @@ pub struct Day {
     pub dollars: f64,
     pub tokens: u64,
     pub calls: u64,
+    /// Calls with token usage but no price, even after re-pricing.
+    pub unpriced: u64,
 }
 
 impl Day {
@@ -29,6 +41,7 @@ impl Day {
         self.dollars += other.dollars;
         self.tokens += other.tokens;
         self.calls += other.calls;
+        self.unpriced += other.unpriced;
     }
 }
 
@@ -43,6 +56,8 @@ struct LogState {
 #[derive(Debug, Default)]
 pub struct SpendIndex {
     logs: HashMap<PathBuf, LogState>,
+    /// Prices for events logged without them, loaded on the first refresh.
+    catalog: Option<Catalog>,
 }
 
 #[derive(Deserialize)]
@@ -55,17 +70,37 @@ struct CostLine {
 #[derive(Deserialize, Default)]
 struct CostPayload {
     #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
     dollars: Option<f64>,
     #[serde(default)]
-    usage: Usage,
+    usage: Value,
 }
 
-#[derive(Deserialize, Default)]
-struct Usage {
-    #[serde(default)]
-    input_tokens: u64,
-    #[serde(default)]
-    output_tokens: u64,
+impl CostPayload {
+    /// Input plus output tokens.
+    fn tokens(&self) -> u64 {
+        let n = |k: &str| self.usage[k].as_u64().unwrap_or(0);
+        n("input_tokens") + n("output_tokens")
+    }
+
+    /// The call's dollars, priced from `catalog` when the log has none (or
+    /// the Claude plan's old $0); `None` when no layer knows the price.
+    fn dollars(&self, catalog: &Catalog) -> Option<f64> {
+        let stale = match self.dollars {
+            None => true,
+            Some(d) => self.provider == "claude-plan" && d == 0.0,
+        };
+        if !stale || self.tokens() == 0 {
+            return Some(self.dollars.unwrap_or(0.0));
+        }
+        catalog
+            .lookup(&self.provider, &self.model)
+            .model
+            .and_then(|m| m.price(&self.usage))
+    }
 }
 
 impl SpendIndex {
@@ -80,9 +115,14 @@ impl SpendIndex {
             .filter(|p| p.is_file())
             .collect();
         self.logs.retain(|p, _| logs.contains(p));
+        let catalog = &*self.catalog.get_or_insert_with(|| {
+            let mut c = Catalog::shipped();
+            c.add_cached(read_cache(&cache_path(home)));
+            c
+        });
         for log in logs {
             let state = self.logs.entry(log.clone()).or_default();
-            if let Err(e) = read_more(&log, state) {
+            if let Err(e) = read_more(&log, state, catalog) {
                 tracing::debug!(log = %log.display(), "spend: {e}");
             }
         }
@@ -102,7 +142,7 @@ impl SpendIndex {
 
 /// Reads `log` from `state.offset` to its last complete line. A log shorter
 /// than the offset was replaced: it is read again from the start.
-fn read_more(log: &Path, state: &mut LogState) -> std::io::Result<()> {
+fn read_more(log: &Path, state: &mut LogState, catalog: &Catalog) -> std::io::Result<()> {
     let mut file = File::open(log)?;
     let len = file.metadata()?.len();
     if len < state.offset {
@@ -130,10 +170,12 @@ fn read_more(log: &Path, state: &mut LogState) -> std::io::Result<()> {
         }
         if let Ok(c) = serde_json::from_str::<CostLine>(text) {
             let day = c.ts.with_timezone(&Local).date_naive();
+            let dollars = c.payload.dollars(catalog);
             state.days.entry(day).or_default().add(&Day {
-                dollars: c.payload.dollars.unwrap_or(0.0),
-                tokens: c.payload.usage.input_tokens + c.payload.usage.output_tokens,
+                dollars: dollars.unwrap_or(0.0),
+                tokens: c.payload.tokens(),
                 calls: 1,
+                unpriced: u64::from(dollars.is_none()),
             });
         }
     }
@@ -156,6 +198,7 @@ fn bucket(
         dollars: total.dollars,
         tokens: total.tokens,
         calls: total.calls,
+        unpriced: total.unpriced,
     }
 }
 
@@ -317,6 +360,7 @@ mod tests {
                     dollars,
                     tokens: 10,
                     calls: 1,
+                    unpriced: 0,
                 },
             );
         };
@@ -362,6 +406,54 @@ mod tests {
         assert!((s.avg_day - per_day).abs() < 1e-9);
         assert!((s.avg_week - per_day * 7.0).abs() < 1e-9);
         assert!((s.avg_month - per_day * 365.25 / 12.0).abs() < 1e-9);
+    }
+
+    /// A `model.cost` line today from `provider/model`.
+    fn call(provider: &str, model: &str, dollars: Value, usage: Value) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "seq": 1, "ts": Utc::now(), "topic": "model.cost",
+                "payload": { "provider": provider, "model": model, "dollars": dollars, "usage": usage }
+            })
+        )
+    }
+
+    #[test]
+    fn spend_reprices_calls_logged_without_dollars() {
+        let home = home();
+        let a = home.join("sessions/a/session.jsonl");
+        let million = serde_json::json!({ "input_tokens": 1_000_000, "output_tokens": 1_000_000 });
+        // Command Code at $0.15 / $0.60, logged before its price was known.
+        append(&a, &call("commandcode", "deepseek/deepseek-v4-flash", Value::Null, million.clone()));
+        // The Claude plan's old $0: priced at Anthropic's rates ($4 / $20).
+        append(&a, &call("claude-plan", "claude-opus-5-5", serde_json::json!(0.0), million.clone()));
+        // No layer knows this one.
+        append(&a, &call("local", "mystery-model-xyz", Value::Null, million.clone()));
+        // Priced calls keep their dollars; a call without usage is $0, not unpriced.
+        append(&a, &call("anthropic", "claude-opus-5-5", serde_json::json!(1.25), million));
+        append(&a, &call("local", "mystery-model-xyz", Value::Null, serde_json::json!({})));
+        let mut index = SpendIndex::default();
+        index.refresh(&home);
+        let today = Local::now().date_naive();
+        let day = index.days()[&today];
+        assert!(
+            (day.dollars - (0.15 + 0.60 + 4.0 + 20.0 + 1.25)).abs() < 1e-9,
+            "{}",
+            day.dollars
+        );
+        assert_eq!((day.calls, day.unpriced), (5, 1));
+        assert_eq!(summary(&index.days(), today).today.unpriced, 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn spend_bucket_without_unpriced_deserializes() {
+        let b: SpendBucket = serde_json::from_value(serde_json::json!({
+            "start": "2026-11-27", "label": "Fri 27", "dollars": 1.0, "tokens": 5, "calls": 1
+        }))
+        .unwrap();
+        assert_eq!(b.unpriced, 0);
     }
 
     #[test]
