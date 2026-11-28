@@ -621,16 +621,7 @@ impl DaemonOrchestrator {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             if running.turns.load(Ordering::SeqCst) >= n && !running.turn_running() {
-                let log = read_events(&s.sessions_dir().join(id).join("session.jsonl"), 0)
-                    .map_err(|e| e.to_string())?;
-                let last = last_turns(&log, 1).pop().unwrap_or(Value::Null);
-                let status = terminal_status(last["ended"].as_str().unwrap_or_default(), &last);
-                let mut out = json!({ "status": status,
-                                      "text": last["answered"].as_str().unwrap_or_default() });
-                if let Some(e) = last.get("error").or_else(|| last.get("message")) {
-                    out["error"] = e.clone();
-                }
-                return Ok(out);
+                return logged_turn_end(running.session.kernel(), &running.log());
             }
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             if left.is_zero() {
@@ -644,6 +635,20 @@ impl DaemonOrchestrator {
             .await;
         }
     }
+}
+
+fn logged_turn_end(kernel: &pdh_kernel::Kernel, path: &Path) -> Result<Value, String> {
+    // A turn can be idle while its terminal event is still in the log buffer.
+    kernel.flush_log().map_err(|e| e.to_string())?;
+    let log = read_events(path, 0).map_err(|e| e.to_string())?;
+    let last = last_turns(&log, 1).pop().unwrap_or(Value::Null);
+    let status = terminal_status(last["ended"].as_str().unwrap_or_default(), &last);
+    let mut out = json!({ "status": status,
+                          "text": last["answered"].as_str().unwrap_or_default() });
+    if let Some(e) = last.get("error").or_else(|| last.get("message")) {
+        out["error"] = e.clone();
+    }
+    Ok(out)
 }
 
 fn terminal_status(ended: &str, payload: &Value) -> &'static str {
@@ -897,6 +902,12 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
                 .subscribe("session.*", 1 << 10)
                 .map_err(|e| e.to_string())?;
             if !running.turn_running() {
+                // Callers may follow an idle result with `read` to pick up the last turn.
+                running
+                    .session
+                    .kernel()
+                    .flush_log()
+                    .map_err(|e| e.to_string())?;
                 return Ok(json!({ "status": "idle" }));
             }
             Ok(tokio::time::timeout(timeout, turn_end(&mut events))
@@ -2223,6 +2234,44 @@ mod meta_tests {
     use std::io::Write;
 
     use serde_json::json;
+
+    #[tokio::test]
+    async fn logged_turn_end_reads_the_buffered_retry_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let kernel = pdh_kernel::KernelBuilder::new(&path).start().unwrap();
+
+        kernel
+            .emit("session.user", json!({ "text": "start" }))
+            .unwrap();
+        kernel
+            .emit(
+                "session.turn.incomplete",
+                json!({ "message": "step limit" }),
+            )
+            .unwrap();
+        assert_eq!(
+            super::logged_turn_end(&kernel, &path).unwrap(),
+            json!({ "status": "incomplete", "text": "", "error": "step limit" })
+        );
+
+        kernel
+            .emit("session.user", json!({ "text": "retry" }))
+            .unwrap();
+        kernel
+            .emit("session.assistant", json!({ "text": "fixed" }))
+            .unwrap();
+        // The user's message is readable, but the terminal event isn't yet.
+        kernel.flush_log().unwrap();
+        kernel.emit("session.turn.finished", json!({})).unwrap();
+        let events = super::read_events(&path, 0).unwrap();
+        assert!(super::last_turns(&events, 1)[0].get("ended").is_none());
+        assert_eq!(
+            super::logged_turn_end(&kernel, &path).unwrap(),
+            json!({ "status": "finished", "text": "fixed" })
+        );
+        kernel.shutdown().await.unwrap();
+    }
 
     #[test]
     fn doing_follows_the_model_tools_approvals_subagents_and_the_end() {
