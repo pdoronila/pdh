@@ -109,6 +109,7 @@ impl Sessions {
             "general": { "default_profile": s.default_profile.clone().unwrap_or_else(|| "coding".into()),
                          "default_mode": s.default_mode.clone().unwrap_or_else(|| "ask".into()),
                          "code_mode": s.code_mode,
+                         "agent_step_limit": s.agent_step_limit,
                          "profiles": profiles, "aws": s.aws, "clis": s.clis, "local": s.local },
             "file": crate::user_settings::path(home),
         }))
@@ -175,6 +176,9 @@ impl Sessions {
         };
         if let Some(p) = general.get("default_profile") {
             s.default_profile = text(p);
+        }
+        if let Some(limit) = general.get("agent_step_limit") {
+            s.set_agent_step_limit(limit)?;
         }
         // The header's mode for every session: the default for new ones,
         // and every loaded one switches (now, or when its turn ends).

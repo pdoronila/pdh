@@ -12,6 +12,7 @@ pub const TOPICS: &[&str] = &[
     "session.user",
     "session.assistant",
     "session.turn.finished",
+    "session.turn.incomplete",
     "session.turn.failed",
     "session.turn.cancelled",
     "model.routed",
@@ -560,8 +561,10 @@ impl Guard {
                 });
                 None
             }
-            topic
-            @ ("session.turn.finished" | "session.turn.failed" | "session.turn.cancelled") => {
+            topic @ ("session.turn.finished"
+            | "session.turn.failed"
+            | "session.turn.cancelled"
+            | "session.turn.incomplete") => {
                 if let Some(t) = self.turn.take() {
                     self.end(t, topic, p, e["ts"].as_str().unwrap_or(""));
                 }
@@ -595,6 +598,7 @@ impl Guard {
         let status = match topic {
             "session.turn.cancelled" => "cancelled",
             "session.turn.failed" => "failed",
+            "session.turn.incomplete" => "incomplete",
             _ if p["error"].is_string() => "failed",
             _ => "finished",
         };

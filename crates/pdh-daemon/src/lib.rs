@@ -61,6 +61,10 @@ pub enum DaemonError {
     #[error("{0}")]
     Busy(String),
 
+    /// The turn stopped cleanly without a final answer.
+    #[error("{0}")]
+    Incomplete(String),
+
     #[error(transparent)]
     Kernel(#[from] pdh_kernel::KernelError),
 

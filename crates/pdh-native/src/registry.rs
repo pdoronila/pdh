@@ -335,8 +335,36 @@ fn kernel_err(e: pdh_kernel::KernelError) -> ServiceError {
     ServiceError::Failed(e.to_string())
 }
 
+/// Removes an external ask if its wait times out or the calling turn is dropped.
+struct UnansweredAsk<'a> {
+    registry: &'a Registry,
+    id: &'a str,
+    request: Option<u64>,
+}
+
+impl Drop for UnansweredAsk<'_> {
+    fn drop(&mut self) {
+        let pending = self
+            .registry
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(self.id);
+        if pending.is_some()
+            && let Some(request) = self.request
+            && let Err(error) = self.registry.emit(
+                "tool.call.approval.resolved",
+                json!({ "call_id": self.id, "approved": false, "reason": "approval wait ended" }),
+                Some(request),
+            )
+        {
+            tracing::warn!(%error, "could not close an unanswered approval request");
+        }
+    }
+}
+
 impl Registry {
-    /// `ask {call_id, name, input, reason, cause}` → `{approved}`: a human
+    /// `ask {call_id, name, input, reason, cause, timeout_s?}` → `{approved}`: a human
     /// decision for something PDH didn't dispatch itself (an external
     /// agent's permission request), through the same approval round-trip
     /// and events as a tool call (`external: true` on the request).
@@ -350,6 +378,11 @@ impl Registry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(call_id.clone(), tx);
+        let mut waiting = UnansweredAsk {
+            registry: self,
+            id: &call_id,
+            request: None,
+        };
         let request = json!({
             "call_id": call_id, "name": args["name"], "input": args["input"],
             "reason": args["reason"], "external": true,
@@ -359,16 +392,24 @@ impl Registry {
         if args["guarded"] == true {
             request["guarded"] = json!(true);
         }
-        self.emit(
+        waiting.request = Some(self.emit(
             "tool.call.approval.requested",
             request,
             args["cause"].as_u64(),
-        )?;
+        )?);
         let cancel = self.ctx.cancel_token();
+        let deadline = async {
+            match args["timeout_s"].as_u64() {
+                Some(s) => tokio::time::sleep(std::time::Duration::from_secs(s.min(3600))).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         let answer = tokio::select! {
             () = cancel.cancelled() => None,
             answer = rx => answer.ok(),
+            () = deadline => None,
         };
+        drop(waiting);
         Ok(json!({ "approved": answer.is_some_and(|(approved, _, _)| approved) }))
     }
 

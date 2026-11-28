@@ -1,5 +1,6 @@
 //! A plain tool-use loop: ask the model, run the tools it calls, repeat until
-//! it answers without tools or `max_steps` is reached.
+//! it answers without tools. At `max_steps`, a person can approve another
+//! batch in the same turn.
 //!
 //! Before each model request it asks `codemax-guard@1` (when there is one,
 //! ADR 0029) to `check` the turn, which may hand it to the plan model, then
@@ -71,7 +72,7 @@ fn emit(topic: &str, payload: Value) {
 impl Guest for Loop {
     async fn run_turn(session_id: String, user_input: String) -> Result<String, String> {
         let config: Value = serde_json::from_str(&host::config()).unwrap_or_default();
-        let max_steps = config["max_steps"].as_u64().unwrap_or(DEFAULT_MAX_STEPS);
+        let batch = config["max_steps"].as_u64().unwrap_or(DEFAULT_MAX_STEPS);
         let input: Value = serde_json::from_str(&user_input).unwrap_or(Value::String(user_input));
         let text = input
             .as_str()
@@ -85,8 +86,8 @@ impl Guest for Loop {
                 user[key] = v.clone();
             }
         }
-        emit("session.user", user);
-        let out = steps(&session_id, &config, max_steps).await;
+        let turn = host::emit_caused("session.user", &user.to_string(), None)?;
+        let out = steps(&session_id, &config, batch, turn).await;
         optional("codemax-guard@1", "end", json!({})).await;
         out
     }
@@ -106,11 +107,44 @@ async fn optional(service: &str, method: &str, args: Value) -> Value {
     }
 }
 
-async fn steps(session_id: &str, config: &Value, max_steps: u64) -> Result<String, String> {
+async fn ask_to_continue(turn: u64, steps: u64, more: u64) -> bool {
+    let reason = format!(
+        "Reached {steps} steps without a final answer. Continue this turn for up to {more} more steps?"
+    );
+    optional(
+        "tool-registry@1",
+        "ask",
+        json!({ "call_id": format!("loop-continue-{turn}-{steps}"), "name": "loop.continue",
+                "input": { "steps": steps, "additional_steps": more }, "reason": reason,
+                "guarded": true, "cause": turn, "timeout_s": 120 }),
+    )
+    .await["approved"]
+        == true
+}
+
+async fn steps(session_id: &str, config: &Value, batch: u64, turn: u64) -> Result<String, String> {
     let mut seen: Option<u64> = None;
     let mut single_reads = 0u32;
     let mut nudged = false;
-    for step in 0..max_steps {
+    let mut max_steps = batch;
+    let mut completed = 0u64;
+    loop {
+        if completed == max_steps {
+            let more = batch.min(u64::MAX - completed);
+            if more == 0 || !ask_to_continue(turn, completed, more).await {
+                let message = format!(
+                    "Stopped after {completed} steps without a final answer: continuation was not approved."
+                );
+                emit(
+                    "session.turn.incomplete",
+                    json!({ "session": session_id, "steps": completed, "reason": "max_steps", "message": message, "seen": seen }),
+                );
+                return Ok(json!({ "status": "incomplete", "message": message, "steps": completed, "seen": seen }).to_string());
+            }
+            max_steps += more;
+        }
+        let step = completed;
+        completed += 1;
         // Codemax may hand the turn to the plan model (ADR 0029).
         let guard = optional(
             "codemax-guard@1",
@@ -204,13 +238,6 @@ async fn steps(session_id: &str, config: &Value, max_steps: u64) -> Result<Strin
             );
         }
     }
-    emit(
-        "session.turn.finished",
-        json!({ "session": session_id, "steps": max_steps, "error": "max_steps", "seen": seen }),
-    );
-    Err(format!(
-        "stopped after max_steps ({max_steps}) without a final answer"
-    ))
 }
 
 export!(Loop);

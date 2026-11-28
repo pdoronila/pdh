@@ -551,15 +551,17 @@ impl Service {
             crate::agent::apply(&mut profile, &agent).map_err(|e| e.to_string())?;
             inherit &= agent.models.is_empty();
         }
-        if let (Some(n), Some(entry)) = (
-            t.max_steps,
-            profile.plugins.iter_mut().find(|e| e.slot == "loop"),
-        ) {
-            if !entry.config.is_object() {
-                entry.config = json!({});
-            }
-            entry.config["max_steps"] = json!(n);
-        }
+        let saved = if t.max_steps.is_some() || crate::profile::safe_mode() {
+            None
+        } else {
+            crate::user_settings::UserSettings::load(&self.parent.home)
+                .map_err(|e| e.to_string())?
+                .agent_step_limit
+        };
+        crate::settings::agent_step_limit(
+            &mut profile,
+            t.max_steps.or(saved.map(std::num::NonZeroU64::get)),
+        );
         Ok((profile, inherit))
     }
 
@@ -804,6 +806,7 @@ async fn run_with_budget(
                 }
                 return match out {
                     Ok(v) => ("ok", v["text"].as_str().unwrap_or_default().to_owned(), used),
+                    Err(DaemonError::Incomplete(message)) => ("incomplete", message, used),
                     Err(e) => ("error", e.to_string(), used),
                 };
             }

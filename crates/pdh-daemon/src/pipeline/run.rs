@@ -765,6 +765,12 @@ impl Engine {
                 .map_err(|e| e.to_string())?;
             match v["status"].as_str() {
                 Some("finished") => return Ok(v["text"].as_str().unwrap_or_default().to_owned()),
+                Some("incomplete") => {
+                    return Err(format!(
+                        "the session's turn failed to finish: {}",
+                        v["error"].as_str().unwrap_or("no final answer")
+                    ));
+                }
                 Some("failed") => {
                     return Err(format!(
                         "the session's turn failed: {}",
@@ -776,6 +782,9 @@ impl Engine {
                         .call("read", json!({ "id": session, "turns": 1 }))
                         .await
                         .map_err(|e| e.to_string())?;
+                    if r[0]["ended"] != "finished" || r[0].get("error").is_some() {
+                        return Err("the session's turn failed to finish".into());
+                    }
                     return r[0]["answered"]
                         .as_str()
                         .map(str::to_owned)

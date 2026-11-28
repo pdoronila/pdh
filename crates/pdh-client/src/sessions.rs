@@ -34,7 +34,9 @@ pub fn activity(
             TurnStatus::Running if !t.pending.is_empty() => Activity::Waiting,
             TurnStatus::Running => Activity::Running,
             TurnStatus::Failed(_) => Activity::Failed,
-            TurnStatus::Finished | TurnStatus::Cancelled => Activity::Idle,
+            TurnStatus::Finished | TurnStatus::Cancelled | TurnStatus::Incomplete(_) => {
+                Activity::Idle
+            }
         };
     }
     match sessions
@@ -286,7 +288,7 @@ pub fn label(event: &Event) -> Option<Label> {
 pub fn turn_ended(event: &Event) -> Option<bool> {
     match event.topic.as_str() {
         "session.turn.finished" => Some(false),
-        "session.turn.failed" => Some(true),
+        "session.turn.failed" | "session.turn.incomplete" => Some(true),
         _ => None,
     }
 }
@@ -303,6 +305,7 @@ pub fn notification(event: &Event, title: &str, watching: bool) -> Option<String
             event.payload["name"].as_str().unwrap_or("a tool")
         )),
         "session.turn.finished" => Some(format!("{title}: turn finished")),
+        "session.turn.incomplete" => Some(format!("{title}: turn stopped without a final answer")),
         "session.turn.failed" => Some(format!("{title}: turn failed")),
         _ => None,
     }

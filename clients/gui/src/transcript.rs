@@ -336,6 +336,10 @@ impl Root {
         let footer = match &turn.status {
             TurnStatus::Running => None,
             TurnStatus::Finished => Some((format!("turn {}{took}", turn.number), theme::dim())),
+            TurnStatus::Incomplete(message) => Some((
+                format!("turn {} incomplete{took}: {message}", turn.number),
+                theme::yellow(),
+            )),
             TurnStatus::Failed(e) => Some((
                 format!("turn {} failed{took}: {e}", turn.number),
                 theme::red(),

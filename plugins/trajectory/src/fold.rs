@@ -21,6 +21,7 @@ pub const TOPICS: &[&str] = &[
     "subagent.started",
     "subagent.finished",
     "session.turn.finished",
+    "session.turn.incomplete",
     "session.turn.failed",
     "session.turn.cancelled",
     "budget.exceeded",
@@ -299,6 +300,15 @@ impl Fold {
                 if let Some(id) = self.input_span.take() {
                     self.close_span(id, ts);
                 }
+            }
+            "session.turn.incomplete" => {
+                self.end_turn(ts);
+                self.push_row(
+                    Kind::Error,
+                    0,
+                    p["message"].as_str().unwrap_or("Turn incomplete"),
+                    String::new(),
+                );
             }
             "session.turn.failed" => {
                 self.end_turn(ts);

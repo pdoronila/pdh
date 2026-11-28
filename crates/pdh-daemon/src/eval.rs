@@ -935,6 +935,7 @@ impl RunCtx<'_> {
             .map_err(|e| err(e.to_string()))?;
         let log = session_dir.join("session.jsonl");
         let mut error = None;
+        let mut incomplete = false;
         let queue = std::sync::Arc::new(Queue::default());
         match Session::start_with(
             SessionOptions {
@@ -962,6 +963,7 @@ impl RunCtx<'_> {
         {
             Ok(session) => {
                 if let Err(e) = session.run_turn(&task.prompt).await {
+                    incomplete = matches!(e, DaemonError::Incomplete(_));
                     error = Some(e.to_string());
                 }
                 for text in &task.follow_ups {
@@ -969,6 +971,7 @@ impl RunCtx<'_> {
                         break;
                     }
                     if let Err(e) = session.run_turn(text).await {
+                        incomplete = matches!(e, DaemonError::Incomplete(_));
                         error = Some(e.to_string());
                     }
                 }
@@ -977,6 +980,7 @@ impl RunCtx<'_> {
                 for _ in 0..QUEUED_TURNS {
                     let Some(text) = queue.next() else { break };
                     if let Err(e) = session.run_turn(&text).await {
+                        incomplete |= matches!(e, DaemonError::Incomplete(_));
                         error.get_or_insert(e.to_string());
                     }
                 }
@@ -984,7 +988,7 @@ impl RunCtx<'_> {
             }
             Err(e) => error = Some(format!("session failed to start: {e}")),
         }
-        let pass = check(&task.check, &ws).await;
+        let pass = !incomplete && check(&task.check, &ws).await;
         let m = metrics(&log);
         Ok((
             TaskScore {
@@ -1180,7 +1184,9 @@ fn metrics(log: &Path) -> Metrics {
         match event.topic.as_str() {
             "session.user" => m.turns += 1,
             "codemax.escalated" => m.handbacks += 1,
-            "session.turn.finished" => m.steps += p["steps"].as_u64().unwrap_or(0),
+            "session.turn.finished" | "session.turn.incomplete" => {
+                m.steps += p["steps"].as_u64().unwrap_or(0);
+            }
             "model.response" => {
                 m.tokens += p["usage"]["input_tokens"].as_u64().unwrap_or(0)
                     + p["usage"]["output_tokens"].as_u64().unwrap_or(0);

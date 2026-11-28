@@ -170,6 +170,52 @@ fn topic(t: &'static str) -> impl Fn(&Event) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn step_limit_approval_continues_the_same_turn_and_decline_ends_it() {
+    let h = Harness::start().await;
+    std::fs::write(
+        h.home.path().join("settings.toml"),
+        "agent_step_limit = 1\n",
+    )
+    .unwrap();
+    let ws = workspace("sample-repo");
+    let (client, mut notices) = h.client().await;
+    let id = h.create(&client, ws.path()).await;
+    attach(&client, &id, Some(0)).await;
+    assert_eq!(submit(&client, &id, "Fix the failing test").await, 1);
+
+    let mut events = Vec::new();
+    let mut previous = String::new();
+    for (step, approved) in [(1, true), (2, false)] {
+        events.extend(until(&mut notices, topic("tool.call.approval.requested")).await);
+        let ask = &events.last().unwrap().payload;
+        assert_eq!(ask["name"], "loop.continue");
+        assert_eq!(ask["guarded"], true);
+        assert_eq!(ask["input"]["steps"], step);
+        assert_eq!(ask["input"]["additional_steps"], 1);
+        let call_id = ask["call_id"].as_str().unwrap().to_owned();
+        assert_ne!(call_id, previous);
+        client
+            .call(proto::ApprovalRespond {
+                session_id: id.clone(),
+                call_id: call_id.clone(),
+                approved,
+                stop: false,
+            })
+            .await
+            .unwrap();
+        previous = call_id;
+    }
+    events.extend(until(&mut notices, topic("session.turn.incomplete")).await);
+    assert_eq!(events.last().unwrap().payload["steps"], 2);
+    assert_eq!(
+        events.iter().filter(|e| e.topic == "session.user").count(),
+        1
+    );
+    assert!(!events.iter().any(|e| e.topic == "session.turn.finished"));
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_turn_streams_every_event_in_order() {
     let h = Harness::start().await;
     let ws = workspace("sample-repo");

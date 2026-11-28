@@ -316,6 +316,10 @@ pub fn transcript_lines(app: &App, t: &Transcript, width: u16) -> (Vec<Line<'sta
                         .unwrap_or(0.0);
                     (format!("── turn {} · {secs:.1}s ──", turn.number), DIM)
                 }
+                TurnStatus::Incomplete(message) => (
+                    format!("── turn {} incomplete: {message} ──", turn.number),
+                    Style::new().fg(Color::Yellow),
+                ),
                 TurnStatus::Failed(e) => (
                     format!("── turn {} failed: {e} ──", turn.number),
                     Style::new().fg(Color::Red),

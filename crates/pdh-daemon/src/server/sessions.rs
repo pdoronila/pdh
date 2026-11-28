@@ -624,10 +624,10 @@ impl DaemonOrchestrator {
                 let log = read_events(&s.sessions_dir().join(id).join("session.jsonl"), 0)
                     .map_err(|e| e.to_string())?;
                 let last = last_turns(&log, 1).pop().unwrap_or(Value::Null);
-                let ended = last["ended"].as_str().unwrap_or("finished");
-                let mut out = json!({ "status": if ended == "finished" && last.get("error").is_none() { "finished" } else { "failed" },
+                let status = terminal_status(last["ended"].as_str().unwrap_or_default(), &last);
+                let mut out = json!({ "status": status,
                                       "text": last["answered"].as_str().unwrap_or_default() });
-                if let Some(e) = last.get("error") {
+                if let Some(e) = last.get("error").or_else(|| last.get("message")) {
                     out["error"] = e.clone();
                 }
                 return Ok(out);
@@ -646,6 +646,14 @@ impl DaemonOrchestrator {
     }
 }
 
+fn terminal_status(ended: &str, payload: &Value) -> &'static str {
+    match ended {
+        "incomplete" => "incomplete",
+        "finished" if payload.get("error").is_none() => "finished",
+        _ => "failed",
+    }
+}
+
 /// The end of the next turn in `events`: `{status, text, error?}`.
 async fn turn_end(events: &mut pdh_kernel::Subscription) -> Value {
     let mut text = String::new();
@@ -656,11 +664,14 @@ async fn turn_end(events: &mut pdh_kernel::Subscription) -> Value {
                     text = t.to_owned();
                 }
             }
-            "session.turn.finished" | "session.turn.failed" | "session.turn.cancelled" => {
-                let failed = e.topic != "session.turn.finished" || e.payload.get("error").is_some();
-                let mut out =
-                    json!({ "status": if failed { "failed" } else { "finished" }, "text": text });
-                if let Some(err) = e.payload.get("error") {
+            "session.turn.finished"
+            | "session.turn.failed"
+            | "session.turn.cancelled"
+            | "session.turn.incomplete" => {
+                let status =
+                    terminal_status(e.topic.trim_start_matches("session.turn."), &e.payload);
+                let mut out = json!({ "status": status, "text": text });
+                if let Some(err) = e.payload.get("error").or_else(|| e.payload.get("message")) {
                     out["error"] = err.clone();
                 }
                 return out;
@@ -909,11 +920,16 @@ fn last_turns(events: &[Event], n: usize) -> Vec<Value> {
                     t["answered"] = e.payload["text"].clone();
                 }
             }
-            "session.turn.finished" | "session.turn.failed" | "session.turn.cancelled" => {
+            "session.turn.finished"
+            | "session.turn.failed"
+            | "session.turn.cancelled"
+            | "session.turn.incomplete" => {
                 if let Some(t) = turns.last_mut() {
                     t["ended"] = json!(e.topic.trim_start_matches("session.turn."));
-                    if let Some(err) = e.payload.get("error") {
-                        t["error"] = err.clone();
+                    for key in ["error", "message"] {
+                        if let Some(value) = e.payload.get(key) {
+                            t[key] = value.clone();
+                        }
                     }
                 }
             }
@@ -1097,20 +1113,24 @@ impl Sessions {
                             answer = t.to_owned();
                         }
                     }
-                    "session.turn.finished" | "session.turn.failed" => {
-                        let failed =
-                            e.topic == "session.turn.failed" || e.payload.get("error").is_some();
-                        let body: String = if failed {
+                    "session.turn.finished" | "session.turn.failed" | "session.turn.incomplete" => {
+                        let status = terminal_status(
+                            e.topic.trim_start_matches("session.turn."),
+                            &e.payload,
+                        );
+                        let body: String = if status != "finished" {
                             format!(
-                                "failed: {}",
-                                e.payload["error"].as_str().unwrap_or("unknown error")
+                                "{status}: {}",
+                                e.payload["error"]
+                                    .as_str()
+                                    .or_else(|| e.payload["message"].as_str())
+                                    .unwrap_or("no final answer")
                             )
                         } else {
                             answer.chars().take(1500).collect()
                         };
                         let msg = format!(
-                            "↩ [Session \"{title}\" ({child_id}) {} turn {turn}]\n{body}",
-                            if failed { "failed" } else { "finished" }
+                            "↩ [Session \"{title}\" ({child_id}) {status} turn {turn}]\n{body}"
                         );
                         let Some(s) = me.upgrade() else { break };
                         s.react(&main, msg).await;
@@ -1873,7 +1893,10 @@ impl Doing {
                     self.now = Some(self.tool_line());
                 }
             }
-            "session.turn.finished" | "session.turn.failed" | "session.turn.cancelled" => {
+            "session.turn.finished"
+            | "session.turn.failed"
+            | "session.turn.cancelled"
+            | "session.turn.incomplete" => {
                 self.now = None;
                 self.tools.clear();
                 self.subagents = 0;
@@ -1881,6 +1904,7 @@ impl Doing {
                 let failed = topic == "session.turn.failed" || payload.get("error").is_some();
                 self.outcome = Some(
                     match topic {
+                        "session.turn.incomplete" => "incomplete",
                         "session.turn.cancelled" => "cancelled",
                         _ if failed => "failed",
                         _ => "finished",

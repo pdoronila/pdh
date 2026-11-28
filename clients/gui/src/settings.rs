@@ -1039,6 +1039,25 @@ impl Root {
                 )))
                 .child(line("Code mode for new sessions")),
         );
+        let hint = page["general"]["agent_step_limit"].as_u64().map_or_else(
+            || "Use profile or agent default".to_owned(),
+            |n| format!("{n} steps"),
+        );
+        let field = self.field("agent-step-limit", &hint, false, cx);
+        field.update(cx, |f, _| f.set_placeholder(&hint));
+        let steps = card("Agent step limit")
+            .child(dim("Steps per turn before asking to continue. Applies to new sessions and when you refresh a session. Leave blank to use profile or agent defaults."))
+            .child(
+                div().flex().items_center().gap_2()
+                    .child(div().w(px(240.)).child(input_box(field)))
+                    .child(button("save-agent-step-limit", "Set", theme::accent()).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            let value = this.take_field("agent-step-limit", cx).map_or(Value::Null, |v| json!(v));
+                            this.send(Cmd::SettingsGeneral(json!({ "agent_step_limit": value })));
+                            cx.notify();
+                        }),
+                    )),
+            );
         let notify = self.ui.notify;
         let restart = self.ui.auto_restart;
         let window = card("This window")
@@ -1081,6 +1100,7 @@ impl Root {
             .gap_3()
             .child(profiles)
             .child(code)
+            .child(steps)
             .child(window)
             .child(file)
             .into_any_element()

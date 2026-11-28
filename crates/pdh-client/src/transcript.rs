@@ -104,6 +104,7 @@ pub struct Turn {
 pub enum TurnStatus {
     Running,
     Finished,
+    Incomplete(String),
     Failed(String),
     Cancelled,
 }
@@ -504,6 +505,16 @@ impl Transcript {
                         Some(error) => TurnStatus::Failed(error.to_owned()),
                         None => TurnStatus::Finished,
                     };
+                    turn.finished = Some(event.ts);
+                }
+            }
+            "session.turn.incomplete" => {
+                self.codemax = Driver::Mode;
+                if let Some(turn) = self.turns.last_mut() {
+                    stop_streaming(turn);
+                    turn.status = TurnStatus::Incomplete(
+                        str_of(&p["message"]).unwrap_or_else(|| "No final answer".into()),
+                    );
                     turn.finished = Some(event.ts);
                 }
             }

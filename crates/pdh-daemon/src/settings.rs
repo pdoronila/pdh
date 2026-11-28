@@ -268,8 +268,12 @@ pub fn compose(
         code_mode(&mut effective);
     }
     if !settings.safe {
-        let limits = crate::user_settings::UserSettings::load(home)?.context_limits;
-        context_limits(&mut effective, &limits);
+        let user = crate::user_settings::UserSettings::load(home)?;
+        context_limits(&mut effective, &user.context_limits);
+        agent_step_limit(
+            &mut effective,
+            user.agent_step_limit.map(std::num::NonZeroU64::get),
+        );
     }
     crate::mode::apply(&mut effective, &settings.mode)?;
     Ok(Built {
@@ -406,6 +410,19 @@ pub fn code_mode(profile: &mut Profile) {
             e.config = json!({});
         }
         e.config["code_mode"] = json!(true);
+    }
+}
+
+/// An optional override after the agent's profile. A profile without a loop
+/// is left alone, and `None` preserves the profile's configured default.
+pub fn agent_step_limit(profile: &mut Profile, limit: Option<u64>) {
+    if let Some(limit) = limit
+        && let Some(entry) = profile.plugins.iter_mut().find(|e| e.slot == "loop")
+    {
+        if !entry.config.is_object() {
+            entry.config = json!({});
+        }
+        entry.config["max_steps"] = json!(limit);
     }
 }
 
@@ -570,6 +587,51 @@ mod tests {
         s.save(dir.path()).unwrap();
         let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
         assert!(!text.contains("code_mode"), "off is not written");
+    }
+
+    #[test]
+    fn agent_step_limit_uses_saved_override_or_agent_default() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let source = home.join("profile.toml");
+        std::fs::write(
+            &source,
+            "[[plugin]]\nslot = \"loop\"\nwasm = \"/d/loop-react\"\nconfig = { max_steps = 12 }\n",
+        )
+        .unwrap();
+        std::fs::create_dir(home.join("agents")).unwrap();
+        std::fs::write(home.join("agents/custom.toml"), "[agent]\nmax_steps = 40\n").unwrap();
+        let session = home.join("session");
+        std::fs::create_dir(&session).unwrap();
+        let mut settings = Settings {
+            source: Some(source),
+            patches: vec![],
+            agent: None,
+            mode: ask(),
+            safe: false,
+            codemax: false,
+            code_mode: false,
+        };
+        let limit = |s: &Settings| {
+            compose(s, &session, home, None)
+                .unwrap()
+                .effective
+                .entry("loop")
+                .unwrap()
+                .config["max_steps"]
+                .clone()
+        };
+        assert_eq!(limit(&settings), 12);
+        settings.agent = Some("custom".into());
+        assert_eq!(limit(&settings), 40);
+        let mut saved = crate::user_settings::UserSettings::default();
+        assert!(saved.set_agent_step_limit(&json!(0)).is_err());
+        saved.set_agent_step_limit(&json!("5")).unwrap();
+        saved.save(home).unwrap();
+        assert_eq!(limit(&settings), 5);
+        saved.set_agent_step_limit(&json!("")).unwrap();
+        saved.save(home).unwrap();
+        assert_eq!(limit(&settings), 40);
     }
 
     /// The Code mode switch (ADR 0030): the code-mode patch while it is on,

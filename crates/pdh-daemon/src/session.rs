@@ -336,7 +336,16 @@ impl Session {
 
     /// Runs one turn of the agent loop with `text` as the user's input.
     pub async fn run_turn(&self, text: &str) -> Result<Value, DaemonError> {
-        self.run_turn_input(json!({ "text": text })).await
+        let result = self.run_turn_input(json!({ "text": text })).await?;
+        if result["status"] == "incomplete" {
+            return Err(DaemonError::Incomplete(
+                result["message"]
+                    .as_str()
+                    .unwrap_or("turn stopped without a final answer")
+                    .to_owned(),
+            ));
+        }
+        Ok(result)
     }
 
     /// Runs one turn with structured input: `{text, images?}` where each
@@ -1075,13 +1084,24 @@ fn answer_approvals(
                 Approvals::Always(answer) => answer,
                 Approvals::External => continue,
                 Approvals::Stdin => {
-                    eprint!(
-                        "approve {} {}? [y/N] ",
-                        p["name"].as_str().unwrap_or("?"),
-                        p["input"]
-                    );
-                    let _ = std::io::stderr().flush();
-                    matches!(stdin.next_line().await, Ok(Some(line)) if line.trim().eq_ignore_ascii_case("y"))
+                    use std::io::IsTerminal as _;
+                    if p["name"] == "loop.continue" && !std::io::stdin().is_terminal() {
+                        false
+                    } else {
+                        if p["name"] == "loop.continue"
+                            && let Some(reason) = p["reason"].as_str()
+                        {
+                            eprint!("{reason} [y/N] ");
+                        } else {
+                            eprint!(
+                                "approve {} {}? [y/N] ",
+                                p["name"].as_str().unwrap_or("?"),
+                                p["input"]
+                            );
+                        }
+                        let _ = std::io::stderr().flush();
+                        matches!(stdin.next_line().await, Ok(Some(line)) if line.trim().eq_ignore_ascii_case("y"))
+                    }
                 }
             };
             let payload = json!({ "call_id": p["call_id"], "approved": approved });

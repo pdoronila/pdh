@@ -47,6 +47,7 @@ pub const TOPICS: &[&str] = &[
     "session.steer",
     "codemax.handoff",
     "session.turn.finished",
+    "session.turn.incomplete",
     "session.turn.failed",
     "session.note",
     "session.assistant",
@@ -150,7 +151,10 @@ impl View {
                 }
             }
             "session.tool_result" if open_calls(&self.messages).is_empty() => self.flush(),
-            "session.turn.cancelled" | "session.turn.finished" | "session.turn.failed" => {
+            "session.turn.cancelled"
+            | "session.turn.finished"
+            | "session.turn.failed"
+            | "session.turn.incomplete" => {
                 self.busy = false;
                 self.flush();
             }

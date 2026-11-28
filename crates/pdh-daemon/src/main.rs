@@ -204,6 +204,13 @@ async fn run_in_process(args: RunArgs) -> Result<()> {
         )?)?;
         pdh_daemon::agent::apply(&mut composed.profile, &agent)?;
     }
+    if !profile::safe_mode() {
+        let saved = pdh_daemon::user_settings::UserSettings::load(&home)?.agent_step_limit;
+        pdh_daemon::settings::agent_step_limit(
+            &mut composed.profile,
+            saved.map(std::num::NonZeroU64::get),
+        );
+    }
     let effective = session_dir.join("profile.toml");
     std::fs::write(&effective, toml::to_string(&composed.profile)?)?;
     let granted = pdh_client::granted_env(&effective);
@@ -384,6 +391,13 @@ async fn run_client(args: RunArgs) -> Result<()> {
                         clip(&p["input"].to_string(), 100)
                     );
                 }
+                "session.turn.incomplete" => {
+                    printer.finish();
+                    eprintln!(
+                        "  ↳ [sub {tag}] {}",
+                        p["message"].as_str().unwrap_or("Turn incomplete")
+                    );
+                }
                 "tool.call.approval.requested" => {
                     let request = pending_from(p, event.seq);
                     let approved =
@@ -455,6 +469,15 @@ async fn run_client(args: RunArgs) -> Result<()> {
                 Some(error) => break Err(anyhow::anyhow!("turn stopped: {error}")),
                 None => break Ok(()),
             },
+            "session.turn.incomplete" => {
+                break Err(pdh_daemon::DaemonError::Incomplete(
+                    p["message"]
+                        .as_str()
+                        .unwrap_or("Turn incomplete")
+                        .to_owned(),
+                )
+                .into());
+            }
             "session.turn.failed" => {
                 break Err(anyhow::anyhow!(
                     "{}",
@@ -507,24 +530,32 @@ async fn ask_approval(
     sub: Option<&str>,
     request: &pdh_client::pdh_protocol::PendingApproval,
 ) -> bool {
-    use std::io::Write as _;
+    use std::io::{IsTerminal as _, Write as _};
     if yes && !request.guarded {
         return true;
+    }
+    let step_limit = request.name == "loop.continue";
+    if step_limit && !std::io::stdin().is_terminal() {
+        return false;
     }
     printer.finish();
     if request.guarded && yes {
         eprintln!("guarded request (needs a human): answer below; --yes does not apply");
     }
     let who = sub.map(|s| format!("[sub {s}] ")).unwrap_or_default();
-    eprint!(
-        "{who}approve {} {}? [y/N] ",
-        if request.name.is_empty() {
-            "?"
-        } else {
-            &request.name
-        },
-        request.input
-    );
+    if let Some(reason) = request.reason.as_deref().filter(|_| step_limit) {
+        eprint!("{who}{reason} [y/N] ");
+    } else {
+        eprint!(
+            "{who}approve {} {}? [y/N] ",
+            if request.name.is_empty() {
+                "?"
+            } else {
+                &request.name
+            },
+            request.input
+        );
+    }
     let _ = std::io::stderr().flush();
     matches!(stdin.next_line().await, Ok(Some(line)) if line.trim().eq_ignore_ascii_case("y"))
 }

@@ -36,6 +36,9 @@ pub const BUDGET_KEYS: [&str; 4] = ["daily_budget", "session_budget", "budget", 
 pub struct UserSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_profile: Option<String>,
+    /// Global number of steps before asking to continue, above agent defaults.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_step_limit: Option<std::num::NonZeroU64>,
     /// The mode new sessions start in, and open ones switch to (ask or
     /// auto; ADR 0027): the header's mode.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -432,6 +435,23 @@ pub fn path(home: &Path) -> PathBuf {
 }
 
 impl UserSettings {
+    pub fn set_agent_step_limit(&mut self, value: &Value) -> Result<(), DaemonError> {
+        self.agent_step_limit = match value {
+            Value::Null => None,
+            Value::String(s) if s.trim().is_empty() => None,
+            _ => Some(
+                value.as_u64()
+                    .or_else(|| value.as_str()?.trim().parse().ok())
+                    .filter(|n| *n <= i64::MAX as u64)
+                    .and_then(std::num::NonZeroU64::new)
+                    .ok_or_else(|| DaemonError::Profile(
+                        "agent step limit must be a positive whole number (or blank for defaults)".into(),
+                    ))?,
+            ),
+        };
+        Ok(())
+    }
+
     /// The saved settings; none saved yet is the default.
     pub fn load(home: &Path) -> Result<Self, DaemonError> {
         let file = path(home);
