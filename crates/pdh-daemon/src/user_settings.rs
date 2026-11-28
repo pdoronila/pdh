@@ -10,6 +10,8 @@
 //!   command per CLI when it is not the one on `PATH`);
 //! - `models`: the `provider/model` ids model pickers show (none: all);
 //! - `code_mode`: new sessions start with code mode on (ADR 0030);
+//! - `context_limits`: tokens above which the compactor compacts, per
+//!   `provider/model` (Settings → Models; ADR 0031 decision 3);
 //! - `[codemax]`: the plan, implement and review models, whether new
 //!   sessions start with codemax on (ADR 0025), its stages and limits, and
 //!   `[codemax.friction]` (ADR 0029).
@@ -52,6 +54,9 @@ pub struct UserSettings {
     /// The `provider/model` ids model pickers show; empty shows them all.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+    /// The compactor's `max_context_tokens` per `provider/model` (ADR 0031).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub context_limits: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Codemax::is_empty")]
     pub codemax: Codemax,
     /// A model server of your own (OpenAI-compatible): Settings → Local
@@ -515,6 +520,54 @@ impl UserSettings {
         }
     }
 
+    /// Sets or clears (`null`, `0` or `""`) the compaction limit of each
+    /// `provider/model` in `limits`; a string may use `_` or `,`.
+    pub fn set_context_limits(&mut self, limits: &Value) -> Result<(), DaemonError> {
+        let Some(map) = limits.as_object() else {
+            return Err(DaemonError::Profile(format!(
+                "context_limits is {{\"provider/model\": tokens}}, not {limits}"
+            )));
+        };
+        for (id, v) in map {
+            if !id.contains('/') {
+                return Err(DaemonError::Profile(format!(
+                    "context_limits keys are provider/model, not {id:?}"
+                )));
+            }
+            let n = match v {
+                Value::Null => None,
+                Value::Number(n) => n.as_u64(),
+                Value::String(t) if t.trim().is_empty() => None,
+                Value::String(t) => {
+                    Some(t.trim().replace(['_', ','], "").parse().map_err(|_| {
+                        DaemonError::Profile(format!(
+                            "context limit for {id}: {t:?} is not a number"
+                        ))
+                    })?)
+                }
+                other => {
+                    return Err(DaemonError::Profile(format!(
+                        "context limit for {id}: {other} is not a number"
+                    )));
+                }
+            };
+            match n.filter(|&n| n > 0) {
+                Some(n) if n < 1_000 => {
+                    return Err(DaemonError::Profile(format!(
+                        "context limit for {id}: {n} is too small (at least 1000 tokens)"
+                    )));
+                }
+                Some(n) => {
+                    self.context_limits.insert(id.clone(), n);
+                }
+                None => {
+                    self.context_limits.remove(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Ticks or unticks model ids for the pickers, keeping their order.
     pub fn pick(&mut self, ids: &[String], on: bool) {
         for id in ids {
@@ -639,6 +692,38 @@ mod tests {
         assert!(s.models.is_empty());
         assert!(s.plugins.is_empty(), "{:?}", s.plugins);
         assert!(s.patches.is_empty());
+    }
+
+    #[test]
+    fn context_limits_set_clear_and_round_trip() {
+        let mut s = UserSettings::default();
+        s.set_context_limits(&serde_json::json!({
+            "claude-plan/claude-opus-5-5": "120_000", "commandcode/glm": 90000
+        }))
+        .unwrap();
+        assert_eq!(s.context_limits["claude-plan/claude-opus-5-5"], 120_000);
+        let home = tempfile::TempDir::new().unwrap();
+        s.save(home.path()).unwrap();
+        let back = UserSettings::load(home.path()).unwrap();
+        assert_eq!(back, s);
+        s.set_context_limits(
+            &serde_json::json!({ "commandcode/glm": null, "claude-plan/claude-opus-5-5": "" }),
+        )
+        .unwrap();
+        assert!(s.context_limits.is_empty());
+        assert!(
+            s.set_context_limits(&serde_json::json!({ "nomodel": 5000 }))
+                .is_err()
+        );
+        assert!(
+            s.set_context_limits(&serde_json::json!({ "a/b": 10 }))
+                .is_err()
+        );
+        assert!(
+            s.set_context_limits(&serde_json::json!({ "a/b": "lots" }))
+                .is_err()
+        );
+        assert!(s.set_context_limits(&serde_json::json!([1])).is_err());
     }
 
     #[test]

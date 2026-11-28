@@ -332,6 +332,19 @@ impl Root {
         cx.notify();
     }
 
+    /// Saves the compaction limit typed for `id` (ADR 0031 decision 3);
+    /// an empty field clears it back to the default.
+    pub(crate) fn save_context_limit(&mut self, id: &str, cx: &mut Context<Self>) {
+        let value = self
+            .take_field(&format!("limit:{id}"), cx)
+            .map_or(Value::Null, |t| json!(t));
+        self.send(Cmd::SettingsGeneral(
+            json!({ "context_limits": { id: value } }),
+        ));
+        self.status = "saved".into();
+        cx.notify();
+    }
+
     /// Removes a provider's saved keys.
     pub(crate) fn remove_provider(&mut self, id: &str, cx: &mut Context<Self>) {
         for (key, _, secret) in provider_fields(id) {
@@ -721,8 +734,17 @@ impl Root {
         } else {
             "Untick one to hide it. A ticked model whose provider a profile lacks brings that provider into new sessions when its key is saved."
         }));
+        let default_limit = page["context_limit_default"].as_u64().unwrap_or(160_000);
         for id in &ticked {
             let un = id.clone();
+            let limit = page["context_limits"][id.as_str()].as_u64();
+            let hint = match limit {
+                Some(n) => format!("compacts at {n}"),
+                None => format!("compacts at {default_limit} (default)"),
+            };
+            let field = self.field(&format!("limit:{id}"), &hint, false, cx);
+            field.update(cx, |f, _| f.set_placeholder(&hint));
+            let set = id.clone();
             list = list.child(
                 div()
                     .flex()
@@ -735,6 +757,17 @@ impl Root {
                             .truncate()
                             .text_sm()
                             .child(id.clone()),
+                    )
+                    .child(div().w(px(220.)).child(input_box(field)))
+                    .child(
+                        button(&format!("limit-{id}"), "Set", theme::accent())
+                            .debug_selector({
+                                let id = id.clone();
+                                move || format!("limit-{id}")
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.save_context_limit(&set, cx);
+                            })),
                     )
                     .child(
                         button(&format!("untick-{id}"), "Untick", theme::dim()).on_click(
@@ -765,7 +798,7 @@ impl Root {
             .gap_3()
             .child(heading(
                 "Models",
-                "Which models the model pickers show, and codemax's models.",
+                "Which models the model pickers show, when each compacts its context (Set; empty: the default), and codemax's models.",
             ))
             .child(list)
             .child(codemax)

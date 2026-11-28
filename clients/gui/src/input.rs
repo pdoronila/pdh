@@ -180,6 +180,19 @@ impl TextInput {
         self.buf.text()
     }
 
+    #[cfg(test)]
+    pub fn placeholder(&self) -> &str {
+        &self.placeholder
+    }
+
+    /// Shows `placeholder` when empty (a field whose hint follows a saved
+    /// value).
+    pub fn set_placeholder(&mut self, placeholder: &str) {
+        if self.placeholder.as_ref() != placeholder {
+            self.placeholder = placeholder.to_owned().into();
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
     }

@@ -102,6 +102,8 @@ impl Sessions {
             "patches": patches,
             "budgets": s.budgets(),
             "models": s.models,
+            "context_limits": s.context_limits,
+            "context_limit_default": 160_000,
             "codemax": s.codemax.page(),
             "codemax_stats": crate::settings::codemax_stats(home, None),
             "general": { "default_profile": s.default_profile.clone().unwrap_or_else(|| "coding".into()),
@@ -198,6 +200,9 @@ impl Sessions {
             if let Some(p) = aws.get("profile") {
                 s.aws.profile = text(p);
             }
+        }
+        if let Some(limits) = general.get("context_limits") {
+            s.set_context_limits(limits)?;
         }
         if let Some(on) = general.get("code_mode") {
             s.code_mode = on.as_bool().ok_or_else(|| {
@@ -331,6 +336,7 @@ pub fn models_page(provider: &str, listed: Result<Vec<String>, String>, s: &User
                     let id = format!("{slot}/{m}");
                     let known = catalog.get(slot, m);
                     json!({ "id": id, "picked": s.models.contains(&id),
+                            "context_limit": s.context_limits.get(&id),
                             "context_window": known.as_ref().and_then(|k| k.context_window),
                             "input": known.as_ref().and_then(|k| k.input),
                             "output": known.as_ref().and_then(|k| k.output) })

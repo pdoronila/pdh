@@ -5154,6 +5154,57 @@ mod tests {
         assert!(h.sent().contains(&configure(true)));
     }
 
+    /// ADR 0031 decision 3: each ticked model's compaction limit is shown
+    /// and saved from the Models section; an empty field clears it.
+    #[gpui::test]
+    fn models_section_shows_and_saves_compaction_limits(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let mut page = settings_page();
+        page["models"] = json!(["claude-plan/claude-opus-5-5", "commandcode/glm"]);
+        page["context_limits"] = json!({ "claude-plan/claude-opus-5-5": 120_000 });
+        page["context_limit_default"] = json!(160_000);
+        page["codemax"] = json!({});
+        h.root.update(cx, |root, cx| {
+            root.open_settings(cx);
+            root.apply(Update::SettingsPage(page.clone()), cx);
+            root.prefs.section = 2;
+        });
+        paint(cx);
+        let placeholder = |cx: &mut gpui::VisualTestContext, id: &str| {
+            h.root.read_with(cx, |root, cx| {
+                root.prefs.inputs[&format!("limit:{id}")]
+                    .read(cx)
+                    .placeholder()
+                    .to_owned()
+            })
+        };
+        assert_eq!(
+            placeholder(cx, "claude-plan/claude-opus-5-5"),
+            "compacts at 120000"
+        );
+        assert_eq!(
+            placeholder(cx, "commandcode/glm"),
+            "compacts at 160000 (default)"
+        );
+        h.root.update(cx, |root, cx| {
+            root.prefs.inputs["limit:commandcode/glm"].update(cx, |i, cx| i.set_text("90000", cx));
+        });
+        let set = cx
+            .debug_bounds("limit-commandcode/glm")
+            .expect("a Set button per ticked model");
+        cx.simulate_click(set.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::SettingsGeneral(
+            json!({ "context_limits": { "commandcode/glm": "90000" } })
+        )));
+        let set = cx
+            .debug_bounds("limit-claude-plan/claude-opus-5-5")
+            .expect("a Set button per ticked model");
+        cx.simulate_click(set.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::SettingsGeneral(
+            json!({ "context_limits": { "claude-plan/claude-opus-5-5": null } })
+        )));
+    }
+
     /// ADR 0025: a provider's Models list ticks models for the pickers,
     /// the Models section picks codemax's models, and the dialog and the
     /// header switch codemax.

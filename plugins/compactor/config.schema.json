@@ -22,6 +22,16 @@
       "minimum": 1,
       "description": "User turns kept verbatim (default 2)."
     },
+    "max_context_tokens": {
+      "type": "integer",
+      "minimum": 256,
+      "description": "Compact above this many tokens even when threshold × context_window is higher (default 160000), so a 1M-window model doesn't wait for 750k."
+    },
+    "model_limits": {
+      "type": "object",
+      "additionalProperties": { "type": "integer", "minimum": 256 },
+      "description": "max_context_tokens per model, keyed provider/model (Settings → Models)."
+    },
     "keep_messages": {
       "type": "integer",
       "minimum": 1,

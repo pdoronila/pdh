@@ -2,6 +2,11 @@
 //! model's view of the session nears the context window, older messages are
 //! replaced by a summary.
 //!
+//! The trigger is `min(threshold × context_window, max_context_tokens)`
+//! (ADR 0031): `max_context_tokens` (default 160,000) is an absolute cap, so
+//! a model with a 1M window doesn't wait for 750k. `model_limits`
+//! (`{"provider/model": tokens}`, from Settings → Models) sets it per model.
+//!
 //! The loop calls `maybe_compact {force?, model?}` before each model request
 //! (`model`, `provider/model`: where the next request goes when that changed,
 //! a codemax handback; its window decides). Over
@@ -53,7 +58,14 @@ pub struct Settings {
     pub context_window: Option<u64>,
     pub keep_turns: usize,
     pub keep_messages: usize,
+    /// Compact above this many tokens whatever the window (ADR 0031).
+    pub max_context_tokens: u64,
+    /// `max_context_tokens` per `provider/model`.
+    pub model_limits: std::collections::BTreeMap<String, u64>,
 }
+
+/// The default absolute trigger.
+pub const MAX_CONTEXT_TOKENS: u64 = 160_000;
 
 impl Settings {
     pub fn from_config(config: &Value) -> Self {
@@ -69,7 +81,34 @@ impl Settings {
             context_window: config["context_window"].as_u64().map(|w| w.max(256)),
             keep_turns: config["keep_turns"].as_u64().unwrap_or(2).max(1) as usize,
             keep_messages: config["keep_messages"].as_u64().unwrap_or(6).max(1) as usize,
+            max_context_tokens: config["max_context_tokens"]
+                .as_u64()
+                .unwrap_or(MAX_CONTEXT_TOKENS)
+                .max(256),
+            model_limits: config["model_limits"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_u64()?.max(256))))
+                .collect(),
         }
+    }
+
+    /// Where compaction starts for `target` (`{provider, model}`) with a
+    /// context window of `window` tokens.
+    pub fn limit(&self, target: &Value, window: u64) -> u64 {
+        let by_share = (self.threshold * window as f64) as u64;
+        let key = format!(
+            "{}/{}",
+            target["provider"].as_str().unwrap_or_default(),
+            target["model"].as_str().unwrap_or_default()
+        );
+        let cap = self
+            .model_limits
+            .get(&key)
+            .copied()
+            .unwrap_or(self.max_context_tokens);
+        by_share.min(cap)
     }
 }
 
@@ -307,7 +346,7 @@ async fn maybe_compact(
         Some(w) => w,
         None => catalog_window(&target).await.unwrap_or(128_000),
     };
-    let limit = (settings.threshold * window as f64) as u64;
+    let limit = settings.limit(&target, window);
     if !force && tokens <= limit {
         return Ok(json!({ "compacted": false, "tokens": tokens, "limit": limit }));
     }
@@ -541,5 +580,24 @@ mod tests {
         let t = Settings::from_config(&json!({ "strategy": "truncate", "threshold": 9.0 }));
         assert_eq!(t.strategy, Strategy::Truncate);
         assert!((t.threshold - 1.0).abs() < f64::EPSILON);
+        assert_eq!(s.max_context_tokens, MAX_CONTEXT_TOKENS);
+    }
+
+    #[test]
+    fn a_big_window_compacts_at_the_absolute_cap() {
+        let s = Settings::from_config(&json!({ "threshold": 0.75 }));
+        let opus = json!({ "provider": "claude-plan", "model": "claude-opus-5-5" });
+        assert_eq!(s.limit(&opus, 1_000_000), 160_000);
+        // A small window still uses its share.
+        assert_eq!(s.limit(&opus, 128_000), 96_000);
+        let s = Settings::from_config(&json!({
+            "threshold": 0.75,
+            "max_context_tokens": 200_000,
+            "model_limits": { "claude-plan/claude-opus-5-5": 120_000, "bad": "x" },
+        }));
+        assert_eq!(s.limit(&opus, 1_000_000), 120_000);
+        let other = json!({ "provider": "commandcode", "model": "glm" });
+        assert_eq!(s.limit(&other, 1_000_000), 200_000);
+        assert_eq!(s.model_limits.len(), 1);
     }
 }

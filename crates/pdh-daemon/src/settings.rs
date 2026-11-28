@@ -8,6 +8,7 @@
 //! starts from `profile.base.toml` (the profile without the agent), with the
 //! patches they were created with still in it.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -266,6 +267,10 @@ pub fn compose(
     if code_mode_on {
         code_mode(&mut effective);
     }
+    if !settings.safe {
+        let limits = crate::user_settings::UserSettings::load(home)?.context_limits;
+        context_limits(&mut effective, &limits);
+    }
     crate::mode::apply(&mut effective, &settings.mode)?;
     Ok(Built {
         base,
@@ -402,6 +407,27 @@ pub fn code_mode(profile: &mut Profile) {
         }
         e.config["code_mode"] = json!(true);
     }
+}
+
+/// Settings → Models' compaction limits (ADR 0031 decision 3) as the
+/// compactor's `model_limits`, under any the profile sets itself. A profile
+/// without a compactor is left alone.
+pub fn context_limits(profile: &mut Profile, limits: &BTreeMap<String, u64>) {
+    if limits.is_empty() {
+        return;
+    }
+    let Some(e) = profile.plugins.iter_mut().find(|e| e.slot == "compactor") else {
+        return;
+    };
+    if !e.config.is_object() {
+        e.config = json!({});
+    }
+    let mut merged: serde_json::Map<String, Value> =
+        limits.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+    if let Some(own) = e.config["model_limits"].as_object() {
+        merged.extend(own.clone());
+    }
+    e.config["model_limits"] = Value::Object(merged);
 }
 
 /// The guard's slot.
@@ -714,6 +740,70 @@ mod tests {
             let built = compose(&s, &session, home.path(), None).unwrap();
             assert_no_code_mode(&built.effective);
         }
+    }
+
+    /// ADR 0031 decision 3: Settings → Models' limits reach the compactor,
+    /// under the profile's own, and only when there is a compactor.
+    #[test]
+    fn context_limits_reach_the_compactor_and_saved_ones_compose() {
+        let mut p: Profile = toml::from_str(
+            r#"
+[[plugin]]
+slot = "compactor"
+wasm = "/d/compactor"
+config = { threshold = 0.75, model_limits = { "a/m" = 5000 } }
+"#,
+        )
+        .unwrap();
+        let limits = BTreeMap::from([("a/m".to_owned(), 9000), ("b/n".to_owned(), 70_000)]);
+        context_limits(&mut p, &limits);
+        let c = &p.entry("compactor").unwrap().config;
+        assert_eq!(c["model_limits"], json!({ "a/m": 5000, "b/n": 70_000 }));
+        assert_eq!(c["threshold"], 0.75);
+        let mut none: Profile = toml::from_str("").unwrap();
+        context_limits(&mut none, &limits);
+        assert!(none.plugins.is_empty(), "no compactor, nothing added");
+
+        // Saved in settings.toml, they compose into a session's profile.
+        let home = tempfile::TempDir::new().unwrap();
+        let dir = home.path();
+        let source = dir.join("p.toml");
+        std::fs::write(
+            &source,
+            "[[plugin]]\nslot = \"compactor\"\nwasm = \"/d/compactor\"\n",
+        )
+        .unwrap();
+        let mut us = crate::user_settings::UserSettings::default();
+        us.set_context_limits(&json!({ "claude-plan/claude-opus-5-5": 120_000 }))
+            .unwrap();
+        us.save(dir).unwrap();
+        let session = dir.join("s");
+        std::fs::create_dir_all(&session).unwrap();
+        let mut s = Settings {
+            source: Some(source),
+            patches: vec![],
+            agent: None,
+            mode: "auto".into(),
+            safe: false,
+            codemax: false,
+            code_mode: false,
+        };
+        let built = compose(&s, &session, dir, None).unwrap();
+        assert_eq!(
+            built.effective.entry("compactor").unwrap().config["model_limits"],
+            json!({ "claude-plan/claude-opus-5-5": 120_000 })
+        );
+        s.safe = true;
+        let built = compose(&s, &session, dir, None).unwrap();
+        assert!(
+            built
+                .effective
+                .entry("compactor")
+                .unwrap()
+                .config
+                .get("model_limits")
+                .is_none()
+        );
     }
 
     #[test]

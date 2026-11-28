@@ -200,3 +200,48 @@ config = { strategy = "truncate", context_window = 4000, threshold = 0.5, keep_m
         8
     );
 }
+
+/// ADR 0031 decision 3: a 1M-token window doesn't wait for 750k; the
+/// compactor fires at `max_context_tokens`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_big_window_compacts_at_max_context_tokens() {
+    let ws = workspace("sample-repo");
+    std::fs::write(
+        ws.path().join("big.txt"),
+        "data line for the long task\n".repeat(80),
+    )
+    .unwrap();
+    let mut responses: Vec<Value> = (0..6)
+        .map(|i| json!({ "text": format!("read {i}"), "tool_calls": [{ "name": "fs.read", "input": { "path": "big.txt" } }] }))
+        .collect();
+    responses.push(json!({ "text": "done after 6 reads" }));
+    std::fs::write(
+        ws.path().join(".pdh/long.json"),
+        json!({ "responses": responses }).to_string(),
+    )
+    .unwrap();
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("s.jsonl");
+    let compactor = r#"
+[[plugin]]
+slot = "compactor"
+wasm = "../plugins-dist/compactor"
+config = { strategy = "truncate", context_window = 1000000, threshold = 0.75, max_context_tokens = 2000, keep_messages = 4 }
+"#;
+    let profile = profile(dir.path(), ".pdh/long.json", compactor);
+    let session = start(&profile, ws.path(), &log, false).await;
+    let out = session.run_turn("Read big.txt six times").await.unwrap();
+    session.shutdown().await.unwrap();
+    assert_eq!(out["text"], "done after 6 reads", "{out}");
+    let events = events_hydrated(&log);
+    let compactions: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.topic == "context.compacted")
+        .map(|e| &e.payload)
+        .collect();
+    assert!(!compactions.is_empty(), "compacted well below 750k");
+    assert!(
+        compactions.iter().all(|c| c["limit"] == 2000),
+        "{compactions:?}"
+    );
+}
