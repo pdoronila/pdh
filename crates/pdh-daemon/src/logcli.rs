@@ -92,7 +92,7 @@ fn by_prefix(prefix: &str, sessions: &Path) -> Result<Option<PathBuf>, DaemonErr
 }
 
 /// Flags of `pdh log` that take no value.
-const SWITCHES: [&str; 4] = ["--json", "--time", "--tree", "-f"];
+const SWITCHES: [&str; 6] = ["--json", "--time", "--tokens", "--all", "--tree", "-f"];
 
 /// Splits `pdh log <cmd>`'s arguments into the session log and the rest:
 /// the session is the first positional argument (anywhere, skipping flag

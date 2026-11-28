@@ -476,6 +476,21 @@ fn usage_of(u: &Value) -> Value {
     })
 }
 
+/// The last step's usage, with the output tokens `result` reports for the
+/// whole turn that the earlier steps (`reported`) and this one did not.
+fn settle(mut step: Value, result_usage: &Value, reported: u64) -> Value {
+    let total = result_usage["output_tokens"].as_u64().unwrap_or(0);
+    let own = step["output_tokens"].as_u64().unwrap_or(0);
+    let missing = total.saturating_sub(reported + own);
+    if missing > 0 {
+        if !step.is_object() {
+            step = json!({});
+        }
+        step["output_tokens"] = json!(own + missing);
+    }
+    step
+}
+
 /// Usage per API message. `claude` prints one `assistant` event per content
 /// block, each carrying its message's usage, so a message is counted once,
 /// with the largest numbers any of its events reported.
@@ -534,6 +549,11 @@ struct Session {
     pairing: Pairing,
     /// API messages whose usage a step already reported.
     billed: BTreeSet<String>,
+    /// Output tokens the steps of Claude's current turn reported so far.
+    /// `assistant` events carry each message's usage as it started (one or
+    /// a few output tokens); `result` has the turn's real output total, and
+    /// the last step gets the difference (ADR 0031 decision 8).
+    turn_output: u64,
 }
 
 /// An empty working directory for `claude`, so no project settings,
@@ -713,6 +733,7 @@ impl Session {
             seen: Vec::new(),
             pairing: Pairing::default(),
             billed: BTreeSet::new(),
+            turn_output: 0,
         })
     }
 
@@ -774,6 +795,7 @@ impl Session {
             if requested && !fresh.is_empty() && !self.pairing.has_unmatched() {
                 reply.tool_calls = fresh;
                 if let Some(u) = metered.take(&mut self.billed) {
+                    self.turn_output += u["output_tokens"].as_u64().unwrap_or(0);
                     reply.usage = u;
                 }
                 return Ok(reply);
@@ -796,11 +818,13 @@ impl Session {
                             // `result` sums Claude's whole turn, which earlier
                             // steps already reported; it is only the fallback
                             // when no message carried usage.
-                            reply.usage = match metered.take(&mut self.billed) {
+                            let step = match metered.take(&mut self.billed) {
                                 Some(u) => u,
                                 None if self.billed.is_empty() => usage_of(&event["usage"]),
                                 None => json!({}),
                             };
+                            reply.usage = settle(step, &event["usage"], self.turn_output);
+                            self.turn_output = 0;
                             if event["is_error"].as_bool().unwrap_or(false) {
                                 return Err(anyhow!(turn_error(&event, refused.as_ref(), unix_now())));
                             }
@@ -888,6 +912,34 @@ mod tests {
         assert_eq!(m.take(&mut billed).unwrap()["output_tokens"], 7);
         assert_eq!(m.take(&mut billed), None);
         assert!(m.by_message.is_empty());
+    }
+
+    #[test]
+    fn the_result_settles_output_tokens_the_stream_undercounted() {
+        // A recorded turn: two API messages whose `assistant` events carry
+        // the stream's first usage (2 and 3 output tokens), then `result`
+        // with the turn's real totals.
+        let msg = |id: &str, out: u64| {
+            json!({ "id": id, "usage": { "input_tokens": 5, "cache_read_input_tokens": 9000,
+                    "output_tokens": out } })
+        };
+        let result = json!({ "input_tokens": 10, "cache_read_input_tokens": 18000,
+                             "output_tokens": 812 });
+        let mut billed = BTreeSet::new();
+        let mut m = Metered::default();
+        m.record(&msg("a", 2));
+        let first = m.take(&mut billed).unwrap();
+        let reported = first["output_tokens"].as_u64().unwrap();
+        m.record(&msg("b", 3));
+        let last = settle(m.take(&mut billed).unwrap(), &result, reported);
+        let out = reported + last["output_tokens"].as_u64().unwrap();
+        assert_eq!(out, 812);
+        assert_eq!(last["input_tokens"], 9005);
+        assert_eq!(last["cached_tokens"], 9000);
+        // Already right (or over): nothing changes.
+        let same = settle(json!({ "output_tokens": 900 }), &result, 0);
+        assert_eq!(same["output_tokens"], 900);
+        assert_eq!(settle(json!({}), &json!({}), 0), json!({}));
     }
 
     #[test]
@@ -1005,11 +1057,18 @@ mod tests {
             assistant("green"),
         ];
         // The first two messages become a summary; the tail still matches.
-        let history = vec![user("Summary: read the file, then did."), user("run the tests"), assistant("green")];
+        let history = vec![
+            user("Summary: read the file, then did."),
+            user("run the tests"),
+            assistant("green"),
+        ];
         let c = compaction_of(&history, &seen).expect("compaction");
         assert_eq!(c.replaced, 2);
         let (note, delta) = handback(&history, &c);
-        assert_eq!(note, "[Context was compacted: 2 earlier messages replaced by a summary]\nSummary: read the file, then did.");
+        assert_eq!(
+            note,
+            "[Context was compacted: 2 earlier messages replaced by a summary]\nSummary: read the file, then did."
+        );
         assert!(delta.is_empty());
     }
 
@@ -1054,13 +1113,21 @@ mod tests {
 
     #[test]
     fn a_tail_preserving_rewrite_is_a_compaction() {
-        let seen = vec![user("one"), assistant("two"), user("three"), assistant("four")];
+        let seen = vec![
+            user("one"),
+            assistant("two"),
+            user("three"),
+            assistant("four"),
+        ];
         // The tail is kept; the earlier messages are rewritten into the head,
         // which is a different message than the seen one it replaces.
         let history = vec![user("rewritten"), assistant("four")];
         let c = compaction_of(&history, &seen).expect("compaction");
         assert_eq!(c.replaced, 3);
-        assert_eq!(handback(&history, &c).0, "[Context was compacted: 3 earlier messages replaced by a summary]\nrewritten");
+        assert_eq!(
+            handback(&history, &c).0,
+            "[Context was compacted: 3 earlier messages replaced by a summary]\nrewritten"
+        );
     }
 
     #[test]
@@ -1071,12 +1138,20 @@ mod tests {
         let c = compaction_of(&history, &seen).expect("compaction");
         assert_eq!(c.replaced, 3);
         let (note, _) = handback(&history, &c);
-        assert!(note.starts_with("[Context was compacted: 3 earlier messages replaced"), "{note}");
+        assert!(
+            note.starts_with("[Context was compacted: 3 earlier messages replaced"),
+            "{note}"
+        );
     }
 
     #[test]
     fn a_handback_sends_the_summary_once() {
-        let seen = vec![user("one"), assistant("two"), user("three"), assistant("four")];
+        let seen = vec![
+            user("one"),
+            assistant("two"),
+            user("three"),
+            assistant("four"),
+        ];
         let history = vec![user("the summary text"), assistant("four")];
         let c = compaction_of(&history, &seen).expect("compaction");
         let (note, delta) = handback(&history, &c);
@@ -1095,7 +1170,10 @@ mod tests {
         let history = vec![user("sum"), assistant("two")];
         let c = compaction_of(&history, &seen).expect("compaction");
         let (note, _) = handback(&history, &c);
-        assert_eq!(note, "[Context was compacted: 1 earlier message replaced by a summary]\nsum");
+        assert_eq!(
+            note,
+            "[Context was compacted: 1 earlier message replaced by a summary]\nsum"
+        );
     }
 
     #[test]
@@ -1104,7 +1182,12 @@ mod tests {
         // the user's next turn — every candidate suffix of the history ends
         // with a new message, so only the window matcher finds the handback.
         let seen = vec![user("A1"), assistant("A2"), user("T1"), assistant("T2")];
-        let history = vec![user("Summary of A1 and A2."), user("T1"), assistant("T2"), user("U1")];
+        let history = vec![
+            user("Summary of A1 and A2."),
+            user("T1"),
+            assistant("T2"),
+            user("U1"),
+        ];
         let c = compaction_of(&history, &seen).expect("compaction");
         assert_eq!(c.replaced, 2);
         let (note, delta) = handback(&history, &c);
@@ -1133,7 +1216,12 @@ mod tests {
         // replaced; the plain delta path covers the view that dropped
         // messages without summarising them.
         let seen = vec![user("one"), assistant("two"), user("three")];
-        let history = vec![user("a summary"), user("one"), assistant("two"), user("three")];
+        let history = vec![
+            user("a summary"),
+            user("one"),
+            assistant("two"),
+            user("three"),
+        ];
         assert_eq!(compaction_of(&history, &seen), None);
     }
 
@@ -1151,7 +1239,12 @@ mod tests {
         // Two unseen messages stand between the summary head and the kept
         // window: that is a different conversation bleeding through, not a
         // compaction, and the handback would leave Claude with a hole.
-        let seen = vec![user("one"), assistant("two"), user("three"), assistant("four")];
+        let seen = vec![
+            user("one"),
+            assistant("two"),
+            user("three"),
+            assistant("four"),
+        ];
         let history = vec![
             user("summary"),
             user("one"),

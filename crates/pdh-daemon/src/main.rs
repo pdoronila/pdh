@@ -38,6 +38,7 @@ const LOG_USAGE: &str = "usage (<session>, anywhere among the arguments, is a se
   pdh log list   [<session>] [--topic <glob>] [--plugin <id>] [--call-id <id>] [--since <seq>] [--limit <n>] [--json]
   pdh log search [<session>] <fts query> [--limit <n>]
   pdh log stats  [<session>] [--time] [--tree] [--json]
+  pdh log stats  [<session> | --all] --tokens [--since <date>] [--tree] [--json]
   pdh log verify [<session>]
   pdh log export [<session>] [--otlp <url>]";
 
@@ -778,7 +779,10 @@ async fn log(args: &[String]) -> Result<()> {
         let mut it = rest.iter();
         while let Some(a) = it.next() {
             if a.starts_with("--") {
-                if !matches!(a.as_str(), "--json" | "-f" | "--time" | "--tree") {
+                if !matches!(
+                    a.as_str(),
+                    "--json" | "-f" | "--time" | "--tokens" | "--all" | "--tree"
+                ) {
                     it.next();
                 }
             } else if a != "-f" {
@@ -860,7 +864,22 @@ async fn log(args: &[String]) -> Result<()> {
             let events = logcli::read(&log)?;
             let json = rest.iter().any(|a| a == "--json");
             let tree = rest.iter().any(|a| a == "--tree");
-            if rest.iter().any(|a| a == "--time") {
+            if rest.iter().any(|a| a == "--tokens") {
+                let all = rest.iter().any(|a| a == "--all");
+                let since = flag("--since")
+                    .map(|s| pdh_daemon::tokenstats::parse_since(&s))
+                    .transpose()?;
+                let logs = pdh_daemon::tokenstats::logs(&log, &home, all, tree);
+                let (stats, skipped) = pdh_daemon::tokenstats::collect(&logs, since);
+                for why in skipped {
+                    eprintln!("skipped: {why}");
+                }
+                if json {
+                    println!("{}", stats.to_json());
+                } else {
+                    print!("{}", stats.render());
+                }
+            } else if rest.iter().any(|a| a == "--time") {
                 if json {
                     println!("{}", logcli::time_breakdown_json(&log, &events, tree)?);
                 } else {

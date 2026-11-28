@@ -1,0 +1,12 @@
+# Token numbers (ADR 0031 decision 1): a fixed task whose tool results are
+# large on purpose (a 3,000-line ops.sh read whole, a test run printing
+# ~26 KB), so `pdh log stats --tokens` on its session gives numbers that
+# are comparable between commits. Run it alone with
+# `pdh eval run --task tokens-calc --keep` and read the kept session.
+[task]
+fixture = "evals/fixtures/tokens-calc"
+prompt = "sum_to in calc.sh is off by one; fix it so test.sh passes"
+check = ["sh", "test.sh"]
+kind = "tokens"
+mock = "tokens-calc.mock.json"
+mock_profile = "mock-coding"

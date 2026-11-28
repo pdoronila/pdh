@@ -85,7 +85,10 @@ fn stats_and_verify_summarise_the_session() {
     let events = read(&log).unwrap();
     let text = stats(&log, &events).unwrap();
     assert!(text.contains("turn 1   events=87"), "{text}");
-    assert!(text.contains("model=4 (1027 in / 0 cached / 36 out"), "{text}");
+    assert!(
+        text.contains("model=4 (1027 in / 0 cached / 36 out"),
+        "{text}"
+    );
     assert!(text.contains("tools=3 (0 not ok)"), "{text}");
     assert!(
         verify(&log)
@@ -171,14 +174,17 @@ fn stats_totals_carry_the_cached_tokens() {
         json!({ "usage": { "input_tokens": 100, "output_tokens": 10, "cached_tokens": 80 } }),
         json!({ "usage": { "input_tokens": 50, "output_tokens": 2 } }),
     ] {
-        sink
-            .append(pdh_log::EventDraft::new(
-                if payload.get("text").is_some() { "session.user" } else { "model.response" },
-                pdh_log::PluginRef::new("test", "0"),
-                pdh_log::ScopeId(0),
-                payload,
-            ))
-            .unwrap();
+        sink.append(pdh_log::EventDraft::new(
+            if payload.get("text").is_some() {
+                "session.user"
+            } else {
+                "model.response"
+            },
+            pdh_log::PluginRef::new("test", "0"),
+            pdh_log::ScopeId(0),
+            payload,
+        ))
+        .unwrap();
     }
     sink.close().unwrap();
     let events = read(&log).unwrap();
@@ -188,5 +194,8 @@ fn stats_totals_carry_the_cached_tokens() {
     assert_eq!(turn["tokens_cached"], 80);
     assert_eq!(turn["tokens_out"], 12);
     let text = stats(&log, &events).unwrap();
-    assert!(text.contains("model=2 (150 in / 80 cached / 12 out"), "{text}");
+    assert!(
+        text.contains("model=2 (150 in / 80 cached / 12 out"),
+        "{text}"
+    );
 }
