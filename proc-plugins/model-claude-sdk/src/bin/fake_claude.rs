@@ -11,6 +11,10 @@
 //! With `--fake-rate-limit`, every turn is refused the way a plan limit
 //! refuses it: a `rate_limit_event` with status `rejected`, then an error
 //! result.
+//!
+//! With `--fake-plain`, every turn answers "ok <model> <n>" without tools,
+//! and with `FAKE_CLAUDE_LOG=<file>` each process appends `start <model>`
+//! and `user <model> <text>` lines (ADR 0031: which process got what).
 
 use std::io::{BufRead, Read, Write};
 use std::net::TcpStream;
@@ -63,6 +67,18 @@ fn main() -> Result<()> {
         .to_owned();
 
     print(json!({ "type": "system", "subtype": "init", "tools": [] }));
+    let model = arg_after(&args, "--model").unwrap_or("default").to_owned();
+    let journal = |line: &str| {
+        if let Ok(path) = std::env::var("FAKE_CLAUDE_LOG")
+            && let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    };
+    journal(&format!("start {model}"));
     let mut turn = 0;
     for line in std::io::stdin().lock().lines() {
         let line = line?;
@@ -71,6 +87,26 @@ fn main() -> Result<()> {
             continue;
         }
         turn += 1;
+        if args.iter().any(|a| a == "--fake-plain") {
+            let text: String = message["message"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            journal(&format!("user {model} {}", text.replace('\n', " ")));
+            print(
+                json!({ "type": "assistant", "message": { "id": format!("msg_{turn}"), "content": [
+                { "type": "text", "text": format!("ok {model} {turn}") }
+            ], "usage": { "input_tokens": 3, "output_tokens": 1, "cache_read_input_tokens": 100 } } }),
+            );
+            print(
+                json!({ "type": "result", "subtype": "success", "is_error": false, "result": "",
+                          "usage": { "input_tokens": 3, "output_tokens": 7, "cache_read_input_tokens": 100 } }),
+            );
+            continue;
+        }
         if args.iter().any(|a| a == "--fake-rate-limit") {
             let resets = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?

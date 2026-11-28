@@ -22,3 +22,6 @@ tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "p
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

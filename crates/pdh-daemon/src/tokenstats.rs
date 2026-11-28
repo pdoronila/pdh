@@ -100,6 +100,8 @@ pub struct TokenStats {
     /// Input tokens of every model call, the context size it was sent with.
     pub contexts: Vec<u64>,
     pub misses: Vec<Miss>,
+    /// `model.provider.restarted` by reason: `(count, seeded tokens)`.
+    pub restarts: BTreeMap<String, (u64, u64)>,
 }
 
 fn text(v: &Value, fallback: &str) -> String {
@@ -153,6 +155,11 @@ impl TokenStats {
                     t.bytes += result_bytes(&p["output"]);
                 }
                 "model.cost" => self.call(e, None),
+                "model.provider.restarted" => {
+                    let r = self.restarts.entry(text(&p["reason"], "?")).or_default();
+                    r.0 += 1;
+                    r.1 += p["seeded_tokens"].as_u64().unwrap_or(0);
+                }
                 // Sessions without a router (the mock profiles) log no
                 // `model.cost`; their responses carry the same usage.
                 "model.response" if !has_cost => self.call(e, Some("-")),
@@ -292,6 +299,14 @@ impl TokenStats {
                 pct(t.bytes, total_bytes)
             );
         }
+        if !self.restarts.is_empty() {
+            let parts: Vec<String> = self
+                .restarts
+                .iter()
+                .map(|(reason, (n, seeded))| format!("{reason} {n} ({seeded} seeded tokens)"))
+                .collect();
+            let _ = writeln!(out, "claude -p restarts: {}", parts.join(", "));
+        }
         let misses = self.misses_sorted();
         let lost: u64 = misses.iter().map(|m| m.uncached).sum();
         let _ = writeln!(
@@ -358,6 +373,9 @@ impl TokenStats {
             "context": { "median": median, "p90": p90, "max": max, "calls": self.contexts.len() },
             "tools": tools,
             "misses": misses,
+            "restarts": self.restarts.iter().map(|(reason, (n, seeded))| {
+                json!({ "reason": reason, "count": n, "seeded_tokens": seeded })
+            }).collect::<Vec<_>>(),
         })
     }
 }
@@ -482,6 +500,12 @@ mod tests {
             ),
             cost(6, 5, "claude-plan", "turn", 90_000, 10_000, 500),
             cost(7, 6, "commandcode", "compaction", 10_000, 0, 1_000),
+            ev(
+                8,
+                7,
+                "model.provider.restarted",
+                json!({ "reason": "resume", "seeded_tokens": 4000 }),
+            ),
         ]
     }
 
@@ -523,8 +547,13 @@ mod tests {
             text.contains("context per call: median 50000  p90 90000  max 90000"),
             "{text}"
         );
+        assert!(
+            text.contains("claude -p restarts: resume 1 (4000 seeded tokens)"),
+            "{text}"
+        );
         let j = s.to_json();
         assert_eq!(j["total"]["uncached"], 91_000);
+        assert_eq!(j["restarts"][0]["count"], 1);
         assert_eq!(j["tools"][0]["tool"], "fs.read");
     }
 

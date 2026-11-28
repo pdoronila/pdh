@@ -8,9 +8,14 @@
 //!   the model's answer and leaves the MCP request open. PDH's registry,
 //!   policy and log run the tool; the next `complete` carries the result,
 //!   which answers the open MCP request, and Claude continues.
-//! - One `claude` process per PDH session. If PDH's history stops matching
-//!   what Claude has seen (resume, a model swap mid-session), the process
-//!   restarts, seeded with the transcript as context.
+//! - One `claude` process per PDH session and model (ADR 0031 decision 5):
+//!   a codemax swap to another model and back finds the first process
+//!   again, idle, and catches it up with what happened meanwhile (one user
+//!   message), so its cached prefix is kept. A process whose history no
+//!   longer matches PDH's (a resume, a rewrite) is replaced by a new one,
+//!   seeded with the transcript, big tool results cut; every such start
+//!   emits `model.provider.restarted {reason, seeded_tokens, model}`
+//!   (`resume`, `model_swap`, `compaction`, `mismatch`).
 //!
 //! The system prompt comes from PDH and identifies the agent as PDH.
 //! Speaks the PDH process-plugin protocol (JSON-RPC 2.0 lines) on stdio.
@@ -48,7 +53,7 @@ async fn main() -> Result<()> {
     let plugin = Arc::new(Plugin {
         host: host.clone(),
         config: Mutex::new(Value::Null),
-        session: Mutex::new(None),
+        session: Mutex::new(Vec::new()),
     });
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -71,7 +76,7 @@ async fn main() -> Result<()> {
             }
         });
     }
-    if let Some(mut session) = plugin.session.lock().await.take() {
+    for mut session in plugin.session.lock().await.drain(..) {
         let _ = session.child.kill().await;
     }
     Ok(())
@@ -95,7 +100,70 @@ impl Host {
 struct Plugin {
     host: Host,
     config: Mutex<Value>,
-    session: Mutex<Option<Session>>,
+    /// The live `claude` processes, newest last; at most [`MAX_PROCESSES`].
+    session: Mutex<Vec<Session>>,
+}
+
+/// How many `claude` processes one session keeps (one per model it uses:
+/// a codemax plan, implement and review model).
+const MAX_PROCESSES: usize = 3;
+
+/// Tool results in a seed transcript are cut to this many bytes, except
+/// in the current turn: the full ones are in PDH's log and a call away.
+const SEED_RESULT_BYTES: usize = 2_000;
+
+/// Why a new process starts with history to seed (ADR 0031 decision 5).
+fn restart_reason(sessions: &[Session], model: &str, history: &[Value]) -> &'static str {
+    if sessions.is_empty() {
+        return "resume";
+    }
+    if sessions.iter().all(|s| s.model != model) {
+        return "model_swap";
+    }
+    let compacted = history
+        .first()
+        .is_some_and(|m| text_of(m).contains("[Summary of the earlier conversation"));
+    if compacted { "compaction" } else { "mismatch" }
+}
+
+/// How a process can take `history`.
+#[derive(Debug, PartialEq)]
+enum Fit {
+    /// History extends what it has seen: send the new messages.
+    Extends,
+    /// It is idle, and the new messages include another model's turns:
+    /// catch it up with one user message.
+    CatchUp,
+    /// A compaction it can be handed (see `compaction_of`).
+    Compacted(Compaction),
+    No,
+}
+
+fn fit(s: &Session, history: &[Value], system: &str, model: &str, tools_key: &str) -> Fit {
+    if s.system != system || s.model != model || s.tools_key != tools_key {
+        return Fit::No;
+    }
+    let prefix = history.len() >= s.seen.len()
+        && history
+            .iter()
+            .zip(&s.seen)
+            .all(|(a, b)| fingerprint(a) == fingerprint(b));
+    if prefix {
+        let foreign = history[s.seen.len()..]
+            .iter()
+            .any(|m| m["role"] == "assistant");
+        return match (foreign, s.pairing.has_unmatched()) {
+            (false, _) => Fit::Extends,
+            // Another model answered in between: this one has no open calls
+            // for those results, so it reads them as a transcript.
+            (true, false) => Fit::CatchUp,
+            (true, true) => Fit::No,
+        };
+    }
+    match compaction_of(history, &s.seen) {
+        Some(c) => Fit::Compacted(c),
+        None => Fit::No,
+    }
 }
 
 impl Plugin {
@@ -173,49 +241,75 @@ impl Plugin {
             config["model"] = Value::String(model.clone());
         }
 
-        let mut slot = self.session.lock().await;
-        let same_setup = slot
-            .as_ref()
-            .is_some_and(|s| s.system == system && s.model == model && s.tools_key == tools_key);
-        let reuse = same_setup
-            && slot.as_ref().is_some_and(|s| {
-                history.len() >= s.seen.len()
-                    && history
-                        .iter()
-                        .zip(&s.seen)
-                        .all(|(a, b)| fingerprint(a) == fingerprint(b))
-            });
+        let mut pool = self.session.lock().await;
         // A compaction rewrites the history's old messages into a summary,
         // keeping a tail, and the turn after it adds new messages, so the
-        // shape is `[summary, kept tail..., new messages...]`. Looked for
-        // whenever the plain extension check failed, because the rewrite is
-        // exactly what makes that check fail; when found, the claude process
-        // keeps its cache and its in-context memory, so the note carrying
-        // the summary and the new messages around the kept tail are handed
-        // over instead of killing and reseeding the whole conversation. A
-        // changed setup (a model swap, a system or tools change) or another
-        // divergent history still restarts the process.
-        let compaction = (!reuse && same_setup)
-            .then(|| {
-                slot.as_ref()
-                    .map(|s| compaction_of(&history, &s.seen))
-                    .unwrap_or_default()
-            })
-            .flatten();
-        if !reuse && compaction.is_none() {
-            if let Some(mut old) = slot.take() {
-                let _ = old.child.kill().await;
+        // shape is `[summary, kept tail..., new messages...]`. When found,
+        // the claude process keeps its cache and its in-context memory, so
+        // the note carrying the summary and the new messages around the
+        // kept tail are handed over instead of reseeding the whole
+        // conversation. A process of another model is kept for when the
+        // session swaps back (codemax); one whose history diverged is
+        // replaced.
+        let found = pool
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, s)| (i, fit(s, &history, &system, &model, &tools_key)))
+            .find(|(_, f)| *f != Fit::No);
+        let (at, how) = match found {
+            Some((i, how)) => (i, how),
+            None => {
+                let reason = restart_reason(&pool, &model, &history);
+                // The same model's diverged process can't be used again.
+                let mut i = 0;
+                while i < pool.len() {
+                    if pool[i].model == model {
+                        let mut old = pool.remove(i);
+                        let _ = old.child.kill().await;
+                    } else {
+                        i += 1;
+                    }
+                }
+                while pool.len() >= MAX_PROCESSES {
+                    let mut old = pool.remove(0);
+                    let _ = old.child.kill().await;
+                }
+                let mut session = Session::start(&config, &system, &tools).await?;
+                let images = history.last().map(images_of).unwrap_or_default();
+                let text = seed(&history);
+                // A first turn is a start, not a restart.
+                if history.len() > 1 {
+                    self.host.emit(
+                        "model.provider.restarted",
+                        json!({ "reason": reason, "model": model,
+                                "seeded_tokens": text.len() / 4, "messages": history.len() }),
+                    );
+                }
+                session.send_user(&text, images).await?;
+                session.seen = history.clone();
+                pool.push(session);
+                (pool.len() - 1, Fit::No)
             }
-            let mut session = Session::start(&config, &system, &tools).await?;
-            let images = history.last().map(images_of).unwrap_or_default();
-            session.send_user(&seed(&history), images).await?;
-            session.seen = history.clone();
-            *slot = Some(session);
-        }
-        let Some(session) = slot.as_mut() else {
+        };
+        // Newest last: the pool drops its oldest first.
+        let session = pool.remove(at);
+        pool.push(session);
+        let Some(session) = pool.last_mut() else {
             return Err(anyhow!("no claude session"));
         };
-        if reuse || compaction.is_some() {
+        if let Fit::CatchUp = how {
+            let text = catch_up(&history[session.seen.len()..]);
+            let images = history.last().map(images_of).unwrap_or_default();
+            session.send_user(&text, images).await?;
+            session.seen = history.clone();
+        }
+        let extends = matches!(how, Fit::Extends);
+        let compaction = match how {
+            Fit::Compacted(c) => Some(c),
+            _ => None,
+        };
+        if extends || compaction.is_some() {
             // On a plain extension everything after `seen` is new; on a
             // compaction handback the note carries the summary and the
             // messages after the kept window follow it.
@@ -422,8 +516,70 @@ fn text_of_value(message: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// What an idle process missed while another model had the session (the
+/// messages after what it saw), as one user message: a transcript, then
+/// the current request when the newest message is one.
+fn catch_up(delta: &[Value]) -> String {
+    let last_user = delta.iter().rposition(|m| m["role"] == "user");
+    let (before, current) = match last_user {
+        Some(i) if i + 1 == delta.len() => (&delta[..i], Some(text_of(&delta[i]))),
+        _ => (delta, None),
+    };
+    let mut out = String::from(
+        "[Another model worked on this session meanwhile (tool calls were run by PDH):]\n",
+    );
+    out.push_str(&transcript(before, 0));
+    match current {
+        Some(text) => format!("{out}\n{text}"),
+        None => format!("{out}\nContinue from where it left off."),
+    }
+}
+
+/// `messages` as transcript lines; tool results before `full_from` are cut
+/// at [`SEED_RESULT_BYTES`].
+fn transcript(messages: &[Value], full_from: usize) -> String {
+    let mut out = String::new();
+    for (i, message) in messages.iter().enumerate() {
+        let role = message["role"].as_str().unwrap_or("?");
+        for part in message["content"].as_array().into_iter().flatten() {
+            let line = match part["type"].as_str() {
+                Some("text") => format!("[{role}] {}", part["text"].as_str().unwrap_or_default()),
+                Some("tool_call") => format!(
+                    "[{role} called {}] {}",
+                    part["name"].as_str().unwrap_or("?"),
+                    part["input"]
+                ),
+                Some("tool_result") => {
+                    let output = match &part["output"] {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    if i < full_from && output.len() > SEED_RESULT_BYTES {
+                        let mut cut = SEED_RESULT_BYTES;
+                        while !output.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        format!(
+                            "[tool result] {}… [{} more bytes cut; call the tool again to see them]",
+                            &output[..cut],
+                            output.len() - cut
+                        )
+                    } else {
+                        format!("[tool result] {output}")
+                    }
+                }
+                _ => continue,
+            };
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// The first user message of a fresh `claude` process: the last user message,
-/// prefixed with the earlier transcript if there is one.
+/// prefixed with the earlier transcript if there is one. Tool results from
+/// before the current turn are cut (ADR 0031 decision 5).
 fn seed(history: &[Value]) -> String {
     let last_user = history.iter().rposition(|m| m["role"] == "user");
     let (before, current) = match last_user {
@@ -436,25 +592,18 @@ fn seed(history: &[Value]) -> String {
     if before.is_empty() {
         return current;
     }
-    let mut transcript = String::from("Conversation so far (tool calls were run by PDH):\n");
-    for message in before {
-        let role = message["role"].as_str().unwrap_or("?");
-        for part in message["content"].as_array().into_iter().flatten() {
-            let line = match part["type"].as_str() {
-                Some("text") => format!("[{role}] {}", part["text"].as_str().unwrap_or_default()),
-                Some("tool_call") => format!(
-                    "[{role} called {}] {}",
-                    part["name"].as_str().unwrap_or("?"),
-                    part["input"]
-                ),
-                Some("tool_result") => format!("[tool result] {}", part["output"]),
-                _ => continue,
-            };
-            transcript.push_str(&line);
-            transcript.push('\n');
-        }
-    }
-    format!("{transcript}\n{current}")
+    // The current turn's results stay whole: the model is working on them.
+    // A new request starts a new turn, so everything before it is older.
+    let full_from = if last_user.is_some_and(|i| i + 1 == history.len()) {
+        before.len()
+    } else {
+        before
+            .iter()
+            .rposition(|m| m["role"] == "user")
+            .unwrap_or(0)
+    };
+    let transcript = transcript(before, full_from);
+    format!("Conversation so far (tool calls were run by PDH):\n{transcript}\n{current}")
 }
 
 struct Reply {
