@@ -16,7 +16,9 @@ wasm = "../../plugins-dist/code-mode"
 
 # The tools a script may call (globs; the registry's config, merged into its
 # slot). Guarded tools, code.run, agent.run, plan.submit, codemax.* and self.*
-# are never callable.
+# are never callable. `script_only` (ADR 0031): reading tools offered only
+# inside code.run while code mode is on, so exploring goes through scripts;
+# a direct call to one still works.
 [[plugin]]
 slot = "registry"
-config = { callable = ["*"] }
+config = { callable = ["*"], script_only = ["fs.read", "fs.list", "fs.search", "search.*", "git.status", "git.diff", "git.log", "git.show"] }

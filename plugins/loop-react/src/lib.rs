@@ -17,6 +17,10 @@
 //! instead of finishing. The turn reports `seen`, the newest seq its last
 //! look at the store covered, so the daemon can run any steer that came
 //! later as the next turn.
+//!
+//! In code mode (`code.run` offered), three steps in a row that each make a
+//! single read call get one note per turn (`session.note`, source
+//! `code-mode`) suggesting a script instead (ADR 0031 decision 6).
 
 wit_bindgen::generate!({
     path: "../../crates/pdh-wit/wit",
@@ -28,6 +32,30 @@ use pdh::core::host;
 use serde_json::{Value, json};
 
 const DEFAULT_MAX_STEPS: u64 = 24;
+
+/// Single read calls in a row before the code-mode nudge.
+const NUDGE_AFTER: u32 = 3;
+
+const NUDGE: &str = "That is several single read calls in a row. In code mode, do the reading \
+in one code.run script: run independent searches and reads together with Promise.all and return \
+only what you need.";
+
+/// Tools that only read (the ones code mode offers inside scripts).
+fn is_read(name: &str) -> bool {
+    matches!(
+        name,
+        "fs.read" | "fs.list" | "fs.search" | "git.status" | "git.diff" | "git.log" | "git.show"
+    ) || name.starts_with("search.")
+}
+
+/// Counts steps that made exactly one call, a read; anything else resets
+/// it. Returns the new count.
+fn count_single_reads(count: u32, tool_calls: &[Value]) -> u32 {
+    match tool_calls {
+        [one] if is_read(one["name"].as_str().unwrap_or_default()) => count + 1,
+        _ => 0,
+    }
+}
 
 struct Loop;
 
@@ -80,6 +108,8 @@ async fn optional(service: &str, method: &str, args: Value) -> Value {
 
 async fn steps(session_id: &str, config: &Value, max_steps: u64) -> Result<String, String> {
     let mut seen: Option<u64> = None;
+    let mut single_reads = 0u32;
+    let mut nudged = false;
     for step in 0..max_steps {
         // Codemax may hand the turn to the plan model (ADR 0029).
         let guard = optional(
@@ -113,6 +143,9 @@ async fn steps(session_id: &str, config: &Value, max_steps: u64) -> Result<Strin
             .collect();
         messages.extend(history.as_array().cloned().unwrap_or_default());
         let tools = call("tool-registry@1", "specs", json!({})).await?;
+        let code_mode = tools
+            .as_array()
+            .is_some_and(|t| t.iter().any(|s| s["name"] == "code.run"));
         let mut request = json!({ "messages": messages, "tools": tools });
         for key in ["model", "params"] {
             if let (Some(value), Some(obj)) = (config.get(key), request.as_object_mut()) {
@@ -143,6 +176,7 @@ async fn steps(session_id: &str, config: &Value, max_steps: u64) -> Result<Strin
                 json!({ "text": response["text"], "steps": step + 1, "seen": seen }).to_string(),
             );
         }
+        single_reads = count_single_reads(single_reads, &tool_calls);
         for tool_call in tool_calls {
             let result = call(
                     "tool-registry@1",
@@ -161,6 +195,14 @@ async fn steps(session_id: &str, config: &Value, max_steps: u64) -> Result<Strin
                 json!({ "session": session_id, "call_id": tool_call["call_id"], "output": output, "is_error": !ok }),
             );
         }
+        // After the results, so the note sits at a safe point.
+        if code_mode && !nudged && single_reads >= NUDGE_AFTER {
+            nudged = true;
+            emit(
+                "session.note",
+                json!({ "session": session_id, "source": "code-mode", "text": NUDGE, "nudge": "single_reads" }),
+            );
+        }
     }
     emit(
         "session.turn.finished",
@@ -172,3 +214,27 @@ async fn steps(session_id: &str, config: &Value, max_steps: u64) -> Result<Strin
 }
 
 export!(Loop);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_reads_count_until_anything_else() {
+        let read = json!({ "name": "fs.read" });
+        let grep = json!({ "name": "search.grep" });
+        let edit = json!({ "name": "edit.replace" });
+        let mut n = 0;
+        for calls in [vec![read.clone()], vec![grep.clone()], vec![read.clone()]] {
+            n = count_single_reads(n, &calls);
+        }
+        assert_eq!(n, NUDGE_AFTER);
+        assert_eq!(
+            count_single_reads(n, &[read.clone(), grep]),
+            0,
+            "a batch resets it"
+        );
+        assert_eq!(count_single_reads(2, &[edit]), 0);
+        assert_eq!(count_single_reads(2, &[json!({ "name": "code.run" })]), 0);
+    }
+}

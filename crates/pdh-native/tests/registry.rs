@@ -633,6 +633,42 @@ async fn catalog_description_lists_callable_tools() {
     );
 }
 
+/// ADR 0031 decision 6: with code mode on, `script_only` tools leave the
+/// direct list but stay in the script catalog, and a direct call still
+/// works; a listed tool a script can't call stays direct.
+#[tokio::test(flavor = "multi_thread")]
+async fn script_only_tools_are_offered_only_inside_scripts() {
+    let rig =
+        rig_with_config(json!({ "callable": ["*"], "script_only": ["t.ok", "t.direct"] })).await;
+    let specs = rig.call("specs", json!({})).await;
+    let names: Vec<&str> = specs
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(!names.contains(&"t.ok"), "{names:?}");
+    assert!(
+        names.contains(&"t.direct"),
+        "a script can't call it: {names:?}"
+    );
+    assert!(names.contains(&"t.fail") && names.contains(&"code.run"));
+    let run = specs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "code.run")
+        .unwrap();
+    assert!(run["description"].as_str().unwrap().contains(T_OK_DECL));
+    assert_eq!(
+        rig.dispatch("d1", "t.ok").await["status"],
+        "ok",
+        "still callable"
+    );
+    let cause = rig.script_started();
+    assert_eq!(rig.nested("run1:1", "t.ok", cause).await["status"], "ok");
+}
+
 // Code mode (ADR 0030 phase 3): the script on nested approvals, deny-and-stop,
 // and the mode's narrower `mode_callable`.
 

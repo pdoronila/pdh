@@ -38,6 +38,10 @@ pub struct ToolRegistry {
     callable: Vec<String>,
     /// The session mode's narrower globs (config `mode_callable`, plan mode).
     mode_callable: Option<Vec<String>>,
+    /// Globs of tools offered only inside `code.run` while code mode is on
+    /// (config `script_only`, ADR 0031 decision 6). Presentation only: a
+    /// direct call to one is still dispatched.
+    script_only: Vec<String>,
 }
 
 /// Recorded calls, each with whether replay has used it yet.
@@ -74,6 +78,7 @@ impl ToolRegistry {
             tools: Vec::new(),
             callable: vec!["*".into()],
             mode_callable: None,
+            script_only: Vec::new(),
         }
     }
 
@@ -102,6 +107,12 @@ impl ToolRegistry {
                 .filter_map(|t| t.as_str().map(str::to_owned))
                 .collect()
         });
+        self.script_only = config["script_only"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_str().map(str::to_owned))
+            .collect();
         self
     }
 
@@ -231,6 +242,7 @@ impl Plugin for ToolRegistry {
             tools: self.tools.clone(),
             callable: self.callable.clone(),
             mode_callable: self.mode_callable.clone(),
+            script_only: self.script_only.clone(),
         });
         ctx.provide(svc("tool-registry@1"), service)?;
         Ok(())
@@ -245,6 +257,7 @@ struct Registry {
     tools: Vec<String>,
     callable: Vec<String>,
     mode_callable: Option<Vec<String>>,
+    script_only: Vec<String>,
 }
 
 impl ServiceObj for Registry {
@@ -374,7 +387,9 @@ impl Registry {
     }
 
     /// `specs`: what the agent is offered. A `catalog: true` spec (`code.run`)
-    /// gets the callable tools' declarations appended to its description.
+    /// gets the callable tools' declarations appended to its description,
+    /// and with it the `script_only` tools a script can call leave the
+    /// direct list (ADR 0031 decision 6).
     async fn offered_specs(&self) -> Result<Value, ServiceError> {
         let mut specs: Vec<Value> = self.specs().await?.into_iter().map(|(_, s)| s).collect();
         if specs.iter().any(|s| s["catalog"] == true) {
@@ -390,8 +405,16 @@ impl Registry {
                     "{description}\n\nTools a script can call (as `await tools.<name>(input)`):\n{lines}"
                 ));
             }
+            specs.retain(|s| !self.script_only(s));
         }
         Ok(Value::Array(specs))
+    }
+
+    /// Whether `spec` is offered only inside scripts: on the `script_only`
+    /// list and callable from one (a tool a script can't call stays direct).
+    fn script_only(&self, spec: &Value) -> bool {
+        let name = spec["name"].as_str().unwrap_or_default();
+        self.script_only.iter().any(|g| glob(g, name)) && self.script_callable(spec).is_ok()
     }
 
     /// `callable {name}` → `{callable: true}` or `{callable: false, reason}`.

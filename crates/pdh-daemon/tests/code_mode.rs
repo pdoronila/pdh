@@ -487,3 +487,96 @@ async fn replayed_code_mode_session_shows_no_divergence() {
     );
     drop(dir);
 }
+
+/// ADR 0031 decision 6: with the code-mode registry config, `fs.read` is
+/// offered only inside `code.run` (a script still reads, and a direct call
+/// still works), and three single reads in a row get one nudge.
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_are_script_only_and_single_reads_get_one_nudge() {
+    let ws = workspace("sample-repo");
+    let read = |id: &str| json!({ "text": "reading", "tool_calls": [{ "call_id": id, "name": "fs.read", "input": { "path": "calc.sh" } }] });
+    let responses = json!([
+        { "text": "scripting", "tool_calls": [{ "call_id": "run1", "name": "code.run",
+          "input": { "script": "const f = await tools.fs.read({ path: \"calc.sh\" }); return f.total_lines;" } }] },
+        read("r1"), read("r2"), read("r3"), read("r4"),
+        { "text": "done" },
+    ]);
+    std::fs::write(
+        ws.path().join(".pdh/mock-fix.json"),
+        json!({ "responses": responses }).to_string(),
+    )
+    .unwrap();
+    let dir = TempDir::new().unwrap();
+    let path = profile(dir.path(), None);
+    let text = std::fs::read_to_string(&path).unwrap().replace(
+        "slot = \"registry\"\nnative = \"tool-registry\"\n",
+        "slot = \"registry\"\nnative = \"tool-registry\"\nconfig = { callable = [\"*\"], script_only = [\"fs.read\", \"fs.list\"] }\n",
+    );
+    assert!(text.contains("script_only"));
+    std::fs::write(&path, text).unwrap();
+    let log = dir.path().join("s.jsonl");
+    let session = Session::start(SessionOptions {
+        profile: path,
+        workspace: ws.path().to_owned(),
+        log_path: log.clone(),
+        resume: false,
+        approvals: Approvals::Always(true),
+        transcript: None,
+        redaction_key: Some([1; 32]),
+        replay: None,
+        session_id: None,
+        env: Default::default(),
+        layers: None,
+    })
+    .await
+    .unwrap();
+    let out = session.run_turn("go").await.unwrap();
+    session.shutdown().await.unwrap();
+    assert_eq!(out["text"], "done", "{out}");
+
+    let events = events_hydrated(&log);
+    let request = events.iter().find(|e| e.topic == "model.request").unwrap();
+    let names: Vec<&str> = request.payload["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"code.run"), "{names:?}");
+    assert!(
+        !names.contains(&"fs.read") && !names.contains(&"fs.list"),
+        "{names:?}"
+    );
+    assert!(names.contains(&"fs.write"), "{names:?}");
+    // The script read through the registry; the direct reads worked too.
+    let finished = |id: &str| {
+        events
+            .iter()
+            .find(|e| e.topic == "tool.call.finished" && e.payload["call_id"] == id)
+            .map(|e| e.payload["status"].clone())
+    };
+    assert_eq!(finished("run1"), Some(json!("ok")));
+    assert!(events.iter().any(|e| e.topic == "tool.call.requested"
+        && e.payload["name"] == "fs.read"
+        && e.payload["parent"].is_string()));
+    for id in ["r1", "r2", "r3", "r4"] {
+        assert_eq!(finished(id), Some(json!("ok")), "{id}");
+    }
+    let nudges: Vec<&Event> = events
+        .iter()
+        .filter(|e| e.topic == "session.note" && e.payload["source"] == "code-mode")
+        .collect();
+    assert_eq!(nudges.len(), 1, "once per turn");
+    // After the third single read's result, before the fourth read.
+    let at = |topic: &str, id: &str| {
+        events
+            .iter()
+            .position(|e| e.topic == topic && e.payload["call_id"] == id)
+            .unwrap()
+    };
+    let nudge = events
+        .iter()
+        .position(|e| e.topic == "session.note")
+        .unwrap();
+    assert!(at("session.tool_result", "r3") < nudge && nudge < at("tool.call.requested", "r4"));
+}

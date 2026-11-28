@@ -1,0 +1,15 @@
+# Code mode saving steps (ADR 0031 decision 6): find the bug, read around
+# it, fix it. On, one code.run greps and reads both files (Promise.all);
+# off, the same reads are one call per step, as models do without it.
+# `compare = true` runs both halves; the table compares their steps.
+[task]
+fixture = "evals/fixtures/tokens-calc"
+prompt = "sum_to in calc.sh is off by one; find it and fix it so test.sh passes"
+check = ["sh", "test.sh"]
+kind = "codemode"
+mock = "codemode-explore-calc.mock.json"
+mock_profile = "mock-coding"
+
+[task.code_mode]
+compare = true
+mock_off = "codemode-explore-calc.off.mock.json"
