@@ -1526,6 +1526,14 @@ async fn models(args: &[String]) -> Result<()> {
         let creds = keychain(&home);
         let client = reqwest::Client::new();
         let mut fetched = Vec::new();
+        // OpenRouter's public list, for reference prices only: always.
+        match pdh_daemon::catalog::fetch(&client, &pdh_catalog::reference_info(), None).await {
+            Ok(models) => {
+                eprintln!("{}: {} reference prices", pdh_catalog::REFERENCE, models.len());
+                fetched.extend(models);
+            }
+            Err(e) => eprintln!("{}: {e}", pdh_catalog::REFERENCE),
+        }
         for info in &infos {
             let name = info["provider"].as_str().unwrap_or_default();
             if only.as_deref().is_some_and(|o| o != name) {
@@ -1565,9 +1573,7 @@ async fn models(args: &[String]) -> Result<()> {
         pdh_daemon::catalog::write_cache(&cache, &all);
     }
     let mut catalog = pdh_daemon::catalog::Catalog::shipped();
-    for m in pdh_daemon::catalog::read_cache(&cache) {
-        catalog.insert(m);
-    }
+    catalog.add_cached(pdh_daemon::catalog::read_cache(&cache));
     let providers: Vec<String> = infos
         .iter()
         .filter_map(|i| i["provider"].as_str().map(str::to_owned))

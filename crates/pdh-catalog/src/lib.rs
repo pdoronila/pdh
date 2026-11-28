@@ -7,7 +7,19 @@
 //! - [`list_request`] / [`parse_list`]: a provider's live model list
 //!   (Anthropic `/v1/models`, OpenRouter and any OpenAI-compatible `/models`);
 //!   the HTTP itself is the caller's;
-//! - [`from_cache`] / [`to_cache`]: the cached live lists (24 h).
+//! - [`from_cache`] / [`to_cache`]: the cached live lists (24 h);
+//! - [`reference_info`]: OpenRouter's public `/models`, cached as provider
+//!   [`REFERENCE`] and used only for prices, never as a model listing.
+//!
+//! A price is looked up in layers, the first match winning
+//! ([`Catalog::lookup`]):
+//! 1. the slot's config `models` ([`Catalog::insert_overrides`]);
+//! 2. the provider's own entry: shipped, then its live list;
+//! 3. the reference price: the same [`base_name`] in the shipped table
+//!    (first-party entries first), else in the OpenRouter reference list.
+//!
+//! Every call is priced at API rates, Claude on the plan included (plan
+//! limits are not per-token billing; the dollars are for visibility).
 
 use std::collections::BTreeMap;
 
@@ -17,6 +29,18 @@ const SHIPPED: &str = include_str!("../../../catalog/models.toml");
 
 /// How long cached live lists stay fresh, in seconds.
 pub const CACHE_TTL_S: u64 = 24 * 3600;
+
+/// The cache's provider name for OpenRouter's public model list, used only
+/// as a reference price (layer 3), never listed.
+pub const REFERENCE: &str = "openrouter-ref";
+
+/// OpenRouter's public model list (no key needed).
+pub const REFERENCE_URL: &str = "https://openrouter.ai/api/v1/models";
+
+/// A provider `info` for the reference list, for [`list_request`].
+pub fn reference_info() -> Value {
+    json!({ "provider": REFERENCE, "models_url": REFERENCE_URL })
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Model {
@@ -31,7 +55,10 @@ pub struct Model {
     pub output: Option<f64>,
     pub cached_input: Option<f64>,
     pub cache_write: Option<f64>,
+    /// Where the row came from (`shipped`, `live`, `slot config`).
     pub source: String,
+    /// Where its prices came from, when not `source` (a reference price).
+    pub price_source: Option<String>,
 }
 
 impl Model {
@@ -48,7 +75,31 @@ impl Model {
             cached_input: v["cached_input"].as_f64(),
             cache_write: v["cache_write"].as_f64(),
             source: v["source"].as_str().unwrap_or(source).to_owned(),
+            price_source: v["price_source"].as_str().map(str::to_owned),
         })
+    }
+
+    /// Where the prices came from: [`Model::price_source`] or the row's
+    /// own `source`.
+    pub fn price_source(&self) -> &str {
+        self.price_source.as_deref().unwrap_or(&self.source)
+    }
+
+    /// Whether the row has its own input and output price.
+    pub fn priced(&self) -> bool {
+        self.input.is_some() && self.output.is_some()
+    }
+
+    /// This row with `from`'s prices, marked as coming from `source`.
+    fn priced_from(self, from: &Model, source: String) -> Model {
+        Model {
+            input: from.input,
+            output: from.output,
+            cached_input: from.cached_input,
+            cache_write: from.cache_write,
+            price_source: Some(source),
+            ..self
+        }
     }
 
     pub fn to_json(&self) -> Value {
@@ -57,6 +108,7 @@ impl Model {
             "max_output": self.max_output, "tools": self.tools, "thinking": self.thinking,
             "input": self.input, "output": self.output, "cached_input": self.cached_input,
             "cache_write": self.cache_write, "source": self.source,
+            "price_source": self.price_source(),
         })
     }
 
@@ -121,10 +173,28 @@ pub fn models_table(models: &[Model]) -> String {
     out
 }
 
-/// The catalog's entries, keyed by (provider, model).
+/// The catalog's entries, keyed by (provider, model), and the reference
+/// prices behind them.
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     pub models: BTreeMap<(String, String), Model>,
+    /// The shipped rows with prices, for layer 3 by base name.
+    shipped: Vec<Model>,
+    /// OpenRouter's reference prices by base name (layer 3, after shipped).
+    reference: BTreeMap<String, Model>,
+    /// Whether a fresh reference list is loaded ([`Catalog::add_cached`]).
+    reference_fresh: bool,
+}
+
+/// What [`Catalog::lookup`] found.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Lookup {
+    /// The entry, priced when some layer knows the price.
+    pub model: Option<Model>,
+    /// The lookup missed layers 1 and 2 and the shipped table while the
+    /// reference list is stale or missing: refresh it ([`REFERENCE`]) and
+    /// look again.
+    pub refresh: bool,
 }
 
 impl Catalog {
@@ -134,10 +204,15 @@ impl Catalog {
             let v = serde_json::to_value(t).unwrap_or_default();
             for m in v["model"].as_array().into_iter().flatten() {
                 if let Some(m) = Model::from_json(m, "shipped") {
+                    if m.priced() {
+                        c.shipped.push(m.clone());
+                    }
                     c.insert(m);
                 }
             }
         }
+        // First-party entries first for a borrowed price.
+        c.shipped.sort_by_key(|m| m.provider != "anthropic");
         c
     }
 
@@ -145,34 +220,46 @@ impl Catalog {
         self.models.insert((m.provider.clone(), m.model.clone()), m);
     }
 
-    /// Exact entry, or the same model under another provider (by base name).
+    /// The entry for `provider`/`model`, priced from the first layer that
+    /// knows its price (see the crate docs).
     pub fn get(&self, provider: &str, model: &str) -> Option<Model> {
-        if let Some(m) = self.models.get(&(provider.to_owned(), model.to_owned())) {
-            return Some(m.clone());
+        self.lookup(provider, model).model
+    }
+
+    /// [`Catalog::get`], and whether the reference list should be
+    /// refreshed for it.
+    pub fn lookup(&self, provider: &str, model: &str) -> Lookup {
+        let own = self
+            .models
+            .get(&(provider.to_owned(), model.to_owned()))
+            .cloned();
+        if let Some(m) = own.as_ref().filter(|m| m.priced()) {
+            return Lookup {
+                model: Some(m.clone()),
+                refresh: false,
+            };
         }
         let base = base_name(model);
-        let mut found: Vec<&Model> = self
-            .models
-            .values()
-            .filter(|m| base_name(&m.model) == base)
-            .collect();
-        // Prefer first-party entries for the borrowed price.
-        found.sort_by_key(|m| m.provider != "anthropic");
-        found.first().map(|m| Model {
-            provider: provider.to_owned(),
-            model: model.to_owned(),
-            source: format!(
-                "{} price ({}/{})",
-                if m.provider == "anthropic" {
-                    "first-party"
-                } else {
-                    "borrowed"
-                },
-                m.provider,
-                m.model
-            ),
-            ..(*m).clone()
-        })
+        let shipped = self.shipped.iter().find(|m| base_name(&m.model) == base);
+        let (found, layer) = match shipped {
+            Some(m) => (Some(m), "shipped"),
+            None => (self.reference.get(base), REFERENCE),
+        };
+        let refresh = shipped.is_none() && !self.reference_fresh && !base.is_empty();
+        let model = match found {
+            Some(r) => {
+                let source = format!("{layer} ({}/{})", r.provider, r.model);
+                let row = own.unwrap_or_else(|| Model {
+                    provider: provider.to_owned(),
+                    model: model.to_owned(),
+                    source: source.clone(),
+                    ..r.clone()
+                });
+                Some(row.priced_from(r, source))
+            }
+            None => own,
+        };
+        Lookup { model, refresh }
     }
 
     pub fn list(&self, provider: Option<&str>) -> Vec<Model> {
@@ -185,28 +272,71 @@ impl Catalog {
 }
 
 impl Catalog {
-    /// Adds a live entry, keeping known prices and limits it lacks.
+    /// Adds a live entry, keeping known limits it lacks; a shipped price
+    /// wins over a live one (layer 2: shipped, then live).
     pub fn merge_live(&mut self, m: Model) {
         let merged = match self.models.get(&(m.provider.clone(), m.model.clone())) {
-            Some(old) => Model {
-                input: m.input.or(old.input),
-                output: m.output.or(old.output),
-                cached_input: m.cached_input.or(old.cached_input),
-                cache_write: m.cache_write.or(old.cache_write),
-                context_window: m.context_window.or(old.context_window),
-                max_output: m.max_output.or(old.max_output),
-                ..m
-            },
+            Some(old) => {
+                let row = Model {
+                    context_window: m.context_window.or(old.context_window),
+                    max_output: m.max_output.or(old.max_output),
+                    ..m
+                };
+                if old.priced() {
+                    let source = old.price_source().to_owned();
+                    row.priced_from(old, source)
+                } else {
+                    row
+                }
+            }
             None => m,
         };
         self.insert(merged);
     }
 
-    /// Adds the profile's `models = [{provider, model, input, ...}]`.
+    /// Adds the cache's fresh entries ([`from_cache`]): providers' live
+    /// lists, and the [`REFERENCE`] list as reference prices only.
+    pub fn add_cached(&mut self, models: Vec<Model>) {
+        for m in models {
+            if m.provider == REFERENCE {
+                // Variants (`:free`, `:thinking`) are not the model's price.
+                if m.priced() && !m.model.contains(':') {
+                    self.reference
+                        .entry(base_name(&m.model).to_owned())
+                        .or_insert(m);
+                }
+            } else {
+                self.merge_live(m);
+            }
+        }
+        self.reference_fresh = !self.reference.is_empty();
+    }
+
+    /// Adds the profile's `models = [{provider, model, input, ...}]`
+    /// (layer 1: they win over every other entry).
     pub fn insert_overrides(&mut self, models: &Value) {
         for m in models.as_array().into_iter().flatten() {
-            if let Some(m) = Model::from_json(m, "profile") {
-                self.insert(m);
+            if let Some(m) = Model::from_json(m, "slot config") {
+                let merged = match self.models.get(&(m.provider.clone(), m.model.clone())) {
+                    // Limits only: the provider's own price still applies.
+                    Some(old) if !m.priced() => {
+                        let row = Model {
+                            context_window: m.context_window.or(old.context_window),
+                            max_output: m.max_output.or(old.max_output),
+                            tools: m.tools.or(old.tools),
+                            thinking: m.thinking.or(old.thinking),
+                            ..m
+                        };
+                        if old.priced() {
+                            let source = old.price_source().to_owned();
+                            row.priced_from(old, source)
+                        } else {
+                            row
+                        }
+                    }
+                    _ => m,
+                };
+                self.insert(merged);
             }
         }
     }
@@ -337,6 +467,7 @@ pub fn parse_list(provider: &str, kind: ListKind, v: &Value) -> Vec<Model> {
                     cached_input: per_token(&m["pricing"]["input_cache_read"]),
                     cache_write: per_token(&m["pricing"]["input_cache_write"]),
                     source: "live".into(),
+                    price_source: None,
                 })
             })
             .collect()
@@ -370,6 +501,104 @@ mod tests {
                 ..Default::default()
             },
         ]
+    }
+
+    fn priced(provider: &str, model: &str, input: f64, source: &str) -> Model {
+        Model {
+            provider: provider.into(),
+            model: model.into(),
+            input: Some(input),
+            output: Some(input * 5.0),
+            source: source.into(),
+            ..Default::default()
+        }
+    }
+
+    fn reference(models: &[(&str, f64)]) -> Vec<Model> {
+        models
+            .iter()
+            .map(|(m, input)| priced(REFERENCE, m, *input, "live"))
+            .collect()
+    }
+
+    #[test]
+    fn parse_list_reads_the_cached_input_price() {
+        let list = json!({ "data": [{ "id": "openai/gpt-5.5",
+            "pricing": { "prompt": "0.000005", "completion": "0.00003", "input_cache_read": "0.0000005" } }] });
+        let m = &parse_list(REFERENCE, ListKind::OpenAi { local: false }, &list)[0];
+        assert_eq!(m.provider, REFERENCE);
+        assert!((m.cached_input.unwrap() - 0.5).abs() < 1e-9);
+        assert!((m.input.unwrap() - 5.0).abs() < 1e-9);
+        let req = list_request(&reference_info(), None).unwrap();
+        assert_eq!(req.url, REFERENCE_URL);
+        assert!(req.headers.is_empty());
+        assert_eq!(req.kind, ListKind::OpenAi { local: false });
+    }
+
+    #[test]
+    fn lookup_order_slot_config_then_shipped_then_live_then_reference() {
+        let mut c = Catalog::shipped();
+        c.add_cached(reference(&[("vendor/only-in-ref", 7.0), ("anthropic/claude-opus-5-5", 99.0)]));
+        // A live row priced differently from the shipped one: shipped wins.
+        c.merge_live(priced("anthropic", "claude-opus-5-5", 50.0, "live"));
+        let opus = c.get("anthropic", "claude-opus-5-5").unwrap();
+        assert_eq!((opus.input, opus.price_source()), (Some(4.0), "shipped"));
+        // A live row with no shipped entry keeps its own price.
+        c.merge_live(priced("or", "vendor/only-in-ref", 3.0, "live"));
+        let live = c.get("or", "vendor/only-in-ref").unwrap();
+        assert_eq!((live.input, live.price_source()), (Some(3.0), "live"));
+        // No own row: the reference list.
+        let r = c.get("x", "only-in-ref").unwrap();
+        assert_eq!(
+            (r.input, r.price_source()),
+            (Some(7.0), "openrouter-ref (openrouter-ref/vendor/only-in-ref)")
+        );
+        // The shipped table beats the reference list for the same base name.
+        let plan = c.get("claude-plan", "claude-opus-5-5").unwrap();
+        assert_eq!(plan.input, Some(4.0));
+        assert_eq!(plan.source, "shipped");
+        assert_eq!(plan.price_source(), "shipped (anthropic/claude-opus-5-5)");
+        // The slot config beats everything.
+        c.insert_overrides(&json!([{ "provider": "anthropic", "model": "claude-opus-5-5", "input": 1.0, "output": 2.0 }]));
+        let o = c.get("anthropic", "claude-opus-5-5").unwrap();
+        assert_eq!((o.input, o.price_source()), (Some(1.0), "slot config"));
+        // A slot config row with limits only keeps the provider's price.
+        c.insert_overrides(&json!([{ "provider": "or", "model": "vendor/only-in-ref", "context_window": 5 }]));
+        let l = c.get("or", "vendor/only-in-ref").unwrap();
+        assert_eq!((l.input, l.context_window), (Some(3.0), Some(5)));
+        // The reference list is never a listing.
+        assert!(c.list(Some(REFERENCE)).is_empty());
+    }
+
+    #[test]
+    fn a_miss_with_a_stale_reference_asks_for_a_refresh() {
+        let mut c = Catalog::shipped();
+        // Stale: the cache read gives nothing.
+        let stale = from_cache(&to_cache(&reference(&[("v/m", 1.0)]), 0), CACHE_TTL_S + 1);
+        c.add_cached(stale);
+        let miss = c.lookup("x", "mystery-model");
+        assert_eq!(miss, Lookup { model: None, refresh: true });
+        // Found in the shipped table: no refresh needed.
+        assert!(!c.lookup("bedrock", "us.anthropic.claude-opus-5-5-v1:0").refresh);
+        // A provider's own priced row: no refresh.
+        assert!(!c.lookup("anthropic", "claude-haiku-4-5").refresh);
+        // A fresh reference list: a miss is final.
+        c.add_cached(from_cache(&to_cache(&reference(&[("v/m", 1.0)]), 10), 20));
+        assert_eq!(c.lookup("x", "mystery-model"), Lookup::default());
+        assert_eq!(c.get("x", "m").unwrap().input, Some(1.0));
+    }
+
+    #[test]
+    fn an_unknown_base_name_has_no_price() {
+        let mut c = Catalog::shipped();
+        c.add_cached(reference(&[("openai/gpt-5.5", 5.0), ("openai/gpt-5.5:free", 0.0)]));
+        assert!(c.get("x", "no-such-model").is_none());
+        let usage = json!({ "input_tokens": 10 });
+        // A configured model the catalog doesn't price has a null price.
+        c.insert(Model { provider: "p".into(), model: "q".into(), source: "live".into(), ..Default::default() });
+        assert_eq!(c.get("p", "q").unwrap().price(&usage), None);
+        // `:free` variants are not the model's reference price.
+        assert_eq!(c.get("openai", "gpt-5.5").unwrap().input, Some(5.0));
     }
 
     #[test]
@@ -451,7 +680,7 @@ mod tests {
             .get("bedrock", "us.anthropic.claude-opus-5-5-v1:0")
             .unwrap();
         assert_eq!(bedrock.input, Some(4.0));
-        assert!(bedrock.source.starts_with("first-party price"));
+        assert_eq!(bedrock.price_source(), "shipped (anthropic/claude-opus-5-5)");
         assert_eq!(
             c.get("openrouter", "anthropic/claude-sonnet-5-5")
                 .unwrap()

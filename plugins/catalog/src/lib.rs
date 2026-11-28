@@ -2,22 +2,28 @@
 //! model a session can use, with its context window, tool and thinking
 //! support, and price, so budgets and routing have real numbers.
 //!
-//! Layers, later winning:
-//! 1. `catalog/models.toml`, built in (Anthropic first-party prices);
-//! 2. live provider lists cached in `/data/catalog.json` (24 h; the
-//!    plugin's folder, `$PDH_HOME/catalog`, shared with `pdh models`), from
-//!    `refresh`: OpenRouter `/models`, Anthropic `/v1/models`, any
-//!    OpenAI-compatible `/models` (local servers are free). Bedrock is not
-//!    listed live (it needs SigV4; its Claude models price from the
-//!    first-party entry). A provider's key is its `info.api_key_env`, which
-//!    the profile must grant this slot (`env`).
-//! 3. the slot's config `models = [{provider, model, input, output, ...}]`.
+//! Sources: `catalog/models.toml`, built in; live provider lists cached in
+//! `/data/catalog.json` (24 h; the plugin's folder, `$PDH_HOME/catalog`,
+//! shared with `pdh models`), from `refresh`: OpenRouter `/models`,
+//! Anthropic `/v1/models`, any OpenAI-compatible `/models` (local servers
+//! are free). Bedrock is not listed live (it needs SigV4; its Claude models
+//! price from the first-party entry). A provider's key is its
+//! `info.api_key_env`, which the profile must grant this slot (`env`).
+//! `refresh` always fetches OpenRouter's public `/models` too, cached as
+//! `openrouter-ref`: reference prices only, never listed.
+//!
+//! A price comes from the first layer that has it (`pdh_catalog` docs):
+//! 1. the slot's config `models = [{provider, model, input, output, ...}]`;
+//! 2. the provider's own entry (shipped, then live);
+//! 3. the same base name (`us.anthropic.claude-opus-5-5-v1:0`,
+//!    `deepseek/deepseek-v4-flash` → `claude-opus-5-5`, `deepseek-v4-flash`)
+//!    in the shipped table, else in the OpenRouter reference list. A miss
+//!    there while the reference cache is stale refreshes it (once per
+//!    instance, quietly) and looks again.
 //!
 //! Methods: `list {provider?}`, `get {provider, model}`, `price {provider,
-//! model, usage}` → `{dollars, source}`, `refresh {provider?}`. A model
-//! without its own entry is matched across providers by its base name
-//! (`anthropic.claude-opus-5-5`, `anthropic/claude-opus-5-5` →
-//! `claude-opus-5-5`), marked `source: "first-party price"`.
+//! model, usage}` → `{dollars, source}` (`source`: where the price came
+//! from), `refresh {provider?}`.
 
 wit_bindgen::generate!({
     path: "../../crates/pdh-wit/wit",
@@ -25,7 +31,8 @@ wit_bindgen::generate!({
 });
 
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use exports::pdh::core::service::Guest;
 use pdh::core::host;
@@ -63,9 +70,7 @@ fn catalog() -> Catalog {
     built
         .get_or_insert_with(|| {
             let mut c = Catalog::shipped();
-            for m in read_cache() {
-                c.merge_live(m);
-            }
+            c.add_cached(read_cache());
             c.insert_overrides(&config()["models"]);
             c
         })
@@ -80,7 +85,12 @@ async fn fetch(info: &Value) -> Result<Vec<Model>, String> {
         .as_str()
         .and_then(|k| std::env::var(k).ok());
     let req = pdh_catalog::list_request(info, key.as_deref())?;
-    let r = http::get(&req.url, &req.headers).await?;
+    let r = http::get_with(
+        &req.url,
+        &req.headers,
+        http::Timeouts::all(Duration::from_secs(20)),
+    )
+    .await?;
     let status = r.status;
     let text = r.text().await;
     if !(200..300).contains(&status) {
@@ -102,6 +112,11 @@ async fn refresh(only: Option<&str>) -> Value {
     .await;
     let mut fetched = Vec::new();
     let mut report = Vec::new();
+    // OpenRouter's public list, for reference prices: always.
+    match fetch(&pdh_catalog::reference_info()).await {
+        Ok(models) => fetched.extend(models),
+        Err(e) => report.push(json!({ "provider": pdh_catalog::REFERENCE, "error": e })),
+    }
     for info in infos {
         let info: Value = info
             .ok()
@@ -124,7 +139,17 @@ async fn refresh(only: Option<&str>) -> Value {
             Err(e) => report.push(json!({ "provider": name, "error": e })),
         }
     }
-    // Keep cached entries from other providers; replace refreshed ones.
+    store(fetched);
+    host::emit(
+        "catalog.refreshed",
+        &json!({ "providers": report }).to_string(),
+    );
+    json!({ "providers": report })
+}
+
+/// Writes `fetched` into the cache, keeping other providers' entries, and
+/// rebuilds the catalog on its next use.
+fn store(fetched: Vec<Model>) {
     let refreshed: std::collections::BTreeSet<String> =
         fetched.iter().map(|m| m.provider.clone()).collect();
     let mut cached: Vec<Model> = read_cache()
@@ -138,11 +163,28 @@ async fn refresh(only: Option<&str>) -> Value {
     *BUILT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    host::emit(
-        "catalog.refreshed",
-        &json!({ "providers": report }).to_string(),
-    );
-    json!({ "providers": report })
+}
+
+/// Whether this instance already tried a lazy reference refresh.
+static LAZY_TRIED: AtomicBool = AtomicBool::new(false);
+
+/// `price`: the catalog's price, refreshing a stale reference list once
+/// when the lookup reaches it.
+async fn price(provider: &str, model: &str, usage: &Value) -> Value {
+    let mut found = catalog().lookup(provider, model);
+    if found.refresh && !LAZY_TRIED.swap(true, Ordering::SeqCst) {
+        match fetch(&pdh_catalog::reference_info()).await {
+            Ok(models) => {
+                store(models);
+                found = catalog().lookup(provider, model);
+            }
+            Err(e) => host::log("warn", &format!("refreshing {}: {e}", pdh_catalog::REFERENCE)),
+        }
+    }
+    match found.model {
+        Some(m) => json!({ "dollars": m.price(usage), "source": m.price_source() }),
+        None => json!({ "dollars": null, "source": "unknown model" }),
+    }
 }
 
 struct Plugin;
@@ -162,10 +204,7 @@ impl Guest for Plugin {
             "get" => catalog()
                 .get(&s("provider"), &s("model"))
                 .map_or(Value::Null, |m| m.to_json()),
-            "price" => match catalog().get(&s("provider"), &s("model")) {
-                Some(m) => json!({ "dollars": m.price(&args["usage"]), "source": m.source }),
-                None => json!({ "dollars": null, "source": "unknown model" }),
-            },
+            "price" => price(&s("provider"), &s("model"), &args["usage"]).await,
             "refresh" => refresh(args["provider"].as_str()).await,
             other => return Err(format!("unknown method {other}")),
         };
