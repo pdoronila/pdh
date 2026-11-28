@@ -99,8 +99,11 @@ them out before the model sees the schema):
 - `"untrusted": true`: the output is outside content (web pages, search
   results); the registry wraps it in `<untrusted source="...">` so the model
   treats it as data.
-- `"catalog": true`: the registry appends the callable tools' TypeScript
-  declarations to the description (used by `code.run`, ADR 0030).
+- `"catalog": true`: the registry appends the TypeScript declarations of
+  the tools only a script can call, and names the direct tools a script
+  may also call (used by `code.run`, ADR 0030/0031). With it offered, the
+  registry's `script_only` globs (the code-mode patch: the reading tools)
+  leave the direct list.
 - `"callers": ["direct", "code"]`: who may call the tool, the model directly
   and/or a `code.run` script; `["direct"]` keeps it out of scripts.
 

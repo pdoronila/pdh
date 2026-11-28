@@ -1,6 +1,6 @@
 # 0031: Token burn: smaller contexts, fewer cache misses, code mode by default
 
-Status: proposed (2026-11-27). Builds on ADR 0011 (providers, `claude-plan`), 0018 (session settings), 0025 and 0029 (codemax), 0030 (code mode).
+Status: accepted (2026-11-28; proposed 2026-11-27). Builds on ADR 0011 (providers, `claude-plan`), 0018 (session settings), 0025 and 0029 (codemax), 0030 (code mode). See **As built** at the end.
 
 ## Context
 
@@ -77,9 +77,35 @@ Each phase is one commit (or a few), tested on its own, with a before/after from
 6. **Tool lists and project rules.** Decisions 7 and 9. *Done when:* agents' tool lists are applied (test), `code.run`'s description shrinks, `project-rules` is no longer dropped in the coding profile, and tool-spec bytes per call drop.
    **Done.** Tool allowlists (the registry's `tools`, an agent's `tools`) take `!glob` exclusions, which win over any match (`allowed_by`, also used by the script catalog). `profiles/coding.toml` sets `tools = ["*", "!terminal.*", "!ui.*"]` (the terminal plugin stays mounted for the GUI); `agents/self-improve.toml` sets `["*", "!terminal.*", "!pipeline.*"]` (it keeps `ui.screenshot`, which its policy allows). An agent without `tools` now keeps the profile's list instead of resetting it to all. `code.run`'s description declares only the tools a script can call that aren't offered directly, and names the direct ones in one line. The prompt-assembler budget is 12,000; `project-rules` has priority 85 (above every other optional section) and is cut at 32,000 characters (about 8,000 tokens) with a marker. Numbers: a real self-improve request in code mode carried 50 tools in 24,265 bytes, of which `terminal.*`/`ui.*` were 3,637, `pipeline.*` 1,652 and `code.run` 4,174. The coding profile on the mock model now offers 33 tools in 13,049 bytes. In `codemode-explore-calc`, code mode on is 12 tools in 5,662 bytes (`code.run` 2,209) against 19 tools in 5,968 bytes off, so code mode no longer adds specs. The mock suite is unchanged (the mock doesn't count specs). Tested by `registry::tool_lists_exclude_with_bang_globs`, the updated catalog tests, the agent tests, prompt-project-rules' unit test, and `coding::the_coding_profile_boots_with_every_tool` (no `terminal.*` or `ui.*`, a 16,000-character CLAUDE.md kept, no `prompt.section.dropped`).
 7. **Wrap-up.** Re-measure the whole fixture task and a real session, update this ADR's status with an "As built" section and the numbers, update CLAUDE.md and the plugin-authoring skill (`cargo pdh gen-skill`) where tools or config changed. Goldens and the baseline in their own commit.
+   **Done.** As built below; CLAUDE.md has a token-burn line; the skill describes the leaner `catalog` and `script_only`. Goldens are re-recorded in their own commit (the token fixtures keep none: they are 5.6 MB of recorded requests and exist for their numbers). A real session on this build is still to be measured.
 
 ## Open questions
 - Deferred tools (names only, schemas on demand) as in Claude Code's tool search: worth it once tool lists are per agent?
 - Should trimming keep the first N lines of a trimmed result rather than a bare stub?
 - Is 160k the right default for `max_context_tokens`, or should it come from the plan's limits?
 - How do plan limits count cache reads? Anthropic doesn't publish this; the plan assumes smaller contexts help either way.
+- Structured seeding for `claude -p` restarts (decision 5): stream-json input takes user messages only. Would `--resume` with session persistence on, or the Agent SDK's message history, give a cacheable seed that keeps the real turn shape?
+- The code-mode hint costs about 160 tokens per call. Worth shortening once real sessions show whether models follow it?
+- Trimming fires late in a single long turn (results must be older than `trim_after_turns` user turns). Should a long turn trim by step count too?
+
+## As built
+Phases 0–7 are done; each phase's note above says what was built and how it was tested. Where the build departs from the decisions:
+- `shell.exec`'s cap defaults to 16 KB, not 32 KB (exec@1 already kept about 16 KB).
+- Per-model compaction limits live in settings.toml and the compactor's `model_limits`, not in the catalog.
+- Trimming starts at `min(trim_at, ¾ × the compaction limit)`.
+- The `claude -p` seed stays one user message, with old tool results cut.
+- An agent without `tools` keeps the profile's list.
+
+Numbers, mock suite (`pdh log stats --tokens` on the fixture sessions):
+
+| | before | after |
+| --- | --- | --- |
+| `tokens-calc` input tokens | 223,486 | 89,500 (−60%) |
+| `tokens-calc` tool-result bytes | 234,421 | 102,248 |
+| `tokens-calc` median context | 55,688 | 22,176 |
+| `tokens-calc-long` (from phase 3) median context | 67,257 (one truncation) | 55,609 (two trims, no compaction) |
+| coding profile tool specs | 50 tools / 24,265 bytes (a real self-improve request, code mode on) | 33 tools / 13,049 bytes (coding, mock model) |
+| code mode's extra specs | about 4 KB (`code.run` 4,174 bytes) | none (12 tools / 5,662 bytes on, 19 / 5,968 off) |
+| `codemode-explore-calc` steps on / off | (new) | 4 / 6 |
+
+claude-plan's output tokens now settle from `result` (21 per call before). Restarts are logged, and restart-sized misses were 44% of claude-plan's uncached input on the old build (through 2026-11-28). There are no real-session numbers on this build yet: run `pdh log stats --all --tokens --since <the upgrade>` after a day of use and compare with the table in Context.
