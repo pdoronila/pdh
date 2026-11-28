@@ -129,37 +129,49 @@
       "identical": true,
       "diverged": 0,
       "steps": 4,
-      "tokens": 1564
+      "tokens": 1542
     },
     "bugfix-mini-replay": {
       "identical": true,
       "diverged": 0,
       "steps": 5,
-      "tokens": 4195
+      "tokens": 4194
     },
     "codemax-healthy-calc": {
       "identical": true,
       "diverged": 0,
       "steps": 4,
-      "tokens": 1564
+      "tokens": 1542
     },
     "codemax-rescue-calc": {
       "identical": true,
       "diverged": 0,
       "steps": 7,
-      "tokens": 4120
+      "tokens": 4097
     },
     "codemax-review-calc": {
       "identical": true,
       "diverged": 0,
       "steps": 7,
-      "tokens": 4090
+      "tokens": 4088
+    },
+    "codemode-explore-calc-off": {
+      "identical": true,
+      "diverged": 0,
+      "steps": 6,
+      "tokens": 3439
+    },
+    "codemode-explore-calc-on": {
+      "identical": true,
+      "diverged": 0,
+      "steps": 4,
+      "tokens": 3070
     },
     "codemode-feature-calc-off": {
       "identical": true,
       "diverged": 0,
       "steps": 4,
-      "tokens": 2042
+      "tokens": 2017
     },
     "codemode-feature-calc-on": {
       "identical": true,
@@ -171,7 +183,7 @@
       "identical": true,
       "diverged": 0,
       "steps": 4,
-      "tokens": 1538
+      "tokens": 1514
     },
     "feature-mini-tool": {
       "identical": true,
@@ -189,7 +201,7 @@
       "identical": true,
       "diverged": 0,
       "steps": 4,
-      "tokens": 1707
+      "tokens": 1679
     }
   }
 }
