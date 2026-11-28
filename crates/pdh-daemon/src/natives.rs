@@ -131,6 +131,7 @@ fn factories() -> [Factory; 8] {
                         approvals: p.approvals,
                         children,
                         home,
+                        saved_step_limit: config["saved_step_limit"] != false,
                         credentials: p.credentials.clone(),
                     },
                 )))

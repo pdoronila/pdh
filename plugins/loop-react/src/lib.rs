@@ -107,19 +107,28 @@ async fn optional(service: &str, method: &str, args: Value) -> Value {
     }
 }
 
-async fn ask_to_continue(turn: u64, steps: u64, more: u64) -> bool {
+/// The `tool-registry@1` `ask` for another batch of steps. It waits for the
+/// person (a missing `timeout_s` means no deadline) unless the loop config
+/// sets a positive `continue_timeout_s`. Headless runs still end: `--yes`
+/// refuses guarded asks, a non-terminal stdin declines and a cancel ends
+/// the wait.
+fn continue_request(config: &Value, turn: u64, steps: u64, more: u64) -> Value {
     let reason = format!(
         "Reached {steps} steps without a final answer. Continue this turn for up to {more} more steps?"
     );
-    optional(
-        "tool-registry@1",
-        "ask",
-        json!({ "call_id": format!("loop-continue-{turn}-{steps}"), "name": "loop.continue",
-                "input": { "steps": steps, "additional_steps": more }, "reason": reason,
-                "guarded": true, "cause": turn, "timeout_s": 120 }),
-    )
-    .await["approved"]
-        == true
+    let mut ask = json!({ "call_id": format!("loop-continue-{turn}-{steps}"), "name": "loop.continue",
+                          "input": { "steps": steps, "additional_steps": more }, "reason": reason,
+                          "guarded": true, "cause": turn });
+    // The registry treats 0 as an immediate timeout, so 0 means "wait".
+    if let Some(s) = config["continue_timeout_s"].as_u64().filter(|s| *s > 0) {
+        ask["timeout_s"] = json!(s);
+    }
+    ask
+}
+
+async fn ask_to_continue(config: &Value, turn: u64, steps: u64, more: u64) -> bool {
+    let ask = continue_request(config, turn, steps, more);
+    optional("tool-registry@1", "ask", ask).await["approved"] == true
 }
 
 async fn steps(session_id: &str, config: &Value, batch: u64, turn: u64) -> Result<String, String> {
@@ -131,7 +140,7 @@ async fn steps(session_id: &str, config: &Value, batch: u64, turn: u64) -> Resul
     loop {
         if completed == max_steps {
             let more = batch.min(u64::MAX - completed);
-            if more == 0 || !ask_to_continue(turn, completed, more).await {
+            if more == 0 || !ask_to_continue(config, turn, completed, more).await {
                 let message = format!(
                     "Stopped after {completed} steps without a final answer: continuation was not approved."
                 );
@@ -245,6 +254,18 @@ export!(Loop);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continue_waits_for_the_person_unless_a_timeout_is_set() {
+        for config in [json!({}), json!({ "continue_timeout_s": 0 })] {
+            let ask = continue_request(&config, 7, 24, 24);
+            assert!(ask.get("timeout_s").is_none(), "{config}");
+            assert_eq!(ask["guarded"], true);
+            assert_eq!(ask["call_id"], "loop-continue-7-24");
+        }
+        let ask = continue_request(&json!({ "continue_timeout_s": 600 }), 7, 24, 24);
+        assert_eq!(ask["timeout_s"], 600);
+    }
 
     #[test]
     fn single_reads_count_until_anything_else() {

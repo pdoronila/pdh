@@ -169,6 +169,9 @@ pub struct ParentInfo {
     pub children: Arc<dyn Children>,
     pub home: PathBuf,
     pub credentials: Option<pdh_credentials::Credentials>,
+    /// Whether children take the saved Settings step limit from `home`
+    /// (config `saved_step_limit`, default true; eval runs turn it off).
+    pub saved_step_limit: bool,
 }
 
 pub struct Subagent {
@@ -553,7 +556,10 @@ impl Service {
             crate::agent::apply(&mut profile, &agent).map_err(|e| e.to_string())?;
             inherit &= agent.models.is_empty();
         }
-        let saved = if t.max_steps.is_some() || crate::profile::safe_mode() {
+        let saved = if t.max_steps.is_some()
+            || crate::profile::safe_mode()
+            || !self.parent.saved_step_limit
+        {
             None
         } else {
             crate::user_settings::UserSettings::load(&self.parent.home)

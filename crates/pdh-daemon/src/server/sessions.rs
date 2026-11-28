@@ -641,7 +641,11 @@ fn logged_turn_end(kernel: &pdh_kernel::Kernel, path: &Path) -> Result<Value, St
     // A turn can be idle while its terminal event is still in the log buffer.
     kernel.flush_log().map_err(|e| e.to_string())?;
     let log = read_events(path, 0).map_err(|e| e.to_string())?;
-    let last = last_turns(&log, 1).pop().unwrap_or(Value::Null);
+    // No logged turn reads as finished, as before; a logged turn with no
+    // terminal event even after the flush did not end cleanly.
+    let Some(last) = last_turns(&log, 1).pop() else {
+        return Ok(json!({ "status": "finished", "text": "" }));
+    };
     let status = terminal_status(last["ended"].as_str().unwrap_or_default(), &last);
     let mut out = json!({ "status": status,
                           "text": last["answered"].as_str().unwrap_or_default() });
@@ -2240,6 +2244,11 @@ mod meta_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.jsonl");
         let kernel = pdh_kernel::KernelBuilder::new(&path).start().unwrap();
+        // No logged turn yet: finished, as before the step-limit change.
+        assert_eq!(
+            super::logged_turn_end(&kernel, &path).unwrap(),
+            json!({ "status": "finished", "text": "" })
+        );
 
         kernel
             .emit("session.user", json!({ "text": "start" }))

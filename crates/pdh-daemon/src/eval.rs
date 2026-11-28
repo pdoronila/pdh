@@ -828,6 +828,18 @@ impl RunCtx<'_> {
             }
             e.config["home"] = json!(dir.display().to_string());
         }
+        // Subagents keep the task's step limits, not the user's saved
+        // Settings limit from `$PDH_HOME`.
+        for e in p
+            .plugins
+            .iter_mut()
+            .filter(|e| e.native.as_deref() == Some("subagent"))
+        {
+            if !e.config.is_object() {
+                e.config = json!({});
+            }
+            e.config["saved_step_limit"] = json!(false);
+        }
         if let Some(dist) = self.dist {
             redirect_dist(p, &self.suite.repo.join("plugins-dist"), dist);
         }
