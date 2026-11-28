@@ -43,6 +43,22 @@
       "tokens": 4088,
       "millis": 0
     },
+    "codemode-explore-calc-off": {
+      "kind": "codemode",
+      "pass": true,
+      "turns": 1,
+      "steps": 6,
+      "tokens": 3439,
+      "millis": 0
+    },
+    "codemode-explore-calc-on": {
+      "kind": "codemode",
+      "pass": true,
+      "turns": 1,
+      "steps": 4,
+      "tokens": 3070,
+      "millis": 0
+    },
     "codemode-feature-calc-off": {
       "kind": "codemode",
       "pass": true,
@@ -56,7 +72,7 @@
       "pass": true,
       "turns": 1,
       "steps": 4,
-      "tokens": 2019,
+      "tokens": 2673,
       "millis": 0
     },
     "feature-calc": {
@@ -149,7 +165,7 @@
       "identical": true,
       "diverged": 0,
       "steps": 4,
-      "tokens": 2019
+      "tokens": 2673
     },
     "feature-calc": {
       "identical": true,
