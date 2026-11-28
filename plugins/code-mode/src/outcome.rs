@@ -109,7 +109,8 @@ impl Outcome {
             Err(e) => {
                 let (message, was_cut) = cut(&e.message, MAX_MESSAGE);
                 truncated |= was_cut;
-                out["error"] = json!({ "kind": e.kind.as_str(), "message": message, "line": e.line });
+                out["error"] =
+                    json!({ "kind": e.kind.as_str(), "message": message, "line": e.line });
             }
         }
         let mut logs = Vec::new();
@@ -126,7 +127,10 @@ impl Outcome {
             if left > note.len() + 64 {
                 logs.push(Value::String(cut(line, left - note.len()).0));
                 if rest > 1 {
-                    logs.push(Value::String(format!("…[{} more log line(s) cut]", rest - 1)));
+                    logs.push(Value::String(format!(
+                        "…[{} more log line(s) cut]",
+                        rest - 1
+                    )));
                 }
             } else {
                 logs.push(Value::String(note));
@@ -206,9 +210,18 @@ mod tests {
 
     #[test]
     fn kinds_have_stable_names() {
-        let names = [Kind::Syntax, Kind::Runtime, Kind::Timeout, Kind::MaxCalls, Kind::Stopped]
-            .map(Kind::as_str);
-        assert_eq!(names, ["syntax", "runtime", "timeout", "max_calls", "stopped"]);
+        let names = [
+            Kind::Syntax,
+            Kind::Runtime,
+            Kind::Timeout,
+            Kind::MaxCalls,
+            Kind::Stopped,
+        ]
+        .map(Kind::as_str);
+        assert_eq!(
+            names,
+            ["syntax", "runtime", "timeout", "max_calls", "stopped"]
+        );
     }
 
     #[test]
@@ -235,7 +248,9 @@ mod tests {
 
         let chatty = Outcome {
             result: Ok(json!(1)),
-            logs: (0..100).map(|i| format!("{i:03}{}", "-".repeat(97))).collect(),
+            logs: (0..100)
+                .map(|i| format!("{i:03}{}", "-".repeat(97)))
+                .collect(),
             calls: vec![],
         };
         let out = chatty.render(1024);

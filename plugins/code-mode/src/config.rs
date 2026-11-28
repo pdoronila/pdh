@@ -42,7 +42,12 @@ impl Config {
                 .map_or(d.timeout_s, |t| t.clamp(1.0, 600.0)),
             max_calls: int(&config["max_calls"], 1, 200, d.max_calls),
             parallel: int(&config["parallel"], 1, 32, d.parallel),
-            max_output_bytes: int(&config["max_output_bytes"], 1024, 262_144, d.max_output_bytes),
+            max_output_bytes: int(
+                &config["max_output_bytes"],
+                1024,
+                262_144,
+                d.max_output_bytes,
+            ),
         }
     }
 

@@ -72,8 +72,12 @@ mod plugin {
     fn dispatch() -> Dispatch {
         std::rc::Rc::new(|args: Value| {
             Box::pin(async move {
-                host::call_service("tool-registry@1".into(), "dispatch".into(), args.to_string())
-                    .await
+                host::call_service(
+                    "tool-registry@1".into(),
+                    "dispatch".into(),
+                    args.to_string(),
+                )
+                .await
             })
         })
     }
@@ -120,8 +124,9 @@ mod plugin {
             wit_bindgen::FutureReader<ToolResult>,
         ) {
             let (out, out_rx) = wit_stream::new::<String>();
-            let (result, result_rx) =
-                wit_future::new::<ToolResult>(|| ToolResult::Error(json!({ "ok": false, "error": { "kind": "runtime", "message": "cancelled", "line": null }, "logs": [], "truncated": false, "calls": [] }).to_string()));
+            let (result, result_rx) = wit_future::new::<ToolResult>(|| {
+                ToolResult::Error(json!({ "ok": false, "error": { "kind": "runtime", "message": "cancelled", "line": null }, "logs": [], "truncated": false, "calls": [] }).to_string())
+            });
             wit_bindgen::spawn_local(async move {
                 drop(out);
                 let r = if call.name == "code.run" {
@@ -145,7 +150,14 @@ mod tests {
         let schema = super::input_schema();
         assert_eq!(schema["x-pdh"]["catalog"], true);
         assert_eq!(schema["required"], serde_json::json!(["script"]));
-        for word in ["tools.", "Promise.all", "{status, message}", "max_calls", "stopped", "no Date"] {
+        for word in [
+            "tools.",
+            "Promise.all",
+            "{status, message}",
+            "max_calls",
+            "stopped",
+            "no Date",
+        ] {
             assert!(super::DESCRIPTION.contains(word), "{word}");
         }
     }

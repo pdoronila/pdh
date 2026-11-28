@@ -28,11 +28,13 @@ pub fn error_line(line_number: Option<i64>, stack: Option<&str>) -> Option<u64> 
         return u64::try_from(n).ok();
     }
     let stack = stack?;
-    stack.match_indices(crate::SCRIPT_FILE).find_map(|(at, file)| {
-        let rest = stack[at + file.len()..].strip_prefix(':')?;
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        digits.parse().ok().filter(|n| *n > 0)
-    })
+    stack
+        .match_indices(crate::SCRIPT_FILE)
+        .find_map(|(at, file)| {
+            let rest = stack[at + file.len()..].strip_prefix(':')?;
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok().filter(|n| *n > 0)
+        })
 }
 
 #[cfg(test)]
@@ -60,10 +62,16 @@ mod tests {
         assert_eq!(error_line(Some(4), None), Some(4));
         assert_eq!(error_line(Some(0), Some("    at script:7:2\n")), Some(7));
         assert_eq!(
-            error_line(None, Some("    at f (prelude:1:5)\n    at <anonymous> (script:3:9)\n")),
+            error_line(
+                None,
+                Some("    at f (prelude:1:5)\n    at <anonymous> (script:3:9)\n")
+            ),
             Some(3)
         );
-        assert_eq!(error_line(None, Some("    at <eval> (prelude:2:1)\n")), None);
+        assert_eq!(
+            error_line(None, Some("    at <eval> (prelude:2:1)\n")),
+            None
+        );
         assert_eq!(error_line(None, Some("script:x")), None);
         assert_eq!(error_line(None, None), None);
     }

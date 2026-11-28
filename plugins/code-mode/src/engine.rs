@@ -268,7 +268,9 @@ impl Engine {
                 Ok(v) => v
                     .into_promise()
                     .map(|p| Persistent::save(&ctx, p))
-                    .ok_or_else(|| ScriptError::new(Kind::Runtime, "the script is not a function body")),
+                    .ok_or_else(|| {
+                        ScriptError::new(Kind::Runtime, "the script is not a function body")
+                    }),
                 Err(rquickjs::Error::Exception) => Err(describe(&ctx, ctx.catch(), true)),
                 Err(e) => Err(js_err(e)),
             }
@@ -291,7 +293,10 @@ impl Engine {
                 match promise.state() {
                     PromiseState::Pending => Ok(None),
                     PromiseState::Resolved => {
-                        let value: Value = promise.result().unwrap_or(Ok(Value::new_undefined(ctx.clone()))).map_err(js_err)?;
+                        let value: Value = promise
+                            .result()
+                            .unwrap_or(Ok(Value::new_undefined(ctx.clone())))
+                            .map_err(js_err)?;
                         to_json(&ctx, value).map(Some)
                     }
                     PromiseState::Rejected => {
@@ -360,7 +365,9 @@ impl Engine {
         let status = result["status"].as_str().unwrap_or("error").to_owned();
         if let Some(ms) = result["approval_ms"].as_u64().filter(|ms| *ms > 0) {
             let limits = &self.limits;
-            limits.deadline.set(limits.deadline.get() + Duration::from_millis(ms));
+            limits
+                .deadline
+                .set(limits.deadline.get() + Duration::from_millis(ms));
         }
         let settlers = {
             let mut shared = self.shared.borrow_mut();
@@ -416,7 +423,8 @@ fn install<'js>(
         move |ctx: Ctx<'js>, path: String, input: String| -> rquickjs::Result<Promise<'js>> {
             let (promise, resolve, reject) = ctx.promise()?;
             let refuse = |message: String| -> rquickjs::Result<Promise<'js>> {
-                let reason = ctx.json_parse(json!({ "status": "error", "message": message }).to_string())?;
+                let reason =
+                    ctx.json_parse(json!({ "status": "error", "message": message }).to_string())?;
                 reject.call::<_, ()>((reason,))?;
                 Ok(promise.clone())
             };
@@ -442,7 +450,10 @@ fn install<'js>(
             });
             shared.pending.insert(
                 id,
-                (Persistent::save(&ctx, resolve), Persistent::save(&ctx, reject.clone())),
+                (
+                    Persistent::save(&ctx, resolve),
+                    Persistent::save(&ctx, reject.clone()),
+                ),
             );
             Ok(promise)
         },
