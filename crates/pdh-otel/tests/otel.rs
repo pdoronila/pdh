@@ -8,6 +8,29 @@ use std::path::Path;
 use pdh_otel::{Attr, ROOT, Span};
 use serde_json::Value;
 
+#[test]
+fn incomplete_turn_span_stops_before_idle_and_next_turn() {
+    use serde_json::json;
+    let events: Vec<_> = [
+        ("session.user", json!({})),
+        ("session.turn.incomplete", json!({"message": "Step limit"})),
+        ("session.idle", json!({})),
+        ("session.user", json!({})),
+        ("session.turn.finished", json!({})),
+    ].into_iter().enumerate().map(|(i, (topic, payload))| {
+        json!({"seq": i + 1, "ts": format!("2026-01-01T00:00:0{i}Z"), "topic": topic, "payload": payload})
+    }).collect();
+    let spans = pdh_otel::spans("session", &events, events.len());
+    let turns: Vec<_> = spans
+        .iter()
+        .filter(|s| s.name == "invoke_agent pdh")
+        .collect();
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0].end - turns[0].start, 1_000_000_000);
+    assert!(turns[0].end < turns[1].start);
+    assert_eq!(turns[0].error.as_deref(), Some("Step limit"));
+}
+
 fn fixture() -> (String, Vec<Value>) {
     let log = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/sessions/phase3-mock/session.jsonl");

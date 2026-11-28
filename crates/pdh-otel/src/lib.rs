@@ -219,16 +219,24 @@ pub fn spans(session: &str, events: &[Value], events_total: usize) -> Vec<Span> 
     let kv = |k: &str, v: Attr| (k.to_owned(), v);
     let mut out = Vec::new();
 
-    // Turns: `session.user` to the next `session.turn.finished`.
+    // Turns: `session.user` to a terminal event (or the next turn in a partial log).
     let mut turns: Vec<(u64, u64)> = Vec::new();
     for (i, e) in events.iter().enumerate() {
         if topic(e) != "session.user" {
             continue;
         }
-        let end = events[i..]
+        let end = events[i + 1..]
             .iter()
-            .find(|x| topic(x) == "session.turn.finished")
-            .or_else(|| events[i + 1..].iter().find(|x| topic(x) == "session.user"))
+            .find(|x| {
+                matches!(
+                    topic(x),
+                    "session.turn.finished"
+                        | "session.turn.incomplete"
+                        | "session.turn.failed"
+                        | "session.turn.cancelled"
+                        | "session.user"
+                )
+            })
             .unwrap_or(last);
         turns.push((seq(e), seq(end)));
     }
@@ -236,6 +244,7 @@ pub fn spans(session: &str, events: &[Value], events_total: usize) -> Vec<Span> 
     let turn_of = |s: u64| {
         turns
             .iter()
+            .rev()
             .find(|(a, b)| s >= *a && s <= *b)
             .map(|(a, _)| *a)
     };
@@ -279,7 +288,17 @@ pub fn spans(session: &str, events: &[Value], events_total: usize) -> Vec<Span> 
             end: time(finished),
             attributes,
             events: Vec::new(),
-            error: finished["payload"]["error"].as_str().map(str::to_owned),
+            error: finished["payload"]["error"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    (topic(finished) == "session.turn.incomplete").then(|| {
+                        finished["payload"]["message"]
+                            .as_str()
+                            .unwrap_or("Turn incomplete")
+                            .to_owned()
+                    })
+                }),
         });
     }
 

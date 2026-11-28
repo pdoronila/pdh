@@ -206,10 +206,7 @@ async fn run_in_process(args: RunArgs) -> Result<()> {
     }
     if !profile::safe_mode() {
         let saved = pdh_daemon::user_settings::UserSettings::load(&home)?.agent_step_limit;
-        pdh_daemon::settings::agent_step_limit(
-            &mut composed.profile,
-            saved.map(std::num::NonZeroU64::get),
-        );
+        pdh_daemon::settings::global_agent_step_limit(&mut composed.profile, saved);
     }
     let effective = session_dir.join("profile.toml");
     std::fs::write(&effective, toml::to_string(&composed.profile)?)?;
@@ -317,18 +314,47 @@ async fn run_client(args: RunArgs) -> Result<()> {
 
     let mut printer = pdh_daemon::printer::Printer::new(Box::new(std::io::stdout()));
     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let terminal = std::io::stdin();
+    let interactive = std::io::IsTerminal::is_terminal(&terminal);
     let mut client = client;
     let mut last_seq = attached.head;
     // Approvals already waiting (a resumed session).
-    for p in attached.pending_approvals {
-        let approved = ask_approval(&mut printer, &mut stdin, args.yes, None, &p).await;
-        respond(&client, &session_id, p.call_id, approved).await;
-    }
+    let mut approvals: std::collections::VecDeque<_> = attached
+        .pending_approvals
+        .into_iter()
+        .map(|p| (session_id.clone(), p))
+        .collect();
+    let mut prompting = false;
+    let mut input = Vec::new();
     // Subagent sessions (`agent.run`) this run has attached to: their
     // approvals are asked here too, or the parent's turn would wait forever.
     let mut children: std::collections::BTreeMap<String, Option<u64>> = Default::default();
     let outcome: Result<()> = loop {
+        if !prompting && let Some((from, request)) = approvals.front() {
+            let sub = (from != &session_id).then(|| short_id(from));
+            let immediate = if args.yes && !request.guarded {
+                Some(true)
+            } else if !interactive && request.name == "loop.continue" {
+                Some(false)
+            } else {
+                print_approval(&mut printer, args.yes, sub, request);
+                if interactive {
+                    prompting = true;
+                    None
+                } else {
+                    Some(
+                        matches!(stdin.next_line().await, Ok(Some(line)) if line.trim().eq_ignore_ascii_case("y")),
+                    )
+                }
+            };
+            if let Some(approved) = immediate {
+                respond(&client, from, request.call_id.clone(), approved).await;
+                approvals.pop_front();
+                continue;
+            }
+        }
         let notice = tokio::select! {
+            biased;
             notice = notices.recv() => notice,
             _ = tokio::signal::ctrl_c() => {
                 printer.finish();
@@ -336,8 +362,21 @@ async fn run_client(args: RunArgs) -> Result<()> {
                 let _ = client.call(proto::TurnCancel { session_id: session_id.clone() }).await;
                 continue;
             }
+            approved = terminal_approval(&terminal, &mut input), if prompting => {
+                if let Some((from, request)) = approvals.pop_front() {
+                    respond(&client, &from, request.call_id, approved).await;
+                }
+                prompting = false;
+                input.clear();
+                continue;
+            }
         };
         let Some(notice) = notice else {
+            if prompting {
+                eprintln!();
+                prompting = false;
+                input.clear();
+            }
             // The daemon went away (an upgrade hands over to a new one, or
             // it restarted): reconnect and pick up after the last event.
             printer.finish();
@@ -359,6 +398,8 @@ async fn run_client(args: RunArgs) -> Result<()> {
                         }
                     }
                     children = kept;
+                    approvals
+                        .retain(|(from, _)| from == &session_id || children.contains_key(from));
                     continue;
                 }
                 Err(error) => break Err(error.context("the daemon closed the connection")),
@@ -371,14 +412,47 @@ async fn run_client(args: RunArgs) -> Result<()> {
         else {
             continue;
         };
+        let topic = event.topic.as_str();
+        let closes_prompt = |session: &String, request: &proto::PendingApproval| {
+            if session == &from {
+                match topic {
+                    "tool.call.approval.resolved" => event.payload["call_id"] == request.call_id,
+                    "session.turn.finished"
+                    | "session.turn.failed"
+                    | "session.turn.cancelled"
+                    | "session.turn.incomplete" => true,
+                    _ => false,
+                }
+            } else {
+                from == session_id
+                    && topic == "subagent.finished"
+                    && event.payload["child"] == *session
+            }
+        };
+        // Ignore replayed events when closing an approval loaded by attach.
+        let last = if from == session_id {
+            last_seq
+        } else {
+            children.get(&from).copied().flatten()
+        };
+        if last.is_some_and(|s| event.seq <= s) {
+            continue;
+        }
+        if prompting
+            && approvals
+                .front()
+                .is_some_and(|(session, request)| closes_prompt(session, request))
+        {
+            eprintln!("\n(approval no longer pending)");
+            prompting = false;
+            input.clear();
+        }
+        approvals.retain(|(session, request)| !closes_prompt(session, request));
         if from != session_id {
             // A subagent's event: show its tool calls, ask its approvals.
             let Some(last) = children.get_mut(&from) else {
                 continue;
             };
-            if last.is_some_and(|s| event.seq <= s) {
-                continue;
-            }
             *last = Some(event.seq);
             let tag = short_id(&from);
             let p = &event.payload;
@@ -399,16 +473,10 @@ async fn run_client(args: RunArgs) -> Result<()> {
                     );
                 }
                 "tool.call.approval.requested" => {
-                    let request = pending_from(p, event.seq);
-                    let approved =
-                        ask_approval(&mut printer, &mut stdin, args.yes, Some(tag), &request).await;
-                    respond(&client, &from, request.call_id, approved).await;
+                    approvals.push_back((from, pending_from(p, event.seq)));
                 }
                 _ => {}
             }
-            continue;
-        }
-        if last_seq.is_some_and(|s| event.seq <= s) {
             continue;
         }
         last_seq = Some(event.seq);
@@ -416,10 +484,7 @@ async fn run_client(args: RunArgs) -> Result<()> {
         let p = &event.payload;
         match event.topic.as_str() {
             "tool.call.approval.requested" => {
-                let request = pending_from(p, event.seq);
-                let approved =
-                    ask_approval(&mut printer, &mut stdin, args.yes, None, &request).await;
-                respond(&client, &session_id, request.call_id, approved).await;
+                approvals.push_back((from, pending_from(p, event.seq)));
             }
             "subagent.started" => {
                 let Some(child) = p["child"].as_str().map(str::to_owned) else {
@@ -434,17 +499,12 @@ async fn run_client(args: RunArgs) -> Result<()> {
                 match client.call(attach).await {
                     Ok(attached) => {
                         children.insert(child.clone(), attached.head);
-                        for request in attached.pending_approvals {
-                            let approved = ask_approval(
-                                &mut printer,
-                                &mut stdin,
-                                args.yes,
-                                Some(short_id(&child)),
-                                &request,
-                            )
-                            .await;
-                            respond(&client, &child, request.call_id, approved).await;
-                        }
+                        approvals.extend(
+                            attached
+                                .pending_approvals
+                                .into_iter()
+                                .map(|p| (child.clone(), p)),
+                        );
                     }
                     Err(error) => {
                         printer.finish();
@@ -488,6 +548,9 @@ async fn run_client(args: RunArgs) -> Result<()> {
             _ => {}
         }
     };
+    if prompting {
+        eprintln!();
+    }
     printer.finish();
     let _ = client
         .call(proto::SessionDetach {
@@ -521,23 +584,14 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
-/// Asks on stdin (`--yes` answers unguarded requests; guarded ones always
-/// need a person). `sub` names the subagent session asking, if any.
-async fn ask_approval(
+fn print_approval(
     printer: &mut pdh_daemon::printer::Printer,
-    stdin: &mut tokio::io::Lines<tokio::io::BufReader<tokio::io::Stdin>>,
     yes: bool,
     sub: Option<&str>,
     request: &pdh_client::pdh_protocol::PendingApproval,
-) -> bool {
-    use std::io::{IsTerminal as _, Write as _};
-    if yes && !request.guarded {
-        return true;
-    }
+) {
+    use std::io::Write as _;
     let step_limit = request.name == "loop.continue";
-    if step_limit && !std::io::stdin().is_terminal() {
-        return false;
-    }
     printer.finish();
     if request.guarded && yes {
         eprintln!("guarded request (needs a human): answer below; --yes does not apply");
@@ -557,7 +611,77 @@ async fn ask_approval(
         );
     }
     let _ = std::io::stderr().flush();
-    matches!(stdin.next_line().await, Ok(Some(line)) if line.trim().eq_ignore_ascii_case("y"))
+}
+
+/// A canonical terminal becomes readable when a line is ready. Check it
+/// without starting a background stdin read that could outlive this prompt.
+#[cfg(unix)]
+async fn terminal_approval(stdin: &impl std::os::fd::AsFd, input: &mut Vec<u8>) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut ticks = tokio::time::interval(std::time::Duration::from_millis(30));
+    loop {
+        ticks.tick().await;
+        let mut fds = [PollFd::new(stdin, PollFlags::IN)];
+        match poll(
+            &mut fds,
+            Some(&Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            }),
+        ) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return false,
+            Ok(_) => {}
+        }
+        // Read at most one canonical line, without prefetching the next one.
+        let mut byte = [0];
+        match rustix::io::read(stdin, &mut byte) {
+            Ok(0) => return false,
+            Ok(_) if byte[0] == b'\n' => {
+                return String::from_utf8_lossy(input)
+                    .trim()
+                    .eq_ignore_ascii_case("y");
+            }
+            Ok(_) => input.push(byte[0]),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn dismissed_terminal_approval_leaves_input_for_next_prompt() {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let (read, mut write) = UnixStream::pair().unwrap();
+    let mut input = Vec::new();
+    // A prompt can stop without waiting for input (unlike tokio::io::stdin's
+    // background read). No read is left running to consume a later answer.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            terminal_approval(&read, &mut input)
+        )
+        .await
+        .is_err()
+    );
+    write.write_all(b"y\nn\n").unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), terminal_approval(&read, &mut input))
+            .await
+            .unwrap()
+    );
+    input.clear();
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(1), terminal_approval(&read, &mut input))
+            .await
+            .unwrap()
+    );
+    assert_eq!(input, b"n");
 }
 
 async fn respond(client: &pdh_client::Client, session_id: &str, call_id: String, approved: bool) {

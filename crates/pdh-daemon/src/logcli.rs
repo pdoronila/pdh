@@ -366,17 +366,17 @@ fn tree_from(
             })?;
             let end = events
                 .iter()
-                .find(|e| e.seq > user.seq && e.topic == "session.turn.finished")
+                .find(|e| {
+                    e.seq > user.seq && (turn_terminal(&e.topic) || e.topic == "session.user")
+                })
                 .map_or(u64::MAX, |e| e.seq);
             let _ = writeln!(out, "turn {n}: {}", summary(user));
             let items: Vec<&Event> = events
                 .iter()
                 .filter(|e| e.seq > user.seq && e.seq <= end)
                 .filter(|e| {
-                    matches!(
-                        e.topic.as_str(),
-                        "model.request" | "tool.call.requested" | "session.turn.finished"
-                    )
+                    matches!(e.topic.as_str(), "model.request" | "tool.call.requested")
+                        || turn_terminal(&e.topic)
                 })
                 .collect();
             for (i, e) in items.iter().enumerate() {
@@ -731,6 +731,16 @@ fn overlap(a: &[(i64, i64)], b: &[(i64, i64)]) -> i64 {
     sum
 }
 
+fn turn_terminal(topic: &str) -> bool {
+    matches!(
+        topic,
+        "session.turn.finished"
+            | "session.turn.incomplete"
+            | "session.turn.failed"
+            | "session.turn.cancelled"
+    )
+}
+
 fn breakdown(events: &[Event]) -> Breakdown {
     let (Some(first), Some(last)) = (events.first(), events.last()) else {
         return Breakdown {
@@ -752,7 +762,7 @@ fn breakdown(events: &[Event]) -> Breakdown {
     let end = at(last.ts);
     let by_seq: HashMap<u64, &Event> = events.iter().map(|e| (e.seq, e)).collect();
 
-    // Turns: session.user → the next session.turn.finished (or the end).
+    // Turns: session.user → a terminal event (or the next turn in a partial log).
     let turns = merge(
         events
             .iter()
@@ -760,7 +770,9 @@ fn breakdown(events: &[Event]) -> Breakdown {
             .map(|u| {
                 let done = events
                     .iter()
-                    .find(|e| e.seq > u.seq && e.topic == "session.turn.finished")
+                    .find(|e| {
+                        e.seq > u.seq && (turn_terminal(&e.topic) || e.topic == "session.user")
+                    })
                     .map_or(end, |e| at(e.ts));
                 (at(u.ts), done)
             })
@@ -1121,6 +1133,28 @@ mod tests {
 
     fn finished(id: &str) -> Value {
         json!({ "call_id": id, "status": "ok" })
+    }
+
+    #[test]
+    fn incomplete_turn_ends_log_tree_and_active_time() {
+        let ev = events(&[
+            (0, "session.user", None, json!({"text": "first"})),
+            (
+                1000,
+                "session.turn.incomplete",
+                None,
+                json!({"message": "Step limit"}),
+            ),
+            (5000, "session.user", None, json!({"text": "second"})),
+            (5100, "model.request", None, json!({"model": "next-model"})),
+            (6000, "session.turn.finished", None, json!({})),
+        ]);
+        let b = breakdown(&ev);
+        assert_eq!((b.active_ms, b.idle_ms), (2000, 4000));
+        let tree = tree_from(&ev, &TreeRoot::Turn(1), None).unwrap();
+        assert!(tree.contains("session.turn.incomplete"), "{tree}");
+        assert!(!tree.contains("next-model"), "{tree}");
+        assert!(!tree.contains("session.turn.finished"), "{tree}");
     }
 
     #[test]

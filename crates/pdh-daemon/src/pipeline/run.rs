@@ -697,7 +697,7 @@ impl Engine {
             .await
             .map_err(|e| e.to_string())?;
         if turn_broke
-            && last[0]["ended"] == "finished"
+            && turn_finished(&last[0])
             && let Some(text) = last[0]["answered"].as_str()
         {
             return Ok(text.to_owned());
@@ -782,7 +782,7 @@ impl Engine {
                         .call("read", json!({ "id": session, "turns": 1 }))
                         .await
                         .map_err(|e| e.to_string())?;
-                    if r[0]["ended"] != "finished" || r[0].get("error").is_some() {
+                    if !turn_finished(&r[0]) {
                         return Err("the session's turn failed to finish".into());
                     }
                     return r[0]["answered"]
@@ -795,6 +795,24 @@ impl Engine {
             }
         }
     }
+}
+
+fn turn_finished(turn: &Value) -> bool {
+    turn["ended"] == "finished" && turn.get("error").is_none()
+}
+
+#[cfg(test)]
+#[test]
+fn retry_rejects_partial_answers_from_unsuccessful_turns() {
+    assert!(!turn_finished(&json!({
+        "ended": "finished", "error": "stopped", "answered": "partial"
+    })));
+    assert!(!turn_finished(&json!({
+        "ended": "incomplete", "answered": "partial"
+    })));
+    assert!(turn_finished(
+        &json!({"ended": "finished", "answered": "done"})
+    ));
 }
 
 /// An agent stage's result: its answer, and its JSON when asked for.

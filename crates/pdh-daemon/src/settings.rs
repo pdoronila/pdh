@@ -270,10 +270,7 @@ pub fn compose(
     if !settings.safe {
         let user = crate::user_settings::UserSettings::load(home)?;
         context_limits(&mut effective, &user.context_limits);
-        agent_step_limit(
-            &mut effective,
-            user.agent_step_limit.map(std::num::NonZeroU64::get),
-        );
+        global_agent_step_limit(&mut effective, user.agent_step_limit);
     }
     crate::mode::apply(&mut effective, &settings.mode)?;
     Ok(Built {
@@ -423,6 +420,55 @@ pub fn agent_step_limit(profile: &mut Profile, limit: Option<u64>) {
             entry.config = json!({});
         }
         entry.config["max_steps"] = json!(limit);
+    }
+}
+
+/// Record the inherited loop default before baking the setting into the
+/// effective profile. A child may start after the global setting changed,
+/// without its parent having refreshed. An empty snapshot means no max_steps
+/// was configured (use the loop plugin's own default).
+pub fn global_agent_step_limit(profile: &mut Profile, limit: Option<std::num::NonZeroU64>) {
+    let Some(limit) = limit else { return };
+    let mut snapshot = json!({});
+    if let Some(steps) = profile
+        .entry("loop")
+        .and_then(|e| e.config.get("max_steps"))
+    {
+        snapshot["max_steps"] = steps.clone();
+    }
+    if let Some(entry) = profile
+        .plugins
+        .iter_mut()
+        .find(|e| e.native.as_deref() == Some("subagent"))
+    {
+        if !entry.config.is_object() {
+            entry.config = json!({});
+        }
+        entry.config["inherited_loop_default"] = snapshot;
+    }
+    agent_step_limit(profile, Some(limit.get()));
+}
+
+/// Restore the parent loop's default before applying the child's agent or
+/// the current global setting. Other effective parent settings stay intact.
+pub(crate) fn restore_inherited_step_limit(profile: &mut Profile) {
+    let snapshot = profile
+        .plugins
+        .iter()
+        .find(|e| e.native.as_deref() == Some("subagent"))
+        .and_then(|e| e.config.get("inherited_loop_default"))
+        .cloned();
+    if let Some(snapshot) = snapshot
+        && let Some(config) = profile
+            .plugins
+            .iter_mut()
+            .find(|e| e.slot == "loop")
+            .and_then(|e| e.config.as_object_mut())
+    {
+        config.remove("max_steps");
+        if let Some(steps) = snapshot.get("max_steps") {
+            config.insert("max_steps".into(), steps.clone());
+        }
     }
 }
 
@@ -596,7 +642,7 @@ mod tests {
         let source = home.join("profile.toml");
         std::fs::write(
             &source,
-            "[[plugin]]\nslot = \"loop\"\nwasm = \"/d/loop-react\"\nconfig = { max_steps = 12 }\n",
+            "[[plugin]]\nslot = \"loop\"\nwasm = \"/d/loop-react\"\nconfig = { max_steps = 12 }\n[[plugin]]\nslot = \"children\"\nnative = \"subagent\"\n",
         )
         .unwrap();
         std::fs::create_dir(home.join("agents")).unwrap();
@@ -629,9 +675,36 @@ mod tests {
         saved.set_agent_step_limit(&json!("5")).unwrap();
         saved.save(home).unwrap();
         assert_eq!(limit(&settings), 5);
+        let built = compose(&settings, &session, home, None).unwrap();
+        write(&session, &settings, &built).unwrap();
         saved.set_agent_step_limit(&json!("")).unwrap();
         saved.save(home).unwrap();
         assert_eq!(limit(&settings), 40);
+        let mut inherited = Profile::read(&session.join("profile.toml")).unwrap();
+        assert_eq!(inherited.entry("loop").unwrap().config["max_steps"], 5);
+        restore_inherited_step_limit(&mut inherited);
+        assert_eq!(inherited.entry("loop").unwrap().config["max_steps"], 40);
+
+        // Profiles that omit max_steps go back to the loop plugin's default.
+        inherited
+            .plugins
+            .iter_mut()
+            .find(|e| e.slot == "loop")
+            .unwrap()
+            .config
+            .as_object_mut()
+            .unwrap()
+            .remove("max_steps");
+        global_agent_step_limit(&mut inherited, std::num::NonZeroU64::new(5));
+        restore_inherited_step_limit(&mut inherited);
+        assert!(
+            inherited
+                .entry("loop")
+                .unwrap()
+                .config
+                .get("max_steps")
+                .is_none()
+        );
     }
 
     /// The Code mode switch (ADR 0030): the code-mode patch while it is on,

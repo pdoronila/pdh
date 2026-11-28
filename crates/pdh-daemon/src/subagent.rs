@@ -536,9 +536,11 @@ impl Service {
                     .parent()
                     .unwrap_or(Path::new("."))
                     .to_owned();
-                Profile::read(&self.parent.profile_path)
+                let mut inherited = Profile::read(&self.parent.profile_path)
                     .map_err(|e| e.to_string())?
-                    .absolute(&base)
+                    .absolute(&base);
+                crate::settings::restore_inherited_step_limit(&mut inherited);
+                inherited
             }
         };
         profile
