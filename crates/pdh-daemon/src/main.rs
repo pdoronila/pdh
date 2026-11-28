@@ -202,7 +202,13 @@ async fn run_in_process(args: RunArgs) -> Result<()> {
             &home,
             Some(&args.workspace),
         )?)?;
-        pdh_daemon::agent::apply(&mut composed.profile, &agent)?;
+        // The user's Settings budgets win per field over the agent's.
+        let budgets = if profile::safe_mode() {
+            serde_json::json!({})
+        } else {
+            pdh_daemon::user_settings::UserSettings::load(&home)?.budgets()
+        };
+        pdh_daemon::agent::apply_with_settings(&mut composed.profile, &agent, &budgets)?;
     }
     if !profile::safe_mode() {
         let saved = pdh_daemon::user_settings::UserSettings::load(&home)?.agent_step_limit;

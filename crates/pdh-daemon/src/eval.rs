@@ -797,6 +797,8 @@ impl RunCtx<'_> {
                     self.home,
                     Some(&self.suite.repo),
                 )?)?;
+                // No Settings budgets: the gate must not depend on the
+                // user's settings.toml.
                 crate::agent::apply(p, &agent)?;
             }
             None => {
