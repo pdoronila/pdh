@@ -5571,6 +5571,7 @@ mod tests {
         let b = |start: &str, label: &str, dollars: f64| proto::SpendBucket {
             start: start.into(),
             label: label.into(),
+            unpriced: u64::from(label == "Fri 27") * 2,
             dollars,
             tokens: 1200,
             calls: 3,
@@ -5631,6 +5632,12 @@ mod tests {
                 .count()
         };
         assert_eq!(bars(cx, "daily"), 5, "five days");
+        // Today has 2 calls without a price: its bar and the popup say so;
+        // the other days have none.
+        assert!(inside(bounds(cx, "spend-unpriced-today"), popup));
+        assert!(cx.debug_bounds("spend-unpriced-daily-4").is_some());
+        assert!(cx.debug_bounds("spend-unpriced-daily-0").is_none());
+        assert_eq!(crate::layout::unpriced(2).as_deref(), Some("2 unpriced"));
         let (mon, wed) = (
             bounds(cx, "spend-bar-daily-0"),
             bounds(cx, "spend-bar-daily-2"),

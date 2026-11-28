@@ -131,6 +131,11 @@ pub fn tokens(n: u64) -> String {
     }
 }
 
+/// "n unpriced" for calls no catalog layer could price, when there are any.
+pub fn unpriced(n: u64) -> Option<String> {
+    (n > 0).then(|| format!("{n} unpriced"))
+}
+
 impl Root {
     // ---- status ------------------------------------------------------------
 
@@ -595,7 +600,7 @@ impl Root {
                         div()
                             .text_xs()
                             .text_color(theme::dim())
-                            .child("all sessions · local time"),
+                            .child("at API rates · all sessions · local time"),
                     ),
             );
         let s = match &self.spend {
@@ -657,6 +662,19 @@ impl Root {
                         None => "No priced model calls in the last 90 days.".into(),
                     }),
             );
+        if s.today.unpriced > 0 {
+            card = card.child(
+                div()
+                    .id("spend-unpriced-today")
+                    .debug_selector(|| "spend-unpriced-today".into())
+                    .text_xs()
+                    .text_color(theme::dim())
+                    .child(format!(
+                        "{} today: no price in the catalog (counted as $0).",
+                        unpriced(s.today.unpriced).unwrap_or_default()
+                    )),
+            );
+        }
         let switch = div()
             .flex()
             .gap_1()
@@ -754,11 +772,27 @@ impl Root {
                             .text_color(if last { theme::fg() } else { theme::dim() })
                             .child(b.label.clone()),
                     )
+                    .children(unpriced(b.unpriced).map(|u| {
+                        let id = format!("spend-unpriced-{}-{i}", range_name);
+                        div()
+                            .debug_selector(move || id)
+                            .text_xs()
+                            .text_color(theme::dim())
+                            .child(u)
+                    }))
                     .tooltip({
                         let tip = crate::dialog::Tip {
                             text: format!("{} from {}", money(b.dollars), b.start).into(),
                             detail: Some(
-                                format!("{} tokens · {} calls", tokens(b.tokens), b.calls).into(),
+                                format!(
+                                    "{} tokens · {} calls{}",
+                                    tokens(b.tokens),
+                                    b.calls,
+                                    unpriced(b.unpriced)
+                                        .map(|u| format!(" · {u}"))
+                                        .unwrap_or_default()
+                                )
+                                .into(),
                             ),
                         };
                         move |_, cx| cx.new(|_| tip.clone()).into()
@@ -780,5 +814,11 @@ mod tests {
         assert_eq!(tokens(950), "950");
         assert_eq!(tokens(12_300), "12.3k");
         assert_eq!(tokens(4_100_000), "4.1M");
+    }
+
+    #[test]
+    fn spend_unpriced_shows_only_when_some_calls_have_no_price() {
+        assert_eq!(unpriced(0), None);
+        assert_eq!(unpriced(3).as_deref(), Some("3 unpriced"));
     }
 }
