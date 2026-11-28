@@ -108,3 +108,13 @@ The kernel stays unchanged at 1,914 lines.
   - a picker UI for `/agent` and `/model` without arguments (the TUI lists the choices in the status line);
   - the native GUI's slash commands;
   - per-request Retry-After headers (only hints in error text are read).
+
+## Amendment (2026-11-28): every call at API rates; budgets
+
+- **Price lookup, first match wins** (`Catalog::lookup`):
+  1. the slot's config `models`;
+  2. the provider's own entry: shipped `catalog/models.toml` (`[[model]]` or a `[[price]]` row), then its cached live list;
+  3. a reference price by `base_name` (provider prefix, vendor path, Bedrock region and `-v1:0` stripped): first the shipped table (first-party rows first), then OpenRouter's public `/models`, cached as provider `openrouter-ref`. That list is only for prices and is never listed as models; variants (`:free`, `:thinking`) are skipped. A miss with a stale list asks for a refresh.
+- **Plan usage is priced at API rates.** `claude-plan` has no `$0` rows any more, so its calls take Anthropic's prices through layer 3. The dollars are there so you can see what the work would cost; plan limits aren't per-token billing. `model.cost` also carries `price_source`. A call that no layer can price logs `dollars: null`.
+- **Dollar limits are unlimited unless you set them.** A budget with tokens only never limits dollars. Built-in agents set tokens only (`self-improve`: 10M per task, 50M per day).
+- **Settings win per field.** `agent::apply` fills `budget`, `session_budget` (a self-improvement agent's `task_budget` first) and `daily_budget` field by field. A field already on the router slot (Settings → Budgets, ADR 0024) stays, and the agent's fields only fill the gaps. An agent without a budget leaves the slot's as it is.

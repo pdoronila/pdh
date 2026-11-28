@@ -63,3 +63,7 @@ Setting PDH up meant editing TOML and running commands: `pdh auth add`, `claude`
   - editing agents (`agents/*.toml`);
   - a ledger spend readout on the Budgets page;
   - Devin's login state.
+
+## Amendment (2026-11-28): budget layering
+- **Budgets merge per field** with the agent's (ADR 0011 amendment). Settings → Budgets writes `daily_budget`, `session_budget` and `budget` on the `model` slot, and the agent (applied after compose) adds only the fields that are still missing. So Settings `daily_budget = { dollars = 5 }` plus `self-improve`'s `{ tokens = 50M }` gives both limits.
+- **An empty field means no limit.** The page saves only the fields you fill in; an empty dollars field writes nothing. Dollars are therefore unlimited unless set here or in an agent file. Spend is still shown, priced at API rates.
