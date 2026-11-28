@@ -435,7 +435,7 @@ Each phase below is one prompt meant to open a fresh Claude Code session in plan
 2. Start Claude Code in plan mode, paste the phase prompt, and review the plan against the acceptance criteria.
 3. Let it implement. Use a worktree per phase if you want to run review or a spike in parallel.
 4. Before closing the phase, ask for an ADR in `docs/adr/` for any decision it made that the design doc did not.
-5. Update `CLAUDE.md`'s "Current phase" line and merge.
+5. Update `CLAUDE.md`'s "Status" section (and `ROADMAP.md`'s progress) and merge.
 
 **Hooks worth adding in Phase 0:** a post-edit hook running `cargo check --workspace` (fast feedback), and a stop hook running `cargo nextest run` and `cargo clippy -- -D warnings`, so a session cannot end red.
 
