@@ -427,12 +427,12 @@ A `router` plugin picks the provider for each request from the agent's model lis
 
 ## Working with Claude Code
 
-Each phase below is one prompt meant to open a fresh Claude Code session in plan mode. Have it plan, review the plan, then let it build; the acceptance criteria are the definition of done.
+PDH was built in phases 0-10, each from one prompt that lived in `CLAUDE.md`. Those prompts are now removed; they survive in git history before commit b2aa811 (e.g. `git show 6e80457:CLAUDE.md`). This section records how each phase was run: one prompt opened a fresh Claude Code session in plan mode, which planned, had the plan reviewed, then built; the acceptance criteria were the definition of done.
 
-**How to run a phase**
+**How a phase was run**
 
 1. Commit this doc into the repo as `docs/design.md` so every session can read it.
-2. Start Claude Code in plan mode, paste the phase prompt, and review the plan against the acceptance criteria.
+2. Start Claude Code in plan mode, paste the phase prompt (from git history), and review the plan against the acceptance criteria.
 3. Let it implement. Use a worktree per phase if you want to run review or a spike in parallel.
 4. Before closing the phase, ask for an ADR in `docs/adr/` for any decision it made that the design doc did not.
 5. Update `CLAUDE.md`'s "Status" section (and `ROADMAP.md`'s progress) and merge.

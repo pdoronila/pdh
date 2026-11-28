@@ -4,7 +4,7 @@ Rust agent harness. Tiny kernel; everything else is a hot-reloadable plugin.
 Read docs/design.md before changing architecture. Decisions live in docs/adr/.
 
 ## Status
-- The build phases 0-10 are done; their history is in docs/design.md and docs/adr/.
+- The build phases 0-10 are done; their decisions are in docs/adr/, the original phase prompts in git history (`git show 6e80457:CLAUDE.md`).
 - PDH is developed by itself, through the self-hosting loop (skill pdh-self-hosting).
 - What's next lives in ROADMAP.md (the software factory). Its first two phases are built:
   factory checks and review (ADR 0026) and pipelines (ADR 0027).

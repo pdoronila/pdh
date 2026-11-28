@@ -115,8 +115,9 @@ just build                   # all of the above (or: just build gui|tui|daemon|p
 To try it without an API key, run the agent on the sample repo with the scripted mock model:
 
 ```sh
+just dev                     # builds the plugins, then runs it on a temporary copy of fixtures/sample-repo
 pdh run --profile mock --workspace fixtures/sample-repo --yes "Fix the failing test"
-just dev                     # the same, on a temporary copy of the sample repo
+                             # edits the tracked fixture in place; undo with: git checkout fixtures/sample-repo
 ```
 
 With a real model:
