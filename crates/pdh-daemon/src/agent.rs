@@ -381,6 +381,71 @@ wasm = "/d/loop-react"
         assert!(apply(&mut direct, &agent).is_err());
     }
 
+    fn router_profile(config: &str) -> Profile {
+        toml::from_str(&format!(
+            "[[plugin]]\nslot = \"model\"\nnative = \"router\"\nconfig = {config}\n"
+        ))
+        .unwrap()
+    }
+
+    fn router_cfg(p: &Profile) -> Value {
+        p.plugins
+            .iter()
+            .find(|e| e.slot == "model")
+            .unwrap()
+            .config
+            .clone()
+    }
+
+    fn self_improve() -> Agent {
+        load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agents/self-improve.toml")).unwrap()
+    }
+
+    #[test]
+    fn self_improve_without_settings_budgets_has_tokens_only() {
+        let agent = self_improve();
+        assert!(agent.self_improvement());
+        let mut p = router_profile("{ models = [\"c\"] }");
+        apply(&mut p, &agent).unwrap();
+        let cfg = router_cfg(&p);
+        assert_eq!(cfg["self_improvement"], true);
+        assert_eq!(cfg["session_budget"], json!({ "tokens": 10_000_000 }));
+        assert_eq!(cfg["daily_budget"], json!({ "tokens": 50_000_000 }));
+    }
+
+    #[test]
+    fn settings_budget_fields_win_and_self_improve_fills_the_gaps() {
+        let mut p = router_profile("{ daily_budget = { dollars = 5.0 } }");
+        apply(&mut p, &self_improve()).unwrap();
+        let cfg = router_cfg(&p);
+        assert_eq!(
+            cfg["daily_budget"],
+            json!({ "dollars": 5.0, "tokens": 50_000_000 })
+        );
+        assert_eq!(cfg["session_budget"], json!({ "tokens": 10_000_000 }));
+        // A Settings field the agent also sets keeps the Settings value.
+        let mut p = router_profile("{ daily_budget = { tokens = 7 } }");
+        apply(&mut p, &self_improve()).unwrap();
+        assert_eq!(router_cfg(&p)["daily_budget"], json!({ "tokens": 7 }));
+    }
+
+    #[test]
+    fn default_agent_keeps_settings_budgets() {
+        let agent = Agent {
+            name: "default".into(),
+            ..Agent::default()
+        };
+        let mut p = router_profile(
+            "{ budget = { dollars = 1.0 }, session_budget = { tokens = 2, dollars = 3.0 }, daily_budget = { dollars = 4.0 } }",
+        );
+        apply(&mut p, &agent).unwrap();
+        let cfg = router_cfg(&p);
+        assert_eq!(cfg["budget"], json!({ "dollars": 1.0 }));
+        assert_eq!(cfg["session_budget"], json!({ "tokens": 2, "dollars": 3.0 }));
+        assert_eq!(cfg["daily_budget"], json!({ "dollars": 4.0 }));
+        assert!(cfg.get("self_improvement").is_none());
+    }
+
     #[test]
     fn your_agents_list_after_built_in_ones_and_selfhost_is_self_improve() {
         let home = tempfile::TempDir::new().unwrap();
