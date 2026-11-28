@@ -568,3 +568,139 @@ async fn a_todo_starts_its_session_in_plan_or_the_default_mode() {
     assert_eq!(ws_of(&planned), Some(canonical.clone()));
     daemon.shutdown().await;
 }
+
+/// ADR 0032 phase 3: each todo button's result through the daemon. Edit
+/// opens a form whose submit saves; Deny opens one whose submit denies with
+/// the reason (logged); Delete asks once, then deletes; Done closes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn todo_buttons_edit_deny_delete_and_done() {
+    let home = TempDir::new().unwrap();
+    let repo: PathBuf = home.path().join("repo");
+    std::fs::create_dir_all(repo.join(".pdh")).unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && echo a>a && git add . && git commit -qm init",
+    );
+    let base = mock_profile(home.path());
+    let patch = home.path().join("tasks.patch.toml");
+    std::fs::write(
+        &patch,
+        format!(
+            "[[plugin]]\nslot = \"tasks\"\nnative = \"tasks\"\nconfig = {{ home = {:?} }}\n",
+            home.path().display().to_string()
+        ),
+    )
+    .unwrap();
+    let composed = pdh_daemon::profile::compose(&base, home.path(), &[patch]).unwrap();
+    let profile = home.path().join("effective-tasks.toml");
+    std::fs::write(&profile, toml::to_string(&composed.profile).unwrap()).unwrap();
+    let store = pdh_daemon::tasks::Store::new(home.path());
+    let canonical = std::fs::canonicalize(&repo).unwrap();
+    for id in ["todo-e", "todo-d", "todo-x", "todo-f"] {
+        store
+            .put(&mut pdh_daemon::tasks::Task {
+                id: id.into(),
+                title: format!("Todo {id}"),
+                kind: pdh_daemon::tasks::Kind::Todo,
+                status: pdh_daemon::tasks::Status::Proposed,
+                repo: Some(canonical.clone()),
+                context: "ctx".into(),
+                occurrences: 1,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    let socket = home.path().join("d.sock");
+    let daemon = Daemon::serve(ServeOptions {
+        config: DaemonConfig {
+            home: home.path().to_owned(),
+            token: TOKEN.to_owned(),
+            redaction_key: Some([9; 32]),
+            safe: false,
+            credentials: None,
+        },
+        socket: Some(socket.clone()),
+        websocket: false,
+        write_runtime_info: false,
+    })
+    .await
+    .unwrap();
+    let (client, mut notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
+    let id = session(&client, &profile, &repo).await;
+    until(&mut notices, view_with("Todos · 4")).await;
+    let press = |command: String, args: Value| {
+        let client = &client;
+        let id = id.clone();
+        async move {
+            client
+                .call(proto::UiCommand {
+                    session_id: id,
+                    plugin: "pdh.tasks".into(),
+                    command,
+                    args,
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let get = |id: &str| store.get(id).unwrap();
+
+    // Edit: a form with the title and prompt; its submit saves.
+    press("edit".into(), json!({ "id": "todo-e" })).await;
+    until(&mut notices, view_with("edit:todo-e")).await;
+    let out = press(
+        "edit:todo-e".into(),
+        json!({ "title": "Better title", "prompt": "Do it well." }),
+    )
+    .await;
+    assert_eq!(out["note"], "Saved `todo-e`.");
+    let e = get("todo-e");
+    assert_eq!(
+        (e.title.as_str(), e.prompt.as_deref()),
+        ("Better title", Some("Do it well."))
+    );
+    until(&mut notices, |e| {
+        view_with("Better title")(e) && !e.payload["tree"].to_string().contains("edit:todo-e")
+    })
+    .await;
+
+    // Deny: a form for the reason; denied with it, and logged.
+    press("deny".into(), json!({ "id": "todo-d" })).await;
+    until(&mut notices, view_with("deny:todo-d")).await;
+    press("deny:todo-d".into(), json!({ "reason": "not worth it" })).await;
+    let d = get("todo-d");
+    assert_eq!(d.status, pdh_daemon::tasks::Status::Denied);
+    assert_eq!(
+        d.resolution.unwrap().reason.as_deref(),
+        Some("not worth it")
+    );
+
+    // Delete asks once, then the file goes.
+    press("delete".into(), json!({ "id": "todo-x" })).await;
+    assert!(get("todo-x").confirm_discard);
+    until(&mut notices, view_with("Yes, delete")).await;
+    press("delete".into(), json!({ "id": "todo-x" })).await;
+    assert!(store.get("todo-x").is_none(), "deleted");
+
+    // Done.
+    press("done".into(), json!({ "id": "todo-f" })).await;
+    assert_eq!(get("todo-f").status, pdh_daemon::tasks::Status::Done);
+    let events = until(&mut notices, view_with("Todos · 1")).await;
+    let _ = events;
+    daemon.shutdown().await;
+
+    let log = home.path().join("sessions").join(&id).join("session.jsonl");
+    let triaged: Vec<String> = pdh_log::Reader::open(&log)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.topic == "task.triaged")
+        .map(|e| {
+            format!(
+                "{} {}",
+                e.payload["action"].as_str().unwrap(),
+                e.payload["id"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(triaged, ["deny todo-d", "delete todo-x", "done todo-f"]);
+}

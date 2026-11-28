@@ -72,6 +72,26 @@ Status: proposed (2026-11-27). Builds on ADR 0022 (task list), 0023 (main sessio
 
    In a session without a daemon (in-process runs) the buttons say so. Tested by `tasks::a_todo_starts_its_session_in_plan_or_the_default_mode` (through the daemon: Plan's session starts in plan mode with the research line and the prompt, Start's in the default mode with title and context, both in the todo's repo, and the store shows each todo's status and session).
 3. **Panel.** Decision 4 in the tasks view tree, the GUI and the TUI: Todos section, card, Start, Plan, Edit, Deny (with reason), Delete, Done. *Done when:* view-tree tests for each button's result, GUI tests that Start opens the new session, and the TUI lists todos.
+   **Done.** The tasks view has a **Todos · n** section above Done (`tree_full`, `todo_card`): open todos (proposed, researching), the session's repo first, then the others, newest first in each. A card shows:
+   - badges for the category, "researching" and "seen N times";
+   - repo, source session and age;
+   - the context as a collapsed row (its first line; expand for all of it) and the prompt.
+
+   The card's buttons:
+   - **Start** and **Plan**, only while proposed;
+   - **Edit**, which opens a form for title and prompt (`edit:<id>` saves);
+   - **Deny**, which opens a form with an optional reason (`deny:<id>` denies);
+   - **Delete**, which asks once (Yes, delete / Keep) and then removes the file;
+   - **Done**;
+   - Open session and Open source session.
+
+   A form's submit names its todo in the command (`edit:<id>`), since form args are only its fields. Open forms are per session (`Shared.forms`). Deny, Delete and Done log `task.triaged`. The header count (`Tasks n`) includes proposed todos.
+
+   The GUI and TUI needed no code: they draw the tree, and the GUI already opens `open-session` results. Tested by:
+   - `tasks::tests::todos_render_as_cards_above_done`, the golden tree `fixtures/views/todos.json`: order, card contents, the buttons per status, the forms, the delete confirmation and the count;
+   - `tasks::todo_buttons_edit_deny_delete_and_done` (through the daemon: each button's result and the `task.triaged` events);
+   - the GUI test `a_todo_start_button_starts_and_opens_its_session`;
+   - the TUI test `the_panels_tab_lists_todos`.
 4. **Wrap-up.** Status accepted with an "As built" section, CLAUDE.md line, plugin-authoring skill (`cargo pdh gen-skill`), and an eval task where an agent meets an unrelated failing test and proposes a todo instead of fixing it.
 
 ## Open questions

@@ -297,6 +297,41 @@ fn the_panels_tab_renders_a_view_tree_and_runs_its_button() {
     );
 }
 
+/// ADR 0032: the Panels tab lists todos (the golden tree) with their
+/// buttons.
+#[test]
+fn the_panels_tab_lists_todos() {
+    let golden: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/views/todos.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut events = fixture();
+    let mut view = events.last().unwrap().clone();
+    view.seq += 1;
+    view.topic = "ui.view.updated".into();
+    view.payload = golden;
+    events.push(view);
+    let mut app = app_with(&events);
+    app.tab = Tab::Panels;
+    app.focus = Focus::Main;
+    let s = screen(&app, 120, 60);
+    for want in [
+        "Todos · 2",
+        "Sandbox test fails under load",
+        "[regression]",
+        "Start",
+        "Plan",
+        "Deny",
+        "Idea elsewhere",
+    ] {
+        assert!(s.contains(want), "missing {want:?}:\n{s}");
+    }
+}
+
 /// A scroll region (ADR 0033) draws its rows inline in the Panels tab, and
 /// its buttons stay selectable.
 #[test]

@@ -250,6 +250,12 @@ impl Store {
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
     }
 
+    /// Deletes a task's file (a todo's Delete).
+    pub fn remove(&self, id: &str) -> Result<(), String> {
+        let path = self.path(id).ok_or("bad task id")?;
+        std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
     fn path(&self, id: &str) -> Option<PathBuf> {
         let ok = !id.is_empty()
             && id
@@ -518,6 +524,137 @@ pub fn tree(tasks: &[Task]) -> Value {
 
 /// [`tree`], with the factory's buttons when it is on.
 pub fn tree_with(tasks: &[Task], factory: bool) -> Value {
+    tree_full(tasks, factory, None, &Forms::new(), Utc::now())
+}
+
+/// A todo card's open form, by todo id: `edit` or `deny` (ADR 0032).
+pub type Forms = std::collections::BTreeMap<String, String>;
+
+/// Open todos (proposed, researching): `repo`'s first, then the others,
+/// newest first in each.
+fn open_todos<'a>(tasks: &'a [Task], repo: Option<&Path>) -> Vec<&'a Task> {
+    let mut open: Vec<&Task> = tasks
+        .iter()
+        .filter(|t| t.kind == Kind::Todo)
+        .filter(|t| matches!(t.status, Status::Proposed | Status::Researching))
+        .collect();
+    open.sort_by_key(|t| {
+        (
+            repo.is_some() && t.repo.as_deref() != repo,
+            std::cmp::Reverse(t.created),
+        )
+    });
+    open
+}
+
+/// `created` as "5m ago", "3h ago", "2d ago".
+fn age(created: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
+    let Some(at) = created else {
+        return String::new();
+    };
+    let m = (now - at).num_minutes().max(0);
+    match m {
+        0 => "just now".into(),
+        m if m < 60 => format!("{m}m ago"),
+        m if m < 60 * 24 => format!("{}h ago", m / 60),
+        m => format!("{}d ago", m / 60 / 24),
+    }
+}
+
+/// A todo's card (ADR 0032 decision 4): what it is, where from, its context
+/// (collapsed) and prompt, and Start, Plan, Edit, Deny, Delete, Done.
+fn todo_card(t: &Task, forms: &Forms, now: DateTime<Utc>) -> Value {
+    let id = json!({ "id": t.id });
+    let button = |label: &str, command: &str| json!({ "type": "button", "label": label, "command": command, "args": id });
+    let short = |s: &str| s.chars().take(8).collect::<String>();
+    let mut lines = Vec::new();
+    let mut badges = Vec::new();
+    if let Some(c) = t.category {
+        let tone = match c {
+            Category::Regression => "error",
+            Category::Finding => "warn",
+            Category::FollowUp => "ok",
+            Category::Idea => "",
+        };
+        badges.push(json!({ "label": c.label(), "tone": tone }));
+    }
+    if t.status == Status::Researching {
+        badges.push(json!({ "label": "researching", "tone": "warn" }));
+    }
+    if t.occurrences > 1 {
+        badges.push(json!({ "label": format!("seen {} times", t.occurrences), "tone": "" }));
+    }
+    lines.push(json!({ "type": "badges", "items": badges }));
+    let mut about = Vec::new();
+    if let Some(repo) = &t.repo {
+        about.push(repo.file_name().map_or_else(
+            || repo.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        ));
+    }
+    if !t.session.is_empty() {
+        about.push(format!("from session {}", short(&t.session)));
+    }
+    let when = age(t.created, now);
+    if !when.is_empty() {
+        about.push(when);
+    }
+    lines.push(json!({ "type": "text", "text": about.join(" · ") }));
+    let first = t.context.lines().next().unwrap_or_default();
+    lines.push(json!({ "type": "entry", "tag": "CONTEXT", "tone": "context", "text": first, "detail": t.context }));
+    if let Some(p) = t.prompt.as_deref().filter(|p| !p.trim().is_empty()) {
+        lines.push(json!({ "type": "markdown", "text": format!("**Prompt:** {p}") }));
+    }
+    match forms.get(&t.id).map(String::as_str) {
+        Some("edit") => {
+            lines.push(json!({ "type": "form", "submit": format!("edit:{}", t.id), "submit_label": "Save",
+                "fields": [
+                    { "name": "title", "label": "Title", "value": t.title },
+                    { "name": "prompt", "label": "Prompt", "value": t.prompt.clone().unwrap_or_default() },
+                ] }));
+            lines.push(button("Cancel", "cancel"));
+        }
+        Some("deny") => {
+            lines.push(
+                json!({ "type": "form", "submit": format!("deny:{}", t.id), "submit_label": "Deny",
+                "fields": [{ "name": "reason", "label": "Why not (optional)", "value": "" }] }),
+            );
+            lines.push(button("Cancel", "cancel"));
+        }
+        _ if t.confirm_discard => {
+            lines.push(json!({ "type": "markdown", "text": "**Delete this todo?** It goes from the list for good." }));
+            lines.push(button("Yes, delete", "delete"));
+            lines.push(button("Keep", "keep"));
+        }
+        _ => {
+            if t.status == Status::Proposed {
+                lines.push(button("Start", "start"));
+                lines.push(button("Plan", "plan"));
+            }
+            lines.push(button("Edit", "edit"));
+            lines.push(button("Deny", "deny"));
+            lines.push(button("Delete", "delete"));
+            lines.push(button("Done", "done"));
+        }
+    }
+    if let Some(child) = &t.child_session {
+        lines.push(json!({ "type": "button", "label": "Open session", "command": "open", "args": { "session": child } }));
+    }
+    if !t.session.is_empty() {
+        lines.push(json!({ "type": "button", "label": "Open source session", "command": "open", "args": { "session": t.session } }));
+    }
+    json!({ "type": "panel", "title": t.title, "children": lines })
+}
+
+/// [`tree_with`] for one session: its repo's todos first, and the forms
+/// open in its panel.
+pub fn tree_full(
+    tasks: &[Task],
+    factory: bool,
+    repo: Option<&Path>,
+    forms: &Forms,
+    now: DateTime<Utc>,
+) -> Value {
     let short = |s: &str| s.chars().take(8).collect::<String>();
     let by = |s: Status| tasks.iter().filter(move |t| t.status == s);
     let mut children = Vec::new();
@@ -549,6 +686,11 @@ pub fn tree_with(tasks: &[Task], factory: bool) -> Value {
     if !failed.is_empty() {
         let items: Vec<Value> = failed.iter().map(|t| task_card(t, factory)).collect();
         children.push(json!({ "type": "panel", "title": format!("Failed · {}", failed.len()), "children": items }));
+    }
+    let todos = open_todos(tasks, repo);
+    if !todos.is_empty() {
+        let items: Vec<Value> = todos.iter().map(|t| todo_card(t, forms, now)).collect();
+        children.push(json!({ "type": "panel", "title": format!("Todos · {}", todos.len()), "children": items }));
     }
     let done: Vec<&Task> = by(Status::Done).filter(|t| !t.mergeable()).collect();
     if !done.is_empty() {
@@ -934,7 +1076,12 @@ fn not_ready(t: &Task, what: &str) -> String {
 pub fn attention(tasks: &[Task]) -> usize {
     tasks
         .iter()
-        .filter(|t| matches!(t.status, Status::Pending | Status::Merging) || t.mergeable())
+        .filter(|t| {
+            matches!(
+                t.status,
+                Status::Pending | Status::Merging | Status::Proposed
+            ) || t.mergeable()
+        })
         .count()
 }
 
@@ -991,6 +1138,8 @@ struct Shared {
     /// The last tree emitted, so an unchanged view is not logged again.
     last: Mutex<String>,
     orchestrator: Option<Arc<dyn crate::orchestrator::Orchestrator>>,
+    /// Todo forms open in this session's panel (Edit, Deny).
+    forms: Mutex<Forms>,
     /// `(turn, proposals in it)`: the per-turn limit (ADR 0032).
     proposals: Mutex<(u64, usize)>,
     /// User turns seen (`session.user`), for that limit and `source_turn`.
@@ -1012,6 +1161,7 @@ impl Plugin for TasksPlugin {
             factory: self.factory,
             last: Mutex::new(String::new()),
             orchestrator: self.orchestrator.clone(),
+            forms: Mutex::new(Forms::new()),
             proposals: Mutex::new((0, 0)),
             turns: std::sync::atomic::AtomicU64::new(0),
         });
@@ -1129,7 +1279,7 @@ impl Shared {
                 }
             }
         }
-        let tree = tree_with(&tasks, self.factory);
+        let tree = self.tree(&tasks);
         let n = attention(&tasks);
         let title = if n > 0 {
             format!("Tasks {n}")
@@ -1226,6 +1376,42 @@ impl Shared {
                 tracing::warn!(%error, id, "tasks: could not record why it stopped");
             }
         }
+    }
+
+    /// The view for this session (its repo's todos first, its open forms).
+    fn tree(&self, tasks: &[Task]) -> Value {
+        let forms = self
+            .forms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        tree_full(
+            tasks,
+            self.factory,
+            self.repo().as_deref(),
+            &forms,
+            Utc::now(),
+        )
+    }
+
+    /// Opens (`Some`) or closes a todo's form, and redraws.
+    fn form(&self, id: &str, which: Option<&str>) {
+        {
+            let mut forms = self.forms.lock().unwrap_or_else(PoisonError::into_inner);
+            match which {
+                Some(w) => forms.insert(id.to_owned(), w.to_owned()),
+                None => forms.remove(id),
+            };
+        }
+        self.publish();
+    }
+
+    /// A todo triaged by a person: `task.triaged` on this session's log.
+    fn triaged(&self, todo: &Task, action: &str, reason: Option<&str>) {
+        let _ = self.ctx.emit(
+            "task.triaged",
+            json!({ "id": todo.id, "action": action, "reason": reason }),
+        );
     }
 
     /// The git root of this session's workspace, or the workspace.
@@ -1901,8 +2087,89 @@ impl Ui {
             let session = args["session"].as_str().ok_or("needs `session`")?;
             return Ok(json!({ "action": { "kind": "open-session", "session": session } }));
         }
+        // A form's submit names its todo: `edit:<id>`, `deny:<id>`.
+        let (name, args) = match name.split_once(':') {
+            Some((name, id)) => {
+                let mut a = if args.is_object() {
+                    args.clone()
+                } else {
+                    json!({})
+                };
+                a["id"] = json!(id);
+                (name, a)
+            }
+            None => (name, args.clone()),
+        };
+        let args = &args;
         let mut task = s.task(args)?;
         match name {
+            "edit" if args.get("title").is_some() || args.get("prompt").is_some() => {
+                if let Some(t) = args["title"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
+                    task.title = t.chars().take(120).collect();
+                }
+                if let Some(p) = args["prompt"].as_str() {
+                    task.prompt = Some(p.trim().to_owned()).filter(|p| !p.is_empty());
+                }
+                s.put(&mut task)?;
+                s.form(&task.id, None);
+                Ok(json!({ "note": format!("Saved `{}`.", task.id) }))
+            }
+            "edit" => {
+                s.form(&task.id, Some("edit"));
+                Ok(Value::Null)
+            }
+            "deny" if args.get("reason").is_some() => {
+                let reason = args["reason"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty());
+                task.status = Status::Denied;
+                task.resolution = Some(Resolution {
+                    action: "deny".into(),
+                    by: s.session.clone(),
+                    at: Some(Utc::now()),
+                    reason: reason.map(str::to_owned),
+                });
+                s.put(&mut task)?;
+                s.form(&task.id, None);
+                s.triaged(&task, "deny", reason);
+                Ok(Value::Null)
+            }
+            "deny" => {
+                s.form(&task.id, Some("deny"));
+                Ok(Value::Null)
+            }
+            "cancel" => {
+                s.form(&task.id, None);
+                Ok(Value::Null)
+            }
+            "delete" if task.kind == Kind::Todo && task.confirm_discard => {
+                s.store.remove(&task.id)?;
+                s.triaged(&task, "delete", None);
+                s.publish();
+                Ok(Value::Null)
+            }
+            "delete" if task.kind == Kind::Todo => {
+                task.confirm_discard = true;
+                s.put(&mut task)?;
+                Ok(Value::Null)
+            }
+            "done" if task.kind == Kind::Todo => {
+                task.status = Status::Done;
+                task.resolution = Some(Resolution {
+                    action: "done".into(),
+                    by: s.session.clone(),
+                    at: Some(Utc::now()),
+                    reason: None,
+                });
+                s.put(&mut task)?;
+                s.triaged(&task, "done", None);
+                Ok(Value::Null)
+            }
             // A todo's session (ADR 0032 decision 5): the daemon starts it,
             // and the client opens it.
             "start" | "plan" => {
@@ -1979,7 +2246,7 @@ impl ServiceObj for Ui {
         Box::pin(async move {
             match method {
                 "views" => Ok(json!([VIEW])),
-                "render" => Ok(tree_with(&self.0.store.all(), self.0.factory)),
+                "render" => Ok(self.0.tree(&self.0.store.all())),
                 "state" => Ok(Value::Null),
                 "command" => {
                     if args["plugin"] != ID {
@@ -2064,6 +2331,7 @@ impl ServiceObj for TasksService {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use pdh_protocol::view::Node;
 
     fn todo(title: &str, repo: &str, status: Status) -> Task {
         Task {
@@ -2180,6 +2448,113 @@ mod tests {
             .collect();
         assert_eq!(titles, ["B", "A"]);
         assert_eq!(v["todos"][0]["status"], "researching");
+    }
+
+    /// The Todos section (ADR 0032 phase 3), against
+    /// `fixtures/views/todos.json` (also read by the GUI and TUI tests;
+    /// `PDH_UPDATE_FIXTURES=1` rewrites it).
+    #[test]
+    fn todos_render_as_cards_above_done() {
+        let now = DateTime::parse_from_rfc3339("2026-11-28T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let mut here = todo(
+            "Sandbox test fails under load",
+            "/work/pdh",
+            Status::Proposed,
+        );
+        here.id = "todo-here".into();
+        here.created = Some(now - chrono::Duration::hours(3));
+        here.context = "apple_containers_meet_the_contract_and_isolate fails: network when granted.\nAlone too.".into();
+        here.prompt = Some("Find why the container gets no network.".into());
+        here.occurrences = 2;
+        here.session = "01aaaaaa-session".into();
+        let mut there = todo("Idea elsewhere", "/work/other", Status::Researching);
+        there.id = "todo-there".into();
+        there.category = Some(Category::Idea);
+        there.created = Some(now - chrono::Duration::minutes(5));
+        there.child_session = Some("01bbbbbb-child".into());
+        let tree = tree_full(
+            &[there.clone(), here.clone()],
+            false,
+            Some(Path::new("/work/pdh")),
+            &Forms::new(),
+            now,
+        );
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/views/todos.json");
+        let view = json!({ "plugin": ID, "view": VIEW, "region": "global", "title": "Tasks 1", "tree": tree });
+        if std::env::var_os("PDH_UPDATE_FIXTURES").is_some() {
+            std::fs::write(&path, serde_json::to_string_pretty(&view).unwrap() + "\n").unwrap();
+        }
+        let golden: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            view, golden,
+            "update fixtures/views/todos.json (PDH_UPDATE_FIXTURES=1)"
+        );
+        let section = &tree["children"][0];
+        assert_eq!(section["title"], "Todos · 2");
+        // This repo's todo first, though older.
+        assert_eq!(
+            section["children"][0]["title"],
+            "Sandbox test fails under load"
+        );
+        let card = section["children"][0].to_string();
+        for want in [
+            "regression",
+            "seen 2 times",
+            "pdh · from session 01aaaaaa · 3h ago",
+            "**Prompt:**",
+        ] {
+            assert!(card.contains(want), "{want}: {card}");
+        }
+        let labels_of = |v: &Value| -> Vec<String> {
+            Node::parse(v)
+                .buttons()
+                .into_iter()
+                .map(|(l, _, _)| l.to_owned())
+                .collect()
+        };
+        let labels = labels_of(&section["children"][0]);
+        assert_eq!(
+            labels,
+            [
+                "Start",
+                "Plan",
+                "Edit",
+                "Deny",
+                "Delete",
+                "Done",
+                "Open source session"
+            ]
+        );
+        // Researching: no Start or Plan again, and its session.
+        let other = labels_of(&section["children"][1]);
+        assert_eq!(
+            other,
+            [
+                "Edit",
+                "Deny",
+                "Delete",
+                "Done",
+                "Open session",
+                "Open source session"
+            ]
+        );
+        // A form replaces the buttons.
+        let forms = Forms::from([("todo-here".to_owned(), "deny".to_owned())]);
+        let denying = tree_full(&[here.clone()], false, None, &forms, now).to_string();
+        assert!(
+            denying.contains("\"submit\":\"deny:todo-here\"") && !denying.contains("\"Start\"")
+        );
+        let mut confirm = here;
+        confirm.confirm_discard = true;
+        let asking = tree_full(&[confirm], false, None, &Forms::new(), now).to_string();
+        assert!(asking.contains("Yes, delete") && asking.contains("Keep"));
+        assert_eq!(
+            attention(&[there, todo("x", "/r", Status::Proposed)]),
+            1,
+            "proposed todos count"
+        );
     }
 
     #[test]

@@ -4820,6 +4820,61 @@ mod tests {
         assert!(sent.contains(&Cmd::DefaultMode("auto".into())), "{sent:?}");
     }
 
+    /// ADR 0032: the Todos section (the golden tree) in the Tasks panel:
+    /// Start sends `start` for its todo, and the daemon's answer opens the
+    /// new session.
+    #[gpui::test]
+    fn a_todo_start_button_starts_and_opens_its_session(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let view: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../fixtures/views/todos.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s"), session("child")]), cx);
+            root.current = Some("s".into());
+            root.apply(
+                Update::Event("s".into(), event(1, "ui.view.updated", view)),
+                cx,
+            );
+            root.global_open = true;
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("global-panel").is_some());
+        let start = h.root.read_with(cx, |root, _| {
+            let t = root.transcript().unwrap();
+            pdh_client::view_model::actions(&t.views)
+                .into_iter()
+                .position(|a| a.label == "Start")
+                .expect("a Start button")
+        });
+        h.sent();
+        let button = cx
+            .debug_bounds(Box::leak(format!("action-{start}").into_boxed_str()))
+            .expect("Start is drawn");
+        cx.simulate_click(button.center(), Modifiers::none());
+        assert!(h.sent().iter().any(|c| matches!(c,
+            Cmd::UiCommand { plugin, command, args, .. }
+                if plugin == "pdh.tasks" && command == "start" && args["id"] == "todo-here")));
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::CommandResult(
+                    json!({ "action": { "kind": "open-session", "session": "child" } }),
+                ),
+                cx,
+            );
+            assert_eq!(
+                root.current.as_deref(),
+                Some("child"),
+                "the new session opens"
+            );
+        });
+    }
+
     #[gpui::test]
     fn the_tasks_button_opens_the_global_view_and_its_buttons_act(cx: &mut TestAppContext) {
         let (mut h, cx) = open(cx);

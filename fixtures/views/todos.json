@@ -1,0 +1,186 @@
+{
+  "plugin": "pdh.tasks",
+  "region": "global",
+  "title": "Tasks 1",
+  "tree": {
+    "children": [
+      {
+        "children": [
+          {
+            "children": [
+              {
+                "items": [
+                  {
+                    "label": "regression",
+                    "tone": "error"
+                  },
+                  {
+                    "label": "seen 2 times",
+                    "tone": ""
+                  }
+                ],
+                "type": "badges"
+              },
+              {
+                "text": "pdh · from session 01aaaaaa · 3h ago",
+                "type": "text"
+              },
+              {
+                "detail": "apple_containers_meet_the_contract_and_isolate fails: network when granted.\nAlone too.",
+                "tag": "CONTEXT",
+                "text": "apple_containers_meet_the_contract_and_isolate fails: network when granted.",
+                "tone": "context",
+                "type": "entry"
+              },
+              {
+                "text": "**Prompt:** Find why the container gets no network.",
+                "type": "markdown"
+              },
+              {
+                "args": {
+                  "id": "todo-here"
+                },
+                "command": "start",
+                "label": "Start",
+                "type": "button"
+              },
+              {
+                "args": {
+                  "id": "todo-here"
+                },
+                "command": "plan",
+                "label": "Plan",
+                "type": "button"
+              },
+              {
+                "args": {
+                  "id": "todo-here"
+                },
+                "command": "edit",
+                "label": "Edit",
+                "type": "button"
+              },
+              {
+                "args": {
+                  "id": "todo-here"
+                },
+                "command": "deny",
+                "label": "Deny",
+                "type": "button"
+              },
+              {
+                "args": {
+                  "id": "todo-here"
+                },
+                "command": "delete",
+                "label": "Delete",
+                "type": "button"
+              },
+              {
+                "args": {
+                  "id": "todo-here"
+                },
+                "command": "done",
+                "label": "Done",
+                "type": "button"
+              },
+              {
+                "args": {
+                  "session": "01aaaaaa-session"
+                },
+                "command": "open",
+                "label": "Open source session",
+                "type": "button"
+              }
+            ],
+            "title": "Sandbox test fails under load",
+            "type": "panel"
+          },
+          {
+            "children": [
+              {
+                "items": [
+                  {
+                    "label": "idea",
+                    "tone": ""
+                  },
+                  {
+                    "label": "researching",
+                    "tone": "warn"
+                  }
+                ],
+                "type": "badges"
+              },
+              {
+                "text": "other · from session s1 · 5m ago",
+                "type": "text"
+              },
+              {
+                "detail": "seen in test.sh",
+                "tag": "CONTEXT",
+                "text": "seen in test.sh",
+                "tone": "context",
+                "type": "entry"
+              },
+              {
+                "args": {
+                  "id": "todo-there"
+                },
+                "command": "edit",
+                "label": "Edit",
+                "type": "button"
+              },
+              {
+                "args": {
+                  "id": "todo-there"
+                },
+                "command": "deny",
+                "label": "Deny",
+                "type": "button"
+              },
+              {
+                "args": {
+                  "id": "todo-there"
+                },
+                "command": "delete",
+                "label": "Delete",
+                "type": "button"
+              },
+              {
+                "args": {
+                  "id": "todo-there"
+                },
+                "command": "done",
+                "label": "Done",
+                "type": "button"
+              },
+              {
+                "args": {
+                  "session": "01bbbbbb-child"
+                },
+                "command": "open",
+                "label": "Open session",
+                "type": "button"
+              },
+              {
+                "args": {
+                  "session": "s1"
+                },
+                "command": "open",
+                "label": "Open source session",
+                "type": "button"
+              }
+            ],
+            "title": "Idea elsewhere",
+            "type": "panel"
+          }
+        ],
+        "title": "Todos · 2",
+        "type": "panel"
+      }
+    ],
+    "title": "Tasks",
+    "type": "panel"
+  },
+  "view": "tasks"
+}
