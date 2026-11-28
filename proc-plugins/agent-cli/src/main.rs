@@ -341,6 +341,8 @@ async fn claude(
     for (id, name) in names {
         run.finished(&id, &name, false, &json!("no result"));
     }
+    // Dollars as `claude -p` reports them: API rates, also when it runs on
+    // the plan (for visibility; plan limits are not per-token billing).
     let dollars = r["total_cost_usd"].as_f64();
     let usage = json!({ "input_tokens": r["usage"]["input_tokens"], "output_tokens": r["usage"]["output_tokens"],
                         "cached_tokens": r["usage"]["cache_read_input_tokens"] });
@@ -464,6 +466,8 @@ async fn codex(
     for (id, name) in open {
         run.finished(&id, &name, false, &json!("no result"));
     }
+    // Priced at OpenAI's rates from the catalog (`openai/<model>`, shipped
+    // in catalog/models.toml); an agent without `model` stays unpriced.
     let model = agent.model.clone().unwrap_or_else(|| "codex".into());
     let usage = json!({ "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"], "cached_tokens": usage["cached_input_tokens"] });
     let dollars = run
