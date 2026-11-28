@@ -34,6 +34,7 @@ rules = [
   { tool = "pipeline.status", action = "allow" },
   { tool = "pipeline.run", action = "allow" },
   { tool = "task.list", action = "allow" },
+  { tool = "task.propose", action = "allow" },
   # Reading and looking things up.
   { tool = "fs.read", action = "allow" },
   { tool = "fs.list", action = "allow" },

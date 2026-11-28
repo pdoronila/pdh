@@ -49,6 +49,18 @@ Status: proposed (2026-11-27). Builds on ADR 0022 (task list), 0023 (main sessio
 
 ## Phases
 1. **Store and tool.** Decision 1, 2 and 3: `Todo` kind and fields, `task.propose` with limits, duplicate merging, "denied before", `task.list {todos}`, events, policy entries, tool guidance. *Done when:* unit tests cover propose, limits, duplicates, denied, list by repo, and old task files still load.
+   **Done.** `Kind::Todo`; statuses `proposed`, `accepted`, `researching` and `denied`; fields `context`, `prompt`, `category` (`Category`), `source_turn`, `occurrences` and `resolution` (`Resolution {action, by, at, reason}`), all optional with defaults. The todo's repo uses the existing `repo` field and the proposer the existing `session` field. `task.propose {title, context, category, prompt?, repo?}`:
+   - `repo` defaults to the workspace's git root.
+   - At most 3 per turn, counted from `session.user`.
+   - `context` is cut at 4 KB with a marker.
+   - Duplicates merge through `propose`: same normalised title (`normal_title`), same repo, open. `occurrences` goes up, and the context is appended under "Seen again <date> (session …)".
+   - A denied title answers "denied before: <reason>".
+   - Each new or merged todo emits `task.proposed`.
+   - `task.list {todos: true}` lists open todos for the repo, newest first.
+   - Policy: `allow` in coding and main and in the factory reviewer, which also gets the tool.
+   - The tool guidance is the tool's description: when to propose and what to put in it. That avoids a prompt section that every session would pay for.
+
+   Tested by the unit tests (propose new, merged, other repo, closed, denied; the context cut; categories and titles; the list by repo; old task files) and `tasks::agents_propose_todos_with_limits_merging_and_denied_before` (a real session: three filed, the fourth refused, a merge and "denied before" in the next turn, the todos listed, events).
 2. **Starting sessions.** Decision 5: `DaemonOrchestrator::start` with `mode`, the tasks plugin's `start` path. *Done when:* a test starts a todo in plan mode and in the default mode and the new session's first turn has the prompt and mode.
 3. **Panel.** Decision 4 in the tasks view tree, the GUI and the TUI: Todos section, card, Start, Plan, Edit, Deny (with reason), Delete, Done. *Done when:* view-tree tests for each button's result, GUI tests that Start opens the new session, and the TUI lists todos.
 4. **Wrap-up.** Status accepted with an "As built" section, CLAUDE.md line, plugin-authoring skill (`cargo pdh gen-skill`), and an eval task where an agent meets an unrelated failing test and proposes a todo instead of fixing it.

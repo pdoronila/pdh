@@ -11,7 +11,7 @@
 
 [agent]
 description = "Reviews a task's change before it merges (read-only)"
-tools = ["fs.read", "fs.list", "fs.search", "search.*", "git.diff", "git.log", "git.status"]
+tools = ["fs.read", "fs.list", "fs.search", "search.*", "git.diff", "git.log", "git.status", "task.propose"]
 max_steps = 80
 policy = [
   { tool = "fs.read", action = "allow" },
@@ -21,6 +21,8 @@ policy = [
   { tool = "git.diff", action = "allow" },
   { tool = "git.log", action = "allow" },
   { tool = "git.status", action = "allow" },
+  # Findings outside the change go to the task list as todos (ADR 0032).
+  { tool = "task.propose", action = "allow" },
 ]
 instructions = """
 You are reviewing a change before it merges. You did not write it, and you

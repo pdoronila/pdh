@@ -71,6 +71,14 @@ pub enum Status {
     Merging,
     Merged,
     Discarded,
+    /// A todo an agent proposed, waiting for a person (ADR 0032).
+    Proposed,
+    /// A todo whose session was started.
+    Accepted,
+    /// A todo whose plan-mode session was started.
+    Researching,
+    /// A todo a person turned down; kept so re-proposals are answered.
+    Denied,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -79,6 +87,57 @@ pub enum Kind {
     #[default]
     Subagent,
     Agent,
+    /// Work an agent proposes for later (ADR 0032).
+    Todo,
+}
+
+/// What a todo is about (ADR 0032).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Category {
+    /// Something that used to work fails (a test, a feature).
+    Regression,
+    /// Something noticed that needs a look.
+    #[default]
+    Finding,
+    /// Work left after the task in hand.
+    FollowUp,
+    Idea,
+}
+
+impl Category {
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(
+            match text.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+                "regression" => Self::Regression,
+                "finding" => Self::Finding,
+                "follow_up" | "followup" => Self::FollowUp,
+                "idea" => Self::Idea,
+                _ => return None,
+            },
+        )
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Regression => "regression",
+            Self::Finding => "finding",
+            Self::FollowUp => "follow-up",
+            Self::Idea => "idea",
+        }
+    }
+}
+
+/// Who triaged a todo, when and why (ADR 0032).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Resolution {
+    /// `start`, `plan`, `deny`, `done`.
+    pub action: String,
+    /// The session the button was pressed in.
+    pub by: String,
+    pub at: Option<DateTime<Utc>>,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -114,6 +173,17 @@ pub struct Task {
     /// branch's commit and `.pdh/project.toml`'s hash). A merge of the same
     /// commit under the same file reuses it.
     pub passed: Option<Value>,
+    /// A todo's Markdown: what was seen, where, why it matters (ADR 0032).
+    /// `repo` is the repo it is for; `session` proposed it.
+    pub context: String,
+    /// A ready-to-run prompt for the session that will do it.
+    pub prompt: Option<String>,
+    pub category: Option<Category>,
+    /// The proposing turn (1-based).
+    pub source_turn: Option<u64>,
+    /// How many times it was proposed (duplicates merge).
+    pub occurrences: u32,
+    pub resolution: Option<Resolution>,
 }
 
 impl Task {
@@ -715,6 +785,112 @@ fn list(tasks: Vec<Task>, session: &str, all: bool) -> Value {
     out
 }
 
+/// At most this many proposals per turn (ADR 0032 decision 2).
+pub const MAX_PROPOSALS: usize = 3;
+/// A todo's context is cut at this many bytes, with a marker.
+pub const MAX_CONTEXT: usize = 4 * 1024;
+
+/// A title for comparing: lowercase words, punctuation dropped.
+pub fn normal_title(title: &str) -> String {
+    title
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `text` cut at [`MAX_CONTEXT`] bytes (on a char boundary) with a marker.
+fn capped(text: &str) -> String {
+    if text.len() <= MAX_CONTEXT {
+        return text.to_owned();
+    }
+    let mut at = MAX_CONTEXT;
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    format!(
+        "{}\n\n[... context cut at {MAX_CONTEXT} bytes; {} more dropped]",
+        &text[..at],
+        text.len() - at
+    )
+}
+
+/// What a proposal did (ADR 0032 decisions 2 and 3).
+#[derive(Debug, PartialEq)]
+pub enum Proposed {
+    /// A new todo.
+    New(Task),
+    /// An open todo with the same title in the same repo: one more
+    /// occurrence, the context appended.
+    Merged(Task),
+    /// A todo with that title was denied: not proposed again.
+    Denied(Task),
+}
+
+/// Files a proposal against the todos in `existing`: a new todo, or the
+/// open (proposed or researching) one with the same normalised title in
+/// the same repo, or the denied one.
+pub fn propose(existing: &[Task], mut todo: Task, now: DateTime<Utc>) -> Proposed {
+    let key = normal_title(&todo.title);
+    let same =
+        |t: &&Task| t.kind == Kind::Todo && t.repo == todo.repo && normal_title(&t.title) == key;
+    if let Some(open) = existing
+        .iter()
+        .filter(same)
+        .find(|t| matches!(t.status, Status::Proposed | Status::Researching))
+    {
+        let mut t = open.clone();
+        t.occurrences = t.occurrences.max(1) + 1;
+        if !todo.context.trim().is_empty() {
+            let more = format!(
+                "{}\n\n### Seen again {} (session {})\n{}",
+                t.context,
+                now.format("%Y-%m-%d %H:%M"),
+                todo.session.chars().take(8).collect::<String>(),
+                todo.context
+            );
+            t.context = capped(&more);
+        }
+        if t.prompt.is_none() {
+            t.prompt = todo.prompt.take();
+        }
+        return Proposed::Merged(t);
+    }
+    if let Some(denied) = existing
+        .iter()
+        .filter(same)
+        .filter(|t| t.status == Status::Denied)
+        .max_by_key(|t| t.updated)
+    {
+        return Proposed::Denied(denied.clone());
+    }
+    todo.context = capped(&todo.context);
+    todo.occurrences = 1;
+    Proposed::New(todo)
+}
+
+/// `task.list {todos: true}`: the open todos (proposed, researching) for
+/// `repo`, newest first.
+fn todo_list(tasks: Vec<Task>, repo: Option<&Path>) -> Value {
+    let mut open: Vec<&Task> = tasks
+        .iter()
+        .filter(|t| t.kind == Kind::Todo)
+        .filter(|t| matches!(t.status, Status::Proposed | Status::Researching))
+        .filter(|t| repo.is_none() || t.repo.as_deref() == repo)
+        .collect();
+    open.sort_by_key(|t| std::cmp::Reverse(t.created));
+    let rows: Vec<Value> = open
+        .iter()
+        .map(|t| {
+            json!({ "id": t.id, "title": t.title, "status": t.status, "category": t.category,
+                    "occurrences": t.occurrences, "session": t.session, "prompt": t.prompt,
+                    "context": t.context })
+        })
+        .collect();
+    json!({ "todos": rows })
+}
+
 /// Why a task can't be checked or merged (`what`) now.
 fn not_ready(t: &Task, what: &str) -> String {
     let short = |s: &str| s.chars().take(8).collect::<String>();
@@ -781,6 +957,10 @@ struct Shared {
     factory: bool,
     /// The last tree emitted, so an unchanged view is not logged again.
     last: Mutex<String>,
+    /// `(turn, proposals in it)`: the per-turn limit (ADR 0032).
+    proposals: Mutex<(u64, usize)>,
+    /// User turns seen (`session.user`), for that limit and `source_turn`.
+    turns: std::sync::atomic::AtomicU64,
 }
 
 impl Plugin for TasksPlugin {
@@ -797,7 +977,14 @@ impl Plugin for TasksPlugin {
             home: self.home.clone(),
             factory: self.factory,
             last: Mutex::new(String::new()),
+            proposals: Mutex::new((0, 0)),
+            turns: std::sync::atomic::AtomicU64::new(0),
         });
+        let s = Arc::clone(&shared);
+        ctx.on("session.user", move |_| {
+            s.turns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            async {}
+        })?;
         let s = Arc::clone(&shared);
         ctx.on("subagent.started", move |e| {
             let s = Arc::clone(&s);
@@ -1002,6 +1189,110 @@ impl Shared {
             t.note = Some(why);
             if let Err(error) = self.put(&mut t) {
                 tracing::warn!(%error, id, "tasks: could not record why it stopped");
+            }
+        }
+    }
+
+    /// The git root of this session's workspace, or the workspace.
+    fn repo(&self) -> Option<PathBuf> {
+        let root = git(&self.workspace, &["rev-parse", "--show-toplevel"]).ok();
+        Some(root.map_or_else(|| self.workspace.clone(), PathBuf::from))
+    }
+
+    /// The turn running now (1-based; 0 before the first).
+    fn turn(&self) -> u64 {
+        self.turns.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `task.propose` (ADR 0032 decisions 2 and 3).
+    fn propose(&self, input: &Value) -> Result<Value, String> {
+        let text = |k: &str| {
+            input[k]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+        };
+        let title = text("title").ok_or("needs `title`")?;
+        let context =
+            text("context").ok_or("needs `context`: what you saw, where, and why it matters")?;
+        let category = match input["category"].as_str() {
+            Some(c) => Category::parse(c).ok_or_else(|| {
+                format!("category is regression, finding, follow_up or idea, not {c:?}")
+            })?,
+            None => return Err("needs `category`: regression, finding, follow_up or idea".into()),
+        };
+        let turn = self.turn();
+        {
+            let mut counted = self
+                .proposals
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if counted.0 != turn {
+                *counted = (turn, 0);
+            }
+            if counted.1 >= MAX_PROPOSALS {
+                return Err(format!(
+                    "{MAX_PROPOSALS} todos proposed this turn already: that is the limit. Mention anything else in your answer."
+                ));
+            }
+            counted.1 += 1;
+        }
+        let repo = match text("repo") {
+            Some(r) => {
+                let p = PathBuf::from(&r);
+                let p = if p.is_absolute() {
+                    p
+                } else {
+                    self.workspace.join(p)
+                };
+                Some(git(&p, &["rev-parse", "--show-toplevel"]).map_or(p, PathBuf::from))
+            }
+            None => self.repo(),
+        };
+        let todo = Task {
+            id: format!("todo-{}", &uuid::Uuid::now_v7().simple().to_string()[20..]),
+            title: title.chars().take(120).collect(),
+            kind: Kind::Todo,
+            status: Status::Proposed,
+            session: self.session.clone(),
+            repo,
+            context,
+            prompt: text("prompt"),
+            category: Some(category),
+            source_turn: (turn > 0).then_some(turn),
+            ..Task::default()
+        };
+        match propose(&self.store.all(), todo, Utc::now()) {
+            Proposed::New(mut t) => {
+                self.put(&mut t)?;
+                let _ = self.ctx.emit(
+                    "task.proposed",
+                    json!({ "id": t.id, "title": t.title, "category": t.category, "repo": t.repo }),
+                );
+                Ok(json!({ "id": t.id, "status": "proposed" }))
+            }
+            Proposed::Merged(mut t) => {
+                self.put(&mut t)?;
+                let _ = self.ctx.emit(
+                    "task.proposed",
+                    json!({ "id": t.id, "title": t.title, "merged": true, "occurrences": t.occurrences }),
+                );
+                Ok(
+                    json!({ "id": t.id, "status": t.status, "merged": true, "occurrences": t.occurrences,
+                           "note": "an open todo with this title exists; your context was added to it" }),
+                )
+            }
+            Proposed::Denied(t) => {
+                let reason = t
+                    .resolution
+                    .as_ref()
+                    .and_then(|r| r.reason.clone())
+                    .unwrap_or_else(|| "no reason given".into());
+                Err(format!(
+                    "denied before: {reason} (todo {}). Don't propose it again.",
+                    t.id
+                ))
             }
         }
     }
@@ -1405,11 +1696,20 @@ fn specs() -> Value {
     json!([
         { "name": "task.add", "description": "Track a piece of your own work in the user's task list (pending until task.done). Subagent runs are tracked on their own.",
           "input_schema": { "type": "object", "properties": { "title": { "type": "string" } }, "required": ["title"] } },
+        { "name": "task.propose", "description": "Propose work for later as a todo in the user's task list, for a person to start, research or deny: a failure unrelated to your task (a test that fails for other reasons, a regression), work the user set aside, or a follow-up you would otherwise only mention at the end. Not for the task in hand. Give what you saw and where (files, test names, short log excerpts) in `context`, and a ready-to-run `prompt` for the session that will do it. At most 3 per turn; a todo already open with the same title is merged, and one the user denied is not proposed again.",
+          "input_schema": { "type": "object", "properties": {
+              "title": { "type": "string", "description": "Short and specific, e.g. \"apple_sandbox_end_to_end times out under load\"." },
+              "context": { "type": "string", "description": "Markdown, up to 4 KB: what was seen, where, why it matters." },
+              "prompt": { "type": "string", "description": "The prompt a new session would start from." },
+              "category": { "enum": ["regression", "finding", "follow_up", "idea"] },
+              "repo": { "type": "string", "description": "The repo it is for (default: this session's workspace's)." } },
+            "required": ["title", "context", "category"] } },
         { "name": "task.done", "description": "Mark a task you added as done (or failed), with a one-line summary.",
           "input_schema": { "type": "object", "properties": { "id": { "type": "string" }, "summary": { "type": "string" }, "failed": { "type": "boolean" } }, "required": ["id"] } },
-        { "name": "task.list", "description": "Your task list: the tasks this session added and its subagents' work, with status, branch and files. Done subagent branches wait for a merge. `all: true` adds other sessions' tasks, marked with their session: those are not yours to continue unless the user asks.",
+        { "name": "task.list", "description": "Your task list: the tasks this session added and its subagents' work, with status, branch and files. Done subagent branches wait for a merge. `all: true` adds other sessions' tasks, marked with their session: those are not yours to continue unless the user asks. `todos: true` lists the open todos (proposed or being researched) for this workspace's repo instead.",
           "input_schema": { "type": "object", "properties": {
-              "all": { "type": "boolean", "description": "Also list other sessions' tasks (default false)." } } } },
+              "all": { "type": "boolean", "description": "Also list other sessions' tasks (default false)." },
+              "todos": { "type": "boolean", "description": "List open todos for this repo (default false)." } } } },
         { "name": "task.merge", "description": "Merge a done task's branch into the main checkout's branch (fast-forward, or a merge commit when there are no conflicts), then remove its worktree and branch. In a repo with an eval gate the gate runs first. A human must approve.",
           "input_schema": id, "requires_approval": true },
         { "name": "task.discard", "description": "Delete a task's worktree and branch, dropping work that was not merged. A human must approve.",
@@ -1451,7 +1751,11 @@ impl Tools {
                 s.put(&mut task)?;
                 Ok(json!({ "id": task.id, "status": task.status }))
             }
+            "task.list" if input["todos"] == true => {
+                Ok(todo_list(s.store.all(), s.repo().as_deref()))
+            }
             "task.list" => Ok(list(s.store.all(), &s.session, input["all"] == true)),
+            "task.propose" => s.propose(input),
             "task.merge" => {
                 let id = input["id"].as_str().ok_or("needs `id`")?;
                 s.merge(id)
@@ -1666,6 +1970,142 @@ impl ServiceObj for TasksService {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    fn todo(title: &str, repo: &str, status: Status) -> Task {
+        Task {
+            id: format!("todo-{}", normal_title(title).replace(' ', "-")),
+            title: title.into(),
+            kind: Kind::Todo,
+            status,
+            session: "s1".into(),
+            repo: Some(PathBuf::from(repo)),
+            context: "seen in test.sh".into(),
+            category: Some(Category::Regression),
+            occurrences: 1,
+            ..Task::default()
+        }
+    }
+
+    #[test]
+    fn a_proposal_is_new_merged_into_an_open_one_or_denied_before() {
+        let now = Utc::now();
+        let new = propose(
+            &[],
+            todo("Sandbox test times out", "/r", Status::Proposed),
+            now,
+        );
+        let Proposed::New(t) = new else {
+            panic!("{new:?}")
+        };
+        assert_eq!(t.occurrences, 1);
+        // Same title (case and punctuation aside), same repo, open: merged.
+        let open = todo("Sandbox test times out", "/r", Status::Proposed);
+        let mut again = todo("sandbox test: times out!", "/r", Status::Proposed);
+        again.context = "again, under load".into();
+        again.prompt = Some("fix it".into());
+        let Proposed::Merged(m) = propose(std::slice::from_ref(&open), again.clone(), now) else {
+            panic!("not merged")
+        };
+        assert_eq!((m.id.as_str(), m.occurrences), (open.id.as_str(), 2));
+        assert!(m.context.starts_with("seen in test.sh") && m.context.contains("### Seen again"));
+        assert!(m.context.ends_with("again, under load"));
+        assert_eq!(
+            m.prompt.as_deref(),
+            Some("fix it"),
+            "a prompt fills an empty one"
+        );
+        // Another repo, or a closed one: a new todo.
+        assert!(matches!(
+            propose(
+                std::slice::from_ref(&open),
+                todo("Sandbox test times out", "/other", Status::Proposed),
+                now
+            ),
+            Proposed::New(_)
+        ));
+        let done = todo("Sandbox test times out", "/r", Status::Accepted);
+        assert!(matches!(
+            propose(&[done], again.clone(), now),
+            Proposed::New(_)
+        ));
+        // Denied: answered, not filed.
+        let mut denied = todo("Sandbox test times out", "/r", Status::Denied);
+        denied.resolution = Some(Resolution {
+            action: "deny".into(),
+            reason: Some("flaky host".into()),
+            ..Resolution::default()
+        });
+        let Proposed::Denied(d) = propose(&[denied], again, now) else {
+            panic!("not denied")
+        };
+        assert_eq!(d.resolution.unwrap().reason.as_deref(), Some("flaky host"));
+    }
+
+    #[test]
+    fn long_context_is_cut_with_a_marker() {
+        let mut t = todo("Big", "/r", Status::Proposed);
+        t.context = "é".repeat(5_000);
+        let Proposed::New(t) = propose(&[], t, Utc::now()) else {
+            panic!()
+        };
+        assert!(t.context.len() < MAX_CONTEXT + 100);
+        assert!(
+            t.context.contains("[... context cut at 4096 bytes"),
+            "{}",
+            &t.context[t.context.len() - 80..]
+        );
+    }
+
+    #[test]
+    fn categories_and_titles_normalise() {
+        assert_eq!(Category::parse("follow-up"), Some(Category::FollowUp));
+        assert_eq!(Category::parse("Regression"), Some(Category::Regression));
+        assert_eq!(Category::parse("chore"), None);
+        assert_eq!(
+            normal_title("  Fix: the `tasks` panel!! "),
+            "fix the tasks panel"
+        );
+    }
+
+    #[test]
+    fn todo_list_shows_open_todos_for_the_repo_newest_first() {
+        let mut a = todo("A", "/r", Status::Proposed);
+        a.created = Some(Utc::now() - chrono::Duration::minutes(5));
+        let mut b = todo("B", "/r", Status::Researching);
+        b.created = Some(Utc::now());
+        let c = todo("C", "/other", Status::Proposed);
+        let d = todo("D", "/r", Status::Denied);
+        let mut e = todo("E", "/r", Status::Proposed);
+        e.kind = Kind::Agent;
+        let v = todo_list(vec![a, b, c, d, e], Some(Path::new("/r")));
+        let titles: Vec<&str> = v["todos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["title"].as_str())
+            .collect();
+        assert_eq!(titles, ["B", "A"]);
+        assert_eq!(v["todos"][0]["status"], "researching");
+    }
+
+    #[test]
+    fn old_task_files_still_load() {
+        let old = r#"{"id": "sub-1", "title": "t", "kind": "subagent", "status": "done", "session": "s"}"#;
+        let t: Task = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            (t.kind, t.status, t.occurrences),
+            (Kind::Subagent, Status::Done, 0)
+        );
+        assert!(t.context.is_empty() && t.category.is_none() && t.resolution.is_none());
+        let todo: Task = serde_json::from_str(
+            r#"{"id": "todo-1", "title": "t", "kind": "todo", "status": "proposed", "category": "follow_up", "context": "c"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (todo.kind, todo.category),
+            (Kind::Todo, Some(Category::FollowUp))
+        );
+    }
 
     fn sh(dir: &Path, script: &str) {
         let ok = std::process::Command::new("sh")

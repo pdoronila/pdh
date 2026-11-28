@@ -14,7 +14,7 @@ use common::mock_profile;
 use pdh_client::pdh_protocol::{self as proto, Event, Notice};
 use pdh_client::{Client, Notices};
 use pdh_daemon::server::{Daemon, DaemonConfig, ServeOptions};
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const TOKEN: &str = "test-token";
@@ -289,4 +289,134 @@ async fn a_branch_merged_elsewhere_is_marked_merged_and_cleaned_up() {
         .unwrap();
     assert!(branches.stdout.is_empty(), "and its branch");
     daemon.shutdown().await;
+}
+
+/// ADR 0032 phase 1: `task.propose` files todos for the session's repo, at
+/// most 3 a turn; a repeat merges into the open todo; a denied title is
+/// answered "denied before"; `task.list {todos}` lists the open ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_propose_todos_with_limits_merging_and_denied_before() {
+    let home = TempDir::new().unwrap();
+    let ws = home.path().join("repo");
+    std::fs::create_dir_all(ws.join(".pdh")).unwrap();
+    sh(
+        &ws,
+        "git init -q -b main && echo a>a && git add . && git commit -qm init",
+    );
+    let propose = |title: &str| {
+        json!({ "name": "task.propose", "input": { "title": title, "category": "regression",
+                 "context": format!("{title}: seen in test.sh"), "prompt": "Fix it." } })
+    };
+    let script = json!({ "responses": [
+        { "text": "filing", "tool_calls": [propose("one"), propose("two"), propose("three"), propose("four")] },
+        { "text": "filed" },
+        { "text": "again", "tool_calls": [propose("One!"), propose("denied idea"),
+            { "name": "task.list", "input": { "todos": true } }] },
+        { "text": "done" },
+    ] });
+    std::fs::write(ws.join(".pdh/mock-fix.json"), script.to_string()).unwrap();
+    let base = mock_profile(home.path());
+    let patch = home.path().join("tasks.patch.toml");
+    std::fs::write(
+        &patch,
+        format!(
+            "[[plugin]]\nslot = \"tasks\"\nnative = \"tasks\"\nconfig = {{ home = {:?} }}\n\n[[plugin]]\nslot = \"policy\"\nconfig = {{ rules = [{{ tool = \"task.*\", action = \"allow\" }}] }}\n",
+            home.path().display().to_string()
+        ),
+    )
+    .unwrap();
+    let composed = pdh_daemon::profile::compose(&base, home.path(), &[patch]).unwrap();
+    let profile = home.path().join("effective-tasks.toml");
+    std::fs::write(&profile, toml::to_string(&composed.profile).unwrap()).unwrap();
+    // A denied todo with the title proposed in turn 2.
+    let store = pdh_daemon::tasks::Store::new(home.path());
+    let repo = std::fs::canonicalize(&ws).unwrap();
+    let mut denied = pdh_daemon::tasks::Task {
+        id: "todo-denied".into(),
+        title: "Denied idea".into(),
+        kind: pdh_daemon::tasks::Kind::Todo,
+        status: pdh_daemon::tasks::Status::Denied,
+        repo: Some(repo.clone()),
+        resolution: Some(pdh_daemon::tasks::Resolution {
+            action: "deny".into(),
+            reason: Some("not worth it".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    store.put(&mut denied).unwrap();
+
+    let log = home.path().join("s.jsonl");
+    let session = pdh_daemon::Session::start(pdh_daemon::SessionOptions {
+        profile,
+        workspace: ws.clone(),
+        log_path: log.clone(),
+        resume: false,
+        approvals: pdh_daemon::Approvals::Always(true),
+        transcript: None,
+        redaction_key: Some([1; 32]),
+        replay: None,
+        session_id: None,
+        env: Default::default(),
+        layers: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        session.run_turn("file them").await.unwrap()["text"],
+        "filed"
+    );
+    assert_eq!(session.run_turn("and again").await.unwrap()["text"], "done");
+    session.shutdown().await.unwrap();
+
+    let events = common::events_hydrated(&log);
+    let results: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.topic == "session.tool_result")
+        .map(|e| &e.payload)
+        .collect();
+    assert_eq!(results.len(), 7);
+    for r in &results[..3] {
+        assert_eq!(r["is_error"], false, "{r}");
+        assert_eq!(r["output"]["status"], "proposed", "{r}");
+    }
+    assert_eq!(results[3]["is_error"], true);
+    assert!(
+        results[3]["output"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("3 todos proposed this turn")
+    );
+    // Turn 2: a new turn, a new allowance; "One!" merges into "one".
+    assert_eq!(results[4]["output"]["merged"], true, "{}", results[4]);
+    assert_eq!(results[4]["output"]["occurrences"], 2);
+    let denied_msg = results[5]["output"]["message"].as_str().unwrap();
+    assert!(
+        denied_msg.contains("denied before: not worth it"),
+        "{denied_msg}"
+    );
+    let listed: Vec<&str> = results[6]["output"]["todos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["title"].as_str())
+        .collect();
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    assert!(listed.contains(&"one") && !listed.contains(&"Denied idea"));
+
+    let proposed = events.iter().filter(|e| e.topic == "task.proposed").count();
+    assert_eq!(proposed, 4, "three new and one merge");
+    let todos: Vec<pdh_daemon::tasks::Task> = store
+        .all()
+        .into_iter()
+        .filter(|t| {
+            t.kind == pdh_daemon::tasks::Kind::Todo
+                && t.status == pdh_daemon::tasks::Status::Proposed
+        })
+        .collect();
+    assert_eq!(todos.len(), 3);
+    let one = todos.iter().find(|t| t.title == "one").unwrap();
+    assert_eq!(one.repo.as_deref(), Some(repo.as_path()));
+    assert_eq!((one.occurrences, one.source_turn), (2, Some(1)));
+    assert_eq!(one.prompt.as_deref(), Some("Fix it."));
 }
