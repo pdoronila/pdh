@@ -32,7 +32,12 @@
 //!   (default `turn`) goes to the provider and into `model.routed` and
 //!   `model.cost`.
 //! - **After each response** `model.cost {provider, model, agent, usage,
-//!   dollars}`, priced by `model-catalog@1` (null when unpriced).
+//!   dollars, price_source}`, priced by `model-catalog@1` at API rates
+//!   (Claude on the plan too; null when unpriced). `price_source` is where
+//!   the price came from (`shipped`, `live`, `slot config`, a reference
+//!   price; null without a catalog).
+//! - A budget with only `tokens` never limits dollars: dollar limits are
+//!   unlimited unless set.
 //! - **Budgets:** `budget` (this agent) and `session_budget` (the session,
 //!   including what subagents report in `subagent.finished`). Over budget,
 //!   the router asks a human (`tool-registry@1` `ask`, a guarded approval
@@ -631,15 +636,18 @@ impl Router {
         .collect()
     }
 
-    async fn price(&self, provider: &str, model: &str, usage: &Value) -> Option<f64> {
-        let v = call_async(
+    /// The call's dollars and where its price came from.
+    async fn price(&self, provider: &str, model: &str, usage: &Value) -> (Option<f64>, Value) {
+        match call_async(
             "model-catalog@1",
             "price",
             json!({ "provider": provider, "model": model, "usage": usage }),
         )
         .await
-        .ok()?;
-        v["dollars"].as_f64()
+        {
+            Ok(v) => (v["dollars"].as_f64(), v["source"].clone()),
+            Err(_) => (None, Value::Null),
+        }
     }
 
     /// The models to try, in order: the caller's `route`, the codemax
@@ -723,11 +731,12 @@ impl Router {
                     let response: Value =
                         serde_json::from_str(&text).unwrap_or(Value::String(text));
                     let usage = response["usage"].clone();
-                    let dollars = self.price(&provider, &model, &usage).await;
+                    let (dollars, price_source) = self.price(&provider, &model, &usage).await;
                     let cost = emit(
                         "model.cost",
                         json!({ "provider": provider, "model": model, "agent": self.settings.agent,
-                                "purpose": purpose, "usage": usage, "dollars": dollars }),
+                                "purpose": purpose, "usage": usage, "dollars": dollars,
+                                "price_source": price_source }),
                         Some(routed),
                     )?;
                     let day = self
@@ -834,6 +843,19 @@ mod tests {
         assert_eq!(b.over(25, 0.0).unwrap()["tokens"], 25);
         assert_eq!(human(10_000_000), "10.0M");
         assert_eq!(human(450_123), "450k");
+    }
+
+    #[test]
+    fn a_tokens_only_budget_never_limits_dollars() {
+        let b = Budget::from(&json!({ "tokens": 1_000 }));
+        assert!(b.is_set());
+        assert_eq!(b.dollars, None);
+        assert!(b.over(999, 1e9).is_none());
+        assert!(b.over(1_000, 0.0).is_some());
+        // Nothing set: no limit at all.
+        let none = Budget::from(&Value::Null);
+        assert!(!none.is_set());
+        assert!(none.over(u64::MAX, f64::MAX).is_none());
     }
 
     #[test]
