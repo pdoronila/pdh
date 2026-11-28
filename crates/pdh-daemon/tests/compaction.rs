@@ -245,3 +245,116 @@ config = { strategy = "truncate", context_window = 1000000, threshold = 0.75, ma
         "{compactions:?}"
     );
 }
+
+/// ADR 0031 decision 4: past `trim_at`, old big tool results leave the
+/// model's view as stubs without a model call; the log keeps them, a
+/// resumed session refolds to the same view, and a replay is identical.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_tool_results_are_trimmed_without_a_model_call() {
+    let ws = workspace("sample-repo");
+    std::fs::write(
+        ws.path().join("big.txt"),
+        "data line for the long task\n".repeat(200),
+    )
+    .unwrap();
+    let mut responses = Vec::new();
+    for i in 1..=5 {
+        responses.push(json!({ "text": format!("reading {i}"), "tool_calls": [{ "name": "fs.read", "input": { "path": "big.txt" } }] }));
+        responses.push(json!({ "text": format!("read {i}") }));
+    }
+    std::fs::write(
+        ws.path().join(".pdh/trim.json"),
+        json!({ "responses": responses }).to_string(),
+    )
+    .unwrap();
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("s.jsonl");
+    // Compaction stays out of the way (a big window); trimming starts at
+    // 2,000 tokens and keeps the last 2 turns' results.
+    let compactor = r#"
+[[plugin]]
+slot = "compactor"
+wasm = "../plugins-dist/compactor"
+config = { strategy = "truncate", context_window = 1000000, max_context_tokens = 1000000, trim_at = 2000, trim_after_turns = 2, trim_min_bytes = 1024 }
+"#;
+    let profile = profile(dir.path(), ".pdh/trim.json", compactor);
+    let session = start(&profile, ws.path(), &log, false).await;
+    for i in 1..=4 {
+        let out = session
+            .run_turn(&format!("Read big.txt ({i})"))
+            .await
+            .unwrap();
+        assert_eq!(out["text"], format!("read {i}"), "{out}");
+    }
+    session.shutdown().await.unwrap();
+
+    let events = events_hydrated(&log);
+    let trims: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.topic == "context.trimmed")
+        .map(|e| &e.payload)
+        .collect();
+    assert!(!trims.is_empty(), "the context passed trim_at");
+    assert!(
+        !events.iter().any(|e| e.topic == "context.compacted"),
+        "trimming, not compaction"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.topic == "model.request" && e.payload["purpose"] == "compaction"),
+        "no model call"
+    );
+    let first = &trims[0]["trimmed"][0];
+    assert!(
+        first["stub"]
+            .as_str()
+            .unwrap()
+            .starts_with("[trimmed: fs.read({\"path\":\"big.txt\"}) returned"),
+        "{first}"
+    );
+    // The last request has stubs for old reads and the whole recent ones.
+    let last = agent_requests(&events).pop().unwrap();
+    assert!(last.contains("[trimmed: fs.read"), "{last}");
+    assert!(
+        last.contains("data line for the long task"),
+        "recent reads stay"
+    );
+    // The log keeps every result whole.
+    let whole = events
+        .iter()
+        .filter(|e| {
+            e.topic == "session.tool_result"
+                && e.payload["output"]["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("data line"))
+        })
+        .count();
+    assert_eq!(whole, 4);
+    pdh_log::verify(&log).unwrap();
+
+    // A resumed session refolds to the same trimmed view.
+    let session = start(&profile, ws.path(), &log, true).await;
+    let out = session.run_turn("Read big.txt (5)").await.unwrap();
+    assert_eq!(out["text"], "read 5");
+    session.shutdown().await.unwrap();
+    let events = events_hydrated(&log);
+    let resumed = agent_requests(&events).pop().unwrap();
+    assert!(resumed.contains("[trimmed: fs.read"), "{resumed}");
+
+    // Replay re-feeds the turns and answers tools from the recording.
+    let out = TempDir::new().unwrap();
+    let report = pdh_daemon::replay::replay(pdh_daemon::replay::ReplayOptions {
+        original: log.clone(),
+        profile: Some(profile.clone()),
+        swaps: Vec::new(),
+        live_tools: false,
+        workspace: None,
+        session_dir: out.path().to_owned(),
+        approvals: Approvals::Always(true),
+        redaction_key: Some([1; 32]),
+    })
+    .await
+    .unwrap();
+    assert!(report.identical, "{}", report.diff);
+}

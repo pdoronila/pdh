@@ -81,6 +81,9 @@ pub struct Task {
     /// always use `coding`.
     pub mock_profile: String,
     pub max_steps: Option<u64>,
+    /// More user turns after `prompt`, in order (`follow_ups = [...]`): a
+    /// multi-turn task, such as ADR 0031's trimming fixture.
+    pub follow_ups: Vec<String>,
     /// Codemax (ADR 0029): Settings → Codemax values, and the plan model's
     /// script for the mock suite.
     pub codemax: Option<CodemaxTask>,
@@ -317,6 +320,12 @@ fn load_task(path: &Path, repo: &Path) -> Result<Task, DaemonError> {
         mock,
         mock_profile: t["mock_profile"].as_str().unwrap_or("mock").to_owned(),
         max_steps: t["max_steps"].as_u64(),
+        follow_ups: t["follow_ups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().map(str::to_owned))
+            .collect(),
         codemax,
         code_mode_on: code_mode.is_some(),
         code_mode,
@@ -936,6 +945,14 @@ impl RunCtx<'_> {
             Ok(session) => {
                 if let Err(e) = session.run_turn(&task.prompt).await {
                     error = Some(e.to_string());
+                }
+                for text in &task.follow_ups {
+                    if error.is_some() {
+                        break;
+                    }
+                    if let Err(e) = session.run_turn(text).await {
+                        error = Some(e.to_string());
+                    }
                 }
                 // What the guard queued (reviews, fixes), as the daemon's
                 // queue would run it.
@@ -1694,6 +1711,7 @@ mod tests {
             mock: Some(json!([])),
             mock_profile: "mock".into(),
             max_steps: None,
+            follow_ups: Vec::new(),
             codemax: None,
             code_mode: None,
             code_mode_on: on,

@@ -1,0 +1,50 @@
+{
+  "responses": [
+    {
+      "text": "Reading ops.sh in two ranges.",
+      "tool_calls": [
+        { "name": "fs.read", "input": { "path": "ops.sh", "offset": 1, "limit": 1000 } },
+        { "name": "fs.read", "input": { "path": "ops.sh", "offset": 1001, "limit": 1000 } }
+      ]
+    },
+    { "text": "ops.sh defines op_0001 to op_3000; each adds its number to its argument." },
+    {
+      "text": "Running the tests.",
+      "tool_calls": [
+        { "name": "fs.read", "input": { "path": "ops.sh", "offset": 2001, "limit": 1000 } },
+        { "name": "shell.exec", "input": { "cmd": "sh test.sh" } }
+      ]
+    },
+    { "text": "sum_to 4 and sum_to 10 fail: it stops one short." },
+    {
+      "text": "Reading the start and the end again.",
+      "tool_calls": [
+        { "name": "fs.read", "input": { "path": "ops.sh", "offset": 1, "limit": 1000 } },
+        { "name": "fs.read", "input": { "path": "ops.sh", "offset": 2001, "limit": 1000 } }
+      ]
+    },
+    { "text": "op_0042 adds 42; the last ops follow the same pattern." },
+    {
+      "text": "Reading the middle again.",
+      "tool_calls": [
+        { "name": "fs.read", "input": { "path": "ops.sh", "offset": 1001, "limit": 1000 } },
+        { "name": "fs.read", "input": { "path": "ops.sh", "offset": 1, "limit": 1000 } }
+      ]
+    },
+    { "text": "The middle matches too." },
+    {
+      "text": "Fixing the loop bound.",
+      "tool_calls": [
+        {
+          "name": "edit.replace",
+          "input": { "path": "calc.sh", "old": "while [ $i -lt $n ]", "new": "while [ $i -le $n ]" }
+        }
+      ]
+    },
+    {
+      "text": "Running the tests again.",
+      "tool_calls": [{ "name": "shell.exec", "input": { "cmd": "sh test.sh" } }]
+    },
+    { "text": "sum_to now includes n; sh test.sh passes." }
+  ]
+}

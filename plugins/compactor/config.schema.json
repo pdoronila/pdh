@@ -32,6 +32,25 @@
       "additionalProperties": { "type": "integer", "minimum": 256 },
       "description": "max_context_tokens per model, keyed provider/model (Settings → Models)."
     },
+    "trim": {
+      "type": "boolean",
+      "description": "Clear old tool results from the context without a model call (default true; ADR 0031)."
+    },
+    "trim_at": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Trim only once the context is above this many tokens (default 100000), or three quarters of the compaction limit when that is lower."
+    },
+    "trim_after_turns": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Keep the results of the last this many user turns (default 3)."
+    },
+    "trim_min_bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Keep results this size or smaller (default 2048 bytes)."
+    },
     "keep_messages": {
       "type": "integer",
       "minimum": 1,

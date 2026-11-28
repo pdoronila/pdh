@@ -1,0 +1,18 @@
+# Token numbers over several turns (ADR 0031 phases 3 and on): the
+# tokens-calc fixture worked on across five user turns, each reading large
+# ranges of ops.sh, so the context passes the compactor's trim_at (100k)
+# and old tool results get trimmed. `pdh eval run --task tokens-calc-long
+# --keep`, then `pdh log stats <session> --tokens`.
+[task]
+fixture = "evals/fixtures/tokens-calc"
+prompt = "Read through ops.sh: what does it define?"
+follow_ups = [
+  "Run the tests and tell me what fails.",
+  "Look at op_0042 and the last ops again.",
+  "Check the middle of ops.sh once more.",
+  "Now fix sum_to in calc.sh so test.sh passes.",
+]
+check = ["sh", "test.sh"]
+kind = "tokens"
+mock = "tokens-calc-long.mock.json"
+mock_profile = "mock-coding"

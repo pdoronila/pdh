@@ -7,6 +7,16 @@
 //! a model with a 1M window doesn't wait for 750k. `model_limits`
 //! (`{"provider/model": tokens}`, from Settings → Models) sets it per model.
 //!
+//! Before that, old tool results are trimmed without a model call (ADR 0031
+//! decision 4): once the context passes `trim_at` (default 100,000 tokens,
+//! or three quarters of the compaction limit when that is lower),
+//! every tool result older than the last `trim_after_turns` user turns
+//! (default 3) and larger than `trim_min_bytes` (default 2 KB) is replaced
+//! by a stub (tool, input, size, "call again to see it") in one
+//! `context.trimmed {trimmed: [{call_id, stub, bytes}], tokens_before,
+//! tokens_after}` event. Batches only start above `trim_at`, so the cached
+//! prefix stays the same between them. The log keeps the results.
+//!
 //! The loop calls `maybe_compact {force?, model?}` before each model request
 //! (`model`, `provider/model`: where the next request goes when that changed,
 //! a codemax handback; its window decides). Over
@@ -62,10 +72,137 @@ pub struct Settings {
     pub max_context_tokens: u64,
     /// `max_context_tokens` per `provider/model`.
     pub model_limits: std::collections::BTreeMap<String, u64>,
+    pub trim: Trim,
 }
 
 /// The default absolute trigger.
 pub const MAX_CONTEXT_TOKENS: u64 = 160_000;
+
+/// Tool-result trimming (ADR 0031 decision 4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Trim {
+    /// Off with `trim = false`.
+    pub on: bool,
+    /// Trim only once the context is above this many tokens.
+    pub at: u64,
+    /// Results in the last this many user turns are kept.
+    pub after_turns: usize,
+    /// Results this size or smaller (JSON bytes) are kept.
+    pub min_bytes: usize,
+}
+
+impl Trim {
+    /// Where trimming starts under a compaction `limit`: `at`, or three
+    /// quarters of the limit when that is lower, so a 128k-window model
+    /// (compacting at 96k) trims before it compacts.
+    pub fn threshold(&self, limit: u64) -> u64 {
+        self.at.min(limit / 4 * 3)
+    }
+
+    fn from_config(config: &Value) -> Self {
+        Self {
+            on: config["trim"].as_bool().unwrap_or(true),
+            at: config["trim_at"].as_u64().unwrap_or(100_000),
+            after_turns: config["trim_after_turns"].as_u64().unwrap_or(3) as usize,
+            min_bytes: config["trim_min_bytes"].as_u64().unwrap_or(2048) as usize,
+        }
+    }
+}
+
+/// Text a trimmed result starts with, so it is never trimmed twice.
+pub const TRIMMED: &str = "[trimmed:";
+
+/// A tool input in one line, cut at 160 characters.
+fn input_summary(input: &Value) -> String {
+    let text = match input {
+        Value::Object(o) if o.is_empty() => String::new(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    match text.char_indices().nth(160) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text,
+    }
+}
+
+/// The results to trim in `messages` under `trim`: `(call_id, stub,
+/// bytes)`, oldest first. Results inside the last `after_turns` user turns
+/// stay, as do small ones and those already trimmed.
+pub fn trim_candidates(messages: &[Value], trim: &Trim) -> Vec<(Value, String, usize)> {
+    let starts: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| is_turn_start(m))
+        .map(|(i, _)| i)
+        .collect();
+    if starts.len() <= trim.after_turns {
+        return Vec::new();
+    }
+    let keep_from = starts[starts.len() - trim.after_turns..]
+        .first()
+        .copied()
+        .unwrap_or(messages.len());
+    let mut calls: std::collections::HashMap<String, (String, Value)> = Default::default();
+    let mut out = Vec::new();
+    for m in &messages[..keep_from] {
+        for block in m["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("tool_call") => {
+                    if let Some(id) = block["call_id"].as_str() {
+                        calls.insert(
+                            id.to_owned(),
+                            (
+                                block["name"].as_str().unwrap_or("tool").to_owned(),
+                                block["input"].clone(),
+                            ),
+                        );
+                    }
+                }
+                Some("tool_result") => {
+                    let output = &block["output"];
+                    if output.as_str().is_some_and(|t| t.starts_with(TRIMMED)) {
+                        continue;
+                    }
+                    let bytes = match output {
+                        Value::String(t) => t.len(),
+                        other => other.to_string().len(),
+                    };
+                    if bytes <= trim.min_bytes {
+                        continue;
+                    }
+                    let id = block["call_id"].as_str().unwrap_or_default();
+                    let (name, input) = calls
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| ("tool".to_owned(), Value::Null));
+                    let args = input_summary(&input);
+                    let stub = format!(
+                        "{TRIMMED} {name}({args}) returned {bytes} bytes, cleared from the context to save tokens; call it again to see it]"
+                    );
+                    out.push((block["call_id"].clone(), stub, bytes));
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// `messages` with the `trimmed` results replaced by their stubs.
+pub fn apply_trim(messages: &[Value], trimmed: &[(Value, String, usize)]) -> Vec<Value> {
+    let mut out = messages.to_vec();
+    for m in &mut out {
+        for block in m["content"].as_array_mut().into_iter().flatten() {
+            if block["type"] != "tool_result" {
+                continue;
+            }
+            if let Some((_, stub, _)) = trimmed.iter().find(|(id, _, _)| *id == block["call_id"]) {
+                block["output"] = Value::String(stub.clone());
+            }
+        }
+    }
+    out
+}
 
 impl Settings {
     pub fn from_config(config: &Value) -> Self {
@@ -91,6 +228,7 @@ impl Settings {
                 .flatten()
                 .filter_map(|(k, v)| Some((k.clone(), v.as_u64()?.max(256))))
                 .collect(),
+            trim: Trim::from_config(config),
         }
     }
 
@@ -337,7 +475,7 @@ async fn maybe_compact(
         .filter_map(Value::as_u64)
         .collect();
     let last = &view["last_response"];
-    let tokens = estimate(&messages).max(last["input_tokens"].as_u64().unwrap_or(0));
+    let mut tokens = estimate(&messages).max(last["input_tokens"].as_u64().unwrap_or(0));
     let target = match model.and_then(|m| m.split_once('/')) {
         Some((provider, model)) => json!({ "provider": provider, "model": model }),
         None => last.clone(),
@@ -347,8 +485,38 @@ async fn maybe_compact(
         None => catalog_window(&target).await.unwrap_or(128_000),
     };
     let limit = settings.limit(&target, window);
+    let mut messages = messages;
+    let mut trimmed_note = None;
+    if settings.trim.on && !force && tokens > settings.trim.threshold(limit) {
+        let trimmed = trim_candidates(&messages, &settings.trim);
+        if !trimmed.is_empty() {
+            messages = apply_trim(&messages, &trimmed);
+            let after = estimate(&messages);
+            let bytes: usize = trimmed.iter().map(|(_, _, b)| b).sum();
+            host::emit(
+                "context.trimmed",
+                &json!({
+                    "trimmed": trimmed
+                        .iter()
+                        .map(|(id, stub, b)| json!({ "call_id": id, "stub": stub, "bytes": b }))
+                        .collect::<Vec<_>>(),
+                    "bytes": bytes,
+                    "tokens_before": tokens,
+                    "tokens_after": after,
+                })
+                .to_string(),
+            );
+            trimmed_note = Some(json!({ "results": trimmed.len(), "bytes": bytes,
+                                        "tokens_before": tokens, "tokens_after": after }));
+            tokens = after;
+        }
+    }
     if !force && tokens <= limit {
-        return Ok(json!({ "compacted": false, "tokens": tokens, "limit": limit }));
+        let mut out = json!({ "compacted": false, "tokens": tokens, "limit": limit });
+        if let Some(t) = trimmed_note {
+            out["trimmed"] = t;
+        }
+        return Ok(out);
     }
     let Some(cut) = cut_point(&messages, settings.keep_turns, settings.keep_messages) else {
         return Ok(
@@ -581,6 +749,78 @@ mod tests {
         assert_eq!(t.strategy, Strategy::Truncate);
         assert!((t.threshold - 1.0).abs() < f64::EPSILON);
         assert_eq!(s.max_context_tokens, MAX_CONTEXT_TOKENS);
+    }
+
+    fn call(id: &str, name: &str, input: Value) -> Value {
+        json!({ "role": "assistant", "content": [{ "type": "tool_call", "call_id": id, "name": name, "input": input }] })
+    }
+
+    fn result(id: &str, output: Value) -> Value {
+        json!({ "role": "tool", "content": [{ "type": "tool_result", "call_id": id, "output": output, "is_error": false }] })
+    }
+
+    /// Five turns, each reading a big file and running a small command.
+    fn turns() -> Vec<Value> {
+        let mut m = Vec::new();
+        for t in 1..=5 {
+            m.push(user(&format!("turn {t}")));
+            m.push(call(
+                &format!("r{t}"),
+                "fs.read",
+                json!({ "path": format!("f{t}.rs") }),
+            ));
+            m.push(result(
+                &format!("r{t}"),
+                json!({ "content": "x".repeat(5_000) }),
+            ));
+            m.push(call(
+                &format!("s{t}"),
+                "shell.exec",
+                json!({ "cmd": "true" }),
+            ));
+            m.push(result(
+                &format!("s{t}"),
+                json!({ "exit_code": 0, "output": "" }),
+            ));
+            m.push(json!({ "role": "assistant", "content": [{ "type": "text", "text": "ok" }] }));
+        }
+        m
+    }
+
+    #[test]
+    fn old_big_results_are_trimmed_recent_and_small_ones_kept() {
+        let trim = Settings::from_config(&json!({})).trim;
+        assert_eq!(
+            (trim.at, trim.after_turns, trim.min_bytes),
+            (100_000, 3, 2048)
+        );
+        let m = turns();
+        let cut = trim_candidates(&m, &trim);
+        let ids: Vec<&str> = cut.iter().map(|(id, _, _)| id.as_str().unwrap()).collect();
+        // Turns 1 and 2 are older than the last 3; only their reads are big.
+        assert_eq!(ids, ["r1", "r2"]);
+        let stub = &cut[0].1;
+        assert!(stub.starts_with(TRIMMED), "{stub}");
+        assert!(
+            stub.contains(r#"fs.read({"path":"f1.rs"}) returned 5014 bytes"#),
+            "{stub}"
+        );
+        assert!(stub.contains("call it again to see it"));
+        let after = apply_trim(&m, &cut);
+        assert_eq!(after[2]["content"][0]["output"], json!(stub));
+        assert_eq!(after[10], m[10], "turn 2's small result is kept");
+        assert_eq!(after[14], m[14], "turn 3's read is recent enough");
+        assert!(estimate(&after) < estimate(&m));
+        // Already trimmed: nothing more to do.
+        assert!(trim_candidates(&after, &trim).is_empty());
+        // Too few turns: nothing.
+        assert!(trim_candidates(&m[..18], &trim).is_empty());
+        let off = Settings::from_config(&json!({ "trim": false, "trim_at": 5 })).trim;
+        assert!(!off.on && off.at == 5);
+        // Before compaction: at 100k under Opus's 160k limit, at 72k under
+        // a 128k window's 96k.
+        assert_eq!(trim.threshold(160_000), 100_000);
+        assert_eq!(trim.threshold(96_000), 72_000);
     }
 
     #[test]

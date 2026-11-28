@@ -1,6 +1,7 @@
 //! `session-store@1` (world `service-plugin`): the transcript, folded from
 //! `session.user`, `session.assistant`, `session.tool_result`,
-//! `session.note`, `session.turn.cancelled` and `context.compacted` events.
+//! `session.note`, `session.turn.cancelled`, `context.compacted` and
+//! `context.trimmed` events (ADR 0031: old tool results replaced by stubs).
 //! A compaction only shrinks this view; the log keeps every event, and a
 //! resumed session refolds to the same view.
 //!
@@ -52,6 +53,7 @@ pub const TOPICS: &[&str] = &[
     "session.tool_result",
     "session.turn.cancelled",
     "context.compacted",
+    "context.trimmed",
     "model.response",
 ];
 
@@ -85,6 +87,11 @@ impl View {
         match event["topic"].as_str().unwrap_or_default() {
             "context.compacted" => {
                 self.compact(p);
+                self.last_response = None;
+                return;
+            }
+            "context.trimmed" => {
+                self.trim(p);
                 self.last_response = None;
                 return;
             }
@@ -203,6 +210,39 @@ impl View {
                 self.seqs.remove(i);
             } else {
                 i += 1;
+            }
+        }
+    }
+
+    /// `context.trimmed {trimmed: [{call_id, stub}]}`: those tool results'
+    /// outputs become their stubs.
+    fn trim(&mut self, p: &Value) {
+        let stubs: std::collections::HashMap<&str, &Value> = p["trimmed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| Some((t["call_id"].as_str()?, &t["stub"])))
+            .collect();
+        if stubs.is_empty() {
+            return;
+        }
+        for m in &mut self.messages {
+            let Some(blocks) = m["content"].as_array_mut() else {
+                continue;
+            };
+            let mut dropped_images = false;
+            for block in blocks.iter_mut() {
+                if block["type"] != "tool_result" {
+                    continue;
+                }
+                if let Some(stub) = block["call_id"].as_str().and_then(|id| stubs.get(id)) {
+                    block["output"] = (*stub).clone();
+                    dropped_images = true;
+                }
+            }
+            // A trimmed result's images go with it.
+            if dropped_images {
+                blocks.retain(|b| b["type"] != "image");
             }
         }
     }
@@ -547,6 +587,47 @@ mod tests {
         );
         assert_eq!(last["content"][1]["text"], "again");
         assert!(last.get("note").is_none());
+    }
+
+    #[test]
+    fn a_trim_replaces_those_results_with_their_stubs() {
+        let view = folded(&[
+            ev(1, "session.user", json!({ "text": "read" })),
+            ev(
+                2,
+                "session.assistant",
+                json!({ "tool_calls": [
+                { "call_id": "a", "name": "fs.read", "input": {} },
+                { "call_id": "b", "name": "fs.read", "input": {} }] }),
+            ),
+            ev(
+                3,
+                "session.tool_result",
+                json!({ "call_id": "a", "output": { "content": "big" } }),
+            ),
+            ev(
+                4,
+                "session.tool_result",
+                json!({ "call_id": "b", "output": { "content": "small" } }),
+            ),
+            ev(
+                5,
+                "model.response",
+                json!({ "usage": { "input_tokens": 900 } }),
+            ),
+            ev(
+                6,
+                "context.trimmed",
+                json!({ "trimmed": [{ "call_id": "a", "stub": "[trimmed: fs.read]" }] }),
+            ),
+        ]);
+        assert_eq!(
+            view.messages[2]["content"][0]["output"],
+            "[trimmed: fs.read]"
+        );
+        assert_eq!(view.messages[3]["content"][0]["output"]["content"], "small");
+        assert_eq!(view.seqs, [1, 2, 3, 4]);
+        assert!(view.last_response.is_none(), "the size reading is stale");
     }
 
     #[test]

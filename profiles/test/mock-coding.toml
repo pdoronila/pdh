@@ -50,6 +50,13 @@ native = "tool-registry"
 slot = "session"
 wasm = "../../plugins-dist/session-store"
 
+# As in coding, with truncate so it never needs a scripted summary; the
+# eval tasks stay far below its limits except tokens-calc-long (ADR 0031).
+[[plugin]]
+slot = "compactor"
+wasm = "../../plugins-dist/compactor"
+config = { strategy = "truncate", threshold = 0.75, keep_turns = 2 }
+
 [[plugin]]
 slot = "exec"
 native = "host-exec"
