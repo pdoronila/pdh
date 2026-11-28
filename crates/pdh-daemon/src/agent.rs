@@ -200,23 +200,59 @@ fn ensure_object(v: &mut Value) {
     }
 }
 
-/// Fills `key` on the router config from an agent's budget, field by field:
-/// fields already set (Settings → Budgets) are kept; an agent without the
-/// budget (`null`) leaves it as it is.
-fn fill_budget(obj: &mut serde_json::Map<String, Value>, key: &str, agent: &Value) {
-    let Some(from_agent) = agent.as_object() else {
+/// Overlays the user's Settings budgets (`$PDH_HOME/settings.toml`, see
+/// [`crate::user_settings::UserSettings::budgets`]) on the router slot, after
+/// the agent layer: for the budget objects (`budget`, `session_budget`,
+/// `daily_budget`) each field set in Settings replaces the slot's (the
+/// agent's fields Settings leaves unset stay); other keys (`ask_to_extend`)
+/// are replaced whole. A profile without the router is left as it is.
+pub fn overlay_settings_budgets(profile: &mut Profile, budgets: &Value) {
+    let Some(budgets) = budgets.as_object().filter(|b| !b.is_empty()) else {
         return;
     };
-    match obj.get_mut(key).and_then(Value::as_object_mut) {
-        Some(existing) => {
-            for (field, v) in from_agent {
-                existing.entry(field.clone()).or_insert_with(|| v.clone());
+    let Some(e) = profile.plugins.iter_mut().find(|e| e.slot == "model") else {
+        return;
+    };
+    let is_router = e.native.as_deref() == Some("router")
+        || e.wasm.as_ref().is_some_and(|w| w.ends_with("router"));
+    if !is_router {
+        return;
+    }
+    ensure_object(&mut e.config);
+    let Some(obj) = e.config.as_object_mut() else {
+        return;
+    };
+    for key in crate::user_settings::BUDGET_KEYS {
+        let Some(from_settings) = budgets.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        match (
+            from_settings.as_object(),
+            obj.get_mut(key).and_then(Value::as_object_mut),
+        ) {
+            (Some(fields), Some(existing)) => {
+                for (field, v) in fields {
+                    existing.insert(field.clone(), v.clone());
+                }
+            }
+            _ => {
+                obj.insert(key.into(), from_settings.clone());
             }
         }
-        None => {
-            obj.insert(key.into(), agent.clone());
-        }
     }
+}
+
+/// [`apply`], then [`overlay_settings_budgets`]: what every place that applies
+/// an agent to a session's profile calls, so a Settings limit survives any
+/// agent, subagent or switch.
+pub fn apply_with_settings(
+    profile: &mut Profile,
+    agent: &Agent,
+    settings_budgets: &Value,
+) -> Result<(), DaemonError> {
+    apply(profile, agent)?;
+    overlay_settings_budgets(profile, settings_budgets);
+    Ok(())
 }
 
 /// Applies `agent` to `profile` in place.
@@ -232,21 +268,31 @@ pub fn apply(profile: &mut Profile, agent: &Agent) -> Result<(), DaemonError> {
             }
             e.config["agent"] = json!(agent.name);
             if let Some(obj) = e.config.as_object_mut() {
-                // Budgets merge per field: what is already on the slot (the
-                // Settings layer, composed before agents) wins; the agent's
-                // values only fill the gaps.
-                fill_budget(obj, "budget", &agent.budget);
-                // Self-improvement: the task budget is the session budget
-                // (before the agent's own session_budget), plus a per-day
-                // ledger; the router refuses without them.
+                // Agent layers replace each other (the profile may already
+                // carry one: a subagent's parent, a switch). TOML has no
+                // null: an agent without a budget removes it. The user's
+                // Settings budgets go on last (`overlay_settings_budgets`).
+                match agent.budget.is_null() {
+                    true => obj.remove("budget"),
+                    false => obj.insert("budget".into(), agent.budget.clone()),
+                };
+                if !agent.session_budget.is_null() {
+                    obj.insert("session_budget".into(), agent.session_budget.clone());
+                }
+                // Self-improvement: the task budget is the session budget,
+                // plus a per-day ledger; the router refuses without them.
                 obj.remove("self_improvement");
+                obj.remove("daily_budget");
                 if agent.self_improvement() {
                     obj.insert("self_improvement".into(), json!(true));
                     obj.insert("ledger".into(), json!("self-improvement"));
-                    fill_budget(obj, "session_budget", &agent.task_budget);
+                    if !agent.task_budget.is_null() {
+                        obj.insert("session_budget".into(), agent.task_budget.clone());
+                    }
                 }
-                fill_budget(obj, "session_budget", &agent.session_budget);
-                fill_budget(obj, "daily_budget", &agent.daily_budget);
+                if !agent.daily_budget.is_null() {
+                    obj.insert("daily_budget".into(), agent.daily_budget.clone());
+                }
             }
         }
         _ if !agent.models.is_empty() => {
@@ -401,12 +447,20 @@ wasm = "/d/loop-react"
         load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agents/self-improve.toml")).unwrap()
     }
 
+    fn named(name: &str, budget: Value) -> Agent {
+        Agent {
+            name: name.into(),
+            budget,
+            ..Agent::default()
+        }
+    }
+
     #[test]
     fn self_improve_without_settings_budgets_has_tokens_only() {
         let agent = self_improve();
         assert!(agent.self_improvement());
         let mut p = router_profile("{ models = [\"c\"] }");
-        apply(&mut p, &agent).unwrap();
+        apply_with_settings(&mut p, &agent, &json!({})).unwrap();
         let cfg = router_cfg(&p);
         assert_eq!(cfg["self_improvement"], true);
         assert_eq!(cfg["session_budget"], json!({ "tokens": 10_000_000 }));
@@ -415,8 +469,9 @@ wasm = "/d/loop-react"
 
     #[test]
     fn settings_budget_fields_win_and_self_improve_fills_the_gaps() {
+        let settings = json!({ "daily_budget": { "dollars": 5.0 } });
         let mut p = router_profile("{ daily_budget = { dollars = 5.0 } }");
-        apply(&mut p, &self_improve()).unwrap();
+        apply_with_settings(&mut p, &self_improve(), &settings).unwrap();
         let cfg = router_cfg(&p);
         assert_eq!(
             cfg["daily_budget"],
@@ -424,26 +479,75 @@ wasm = "/d/loop-react"
         );
         assert_eq!(cfg["session_budget"], json!({ "tokens": 10_000_000 }));
         // A Settings field the agent also sets keeps the Settings value.
+        let settings = json!({ "daily_budget": { "tokens": 7 } });
         let mut p = router_profile("{ daily_budget = { tokens = 7 } }");
-        apply(&mut p, &self_improve()).unwrap();
+        apply_with_settings(&mut p, &self_improve(), &settings).unwrap();
         assert_eq!(router_cfg(&p)["daily_budget"], json!({ "tokens": 7 }));
     }
 
     #[test]
     fn default_agent_keeps_settings_budgets() {
-        let agent = Agent {
-            name: "default".into(),
-            ..Agent::default()
-        };
+        let settings = json!({
+            "budget": { "dollars": 1.0 },
+            "session_budget": { "tokens": 2, "dollars": 3.0 },
+            "daily_budget": { "dollars": 4.0 },
+            "ask_to_extend": false,
+        });
         let mut p = router_profile(
             "{ budget = { dollars = 1.0 }, session_budget = { tokens = 2, dollars = 3.0 }, daily_budget = { dollars = 4.0 } }",
         );
-        apply(&mut p, &agent).unwrap();
+        apply_with_settings(&mut p, &named("default", Value::Null), &settings).unwrap();
         let cfg = router_cfg(&p);
         assert_eq!(cfg["budget"], json!({ "dollars": 1.0 }));
         assert_eq!(cfg["session_budget"], json!({ "tokens": 2, "dollars": 3.0 }));
         assert_eq!(cfg["daily_budget"], json!({ "dollars": 4.0 }));
+        assert_eq!(cfg["ask_to_extend"], false);
         assert!(cfg.get("self_improvement").is_none());
+    }
+
+    #[test]
+    fn a_later_agent_budget_replaces_an_earlier_one() {
+        let mut p = router_profile("{ models = [\"c\"] }");
+        apply(&mut p, &named("a", json!({ "tokens": 1 }))).unwrap();
+        apply(&mut p, &named("b", json!({ "tokens": 2 }))).unwrap();
+        assert_eq!(router_cfg(&p)["budget"], json!({ "tokens": 2 }));
+    }
+
+    #[test]
+    fn an_agent_without_a_budget_clears_the_previous_one() {
+        let mut p = router_profile("{ models = [\"c\"] }");
+        apply(&mut p, &named("a", json!({ "tokens": 1 }))).unwrap();
+        apply(&mut p, &self_improve()).unwrap();
+        apply(&mut p, &named("default", Value::Null)).unwrap();
+        let cfg = router_cfg(&p);
+        assert!(cfg.get("budget").is_none());
+        assert!(cfg.get("daily_budget").is_none());
+        assert!(cfg.get("self_improvement").is_none());
+    }
+
+    #[test]
+    fn settings_dollars_survive_agent_layers() {
+        let settings = json!({ "daily_budget": { "dollars": 5.0 } });
+        // (a) A then B, each with a budget: B's tokens, Settings' dollars.
+        let mut p = router_profile("{ models = [\"c\"] }");
+        let a = Agent {
+            daily_budget: json!({ "tokens": 1 }),
+            ..named("a", json!({ "tokens": 1 }))
+        };
+        let b = Agent {
+            daily_budget: json!({ "tokens": 2 }),
+            ..named("b", json!({ "tokens": 2 }))
+        };
+        apply_with_settings(&mut p, &a, &settings).unwrap();
+        apply_with_settings(&mut p, &b, &settings).unwrap();
+        let cfg = router_cfg(&p);
+        assert_eq!(cfg["budget"], json!({ "tokens": 2 }));
+        assert_eq!(cfg["daily_budget"], json!({ "tokens": 2, "dollars": 5.0 }));
+        // (b) then the default agent: its budgets go, Settings' stay.
+        apply_with_settings(&mut p, &named("default", Value::Null), &settings).unwrap();
+        let cfg = router_cfg(&p);
+        assert!(cfg.get("budget").is_none());
+        assert_eq!(cfg["daily_budget"], json!({ "dollars": 5.0 }));
     }
 
     #[test]

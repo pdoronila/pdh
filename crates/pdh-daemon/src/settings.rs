@@ -254,7 +254,12 @@ pub fn compose(
     };
     let mut effective = composed.profile;
     if let Some(a) = &agent {
-        crate::agent::apply(&mut effective, a)?;
+        let budgets = if settings.safe {
+            serde_json::json!({})
+        } else {
+            crate::user_settings::UserSettings::load(home)?.budgets()
+        };
+        crate::agent::apply_with_settings(&mut effective, a, &budgets)?;
     }
     if settings.codemax {
         let picks = if settings.safe {
