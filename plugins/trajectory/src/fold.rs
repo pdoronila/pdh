@@ -722,6 +722,9 @@ impl Fold {
             ),
         }));
         children.push(self.timeline());
+        // The steps scroll on their own under the fixed toolbar, summary
+        // and timeline, following the newest (ADR 0033).
+        let mut steps = Vec::new();
         let visible: Vec<&Row> = self
             .rows
             .iter()
@@ -730,13 +733,13 @@ impl Fold {
             .collect();
         let skip = visible.len().saturating_sub(RENDER_ROWS);
         if skip > 0 || self.first_row > 0 {
-            children.push(json!({
+            steps.push(json!({
                 "type": "text",
                 "text": format!("{} earlier rows not shown", skip as u64 + self.first_row),
             }));
         }
         if visible.is_empty() {
-            children.push(json!({ "type": "text", "text": "No activity yet." }));
+            steps.push(json!({ "type": "text", "text": "No activity yet." }));
         }
         let mut last_turn = None;
         for r in visible.into_iter().skip(skip) {
@@ -746,7 +749,7 @@ impl Fold {
                 String::new()
             };
             last_turn = Some(r.turn);
-            children.push(json!({
+            steps.push(json!({
                 "type": "entry",
                 "tag": r.kind.tag(),
                 "tone": if r.error { "error" } else { r.kind.tone() },
@@ -757,6 +760,8 @@ impl Fold {
                 "meta": r.meta,
             }));
         }
+        children
+            .push(json!({ "type": "scroll", "id": "steps", "follow": "end", "children": steps }));
         json!({ "type": "panel", "title": "Trajectory", "children": children })
     }
 
@@ -1108,11 +1113,19 @@ mod tests {
         f
     }
 
-    fn entries(tree: &Value) -> Vec<(String, String, String, u64, String, String)> {
-        tree["children"]
+    /// The step rows: the children of the `steps` scroll region (ADR 0033).
+    fn steps(tree: &Value) -> Vec<Value> {
+        let region = tree["children"]
             .as_array()
-            .into_iter()
-            .flatten()
+            .and_then(|c| c.iter().find(|c| c["type"] == "scroll"))
+            .cloned()
+            .unwrap_or_default();
+        region["children"].as_array().cloned().unwrap_or_default()
+    }
+
+    fn entries(tree: &Value) -> Vec<(String, String, String, u64, String, String)> {
+        steps(tree)
+            .iter()
             .filter(|c| c["type"] == "entry")
             .map(|c| {
                 (
@@ -1162,9 +1175,9 @@ mod tests {
         );
         assert_eq!(rows[7].4, "Turn 2");
         assert_eq!(rows[8].2, "Turn failed: no key");
-        let detail = tree["children"]
-            .as_array()
-            .and_then(|c| c.iter().find(|c| c["tag"] == "TOOL"))
+        let detail = steps(&tree)
+            .iter()
+            .find(|c| c["tag"] == "TOOL")
             .map(|c| c["detail"].as_str().unwrap_or("").to_owned())
             .unwrap_or_default();
         assert!(
@@ -1172,6 +1185,29 @@ mod tests {
             "{detail}"
         );
         assert!(detail.contains("line two"));
+    }
+
+    /// Toolbar, summary and timeline stay outside the scroll region; the
+    /// rows (and the "earlier rows" note) are in `scroll {id: steps,
+    /// follow: end}`, last.
+    #[test]
+    fn rows_scroll_under_a_fixed_header() {
+        let tree = session().render();
+        let kinds: Vec<&str> = tree["children"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["type"].as_str())
+            .collect();
+        assert_eq!(kinds, ["toolbar", "text", "timeline", "scroll"]);
+        let region = &tree["children"][3];
+        assert_eq!(
+            (region["id"].as_str(), region["follow"].as_str()),
+            (Some("steps"), Some("end"))
+        );
+        assert!(steps(&tree).iter().all(|c| c["type"] == "entry"));
+        let empty = Fold::default().render();
+        assert_eq!(steps(&empty)[0]["text"], "No activity yet.");
     }
 
     #[test]
@@ -1444,9 +1480,9 @@ mod tests {
             (codemax[2].1.as_str(), codemax[2].5.as_str()),
             ("error", "1 finding")
         );
-        let detail = tree["children"]
-            .as_array()
-            .and_then(|c| c.iter().find(|c| c["tag"] == "CODEMAX"))
+        let detail = steps(&tree)
+            .iter()
+            .find(|c| c["tag"] == "CODEMAX")
             .map(|c| c["detail"].as_str().unwrap_or("").to_owned())
             .unwrap_or_default();
         assert!(

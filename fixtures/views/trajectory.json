@@ -1,6 +1,5 @@
 {
   "plugin": "pdh.ui.trajectory",
-  "view": "trajectory",
   "region": "main",
   "title": "Trajectory",
   "tree": {
@@ -106,97 +105,105 @@
         "type": "timeline"
       },
       {
-        "detail": "Fix the test\nplease",
-        "indent": 0,
-        "marker": "Turn 1",
-        "meta": "",
-        "tag": "USER",
-        "text": "Fix the test",
-        "tone": "user",
-        "type": "entry"
-      },
-      {
-        "detail": "System prompt · 2 sections · 315 tokens\npdh.prompt.base / persona: 15 tokens\npdh.prompt.rules / rules: 300 tokens",
-        "indent": 0,
-        "marker": "",
-        "meta": "",
-        "tag": "SYSTEM",
-        "text": "System prompt · 2 sections · 315 tokens",
-        "tone": "context",
-        "type": "entry"
-      },
-      {
-        "detail": "skill · pdh-self-hosting\n{\n  \"bytes\": 4096,\n  \"kind\": \"skill\",\n  \"name\": \"pdh-self-hosting\"\n}",
-        "indent": 0,
-        "marker": "",
-        "meta": "4.0 KB",
-        "tag": "CONTEXT",
-        "text": "skill · pdh-self-hosting",
-        "tone": "context",
-        "type": "entry"
-      },
-      {
-        "detail": "",
-        "indent": 0,
-        "marker": "",
-        "meta": "2.6s · 14.1k in · 8 out",
-        "tag": "ASSISTANT",
-        "text": "Reading it.",
-        "tone": "model",
-        "type": "entry"
-      },
-      {
-        "detail": "fs.read\ninput: {\"path\":\"a\"}\nstatus: ok\napproval requested: why · approved\n\nline one\nline two",
-        "indent": 1,
-        "marker": "",
-        "meta": "100ms",
-        "tag": "TOOL",
-        "text": "fs.read {\"path\":\"a\"} → line one",
-        "tone": "tool",
-        "type": "entry"
-      },
-      {
-        "detail": "agent.run\ninput: {\"task\":\"t\"}\nstatus: error\n\n{\n  \"$blob\": \"y\",\n  \"bytes\": 20000\n}",
-        "indent": 1,
-        "marker": "",
-        "meta": "2.0s",
-        "tag": "TOOL",
-        "text": "agent.run {\"task\":\"t\"} → error: [19.5 KB]",
-        "tone": "error",
-        "type": "entry"
-      },
-      {
-        "detail": "Do the thing\nin detail\n\nstatus: ok\n\ndone",
-        "indent": 2,
-        "marker": "",
-        "meta": "2.0s",
-        "tag": "SUBAGENT",
-        "text": "Do the thing",
-        "tone": "subagent",
-        "type": "entry"
-      },
-      {
-        "detail": "",
-        "indent": 0,
-        "marker": "Turn 2",
-        "meta": "",
-        "tag": "USER",
-        "text": "Again",
-        "tone": "user",
-        "type": "entry"
-      },
-      {
-        "detail": "",
-        "indent": 0,
-        "marker": "",
-        "meta": "",
-        "tag": "ERROR",
-        "text": "Turn failed: no key",
-        "tone": "error",
-        "type": "entry"
+        "children": [
+          {
+            "detail": "Fix the test\nplease",
+            "indent": 0,
+            "marker": "Turn 1",
+            "meta": "",
+            "tag": "USER",
+            "text": "Fix the test",
+            "tone": "user",
+            "type": "entry"
+          },
+          {
+            "detail": "System prompt · 2 sections · 315 tokens\npdh.prompt.base / persona: 15 tokens\npdh.prompt.rules / rules: 300 tokens",
+            "indent": 0,
+            "marker": "",
+            "meta": "",
+            "tag": "SYSTEM",
+            "text": "System prompt · 2 sections · 315 tokens",
+            "tone": "context",
+            "type": "entry"
+          },
+          {
+            "detail": "skill · pdh-self-hosting\n{\n  \"bytes\": 4096,\n  \"kind\": \"skill\",\n  \"name\": \"pdh-self-hosting\"\n}",
+            "indent": 0,
+            "marker": "",
+            "meta": "4.0 KB",
+            "tag": "CONTEXT",
+            "text": "skill · pdh-self-hosting",
+            "tone": "context",
+            "type": "entry"
+          },
+          {
+            "detail": "",
+            "indent": 0,
+            "marker": "",
+            "meta": "2.6s · 14.1k in · 8 out",
+            "tag": "ASSISTANT",
+            "text": "Reading it.",
+            "tone": "model",
+            "type": "entry"
+          },
+          {
+            "detail": "fs.read\ninput: {\"path\":\"a\"}\nstatus: ok\napproval requested: why · approved\n\nline one\nline two",
+            "indent": 1,
+            "marker": "",
+            "meta": "100ms",
+            "tag": "TOOL",
+            "text": "fs.read {\"path\":\"a\"} → line one",
+            "tone": "tool",
+            "type": "entry"
+          },
+          {
+            "detail": "agent.run\ninput: {\"task\":\"t\"}\nstatus: error\n\n{\n  \"$blob\": \"y\",\n  \"bytes\": 20000\n}",
+            "indent": 1,
+            "marker": "",
+            "meta": "2.0s",
+            "tag": "TOOL",
+            "text": "agent.run {\"task\":\"t\"} → error: [19.5 KB]",
+            "tone": "error",
+            "type": "entry"
+          },
+          {
+            "detail": "Do the thing\nin detail\n\nstatus: ok\n\ndone",
+            "indent": 2,
+            "marker": "",
+            "meta": "2.0s",
+            "tag": "SUBAGENT",
+            "text": "Do the thing",
+            "tone": "subagent",
+            "type": "entry"
+          },
+          {
+            "detail": "",
+            "indent": 0,
+            "marker": "Turn 2",
+            "meta": "",
+            "tag": "USER",
+            "text": "Again",
+            "tone": "user",
+            "type": "entry"
+          },
+          {
+            "detail": "",
+            "indent": 0,
+            "marker": "",
+            "meta": "",
+            "tag": "ERROR",
+            "text": "Turn failed: no key",
+            "tone": "error",
+            "type": "entry"
+          }
+        ],
+        "follow": "end",
+        "id": "steps",
+        "type": "scroll"
       }
     ],
     "title": "Trajectory",
     "type": "panel"
-  }
+  },
+  "view": "trajectory"
 }

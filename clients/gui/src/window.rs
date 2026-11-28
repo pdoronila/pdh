@@ -3346,6 +3346,12 @@ mod tests {
         );
         let main = cx.debug_bounds("main-view").expect("the trajectory");
         assert_eq!(main.origin, below_bar.origin, "in the transcript's place");
+        // The steps scroll on their own under the fixed toolbar, summary
+        // and timeline (ADR 0033).
+        let steps = cx
+            .debug_bounds("view-scroll-steps")
+            .expect("the steps region");
+        assert!(steps.origin.y > main.origin.y, "below the fixed header");
         assert!(
             h.root
                 .read_with(cx, |r, cx| r.composer.read(cx).text().is_empty()),

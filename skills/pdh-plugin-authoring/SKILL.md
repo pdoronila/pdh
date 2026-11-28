@@ -357,8 +357,12 @@ value}`, `list {items}`, `table {columns, rows}`, `diff`, `terminal {stream,
 text}`, `button {label, command, args}`, `form {fields, submit}`,
 `timeline {lanes: [{label, spans: [{start_ms, end_ms, tone, label}]}],
 total_ms}`, `entry {tag, tone, text, detail, indent, marker, meta}` (one
-log row; `detail` shows when it is expanded) and `toolbar {items: [{label,
-command, args, on}]}` (toggle chips that run commands like buttons). Tones
+log row; `detail` shows when it is expanded), `toolbar {items: [{label,
+command, args, on}]}` (toggle chips that run commands like buttons) and
+`scroll {id, follow, children}` (ADR 0033: in a `main` view's top panel,
+the nodes before it stay fixed and the region scrolls on its own; `follow:
+"end"` keeps the newest rows in view until the user scrolls up; `id` keys
+the scroll position; the TUI draws it inline). Tones
 are `user`, `context`, `model`, `tool`, `subagent` and `error`. Unknown
 types render as a placeholder. Place a view with `[ui.views.<id>] region =
 "right" | "bottom" | "status" | "main"`; `main` views are tabs beside the
