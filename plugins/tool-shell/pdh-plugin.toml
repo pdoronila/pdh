@@ -12,3 +12,6 @@ require = ["exec@1"]
 [capabilities]
 # WASI cannot spawn processes; this lets the plugin call exec@1 (ADR 0003).
 exec = true
+
+[config]
+schema = "config.schema.json"

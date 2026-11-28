@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "max_output_bytes": {
+      "type": "integer",
+      "minimum": 1024,
+      "description": "Most output shell.exec returns to the model (default 16384); a longer output keeps its start and end around a marker."
+    }
+  },
+  "additionalProperties": false
+}
