@@ -297,6 +297,33 @@ fn the_panels_tab_renders_a_view_tree_and_runs_its_button() {
     );
 }
 
+/// A scroll region (ADR 0033) draws its rows inline in the Panels tab, and
+/// its buttons stay selectable.
+#[test]
+fn a_scroll_region_draws_inline() {
+    let mut events = fixture();
+    let mut view = events.last().unwrap().clone();
+    view.seq += 1;
+    view.topic = "ui.view.updated".into();
+    view.payload = serde_json::json!({ "plugin": "p", "view": "v", "tree": {
+        "type": "panel", "title": "Steps", "children": [
+            { "type": "text", "text": "fixed header" },
+            { "type": "scroll", "id": "rows", "follow": "end", "children": [
+                { "type": "entry", "tag": "TOOL", "text": "step one" },
+                { "type": "button", "label": "Retry", "command": "retry" },
+            ] },
+        ] } });
+    events.push(view);
+    let mut app = app_with(&events);
+    app.tab = Tab::Panels;
+    app.focus = Focus::Main;
+    let s = screen(&app, 100, 30);
+    for want in ["fixed header", "[TOOL] step one", "Retry"] {
+        assert!(s.contains(want), "missing {want:?}:\n{s}");
+    }
+    assert!(!s.contains("unsupported"), "{s}");
+}
+
 /// The trajectory golden tree (region `main`, ADR 0017) shows in the Panels
 /// tab: timeline lanes, tagged rows and toolbar chips that run commands.
 #[test]

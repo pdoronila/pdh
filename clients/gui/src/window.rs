@@ -422,6 +422,8 @@ pub struct Root {
     anim_chat: Option<Instant>,
     /// Each running call's live-output box, by call id (`tool_view`).
     pub(crate) live_scroll: std::cell::RefCell<HashMap<String, ScrollHandle>>,
+    /// Scroll regions of views (ADR 0033), by `session/plugin/view#id`.
+    pub(crate) view_scroll: std::cell::RefCell<HashMap<String, crate::panels::ViewScroll>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -511,6 +513,7 @@ impl Root {
             tick,
             anim_chat: None,
             live_scroll: Default::default(),
+            view_scroll: Default::default(),
             home,
             cmds,
             sessions: Vec::new(),
@@ -666,6 +669,21 @@ impl Root {
             scroll_y: self.scroll.offset().y.into(),
             follow: self.follow,
             dialog: self.dialog.as_ref().map(|d| d.snapshot(cx)),
+            views: self
+                .view_scroll
+                .borrow()
+                .iter()
+                .map(|(k, s)| {
+                    let scroll_y = s.pending.unwrap_or_else(|| s.handle.offset().y.into());
+                    (
+                        k.clone(),
+                        crate::persist::ViewScrollState {
+                            scroll_y,
+                            follow: s.follow,
+                        },
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -686,6 +704,11 @@ impl Root {
     pub(crate) fn restore(&mut self, h: Handoff, window: &mut Window, cx: &mut Context<Self>) {
         self.drafts = h.drafts;
         self.follow = h.follow;
+        *self.view_scroll.borrow_mut() = h
+            .views
+            .into_iter()
+            .map(|(k, s)| (k, crate::panels::ViewScroll::restored(s)))
+            .collect();
         self.pending_scroll = (!h.follow).then_some(h.scroll_y);
         let shown = self
             .current
@@ -3166,6 +3189,101 @@ mod tests {
         paint(cx);
     }
 
+    /// A `main` view with a scroll region (ADR 0033): the nodes before it
+    /// stay put, the region follows new rows to the bottom, scrolling up
+    /// stops following (and "↓ Latest" shows), and Latest or reaching the
+    /// bottom resumes it.
+    #[gpui::test]
+    fn a_scroll_region_follows_new_rows_until_scrolled_up(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let tree = |rows: usize| {
+            let entries: Vec<serde_json::Value> = (0..rows)
+                .map(|i| json!({ "type": "entry", "tag": "TOOL", "text": format!("step {i}") }))
+                .collect();
+            json!({ "plugin": "p", "view": "v", "region": "main", "title": "Steps",
+                    "tree": { "type": "panel", "title": "Steps", "children": [
+                        { "type": "text", "text": "fixed header" },
+                        { "type": "scroll", "id": "rows", "follow": "end", "children": entries },
+                    ] } })
+        };
+        let mut seq = 100;
+        let mut show = |h: &mut Harness, cx: &mut VisualTestContext, rows: usize| {
+            seq += 1;
+            h.root.update(cx, |root, cx| {
+                root.apply(
+                    Update::Event("s".into(), event(seq, "ui.view.updated", tree(rows))),
+                    cx,
+                );
+            });
+            paint(cx);
+        };
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.switch_to("s", cx);
+        });
+        show(&mut h, cx, 80);
+        h.root.update(cx, |root, _| root.choose_main_tab(1));
+        paint(cx);
+        let key = crate::panels::view_scroll_key("s", "p", "v", "rows");
+        let state = |h: &Harness, cx: &mut VisualTestContext| {
+            h.root.read_with(cx, |r, _| {
+                let all = r.view_scroll.borrow();
+                let s = all.get(&key).expect("the region's state");
+                (
+                    s.follow,
+                    at_bottom(&s.handle),
+                    f32::from(s.handle.max_offset().height),
+                )
+            })
+        };
+        let region = cx
+            .debug_bounds("view-scroll-rows")
+            .expect("the scroll region");
+        let header = cx.debug_bounds("main-view").expect("the view");
+        assert!(region.origin.y > header.origin.y, "the header is above it");
+        paint(cx);
+        let (follow, bottom, max) = state(&h, cx);
+        assert!(
+            follow && bottom && max > 0.,
+            "following at the bottom: {follow} {bottom} {max}"
+        );
+        // New rows keep it at the bottom.
+        show(&mut h, cx, 120);
+        paint(cx);
+        let (follow, bottom, _) = state(&h, cx);
+        assert!(follow && bottom, "still following");
+        // Scrolling up stops following; "↓ Latest" shows.
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: region.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(400.))),
+            ..Default::default()
+        });
+        paint(cx);
+        let (follow, bottom, _) = state(&h, cx);
+        assert!(!follow && !bottom, "stopped following");
+        show(&mut h, cx, 130);
+        paint(cx);
+        assert!(!state(&h, cx).1, "new rows don't pull it down");
+        let latest = cx.debug_bounds("view-latest").expect("↓ Latest");
+        cx.simulate_click(latest.center(), Modifiers::none());
+        paint(cx);
+        paint(cx);
+        let (follow, bottom, _) = state(&h, cx);
+        assert!(follow && bottom, "Latest resumes following");
+        // A view without a scroll node renders as before (one scroll).
+        let mut plain = tree(3);
+        plain["tree"]["children"] = json!([{ "type": "text", "text": "just text" }]);
+        seq += 1;
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Event("s".into(), event(seq, "ui.view.updated", plain)),
+                cx,
+            );
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("main-view").is_some());
+    }
+
     /// The trajectory golden tree (region `main`, ADR 0017): a tab bar
     /// appears over the centre column; clicking "Trajectory" replaces the
     /// transcript (the composer stays), a chip runs its command, a row
@@ -3831,6 +3949,13 @@ mod tests {
                 patches: vec!["/p/a.toml".into()],
                 codemax: true,
             }),
+            views: HashMap::from([(
+                "s1/p/v#rows".to_owned(),
+                crate::persist::ViewScrollState {
+                    scroll_y: -60.,
+                    follow: false,
+                },
+            )]),
         }
     }
 
@@ -3856,6 +3981,12 @@ mod tests {
             assert_eq!(d.profile, Some("/p/coding.toml".into()));
             assert_eq!(d.agent.as_deref(), Some("planner"));
             assert_eq!(d.patches, [PathBuf::from("/p/a.toml")]);
+            let views = r.view_scroll.borrow();
+            let rows = &views["s1/p/v#rows"];
+            assert!(
+                !rows.follow && rows.pending == Some(-60.),
+                "a view region too"
+            );
         });
         // And what this window would hand on is the same again.
         h.root.update(cx, |r, cx| {

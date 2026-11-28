@@ -122,6 +122,15 @@ pub struct Handoff {
     pub follow: bool,
     /// The New session dialog, if it was open.
     pub dialog: Option<DialogState>,
+    /// Views' scroll regions (ADR 0033), by `session/plugin/view#id`.
+    pub views: HashMap<String, ViewScrollState>,
+}
+
+/// A scroll region's offset and whether it followed the end.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ViewScrollState {
+    pub scroll_y: f32,
+    pub follow: bool,
 }
 
 impl Default for Handoff {
@@ -132,6 +141,7 @@ impl Default for Handoff {
             scroll_y: 0.,
             follow: true,
             dialog: None,
+            views: HashMap::new(),
         }
     }
 }
@@ -270,6 +280,13 @@ mod tests {
                 patches: vec!["/p/a.toml".into(), "/p/b.toml".into()],
                 codemax: true,
             }),
+            views: HashMap::from([(
+                "s1/p/v#rows".to_owned(),
+                ViewScrollState {
+                    scroll_y: -80.,
+                    follow: false,
+                },
+            )]),
         };
         h.save(&dir);
         assert!(Handoff::path(&dir).is_file());
@@ -282,6 +299,7 @@ mod tests {
         assert_eq!(h.drafts["s"], "x");
         assert!(h.follow);
         assert_eq!(h.dialog, None);
+        assert!(h.views.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

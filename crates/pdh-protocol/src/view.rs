@@ -97,10 +97,33 @@ pub enum Node {
         #[serde(default)]
         items: Vec<Badge>,
     },
+    /// A region that scrolls on its own (docs/adr/0033): in a view's
+    /// top-level panel, the nodes before it stay fixed above it. `id` keys
+    /// its scroll position; `follow` is `end` (stay at the bottom as rows
+    /// are added, until the user scrolls up) or `none`. Clients without
+    /// scroll regions draw its children inline.
+    Scroll {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        follow: Follow,
+        #[serde(default)]
+        children: Vec<Node>,
+    },
     /// A node type this client doesn't know.
     Unsupported {
         kind: String,
     },
+}
+
+/// How a [`Node::Scroll`] moves as children are added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Follow {
+    /// Keep the newest (last) child in view until the user scrolls up.
+    End,
+    #[default]
+    None,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -282,6 +305,14 @@ impl Node {
                     })
                     .unwrap_or_default(),
             },
+            "scroll" => Node::Scroll {
+                id: str_of("id"),
+                follow: match value["follow"].as_str() {
+                    Some("end") => Follow::End,
+                    _ => Follow::None,
+                },
+                children: children("children"),
+            },
             "toolbar" => Node::Toolbar {
                 items: value["items"]
                     .as_array()
@@ -329,7 +360,9 @@ impl Node {
     pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Node)) {
         f(self);
         match self {
-            Node::Panel { children, .. } => children.iter().for_each(|c| c.walk(f)),
+            Node::Panel { children, .. } | Node::Scroll { children, .. } => {
+                children.iter().for_each(|c| c.walk(f))
+            }
             Node::List { items } => items.iter().for_each(|c| c.walk(f)),
             _ => {}
         }
@@ -402,6 +435,54 @@ mod tests {
         let back: Node = serde_json::from_value(json).unwrap();
         assert_eq!(back, tree);
         assert_eq!(tree.buttons().len(), 1);
+    }
+
+    /// ADR 0033: a scroll region round-trips, parses leniently, and its
+    /// buttons count like any other.
+    #[test]
+    fn scroll_regions_round_trip_and_parse_leniently() {
+        let tree = Node::Panel {
+            title: "T".into(),
+            children: vec![
+                Node::Text {
+                    text: "fixed".into(),
+                },
+                Node::Scroll {
+                    id: "steps".into(),
+                    follow: Follow::End,
+                    children: vec![Node::Button {
+                        label: "Go".into(),
+                        command: "go".into(),
+                        args: Value::Null,
+                    }],
+                },
+            ],
+        };
+        let json = serde_json::to_value(&tree).unwrap();
+        assert_eq!(json["children"][1]["type"], "scroll");
+        assert_eq!(json["children"][1]["follow"], "end");
+        assert_eq!(Node::parse(&json), tree);
+        let back: Node = serde_json::from_value(json).unwrap();
+        assert_eq!(back, tree);
+        assert_eq!(tree.buttons().len(), 1, "walk enters the region");
+        // Missing or unknown fields take their defaults.
+        assert_eq!(
+            Node::parse(&json!({"type": "scroll", "follow": "sideways"})),
+            Node::Scroll {
+                id: String::new(),
+                follow: Follow::None,
+                children: Vec::new()
+            }
+        );
+        // Clients parse leniently, so a node type they lack becomes a
+        // placeholder rather than failing the view (how an older client
+        // meets `scroll`).
+        assert_eq!(
+            Node::parse(&json!({"type": "nope"})),
+            Node::Unsupported {
+                kind: "nope".into()
+            }
+        );
     }
 
     #[test]

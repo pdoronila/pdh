@@ -131,8 +131,13 @@ impl Root {
         Some(bar.into_any_element())
     }
 
-    /// A `main` view, full size in place of the transcript.
+    /// A `main` view, full size in place of the transcript. A view whose
+    /// panel has a `scroll` child (ADR 0033) keeps what comes before it
+    /// fixed at the top and scrolls the region on its own.
     pub(crate) fn main_view(&self, plugin: &str, view: &str, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(el) = self.split_view(plugin, view, cx) {
+            return el;
+        }
         div()
             .id("main-view")
             .debug_selector(|| "main-view".into())
@@ -146,6 +151,150 @@ impl Root {
             .children(self.working_line())
             .children(self.view_body(plugin, view, cx))
             .into_any_element()
+    }
+
+    /// `main_view` for a panel with a scroll region: the fixed header, the
+    /// region with its own scroll handle (following the end while `follow`,
+    /// with "↓ Latest" when not), then what comes after it.
+    fn split_view(&self, plugin: &str, view: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = self.transcript()?;
+        let tree = t.views.get(&(plugin.to_owned(), view.to_owned()))?;
+        let split = scroll_split(tree)?;
+        let actions = view_model::actions(&t.views);
+        let index = actions
+            .iter()
+            .position(|a| a.plugin == plugin && a.view == view)
+            .unwrap_or(actions.len());
+        let mut draw = Draw {
+            actions: &actions,
+            index,
+            expanded: &self.expanded,
+            view: format!("{plugin}/{view}"),
+            entries: 0,
+            wrap: false,
+            inputs: &self.form_inputs,
+        };
+        let key = view_scroll_key(
+            self.current.as_deref().unwrap_or(""),
+            plugin,
+            view,
+            split.id,
+        );
+        let (handle, follow) = {
+            let mut all = self.view_scroll.borrow_mut();
+            let state = all
+                .entry(key.clone())
+                .or_insert_with(|| ViewScroll::new(split.follow));
+            // A handed-over position, once the region is long enough.
+            if let Some(y) = state.pending {
+                let max: f32 = state.handle.max_offset().height.into();
+                if max >= -y {
+                    state.handle.set_offset(gpui::point(px(0.), px(y)));
+                    state.pending = None;
+                }
+            }
+            // Back at the bottom after scrolling up: follow again.
+            if split.follow
+                && !state.follow
+                && state.pending.is_none()
+                && crate::window::at_bottom(&state.handle)
+            {
+                state.follow = true;
+            }
+            if state.follow {
+                state.handle.scroll_to_bottom();
+            }
+            (state.handle.clone(), state.follow)
+        };
+        let mut header = div().flex_none().flex().flex_col().gap_2().pb_2();
+        if !split.title.is_empty() {
+            header = header.child(
+                div()
+                    .text_color(theme::accent())
+                    .child(split.title.to_owned()),
+            );
+        }
+        for n in split.before {
+            header = header.child(render_node(n, &mut draw, cx));
+        }
+        let mut region = div()
+            .id(SharedString::from(format!("view-scroll-{}", split.id)))
+            .debug_selector({
+                let id = split.id.to_owned();
+                move || format!("view-scroll-{id}")
+            })
+            .track_scroll(&handle)
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .on_scroll_wheel(cx.listener({
+                let key = key.clone();
+                move |this, e: &gpui::ScrollWheelEvent, _, cx| {
+                    // Scrolling up stops following; reaching the end resumes it.
+                    if e.delta.pixel_delta(px(16.)).y > px(0.)
+                        && let Some(s) = this.view_scroll.borrow_mut().get_mut(&key)
+                        && s.follow
+                    {
+                        s.follow = false;
+                        cx.notify();
+                    }
+                }
+            }));
+        for n in split.children {
+            region = region.child(render_node(n, &mut draw, cx));
+        }
+        let body =
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(region)
+                .when(split.follow && !follow, |d| {
+                    let key = key.clone();
+                    d.child(
+                        div()
+                            .absolute()
+                            .bottom(px(12.))
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                crate::window::button("view-latest", "↓ Latest", theme::accent())
+                                    .debug_selector(|| "view-latest".into())
+                                    .bg(theme::surface())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(s) = this.view_scroll.borrow_mut().get_mut(&key)
+                                        {
+                                            s.follow = true;
+                                            s.handle.scroll_to_bottom();
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                });
+        let mut footer = div().flex_none().flex().flex_col().gap_2();
+        for n in split.after {
+            footer = footer.child(render_node(n, &mut draw, cx));
+        }
+        Some(
+            div()
+                .id("main-view")
+                .debug_selector(|| "main-view".into())
+                .size_full()
+                .min_h_0()
+                .px_6()
+                .py_4()
+                .flex()
+                .flex_col()
+                .children(self.working_line())
+                .child(header)
+                .child(body)
+                .child(footer)
+                .into_any_element(),
+        )
     }
 
     /// Over a `main` view while the open session runs: a spinner, the
@@ -349,6 +498,76 @@ impl Root {
 }
 
 /// What drawing a view needs besides its nodes.
+/// A view's scroll region state (ADR 0033): its handle and whether it
+/// follows the end.
+#[derive(Clone)]
+pub struct ViewScroll {
+    pub handle: gpui::ScrollHandle,
+    pub follow: bool,
+    /// A handed-over offset, applied once there is enough to scroll.
+    pub pending: Option<f32>,
+}
+
+impl ViewScroll {
+    pub fn new(follow: bool) -> Self {
+        Self {
+            handle: gpui::ScrollHandle::new(),
+            follow,
+            pending: None,
+        }
+    }
+
+    /// One restored from a handoff.
+    pub fn restored(state: crate::persist::ViewScrollState) -> Self {
+        Self {
+            handle: gpui::ScrollHandle::new(),
+            follow: state.follow,
+            pending: (!state.follow).then_some(state.scroll_y),
+        }
+    }
+}
+
+/// `view_scroll`'s key.
+pub fn view_scroll_key(session: &str, plugin: &str, view: &str, id: &str) -> String {
+    format!("{session}/{plugin}/{view}#{id}")
+}
+
+/// A top-level panel with a `scroll` child, in parts.
+pub struct Split<'a> {
+    pub title: &'a str,
+    pub before: &'a [Node],
+    pub id: &'a str,
+    pub follow: bool,
+    pub children: &'a [Node],
+    pub after: &'a [Node],
+}
+
+/// `tree` split around its first `scroll` child, if it is a panel with one.
+pub fn scroll_split(tree: &Node) -> Option<Split<'_>> {
+    let Node::Panel { title, children } = tree else {
+        return None;
+    };
+    let at = children
+        .iter()
+        .position(|c| matches!(c, Node::Scroll { .. }))?;
+    let Node::Scroll {
+        id,
+        follow,
+        children: inner,
+    } = &children[at]
+    else {
+        return None;
+    };
+    Some(Split {
+        title,
+        before: &children[..at],
+        id,
+        follow: *follow == pdh_client::pdh_protocol::view::Follow::End,
+        children: inner,
+        after: &children[at + 1..],
+    })
+}
+
 pub struct Draw<'a> {
     /// Every view's actions; `index` walks them in the order
     /// `view_model::actions` lists them, so each button runs its own command.
@@ -721,6 +940,15 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
                     )
                 })
                 .into_any_element()
+        }
+        // Not at a view's top level (where `main_view` splits it out): the
+        // rows inline.
+        Node::Scroll { children, .. } => {
+            let mut el = div().flex().flex_col().gap_2();
+            for c in children {
+                el = el.child(render_node(c, d, cx));
+            }
+            el.into_any_element()
         }
         Node::Badges { items } => div()
             .flex()

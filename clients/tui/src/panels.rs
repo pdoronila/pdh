@@ -255,6 +255,13 @@ fn node(
             }
             out.push(Line::from(spans));
         }
+        // The TUI scrolls the whole tab; a scroll region's rows are drawn
+        // inline, where they sit (ADR 0033).
+        Node::Scroll { children, .. } => {
+            for c in children {
+                node(out, c, indent, width, sel, action);
+            }
+        }
         Node::Badges { items } => {
             let mut spans = vec![Span::raw(pad.clone())];
             for b in items {
