@@ -178,7 +178,10 @@ async fn price(provider: &str, model: &str, usage: &Value) -> Value {
                 store(models);
                 found = catalog().lookup(provider, model);
             }
-            Err(e) => host::log("warn", &format!("refreshing {}: {e}", pdh_catalog::REFERENCE)),
+            Err(e) => host::log(
+                "warn",
+                &format!("refreshing {}: {e}", pdh_catalog::REFERENCE),
+            ),
         }
     }
     match found.model {

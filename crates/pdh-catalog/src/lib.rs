@@ -127,15 +127,35 @@ impl Model {
     }
 }
 
-/// `anthropic.claude-opus-5-5`, `us.anthropic.claude-opus-5-5-v1:0`,
-/// `anthropic/claude-opus-5-5` → `claude-opus-5-5`.
+/// A model id without its provider prefix, vendor path, Bedrock region
+/// prefix (`us.`, `eu.`, `apac.`, `global.`), `anthropic.` prefix and
+/// version suffix (`-v1:0`; `-v1` after `anthropic.`), for matching the same
+/// model across providers: `commandcode/deepseek/deepseek-v4-flash` →
+/// `deepseek-v4-flash`, `bedrock/us.anthropic.claude-opus-5-5-v1:0` →
+/// `claude-opus-5-5`, `openai/gpt-5.5` → `gpt-5.5`. Variants such as
+/// `:free` are kept, so they never borrow the model's price.
 pub fn base_name(model: &str) -> &str {
-    let m = model.rsplit('/').next().unwrap_or(model);
-    let m = m.rsplit_once("anthropic.").map_or(m, |(_, rest)| rest);
-    let m = m.split(':').next().unwrap_or(m);
-    m.strip_suffix("-v1")
-        .or_else(|| m.strip_suffix("-v2"))
-        .unwrap_or(m)
+    let mut m = model.rsplit('/').next().unwrap_or(model);
+    for region in ["us.", "eu.", "apac.", "global."] {
+        if let Some(rest) = m.strip_prefix(region) {
+            m = rest;
+            break;
+        }
+    }
+    let vendor = m.strip_prefix("anthropic.");
+    let bedrock = vendor.is_some();
+    m = vendor.unwrap_or(m);
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some((head, tail)) = m.rsplit_once("-v") {
+        let versioned = match tail.split_once(':') {
+            Some((major, minor)) => digits(major) && digits(minor),
+            None => bedrock && digits(tail),
+        };
+        if versioned {
+            m = head;
+        }
+    }
+    m
 }
 
 /// `pdh models --json`: a JSON array of [`Model::to_json`], in order.
@@ -180,6 +200,9 @@ pub struct Catalog {
     pub models: BTreeMap<(String, String), Model>,
     /// The shipped rows with prices, for layer 3 by base name.
     shipped: Vec<Model>,
+    /// The shipped `[[price]]` rows: a provider's own price (layer 2)
+    /// without listing the model.
+    prices: BTreeMap<(String, String), Model>,
     /// OpenRouter's reference prices by base name (layer 3, after shipped).
     reference: BTreeMap<String, Model>,
     /// Whether a fresh reference list is loaded ([`Catalog::add_cached`]).
@@ -210,6 +233,12 @@ impl Catalog {
                     c.insert(m);
                 }
             }
+            for m in v["price"].as_array().into_iter().flatten() {
+                if let Some(m) = Model::from_json(m, "shipped").filter(Model::priced) {
+                    c.shipped.push(m.clone());
+                    c.prices.insert((m.provider.clone(), m.model.clone()), m);
+                }
+            }
         }
         // First-party entries first for a borrowed price.
         c.shipped.sort_by_key(|m| m.provider != "anthropic");
@@ -229,15 +258,26 @@ impl Catalog {
     /// [`Catalog::get`], and whether the reference list should be
     /// refreshed for it.
     pub fn lookup(&self, provider: &str, model: &str) -> Lookup {
-        let own = self
-            .models
-            .get(&(provider.to_owned(), model.to_owned()))
-            .cloned();
+        let key = (provider.to_owned(), model.to_owned());
+        let own = self.models.get(&key).cloned();
+        let found = |m: Model| Lookup {
+            model: Some(m),
+            refresh: false,
+        };
+        // Layer 1, and layer 2's shipped `[[model]]` price.
+        if let Some(m) = own
+            .as_ref()
+            .filter(|m| m.priced() && matches!(m.price_source(), "slot config" | "shipped"))
+        {
+            return found(m.clone());
+        }
+        // Layer 2: a shipped `[[price]]` row, then the live list's price.
+        if let Some(p) = self.prices.get(&key) {
+            let row = own.unwrap_or_else(|| p.clone());
+            return found(row.priced_from(p, "shipped".into()));
+        }
         if let Some(m) = own.as_ref().filter(|m| m.priced()) {
-            return Lookup {
-                model: Some(m.clone()),
-                refresh: false,
-            };
+            return found(m.clone());
         }
         let base = base_name(model);
         let shipped = self.shipped.iter().find(|m| base_name(&m.model) == base);
@@ -538,7 +578,10 @@ mod tests {
     #[test]
     fn lookup_order_slot_config_then_shipped_then_live_then_reference() {
         let mut c = Catalog::shipped();
-        c.add_cached(reference(&[("vendor/only-in-ref", 7.0), ("anthropic/claude-opus-5-5", 99.0)]));
+        c.add_cached(reference(&[
+            ("vendor/only-in-ref", 7.0),
+            ("anthropic/claude-opus-5-5", 99.0),
+        ]));
         // A live row priced differently from the shipped one: shipped wins.
         c.merge_live(priced("anthropic", "claude-opus-5-5", 50.0, "live"));
         let opus = c.get("anthropic", "claude-opus-5-5").unwrap();
@@ -551,7 +594,10 @@ mod tests {
         let r = c.get("x", "only-in-ref").unwrap();
         assert_eq!(
             (r.input, r.price_source()),
-            (Some(7.0), "openrouter-ref (openrouter-ref/vendor/only-in-ref)")
+            (
+                Some(7.0),
+                "openrouter-ref (openrouter-ref/vendor/only-in-ref)"
+            )
         );
         // The shipped table beats the reference list for the same base name.
         let plan = c.get("claude-plan", "claude-opus-5-5").unwrap();
@@ -563,7 +609,9 @@ mod tests {
         let o = c.get("anthropic", "claude-opus-5-5").unwrap();
         assert_eq!((o.input, o.price_source()), (Some(1.0), "slot config"));
         // A slot config row with limits only keeps the provider's price.
-        c.insert_overrides(&json!([{ "provider": "or", "model": "vendor/only-in-ref", "context_window": 5 }]));
+        c.insert_overrides(
+            &json!([{ "provider": "or", "model": "vendor/only-in-ref", "context_window": 5 }]),
+        );
         let l = c.get("or", "vendor/only-in-ref").unwrap();
         assert_eq!((l.input, l.context_window), (Some(3.0), Some(5)));
         // The reference list is never a listing.
@@ -577,9 +625,18 @@ mod tests {
         let stale = from_cache(&to_cache(&reference(&[("v/m", 1.0)]), 0), CACHE_TTL_S + 1);
         c.add_cached(stale);
         let miss = c.lookup("x", "mystery-model");
-        assert_eq!(miss, Lookup { model: None, refresh: true });
+        assert_eq!(
+            miss,
+            Lookup {
+                model: None,
+                refresh: true
+            }
+        );
         // Found in the shipped table: no refresh needed.
-        assert!(!c.lookup("bedrock", "us.anthropic.claude-opus-5-5-v1:0").refresh);
+        assert!(
+            !c.lookup("bedrock", "us.anthropic.claude-opus-5-5-v1:0")
+                .refresh
+        );
         // A provider's own priced row: no refresh.
         assert!(!c.lookup("anthropic", "claude-haiku-4-5").refresh);
         // A fresh reference list: a miss is final.
@@ -591,14 +648,121 @@ mod tests {
     #[test]
     fn an_unknown_base_name_has_no_price() {
         let mut c = Catalog::shipped();
-        c.add_cached(reference(&[("openai/gpt-5.5", 5.0), ("openai/gpt-5.5:free", 0.0)]));
+        c.add_cached(reference(&[
+            ("openai/gpt-5.5", 5.0),
+            ("openai/gpt-5.5:free", 0.0),
+        ]));
         assert!(c.get("x", "no-such-model").is_none());
         let usage = json!({ "input_tokens": 10 });
         // A configured model the catalog doesn't price has a null price.
-        c.insert(Model { provider: "p".into(), model: "q".into(), source: "live".into(), ..Default::default() });
+        c.insert(Model {
+            provider: "p".into(),
+            model: "q".into(),
+            source: "live".into(),
+            ..Default::default()
+        });
         assert_eq!(c.get("p", "q").unwrap().price(&usage), None);
         // `:free` variants are not the model's reference price.
         assert_eq!(c.get("openai", "gpt-5.5").unwrap().input, Some(5.0));
+    }
+
+    #[test]
+    fn base_names_strip_providers_vendors_regions_and_versions() {
+        for (id, base) in [
+            (
+                "commandcode/deepseek/deepseek-v4-flash",
+                "deepseek-v4-flash",
+            ),
+            ("deepseek/deepseek-v4-flash", "deepseek-v4-flash"),
+            ("bedrock/us.anthropic.claude-opus-5-5", "claude-opus-5-5"),
+            ("us.anthropic.claude-opus-5-5-v1:0", "claude-opus-5-5"),
+            ("eu.anthropic.claude-sonnet-5-5-v1:0", "claude-sonnet-5-5"),
+            ("apac.anthropic.claude-haiku-5-5", "claude-haiku-5-5"),
+            ("global.anthropic.claude-opus-5-5-v1:0", "claude-opus-5-5"),
+            ("anthropic.claude-opus-5-5-v1", "claude-opus-5-5"),
+            ("claude-plan/claude-opus-5-5", "claude-opus-5-5"),
+            ("anthropic/claude-sonnet-5-5", "claude-sonnet-5-5"),
+            ("openai/gpt-5.5", "gpt-5.5"),
+            ("gpt-5.3-codex", "gpt-5.3-codex"),
+            ("openai/gpt-5.5:free", "gpt-5.5:free"),
+            ("deepseek-v4", "deepseek-v4"),
+            ("", ""),
+        ] {
+            assert_eq!(base_name(id), base, "{id}");
+        }
+    }
+
+    #[test]
+    fn shipped_prices_for_commandcode_openai_and_bedrock() {
+        let c = Catalog::shipped();
+        let price = |p: &str, m: &str| {
+            let m = c.get(p, m).unwrap();
+            (
+                m.input,
+                m.output,
+                m.cached_input,
+                m.price_source().to_owned(),
+            )
+        };
+        let shipped = |i, o, c| (Some(i), Some(o), Some(c), "shipped".to_owned());
+        assert_eq!(
+            price("commandcode", "deepseek/deepseek-v4-flash"),
+            shipped(0.15, 0.60, 0.003)
+        );
+        assert_eq!(
+            price("commandcode", "z-ai/glm-5.3-flash"),
+            shipped(0.15, 0.50, 0.03)
+        );
+        assert_eq!(
+            price("commandcode", "thinkingmachines/inkling-2-mini"),
+            shipped(0.075, 0.30, 0.015)
+        );
+        assert_eq!(price("openai", "gpt-5.5"), shipped(5.0, 30.0, 0.50));
+        assert_eq!(price("openai", "gpt-5.4"), shipped(2.50, 15.0, 0.25));
+        assert_eq!(price("openai", "gpt-5.3-codex"), shipped(1.75, 14.0, 0.175));
+        // OpenRouter's id for the same model borrows the shipped price.
+        assert_eq!(
+            c.get("openrouter", "deepseek/deepseek-v4-flash")
+                .unwrap()
+                .input,
+            Some(0.15)
+        );
+        // Bedrock and the plan resolve to the first-party Anthropic price.
+        for (p, m) in [
+            ("bedrock", "us.anthropic.claude-opus-5-5-v1:0"),
+            ("bedrock", "global.anthropic.claude-opus-5-5"),
+            ("claude-plan", "claude-opus-5-5"),
+        ] {
+            assert_eq!(
+                price(p, m),
+                (
+                    Some(4.0),
+                    Some(20.0),
+                    Some(0.20),
+                    "shipped (anthropic/claude-opus-5-5)".to_owned()
+                ),
+                "{p}/{m}"
+            );
+        }
+        let usage = json!({ "input_tokens": 1_000_000, "output_tokens": 1_000_000 });
+        let plan = c.get("claude-plan", "claude-sonnet-5-5").unwrap();
+        assert_eq!(plan.price(&usage), Some(12.0));
+        // `[[price]]` rows price without listing, and beat a live price.
+        assert!(c.list(Some("commandcode")).is_empty());
+        assert!(c.list(Some("openai")).is_empty());
+        let mut live = c.clone();
+        live.merge_live(Model {
+            context_window: Some(64_000),
+            ..priced("commandcode", "z-ai/glm-5.3-flash", 9.0, "live")
+        });
+        let glm = live.get("commandcode", "z-ai/glm-5.3-flash").unwrap();
+        assert_eq!(
+            (glm.input, glm.context_window, glm.source.as_str()),
+            (Some(0.15), Some(64_000), "live")
+        );
+        // Unknown models stay unpriced.
+        assert!(c.get("commandcode", "nobody/unknown-model").is_none());
+        assert!(c.get("openai", "gpt-5.6-sol").is_none());
     }
 
     #[test]
@@ -657,7 +821,10 @@ mod tests {
         for model in ["claude-opus-5-5", "claude-sonnet-5-5"] {
             let plan = &c.models[&("claude-plan".to_owned(), model.to_owned())];
             assert_eq!(plan.context_window, Some(1_000_000));
-            assert_eq!((plan.input, plan.output, plan.cached_input), (None, None, None));
+            assert_eq!(
+                (plan.input, plan.output, plan.cached_input),
+                (None, None, None)
+            );
         }
     }
 
@@ -680,7 +847,10 @@ mod tests {
             .get("bedrock", "us.anthropic.claude-opus-5-5-v1:0")
             .unwrap();
         assert_eq!(bedrock.input, Some(4.0));
-        assert_eq!(bedrock.price_source(), "shipped (anthropic/claude-opus-5-5)");
+        assert_eq!(
+            bedrock.price_source(),
+            "shipped (anthropic/claude-opus-5-5)"
+        );
         assert_eq!(
             c.get("openrouter", "anthropic/claude-sonnet-5-5")
                 .unwrap()

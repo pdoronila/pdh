@@ -1529,7 +1529,11 @@ async fn models(args: &[String]) -> Result<()> {
         // OpenRouter's public list, for reference prices only: always.
         match pdh_daemon::catalog::fetch(&client, &pdh_catalog::reference_info(), None).await {
             Ok(models) => {
-                eprintln!("{}: {} reference prices", pdh_catalog::REFERENCE, models.len());
+                eprintln!(
+                    "{}: {} reference prices",
+                    pdh_catalog::REFERENCE,
+                    models.len()
+                );
                 fetched.extend(models);
             }
             Err(e) => eprintln!("{}: {e}", pdh_catalog::REFERENCE),

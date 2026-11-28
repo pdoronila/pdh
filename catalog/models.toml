@@ -10,6 +10,7 @@
 #
 # Fields: provider, model, context_window, max_output, tools, thinking,
 #         input, output, cached_input (cache reads), cache_write.
+# `[[model]]` rows are listed; `[[price]]` rows (at the end) only price.
 
 [[model]]
 provider = "anthropic"
@@ -169,3 +170,58 @@ context_window = 1_000_000
 max_output = 128_000
 tools = true
 thinking = true
+
+# Other providers' prices as of 2026-11-28, keyed by provider and model id
+# as the logs record them. `[[price]]` rows price a model without listing
+# it (the provider's own list says which models it serves).
+#
+# Command Code (off-peak rates):
+#   https://commandcode.ai/docs/resources/pricing-limits
+# OpenAI (standard tier, prompts up to 272K tokens):
+#   https://developers.openai.com/api/docs/pricing
+#   (Command Code's own table lists gpt-5.3-codex at $2.00 / $8.00 / $0.50;
+#   these are OpenAI's rates for the `openai` provider.)
+# Claude on Amazon Bedrock has no rows of its own: it resolves to the
+# Anthropic first-party prices above by base name.
+
+[[price]]
+provider = "commandcode"
+model = "deepseek/deepseek-v4-flash"
+input = 0.15
+output = 0.60
+cached_input = 0.003
+
+[[price]]
+provider = "commandcode"
+model = "z-ai/glm-5.3-flash"
+input = 0.15
+output = 0.50
+cached_input = 0.03
+
+[[price]]
+provider = "commandcode"
+model = "thinkingmachines/inkling-2-mini"
+input = 0.075
+output = 0.30
+cached_input = 0.015
+
+[[price]]
+provider = "openai"
+model = "gpt-5.5"
+input = 5.0
+output = 30.0
+cached_input = 0.50
+
+[[price]]
+provider = "openai"
+model = "gpt-5.4"
+input = 2.50
+output = 15.0
+cached_input = 0.25
+
+[[price]]
+provider = "openai"
+model = "gpt-5.3-codex"
+input = 1.75
+output = 14.0
+cached_input = 0.175
