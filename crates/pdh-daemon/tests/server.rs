@@ -1784,3 +1784,50 @@ async fn a_cancel_keeps_the_queue_and_a_queued_message_can_be_sent() {
     assert_eq!(events.last().unwrap().payload["text"], "afterwards");
     h.stop().await;
 }
+
+/// `spend.summary` (ADR 0034) sums `model.cost` across every session's log,
+/// today first, and reads what a log gains on the next call.
+#[tokio::test(flavor = "multi_thread")]
+async fn spend_summary_sums_model_cost_across_sessions() {
+    let h = Harness::start().await;
+    let (client, _notices) = h.client().await;
+    let empty = client.call(proto::SpendSummaryParams {}).await.unwrap();
+    assert_eq!(empty.today.dollars, 0.0);
+    assert_eq!(
+        (empty.days.len(), empty.weeks.len(), empty.months.len()),
+        (5, 4, 4)
+    );
+    let now = chrono::Utc::now();
+    let line = |seq: u64, dollars: f64| {
+        format!(
+            "{}\n",
+            json!({ "seq": seq, "ts": now, "topic": "model.cost",
+                    "payload": { "dollars": dollars, "usage": { "input_tokens": 40, "output_tokens": 2 } } })
+        )
+    };
+    for (id, dollars) in [
+        ("01a00000-0000-7000-8000-000000000001", 0.5),
+        ("01a00000-0000-7000-8000-000000000002", 0.25),
+    ] {
+        let dir = h.home.path().join("sessions").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("session.jsonl"), line(1, dollars)).unwrap();
+    }
+    let s = client.call(proto::SpendSummaryParams {}).await.unwrap();
+    assert_eq!(s.today.dollars, 0.75);
+    assert_eq!(s.today.tokens, 84);
+    assert_eq!(s.today.calls, 2);
+    assert_eq!(s.days.last().unwrap(), &s.today);
+    assert!((s.avg_day - 0.75).abs() < 1e-9, "one day of history: {s:?}");
+    // A log that grows is read on the next call.
+    let log = h
+        .home
+        .path()
+        .join("sessions/01a00000-0000-7000-8000-000000000001/session.jsonl");
+    let mut text = std::fs::read_to_string(&log).unwrap();
+    text.push_str(&line(2, 1.0));
+    std::fs::write(&log, text).unwrap();
+    let s = client.call(proto::SpendSummaryParams {}).await.unwrap();
+    assert_eq!(s.today.dollars, 1.75);
+    h.stop().await;
+}

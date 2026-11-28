@@ -31,6 +31,7 @@ pub mod server;
 mod session;
 pub mod settings;
 pub mod skills;
+pub mod spend;
 pub mod subagent;
 pub mod tasks;
 pub mod tokenstats;

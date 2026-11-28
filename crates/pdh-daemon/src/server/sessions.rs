@@ -941,6 +941,8 @@ pub struct Sessions {
     watched: Mutex<std::collections::HashSet<String>>,
     /// Reactions in a row per main session since the user last wrote.
     reactions: Mutex<HashMap<String, u32>>,
+    /// Spend per day across every session's log (ADR 0034).
+    spend: Arc<Mutex<crate::spend::SpendIndex>>,
 }
 
 /// After this many reactions in a row without a message from the user, the
@@ -957,7 +959,22 @@ impl Sessions {
             me: me.clone(),
             watched: Mutex::new(Default::default()),
             reactions: Mutex::new(HashMap::new()),
+            spend: Default::default(),
         })
+    }
+
+    /// `spend.summary` (ADR 0034): reads what the logs gained, off the
+    /// runtime, and sums today, days, weeks and months in local time.
+    pub async fn spend_summary(&self) -> Result<proto::SpendSummary, DaemonError> {
+        let index = Arc::clone(&self.spend);
+        let home = self.config.home.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut index = index.lock().unwrap_or_else(PoisonError::into_inner);
+            index.refresh(&home);
+            crate::spend::summary(&index.days(), chrono::Local::now().date_naive())
+        })
+        .await
+        .map_err(|e| DaemonError::Profile(format!("spend summary: {e}")))
     }
 
     pub fn sessions_dir(&self) -> PathBuf {

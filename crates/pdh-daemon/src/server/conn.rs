@@ -169,6 +169,7 @@ impl Connection {
                 return Err(RpcError::new(code::INVALID_REQUEST, "already initialized"));
             }
             Call::DaemonInfo(_) => to_value(s.info().await),
+            Call::SpendSummary(_) => to_value(s.spend_summary().await.map_err(failed)?),
             Call::DaemonUpgrade(req) => to_value(s.upgrade(req).await.map_err(failed)?),
             Call::SessionCreate(_)
             | Call::SessionMain(_)

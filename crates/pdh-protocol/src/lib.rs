@@ -299,6 +299,8 @@ pub enum Call {
     TerminalClose(TerminalClose),
     #[serde(rename = "terminal.list")]
     TerminalList(TerminalList),
+    #[serde(rename = "spend.summary")]
+    SpendSummary(SpendSummaryParams),
 }
 
 impl Call {
@@ -355,6 +357,7 @@ impl Call {
             Call::TerminalResize(_) => TerminalResize::NAME,
             Call::TerminalClose(_) => TerminalClose::NAME,
             Call::TerminalList(_) => TerminalList::NAME,
+            Call::SpendSummary(_) => SpendSummaryParams::NAME,
         }
     }
 }
@@ -1233,6 +1236,49 @@ pub struct TerminalList {
     pub session_id: SessionRef,
 }
 method!(TerminalList, TerminalList, "terminal.list", Value);
+
+/// Spend across every session (ADR 0034): today, the last 5 days, 4 weeks
+/// and 4 months, from the logs' `model.cost` events.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpendSummaryParams {}
+
+/// One period of spend: a local day, a week (from Monday) or a month.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpendBucket {
+    /// The period's first day, `YYYY-MM-DD`.
+    pub start: String,
+    /// For a chart axis: "Mon 24", "Nov 24", "Nov".
+    pub label: String,
+    pub dollars: f64,
+    /// Input plus output tokens.
+    pub tokens: u64,
+    /// Priced model calls.
+    pub calls: u64,
+}
+
+/// What `spend.summary` answers. Lists are oldest first and end with the
+/// current period.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpendSummary {
+    pub today: SpendBucket,
+    pub days: Vec<SpendBucket>,
+    pub weeks: Vec<SpendBucket>,
+    pub months: Vec<SpendBucket>,
+    /// Dollars per day, week and month, averaged from the first recorded
+    /// spend (at most 90 days back) to today.
+    pub avg_day: f64,
+    pub avg_week: f64,
+    pub avg_month: f64,
+    /// The first day the averages count from, `YYYY-MM-DD`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+}
+method!(
+    SpendSummaryParams,
+    SpendSummary,
+    "spend.summary",
+    SpendSummary
+);
 
 // ---- notifications -------------------------------------------------------
 
