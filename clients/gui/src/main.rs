@@ -19,11 +19,13 @@ mod edit;
 #[cfg(target_os = "macos")]
 mod input;
 #[cfg(target_os = "macos")]
+mod layout;
+#[cfg(target_os = "macos")]
 mod markdown;
 #[cfg(target_os = "macos")]
-mod panels;
+mod motion;
 #[cfg(target_os = "macos")]
-mod patches;
+mod panels;
 #[cfg(target_os = "macos")]
 mod persist;
 #[cfg(target_os = "macos")]

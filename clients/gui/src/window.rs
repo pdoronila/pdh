@@ -15,7 +15,7 @@ use gpui::{
     AnyElement, App, AppContext as _, Application, Bounds, Context, Entity, ExternalPaths,
     FocusHandle, Focusable, Hsla, KeyBinding, KeyDownEvent, MouseButton, MouseMoveEvent,
     ScrollHandle, SharedString, Subscription, Window, WindowBounds, WindowOptions, actions, div,
-    point, prelude::*, px, size,
+    point, prelude::*, px, relative, size,
 };
 use pdh_client::pdh_protocol::{self as proto};
 
@@ -29,7 +29,6 @@ use crate::bridge::{self, Cmd, Update};
 use crate::commands::PopoverKey;
 use crate::dialog::NewSession;
 use crate::input::{InputEvent, TextInput};
-use crate::patches;
 use crate::persist::{GuiState, Handoff};
 use crate::terminal;
 use crate::theme;
@@ -296,17 +295,15 @@ pub fn bind_keys(cx: &mut App) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Edge {
     Sidebar,
+    /// The side panel's left edge.
     Panels,
-    /// The Tasks panel's left edge.
-    Global,
 }
 
-/// The header dropdown that is open.
+/// The prompt area's dropdown that is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Picker {
     Agent,
     Model,
-    Patches,
 }
 
 pub struct Root {
@@ -323,8 +320,6 @@ pub struct Root {
     /// whether the connection light's popover is open.
     pub(crate) daemon_status: Option<proto::DaemonStatus>,
     pub(crate) latency: Option<u64>,
-    /// Where a drag started: the mouse x and the dragged panel's width.
-    pub(crate) drag_from: (f32, f32),
     pub(crate) daemon_open: bool,
     /// Expanded tool calls and thinking rows.
     pub(crate) expanded: BTreeSet<String>,
@@ -355,8 +350,6 @@ pub struct Root {
     pub(crate) follow: bool,
     pub(crate) drag: Option<Edge>,
     pub(crate) profiles: Vec<proto::ProfileInfo>,
-    /// Patches the New session dialog offers (`patches::discover`).
-    pub(crate) patches: Vec<patches::PatchInfo>,
     pub(crate) agents: Vec<proto::AgentInfo>,
     pub(crate) models: Vec<String>,
     /// The model list answered since the picker opened (empty then means
@@ -407,8 +400,17 @@ pub struct Root {
     pub(crate) terminal_focus: FocusHandle,
     /// The `(cols, rows)` the terminal panel fits, from its last render.
     pub(crate) terminal_grid: Option<(u16, u16)>,
-    /// The `global` views' panel (the task list) is open.
-    pub(crate) global_open: bool,
+    /// `spend.summary` (ADR 0034), whether its popup is open, and the
+    /// chart's range.
+    pub(crate) spend: Option<Result<proto::SpendSummary, String>>,
+    pub(crate) spend_open: bool,
+    pub(crate) spend_range: crate::layout::SpendRange,
+    /// The last status changes, newest first, and whether the footer's
+    /// drawer shows them.
+    pub(crate) status_log: std::collections::VecDeque<(String, chrono::DateTime<chrono::Local>)>,
+    pub(crate) drawer_open: bool,
+    /// Slides and pops (ADR 0034 decision 6).
+    pub(crate) motions: crate::layout::Motions,
     /// The Settings page (ADR 0024).
     pub(crate) prefs: crate::settings::SettingsState,
     /// Codemax's plan and implement models, short (from Settings).
@@ -505,6 +507,7 @@ impl Root {
             let stamp = ExeStamp::of(&me);
             (me, stamp)
         });
+        let motions = crate::layout::Motions::new(ui.sidebar_open, ui.panels_open);
         let root = cx.entity();
         let chat = cx.new(|cx| ChatPane::new(&root, cx));
         let tick = cx.new(|_| Tick);
@@ -525,7 +528,6 @@ impl Root {
             daemon_status: None,
             latency: None,
             daemon_open: false,
-            drag_from: (0., 0.),
             expanded: BTreeSet::new(),
             form_inputs: Default::default(),
             agent: HashMap::new(),
@@ -548,7 +550,6 @@ impl Root {
             follow: true,
             drag: None,
             profiles: Vec::new(),
-            patches: Vec::new(),
             agents: Vec::new(),
             models: Vec::new(),
             models_loaded: false,
@@ -575,7 +576,12 @@ impl Root {
             terminals: HashMap::new(),
             terminal_focus: cx.focus_handle(),
             terminal_grid: None,
-            global_open: false,
+            spend: None,
+            spend_open: false,
+            spend_range: Default::default(),
+            status_log: Default::default(),
+            drawer_open: false,
+            motions,
             prefs: Default::default(),
             codemax_models: ("Opus 5.5".into(), "Sonnet 5.5".into()),
             focus,
@@ -780,10 +786,14 @@ impl Root {
             Update::Event(session, e) => {
                 e.topic.starts_with("terminal.") || current.as_deref() != Some(session.as_str())
             }
-            Update::Sessions(_) | Update::Latency(_) | Update::DaemonStatus(_) => true,
+            Update::Sessions(_)
+            | Update::Latency(_)
+            | Update::DaemonStatus(_)
+            | Update::Spend(_) => true,
             _ => false,
         };
         self.apply(update, cx);
+        self.log_status();
         if chat_unchanged && self.current == current {
             self.tick.update(cx, |_, cx| cx.notify());
         } else {
@@ -816,6 +826,7 @@ impl Root {
             }
             Update::DaemonStatus(status) => self.daemon_status = Some(status),
             Update::Latency(ms) => self.latency = Some(ms),
+            Update::Spend(answer) => self.spend = Some(answer),
             Update::Disconnected(why) => {
                 self.connected = false;
                 self.attached.clear();
@@ -894,10 +905,8 @@ impl Root {
                 }
             }
             Update::Profiles(list) => {
-                self.patches = patches::discover(&patches::dirs(&self.home, &list));
                 if let Some(d) = self.dialog.as_mut() {
                     d.profiles_loaded(&list, &self.ui);
-                    d.patches_loaded(&self.patches);
                 }
                 self.profiles = list;
             }
@@ -1072,7 +1081,6 @@ impl Root {
                 .first()
                 .cloned()
                 .or_else(|| std::env::current_dir().ok());
-            self.patches = patches::discover(&patches::dirs(&self.home, &self.profiles));
             let dialog =
                 NewSession::new(workspace.as_deref(), &self.ui, &self.profiles, window, cx);
             self.send(Cmd::ListProfiles { workspace });
@@ -1304,7 +1312,7 @@ impl Root {
         }
     }
 
-    fn daemon_light(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn daemon_light(&self, cx: &mut Context<Self>) -> AnyElement {
         let (health, _) = self.health();
         div()
             .id("daemon-light")
@@ -1319,6 +1327,7 @@ impl Root {
                     .rounded_full()
                     .bg(health.color()),
             )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.daemon_open = !this.daemon_open;
                 if this.daemon_open {
@@ -1331,11 +1340,9 @@ impl Root {
 
     /// The connection light's popover: health, the daemon's details, and
     /// Restart (the daemon comes back by itself).
-    pub(crate) fn daemon_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.daemon_open {
-            return None;
-        }
+    pub(crate) fn daemon_view(&self, p: f32, cx: &mut Context<Self>) -> AnyElement {
         let (health, why) = self.health();
+        let (opacity, scale, rise) = crate::motion::pop(p);
         let row = |k: &str, v: String| {
             div()
                 .flex()
@@ -1354,9 +1361,10 @@ impl Root {
             .id("daemon-popover")
             .debug_selector(|| "daemon-popover".into())
             .absolute()
-            .top(px(44.))
-            .right(px(12.))
-            .w(px(360.))
+            .bottom(px(crate::layout::FOOTER_H + 4. + rise))
+            .right(px(8. + 360. * (1. - scale) / 2.))
+            .w(px(360. * scale))
+            .opacity(opacity)
             .p_3()
             .rounded_md()
             .bg(theme::raised())
@@ -1425,7 +1433,7 @@ impl Root {
                         .child("Running turns stop; sessions resume in the new daemon, which starts by itself."),
                 ),
         );
-        Some(card.into_any_element())
+        card.into_any_element()
     }
 
     /// Whether the current session is codemaxing (ADR 0025).
@@ -1632,8 +1640,10 @@ impl Root {
             cx.notify();
             return;
         }
-        if self.daemon_open {
+        if self.daemon_open || self.spend_open || self.drawer_open {
             self.daemon_open = false;
+            self.spend_open = false;
+            self.drawer_open = false;
             cx.notify();
             return;
         }
@@ -1753,12 +1763,6 @@ impl Root {
                 let width: f32 = window.viewport_size().width.into();
                 self.ui.panels_width = width - x;
             }
-            // Measured from where the drag started: other panels may sit
-            // to its right (the terminal).
-            Edge::Global => {
-                let (from_x, from_w) = self.drag_from;
-                self.ui.global_width = from_w + (from_x - x);
-            }
         }
         self.ui.clamp();
         cx.notify();
@@ -1781,12 +1785,72 @@ impl Render for Root {
         if self.pending_scroll.is_none() && !self.follow && at_bottom(&self.scroll) {
             self.follow = true;
         }
-        let views = self.transcript().map(|t| t.views.len()).unwrap_or(0);
-        let panels =
-            self.ui.panels_open && !self.region_views(pdh_client::Region::Right).is_empty();
-        let terminal = (self.ui.terminal_open && self.current.is_some())
-            .then(|| self.terminal_view(window, cx));
-        let global = self.global_panel(cx);
+        self.log_status();
+        // Slides and pops follow the state; frames are asked for only while
+        // something moves.
+        let now = Instant::now();
+        let side_shown = self.side_shown();
+        let m = &mut self.motions;
+        m.sidebar.sync(self.ui.sidebar_open, now);
+        m.side.sync(side_shown, now);
+        m.drawer.sync(self.drawer_open, now);
+        m.spend.sync(self.spend_open, now);
+        m.daemon.sync(self.daemon_open, now);
+        m.picker.sync(self.picker.is_some(), now);
+        m.dialog.sync(self.dialog.is_some(), now);
+        if m.step(now) {
+            window.request_animation_frame();
+        }
+        let m = self.motions;
+        // A panel joins the row once open; while it moves it is an overlay,
+        // so the chat isn't laid out on every frame.
+        let sidebar_p = m.sidebar.progress(now);
+        let sidebar = m.sidebar.visible(now).then(|| {
+            let el = self.sidebar(cx).into_any_element();
+            if m.sidebar.moving(now) {
+                (
+                    crate::layout::slide(el, self.ui.sidebar_width, sidebar_p, false),
+                    false,
+                )
+            } else {
+                (el, true)
+            }
+        });
+        let side = m.side.visible(now).then(|| {
+            let el = self.side_panel(window, cx);
+            if m.side.moving(now) {
+                let p = m.side.progress(now);
+                (
+                    crate::layout::slide(el, self.ui.panels_width, p, true),
+                    false,
+                )
+            } else {
+                (el, true)
+            }
+        });
+        let (sidebar_row, sidebar_over) = match sidebar {
+            Some((el, true)) => (Some(el), None),
+            Some((el, false)) => (None, Some(el)),
+            None => (None, None),
+        };
+        let (side_row, side_over) = match side {
+            Some((el, true)) => (Some(el), None),
+            Some((el, false)) => (None, Some(el)),
+            None => (None, None),
+        };
+        let drawer = m
+            .drawer
+            .visible(now)
+            .then(|| self.status_drawer(m.drawer.progress(now), cx));
+        let spend = m
+            .spend
+            .visible(now)
+            .then(|| self.spend_popup(m.spend.progress(now), cx));
+        let daemon = m
+            .daemon
+            .visible(now)
+            .then(|| self.daemon_view(m.daemon.progress(now), cx));
+        let dialog = self.dialog_view(m.dialog.progress(now), window, cx);
         div()
             .id("root")
             .key_context(ROOT)
@@ -1820,6 +1884,18 @@ impl Render for Root {
             .capture_key_down(cx.listener(Self::on_key_capture))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.on_drop(paths, cx)))
             .on_mouse_move(cx.listener(Self::on_drag_move))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    // A click elsewhere closes the popups.
+                    if this.spend_open || this.drawer_open || this.daemon_open {
+                        this.spend_open = false;
+                        this.drawer_open = false;
+                        this.daemon_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
@@ -1828,21 +1904,21 @@ impl Render for Root {
                     }
                 }),
             )
-            .child(self.header(views, cx))
+            .child(self.header(cx))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
+                    .relative()
                     .flex()
-                    .when(self.ui.sidebar_open, |d| {
-                        d.child(self.sidebar(cx)).child(drag_handle(
-                            "drag-sidebar",
-                            Edge::Sidebar,
-                            cx,
-                        ))
+                    .when_some(sidebar_row, |d, s| {
+                        d.child(s)
+                            .child(drag_handle("drag-sidebar", Edge::Sidebar, cx))
                     })
                     .child(
                         div()
+                            .id("session-area")
+                            .debug_selector(|| "session-area".into())
                             .flex_1()
                             .min_w_0()
                             .flex()
@@ -1858,188 +1934,28 @@ impl Render for Root {
                             .children(self.queue_view(cx))
                             .children(self.note_view(cx))
                             .children(self.popover_view(cx))
-                            .child(self.composer_view(cx)),
+                            // The Settings page is not a session's: no prompt.
+                            .when(!self.prefs.open, |d| d.child(self.composer_view(cx))),
                     )
-                    .when(panels, |d| {
+                    .when_some(side_row, |d, s| {
                         d.child(drag_handle("drag-panels", Edge::Panels, cx))
-                            .child(self.panels_view(cx))
+                            .child(s)
                     })
-                    .when_some(global, |d, g| {
-                        d.child(drag_handle("drag-global", Edge::Global, cx))
-                            .child(g)
-                    })
-                    .children(terminal),
+                    .children(sidebar_over)
+                    .children(side_over),
             )
-            .children(self.picker_view(cx))
-            .children(self.daemon_view(cx))
-            .children(self.dialog_view(window, cx))
+            .child(self.footer(cx))
+            .children(drawer)
+            .children(spend)
+            .children(daemon)
+            .children(dialog)
     }
 }
 
 impl Root {
-    fn header(&self, views: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let current = self.current.clone();
-        let agent = current.as_deref().and_then(|c| self.agent.get(c)).cloned();
-        let model = current.as_deref().and_then(|c| self.model.get(c)).cloned();
-        div()
-            .h(px(40.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .border_b_1()
-            .border_color(theme::border())
-            .bg(theme::surface())
-            .child(
-                icon_button("toggle-sidebar", "☰", "Sidebar (Cmd-B)").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.ui.sidebar_open = !this.ui.sidebar_open;
-                        this.save_ui();
-                        cx.notify();
-                    },
-                )),
-            )
-            .when(current.is_some(), |d| {
-                d.child(
-                    chip(
-                        "agent-chip",
-                        &format!("agent: {}", agent.as_deref().unwrap_or("default")),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.picker = (this.picker != Some(Picker::Agent)).then_some(Picker::Agent);
-                        this.send(Cmd::ListAgents {
-                            session: this.current.clone(),
-                        });
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    chip(
-                        "model-chip",
-                        &format!(
-                            "model: {}",
-                            model.as_deref().map_or("—".into(), short_model)
-                        ),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.picker = (this.picker != Some(Picker::Model)).then_some(Picker::Model);
-                        this.models_loaded = false;
-                        if let Some(session) = this.current.clone() {
-                            this.send(Cmd::ListModels { session });
-                        }
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    chip("mode-chip", &format!("mode: {} ⇧⇥", self.mode())).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.cycle_mode();
-                            cx.notify();
-                        },
-                    )),
-                )
-                .child(
-                    chip("codemax-chip", &self.codemax_chip())
-                        .debug_selector(|| "codemax-chip".into())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_codemax();
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    chip("code-mode-chip", self.code_mode_chip())
-                        .debug_selector(|| "code-mode-chip".into())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_code_mode(None);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    chip(
-                        "patches-chip",
-                        &format!(
-                            "patches: {}",
-                            current
-                                .as_deref()
-                                .and_then(|c| self.settings.get(c))
-                                .map_or(0, |s| s.patches.len())
-                        ),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.picker =
-                            (this.picker != Some(Picker::Patches)).then_some(Picker::Patches);
-                        this.patches =
-                            patches::discover(&patches::dirs(&this.home, &this.profiles));
-                        cx.notify();
-                    })),
-                )
-            })
-            .child(div().flex_1())
-            .when_some(self.new_build.clone(), |d, (gui, daemon)| {
-                d.child(
-                    button("restart-new-build", "New build · Restart", theme::accent()).on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            this.restart_into(&gui, &daemon, window, cx)
-                        }),
-                    ),
-                )
-            })
-            .children(self.status_items(cx))
-            .child(self.daemon_light(cx))
-            .child(
-                div()
-                    .text_xs()
-                    .truncate()
-                    .max_w(px(420.))
-                    .text_color(if self.connected {
-                        theme::dim()
-                    } else {
-                        theme::red()
-                    })
-                    .child(self.status.clone()),
-            )
-            .child(
-                icon_button("open-settings", "⚙", "Settings (Cmd-,)")
-                    .debug_selector(|| "open-settings".into())
-                    .when(self.prefs.open, |b| b.text_color(theme::accent()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.prefs.open {
-                            this.close_settings(cx);
-                        } else {
-                            this.open_settings(cx);
-                        }
-                    })),
-            )
-            .child(
-                button("new-session", "+ New", theme::accent())
-                    .on_click(cx.listener(|this, _, window, cx| this.open_new_session(window, cx))),
-            )
-            .children(self.global_buttons(cx))
-            .when(self.current.is_some(), |d| {
-                d.child(
-                    icon_button("toggle-terminal", ">_", "Terminal (Cmd-J)")
-                        .debug_selector(|| "toggle-terminal".into())
-                        .when(self.ui.terminal_open, |b| b.text_color(theme::accent()))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.toggle_terminal(window, cx)),
-                        ),
-                )
-            })
-            .when(views > 0, |d| {
-                d.child(
-                    icon_button("toggle-panels", "▤", "Panels (Cmd-Alt-B)").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.ui.panels_open = !this.ui.panels_open;
-                            this.save_ui();
-                            cx.notify();
-                        },
-                    )),
-                )
-            })
-    }
-
-    fn picker_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The agent or model dropdown, opening upward from the prompt area's
+    /// controls, `p` of the way in.
+    fn picker_view(&self, p: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let picker = self.picker?;
         let session = self.current.clone()?;
         // (what a click picks, what is shown, a line under it); an empty
@@ -2091,45 +2007,24 @@ impl Root {
                         .collect(),
                 )
             }
-            Picker::Patches => {
-                let on: Vec<String> = self
-                    .settings
-                    .get(&session)
-                    .map(|s| s.patches.clone())
-                    .unwrap_or_default();
-                let is_on = |p: &patches::PatchInfo| {
-                    on.iter().any(|o| {
-                        std::path::Path::new(o).file_stem().and_then(|s| s.to_str())
-                            == Some(p.name.as_str())
-                    })
-                };
-                let mut items: Vec<(String, String, String)> = self
-                    .patches
-                    .iter()
-                    .map(|p| {
-                        let mark = if is_on(p) { "✓" } else { "○" };
-                        let label = format!("{mark} {}", p.name);
-                        (label.clone(), label, p.summary.clone())
-                    })
-                    .collect();
-                items.push((
-                    "⟳ Refresh profile".into(),
-                    "⟳ Refresh profile".into(),
-                    "Re-read the profile and patches into this session".into(),
-                ));
-                ("Patches (click to toggle)", items)
-            }
         };
+        let (opacity, scale, rise) = crate::motion::pop(p);
+        // Above the prompt area: the agent picker at its left, the model
+        // picker at its right, where their chips are.
+        let inset = 360. * (1. - scale) / 2.;
         let mut list = div()
             .id("picker")
+            .debug_selector(|| "picker".into())
             .absolute()
-            .top(px(44.))
-            .left(px(if self.ui.sidebar_open {
-                self.ui.sidebar_width + 120.
-            } else {
-                160.
-            }))
-            .w(px(360.))
+            .bottom(relative(1.))
+            .mb(px(4. + rise))
+            .map(|d| match picker {
+                Picker::Model => d.right(px(inset)),
+                Picker::Agent => d.left(px(inset)),
+            })
+            .w(px(360. * scale))
+            .opacity(opacity)
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .max_h(px(420.))
             .overflow_y_scroll()
             .p_2()
@@ -2178,18 +2073,6 @@ impl Root {
                                 session: s.clone(),
                                 name: n.clone(),
                             }),
-                            Picker::Patches => {
-                                let refresh = n.starts_with('⟳');
-                                let name = n.split_once(' ').map_or(n.as_str(), |(_, rest)| rest);
-                                this.send(Cmd::Configure {
-                                    session: s.clone(),
-                                    mode: None,
-                                    toggle_patch: (!refresh).then(|| name.to_owned()),
-                                    refresh,
-                                    codemax: None,
-                                    code_mode: None,
-                                });
-                            }
                             Picker::Model => {
                                 let (provider, model) = match n.split_once('/') {
                                     Some((p, m)) => (p.to_owned(), Some(m.to_owned())),
@@ -2352,6 +2235,9 @@ impl Root {
     fn composer_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.running();
         div()
+            .id("prompt-area")
+            .debug_selector(|| "prompt-area".into())
+            .relative()
             .m_3()
             .mt_1()
             .p_3()
@@ -2390,31 +2276,104 @@ impl Root {
                 )
             })
             .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("composer-scroll")
-                            .flex_1()
-                            .min_w_0()
-                            .max_h(px(240.))
-                            .overflow_y_scroll()
-                            .child(self.composer.clone()),
-                    )
-                    .child(if running {
-                        button("stop", "■ Stop", theme::red()).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.stop();
-                                cx.notify();
-                            },
-                        ))
-                    } else {
-                        button("send", "Send ↵", theme::accent())
-                            .on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
-                    }),
+                div().flex().items_end().gap_2().child(
+                    div()
+                        .id("composer-scroll")
+                        .flex_1()
+                        .min_w_0()
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .child(self.composer.clone()),
+                ),
             )
+            .child(self.prompt_controls(running, cx))
+            .children(self.picker_view(self.motions.picker.progress(Instant::now()), cx))
+    }
+
+    /// Under the composer (ADR 0034): agent, mode, codemax and code mode on
+    /// the left; the model, and Send or Stop, on the right.
+    fn prompt_controls(&self, running: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.current.clone();
+        let agent = current.as_deref().and_then(|c| self.agent.get(c)).cloned();
+        let model = current.as_deref().and_then(|c| self.model.get(c)).cloned();
+        div()
+            .id("prompt-controls")
+            .debug_selector(|| "prompt-controls".into())
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(current.is_some(), |d| {
+                d.child(
+                    chip(
+                        "agent-chip",
+                        &format!("agent: {}", agent.as_deref().unwrap_or("default")),
+                    )
+                    .debug_selector(|| "agent-chip".into())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.picker = (this.picker != Some(Picker::Agent)).then_some(Picker::Agent);
+                        this.send(Cmd::ListAgents {
+                            session: this.current.clone(),
+                        });
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    chip("mode-chip", &format!("mode: {} ⇧⇥", self.mode()))
+                        .debug_selector(|| "mode-chip".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cycle_mode();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    chip("codemax-chip", &self.codemax_chip())
+                        .debug_selector(|| "codemax-chip".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_codemax();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    chip("code-mode-chip", self.code_mode_chip())
+                        .debug_selector(|| "code-mode-chip".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_code_mode(None);
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(div().flex_1())
+            .when(current.is_some(), |d| {
+                d.child(
+                    chip(
+                        "model-chip",
+                        &format!(
+                            "model: {}",
+                            model.as_deref().map_or("—".into(), short_model)
+                        ),
+                    )
+                    .debug_selector(|| "model-chip".into())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.picker = (this.picker != Some(Picker::Model)).then_some(Picker::Model);
+                        this.models_loaded = false;
+                        if let Some(session) = this.current.clone() {
+                            this.send(Cmd::ListModels { session });
+                        }
+                        cx.notify();
+                    })),
+                )
+            })
+            .child(if running {
+                button("stop", "■ Stop", theme::red()).on_click(cx.listener(|this, _, _, cx| {
+                    this.stop();
+                    cx.notify();
+                }))
+            } else {
+                button("send", "Send ↵", theme::accent())
+                    .on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
+            })
     }
 }
 
@@ -2436,10 +2395,8 @@ fn drag_handle(id: &str, edge: Edge, cx: &mut Context<Root>) -> impl IntoElement
         .hover(|s| s.bg(theme::border()))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+            cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
                 this.drag = Some(edge);
-                let x: f32 = e.position.x.into();
-                this.drag_from = (x, this.ui.global_width);
                 cx.stop_propagation();
             }),
         )
@@ -2661,8 +2618,12 @@ mod tests {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (_up_tx, up_rx) = mpsc::unbounded_channel();
         let h = home.clone();
-        let (root, vcx) =
-            cx.add_window_view(move |window, cx| Root::new(h, cmd_tx, up_rx, false, window, cx));
+        let (root, vcx) = cx.add_window_view(move |window, cx| {
+            let mut root = Root::new(h, cmd_tx, up_rx, false, window, cx);
+            // Transitions jump: a paint shows where they end.
+            root.motions = root.motions.still();
+            root
+        });
         (
             Harness {
                 root,
@@ -2896,65 +2857,15 @@ mod tests {
         dir.join("patches")
     }
 
-    fn create_patches(h: &Harness, cx: &mut VisualTestContext) -> Vec<PathBuf> {
-        match h
-            .root
-            .read_with(cx, |r, cx| r.dialog.as_ref().unwrap().create(cx))
-        {
-            Some(Cmd::Create { patches, .. }) => patches,
-            other => panic!("{other:?}"),
-        }
-    }
-
     #[gpui::test]
-    fn the_dialog_lists_patches_and_sends_them_in_display_order(cx: &mut TestAppContext) {
-        let (mut h, cx) = open(cx);
-        let dir = dialog_with_patches(&h, cx);
-        let a = std::path::absolute(dir.join("a.toml")).unwrap();
-        let b = std::path::absolute(dir.join("b.toml")).unwrap();
-        let listed = h.root.read_with(cx, |r, _| r.patches.clone());
-        let named: Vec<_> = listed
-            .iter()
-            .map(|p| (p.name.as_str(), p.summary.as_str(), p.path.clone()))
-            .collect();
-        assert_eq!(
-            named,
-            [("a", "A patch", a.clone()), ("b", "B patch", b.clone())]
-        );
-        let toggle = |path: &PathBuf, cx: &mut VisualTestContext| {
-            h.root.update(cx, |root, cx| {
-                let all = root.patches.clone();
-                root.dialog.as_mut().unwrap().toggle_patch(path, &all);
-                cx.notify();
-            });
-        };
-        toggle(&b, cx);
-        toggle(&a, cx);
-        paint(cx);
-        assert_eq!(create_patches(&h, cx), [a.clone(), b.clone()]);
-        toggle(&a, cx);
-        assert_eq!(create_patches(&h, cx), std::slice::from_ref(&b));
-        // A reload without `b` drops it from the selection.
-        std::fs::remove_file(&b).unwrap();
-        h.root.update(cx, |root, cx| {
-            let list = root.profiles.clone();
-            root.apply(Update::Profiles(list), cx);
-        });
-        assert!(create_patches(&h, cx).is_empty());
-        cx.simulate_keystrokes("enter");
-        let create = h
-            .sent()
-            .into_iter()
-            .find(|c| matches!(c, Cmd::Create { .. }))
-            .expect("session.create");
-        assert!(matches!(create, Cmd::Create { patches, .. } if patches.is_empty()));
-    }
-
-    #[gpui::test]
-    fn without_toggles_create_has_no_patches(cx: &mut TestAppContext) {
+    fn the_dialog_offers_no_patches_and_creates_without_them(cx: &mut TestAppContext) {
         let (mut h, cx) = open(cx);
         dialog_with_patches(&h, cx);
-        assert_eq!(h.root.read_with(cx, |r, _| r.patches.len()), 2);
+        assert!(cx.debug_bounds("new-session-dialog").is_some());
+        assert!(
+            cx.debug_bounds("patch-0").is_none(),
+            "agents pick patches (ADR 0034)"
+        );
         cx.simulate_keystrokes("enter");
         let create = h
             .sent()
@@ -4120,6 +4031,7 @@ mod tests {
     fn terminal_with(h: &Harness, cx: &mut VisualTestContext, text: &str) {
         h.root.update(cx, |root, cx| {
             root.ui.terminal_open = true;
+            root.show_side_tab(crate::layout::TERMINAL_TAB);
             root.apply(Update::Sessions(vec![session("s")]), cx);
             root.apply(
                 Update::Event(
@@ -4204,7 +4116,11 @@ mod tests {
         let panel = cx.debug_bounds("terminal-panel").unwrap();
         let transcript = cx.debug_bounds("transcript").unwrap();
         assert!(panel.origin.x > transcript.origin.x, "right of the chat");
-        assert_eq!(f32::from(panel.size.width), terminal::PANEL_WIDTH);
+        // A tab of the side panel, as wide as it (less its border).
+        let side = cx.debug_bounds("side-panel").expect("in the side panel");
+        let width = h.root.read_with(cx, |r, _| r.ui.panels_width);
+        assert_eq!(f32::from(side.size.width), width);
+        assert!((f32::from(panel.size.width) - width).abs() <= 1.);
         h.root.update(cx, |root, _| {
             let t = root.terminals.get_mut("s").unwrap();
             assert_eq!(t.active.as_deref(), Some("t1"));
@@ -4739,7 +4655,7 @@ mod tests {
                 ),
                 cx,
             );
-            root.global_open = true;
+            root.show_side_tab("pdh.tasks/tasks");
         });
         paint(cx);
         let typed = h.root.read_with(cx, |r, _| r.form_inputs.borrow().len());
@@ -4841,7 +4757,7 @@ mod tests {
                 Update::Event("s".into(), event(1, "ui.view.updated", view)),
                 cx,
             );
-            root.global_open = true;
+            root.show_side_tab("pdh.tasks/tasks");
         });
         paint(cx);
         assert!(cx.debug_bounds("global-panel").is_some());
@@ -5531,6 +5447,463 @@ mod tests {
         assert_eq!(
             short_model("openrouter/deepseek/deepseek-v4"),
             "deepseek-v4"
+        );
+    }
+
+    // ---- layout (ADR 0034) -------------------------------------------------
+
+    fn bounds(cx: &mut VisualTestContext, id: &'static str) -> gpui::Bounds<gpui::Pixels> {
+        cx.debug_bounds(id)
+            .unwrap_or_else(|| panic!("{id} is drawn"))
+    }
+
+    fn click(cx: &mut VisualTestContext, id: &'static str) {
+        let at = bounds(cx, id).center();
+        cx.simulate_click(at, Modifiers::none());
+    }
+
+    fn inside(inner: gpui::Bounds<gpui::Pixels>, outer: gpui::Bounds<gpui::Pixels>) -> bool {
+        inner.origin.x >= outer.origin.x
+            && inner.origin.y >= outer.origin.y
+            && inner.origin.x + inner.size.width <= outer.origin.x + outer.size.width
+            && inner.origin.y + inner.size.height <= outer.origin.y + outer.size.height
+    }
+
+    #[gpui::test]
+    fn the_header_starts_with_spend_and_new_and_the_footer_has_settings_status_and_light(
+        cx: &mut TestAppContext,
+    ) {
+        let (_h, cx) = open(cx);
+        running(&_h.root, cx);
+        paint(cx);
+        let header = bounds(cx, "header");
+        let footer = bounds(cx, "footer");
+        let area = bounds(cx, "session-area");
+        let (toggle, spend, new) = (
+            bounds(cx, "toggle-sidebar"),
+            bounds(cx, "spend-chip"),
+            bounds(cx, "new-session"),
+        );
+        for b in [toggle, spend, new] {
+            assert!(inside(b, header), "in the header");
+        }
+        assert!(toggle.origin.x < spend.origin.x && spend.origin.x < new.origin.x);
+        assert!(
+            new.origin.x < area.origin.x,
+            "+ New is on the left, over the sidebar"
+        );
+        assert!(
+            footer.origin.y >= area.origin.y + area.size.height,
+            "under it all"
+        );
+        let (settings, status, light) = (
+            bounds(cx, "open-settings"),
+            bounds(cx, "status-text"),
+            bounds(cx, "daemon-light"),
+        );
+        for b in [settings, status, light] {
+            assert!(inside(b, footer), "in the footer");
+        }
+        assert!(settings.origin.x < status.origin.x && status.origin.x < light.origin.x);
+        // Patches and the session's controls are gone from the header.
+        assert!(cx.debug_bounds("patches-chip").is_none());
+        for id in [
+            "agent-chip",
+            "model-chip",
+            "mode-chip",
+            "codemax-chip",
+            "code-mode-chip",
+        ] {
+            assert!(!inside(bounds(cx, id), header), "{id} left the header");
+        }
+        // ⚙ in the footer opens Settings.
+        cx.simulate_click(settings.center(), Modifiers::none());
+        assert!(_h.root.read_with(cx, |r, _| r.prefs.open));
+    }
+
+    #[gpui::test]
+    fn the_status_drawer_lists_the_last_eight_statuses_newest_first(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            for i in 0..10 {
+                root.receive(Update::Status(format!("status {i}")), cx);
+                // The same text twice is one change.
+                root.receive(Update::Status(format!("status {i}")), cx);
+            }
+        });
+        let log: Vec<String> = h.root.read_with(cx, |r, _| {
+            r.status_log.iter().map(|(t, _)| t.clone()).collect()
+        });
+        assert_eq!(log.len(), 8);
+        assert_eq!(log[0], "status 9");
+        assert_eq!(log[7], "status 2");
+        paint(cx);
+        assert!(cx.debug_bounds("status-drawer").is_none());
+        let status = bounds(cx, "status-text");
+        cx.simulate_click(status.center(), Modifiers::none());
+        paint(cx);
+        let drawer = bounds(cx, "status-drawer");
+        assert!(drawer.origin.y + drawer.size.height <= bounds(cx, "footer").origin.y + px(1.));
+        let rows: Vec<_> = (0..9)
+            .filter_map(|i| cx.debug_bounds(Box::leak(format!("status-row-{i}").into_boxed_str())))
+            .collect();
+        assert_eq!(rows.len(), 8);
+        assert!(rows[0].origin.y < rows[1].origin.y, "newest first");
+        // Clicking the status again closes it; so does Escape. (GPUI keeps
+        // the debug bounds of elements no longer drawn: ask the state.)
+        let shown = |cx: &mut VisualTestContext| {
+            h.root.read_with(cx, |r, _| {
+                r.drawer_open || r.motions.drawer.visible(Instant::now())
+            })
+        };
+        cx.simulate_click(status.center(), Modifiers::none());
+        paint(cx);
+        assert!(!shown(cx));
+        cx.simulate_click(status.center(), Modifiers::none());
+        paint(cx);
+        assert!(shown(cx));
+        cx.simulate_keystrokes("escape");
+        paint(cx);
+        assert!(!shown(cx));
+    }
+
+    fn spend_summary() -> proto::SpendSummary {
+        let b = |start: &str, label: &str, dollars: f64| proto::SpendBucket {
+            start: start.into(),
+            label: label.into(),
+            dollars,
+            tokens: 1200,
+            calls: 3,
+        };
+        proto::SpendSummary {
+            today: b("2026-11-27", "Fri 27", 1.25),
+            days: vec![
+                b("2026-11-23", "Mon 23", 4.0),
+                b("2026-11-24", "Tue 24", 2.0),
+                b("2026-11-25", "Wed 25", 0.0),
+                b("2026-11-26", "Thu 26", 0.5),
+                b("2026-11-27", "Fri 27", 1.25),
+            ],
+            weeks: (0..4)
+                .map(|i| b("2026-11-02", &format!("w{i}"), i as f64))
+                .collect(),
+            months: (0..4)
+                .map(|i| b("2026-08-01", &format!("m{i}"), i as f64))
+                .collect(),
+            avg_day: 1.5,
+            avg_week: 10.5,
+            avg_month: 45.6,
+            since: Some("2026-11-01".into()),
+        }
+    }
+
+    #[gpui::test]
+    fn the_spend_chip_opens_averages_and_a_chart_by_day_week_and_month(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.receive(Update::Spend(Ok(spend_summary())), cx)
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("spend-popup").is_none());
+        h.sent();
+        click(cx, "spend-chip");
+        paint(cx);
+        assert!(h.sent().contains(&Cmd::Spend), "asks for fresh numbers");
+        let popup = bounds(cx, "spend-popup");
+        assert!(
+            popup.origin.y >= bounds(cx, "header").size.height,
+            "under the header"
+        );
+        for id in [
+            "spend-avg-day",
+            "spend-avg-week",
+            "spend-avg-month",
+            "spend-chart",
+        ] {
+            assert!(inside(bounds(cx, id), popup), "{id} in the popup");
+        }
+        let bars = |cx: &mut VisualTestContext, range: &str| {
+            (0..6)
+                .filter(|i| {
+                    let id = format!("spend-bar-{range}-{i}");
+                    cx.debug_bounds(Box::leak(id.into_boxed_str())).is_some()
+                })
+                .count()
+        };
+        assert_eq!(bars(cx, "daily"), 5, "five days");
+        let (mon, wed) = (
+            bounds(cx, "spend-bar-daily-0"),
+            bounds(cx, "spend-bar-daily-2"),
+        );
+        assert_eq!(
+            mon.size.height, wed.size.height,
+            "bars share the chart height"
+        );
+        for (range, name) in [
+            ("spend-range-weekly", "weekly"),
+            ("spend-range-monthly", "monthly"),
+        ] {
+            click(cx, range);
+            paint(cx);
+            assert_eq!(bars(cx, name), 4, "{range}");
+        }
+        click(cx, "spend-range-daily");
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r.spend_range),
+            crate::layout::SpendRange::Daily
+        );
+        // A click elsewhere closes it (GPUI keeps the debug bounds of
+        // elements no longer drawn: ask the state).
+        click(cx, "session-area");
+        paint(cx);
+        assert!(!h.root.read_with(cx, |r, _| r.spend_open
+            || r.motions.spend.visible(Instant::now())));
+        // A daemon without the method: the popup says so, with no chart.
+        h.root.update(cx, |root, cx| {
+            root.receive(Update::Spend(Err("method not found".into())), cx);
+            root.spend_open = true;
+            cx.notify();
+        });
+        paint(cx);
+        assert!(
+            h.root
+                .read_with(cx, |r, _| r.motions.spend.visible(Instant::now()))
+        );
+    }
+
+    #[gpui::test]
+    fn the_session_controls_sit_in_the_prompt_area_and_pick_upward(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        running(&h.root, cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Models(vec!["claude-plan/claude-opus-5-5".into()]),
+                cx,
+            )
+        });
+        paint(cx);
+        let prompt = bounds(cx, "prompt-area");
+        let controls = bounds(cx, "prompt-controls");
+        assert!(inside(controls, prompt));
+        for id in [
+            "agent-chip",
+            "mode-chip",
+            "codemax-chip",
+            "code-mode-chip",
+            "model-chip",
+        ] {
+            assert!(inside(bounds(cx, id), controls), "{id} under the composer");
+        }
+        assert!(bounds(cx, "agent-chip").origin.x < bounds(cx, "model-chip").origin.x);
+        h.sent();
+        click(cx, "model-chip");
+        paint(cx);
+        assert!(h.sent().iter().any(|c| matches!(c, Cmd::ListModels { .. })));
+        let picker = bounds(cx, "picker");
+        assert!(
+            picker.origin.y + picker.size.height <= controls.origin.y,
+            "opens upward, above the controls"
+        );
+        click(cx, "agent-chip");
+        paint(cx);
+        assert_eq!(h.root.read_with(cx, |r, _| r.picker), Some(Picker::Agent));
+    }
+
+    #[gpui::test]
+    fn tabs_are_chat_trajectory_plan_and_plan_needs_a_plan(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let view = |seq: u64, plugin: &str, title: &str, children: serde_json::Value| {
+            event(
+                seq,
+                "ui.view.updated",
+                json!({ "plugin": plugin, "view": "v", "region": "main", "title": title,
+                        "tree": { "type": "panel", "title": title, "children": children } }),
+            )
+        };
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    view(
+                        1,
+                        "pdh.plan",
+                        "Plan",
+                        json!([{ "type": "markdown", "text": "No plan yet." }]),
+                    ),
+                ),
+                cx,
+            );
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    view(
+                        2,
+                        "pdh.trajectory",
+                        "Trajectory",
+                        json!([{ "type": "text", "text": "steps" }]),
+                    ),
+                ),
+                cx,
+            );
+        });
+        paint(cx);
+        let titles = |cx: &mut VisualTestContext| {
+            h.root.read_with(cx, |r, _| {
+                r.main_views().into_iter().map(|v| v.2).collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(titles(cx), ["Trajectory"], "no plan, no Plan tab");
+        assert!(cx.debug_bounds("main-tab-2").is_none());
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    view(
+                        3,
+                        "pdh.plan",
+                        "Plan",
+                        json!([
+                        { "type": "text", "text": "Plan 1" },
+                        { "type": "button", "label": "Approve & run", "command": "approve" },
+                        { "type": "markdown", "text": "1. do it" }]),
+                    ),
+                ),
+                cx,
+            );
+        });
+        paint(cx);
+        assert_eq!(titles(cx), ["Trajectory", "Plan"]);
+        let (chat, trajectory, plan) = (
+            bounds(cx, "main-tab-0"),
+            bounds(cx, "main-tab-1"),
+            bounds(cx, "main-tab-2"),
+        );
+        assert!(chat.origin.x < trajectory.origin.x && trajectory.origin.x < plan.origin.x);
+        cx.simulate_click(plan.center(), Modifiers::none());
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r.main_chosen()),
+            Some(("pdh.plan".into(), "v".into()))
+        );
+        // The plan goes: the tab goes, and Chat shows.
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    view(
+                        4,
+                        "pdh.plan",
+                        "Plan",
+                        json!([{ "type": "markdown", "text": "No plan yet." }]),
+                    ),
+                ),
+                cx,
+            );
+        });
+        paint(cx);
+        assert_eq!(h.root.read_with(cx, |r, _| r.main_chosen()), None);
+        assert!(cx.debug_bounds("transcript").is_some());
+    }
+
+    #[gpui::test]
+    fn one_side_panel_holds_tasks_the_terminal_and_right_views(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let view = |seq: u64, plugin: &str, region: &str, title: &str| {
+            event(
+                seq,
+                "ui.view.updated",
+                json!({ "plugin": plugin, "view": "v", "region": region, "title": title,
+                        "tree": { "type": "panel", "title": title, "children": [{ "type": "text", "text": title }] } }),
+            )
+        };
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.apply(
+                Update::Event("s".into(), view(1, "x.cost", "right", "Cost")),
+                cx,
+            );
+            root.apply(
+                Update::Event("s".into(), view(2, "pdh.tasks", "global", "Tasks")),
+                cx,
+            );
+        });
+        paint(cx);
+        assert!(
+            cx.debug_bounds("side-panel").is_none(),
+            "closed until asked"
+        );
+        // ◧ opens it on its first tab: Tasks.
+        click(cx, "toggle-panels");
+        paint(cx);
+        let side = bounds(cx, "side-panel");
+        let area = bounds(cx, "session-area");
+        assert!(
+            side.origin.x >= area.origin.x + area.size.width,
+            "right of the session"
+        );
+        assert!(cx.debug_bounds("global-panel").is_some());
+        // The terminal joins it as a tab, between Tasks and the right views.
+        click(cx, "toggle-terminal");
+        paint(cx);
+        assert!(cx.debug_bounds("terminal-panel").is_some());
+        let tabs: Vec<String> = h
+            .root
+            .read_with(cx, |r, _| r.side_tabs().into_iter().map(|t| t.1).collect());
+        assert_eq!(tabs, ["Tasks", "Terminal", "Cost"]);
+        click(cx, "side-tab-2");
+        paint(cx);
+        assert!(cx.debug_bounds("panels").is_some(), "the Cost view");
+        assert!(!h.root.read_with(cx, |r, _| r.terminal_shown()));
+        assert_eq!(
+            GuiState::load(&h.home).side_tab.as_deref(),
+            Some("x.cost/v"),
+            "the tab is remembered"
+        );
+        // The Tasks button shows Tasks, and closes the panel from there.
+        let tasks = bounds(cx, "toggle-global");
+        cx.simulate_click(tasks.center(), Modifiers::none());
+        paint(cx);
+        assert!(cx.debug_bounds("global-panel").is_some());
+        cx.simulate_click(tasks.center(), Modifiers::none());
+        paint(cx);
+        assert!(!h.root.read_with(cx, |r, _| r.side_shown()));
+        // ✕ closes it too.
+        click(cx, "toggle-panels");
+        paint(cx);
+        click(cx, "side-close");
+        paint(cx);
+        assert!(!h.root.read_with(cx, |r, _| r.ui.panels_open));
+    }
+
+    #[gpui::test]
+    fn a_sliding_panel_overlays_the_session_until_it_lands(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            // Real transitions for this test.
+            root.motions = crate::layout::Motions::new(root.ui.sidebar_open, false);
+        });
+        paint(cx);
+        let before = bounds(cx, "session-area");
+        h.root.update(cx, |root, cx| {
+            root.ui.terminal_open = true;
+            root.show_side_tab(crate::layout::TERMINAL_TAB);
+            cx.notify();
+        });
+        paint(cx);
+        assert!(
+            h.root
+                .read_with(cx, |r, _| r.motions.side.moving(Instant::now())),
+            "it slides"
+        );
+        assert!(
+            cx.debug_bounds("side-panel").is_some(),
+            "drawn while it slides"
+        );
+        assert_eq!(
+            bounds(cx, "session-area").size.width,
+            before.size.width,
+            "an overlay: the session keeps its width"
         );
     }
 

@@ -1,6 +1,7 @@
 //! The new-session dialog: workspace (typed, chosen, or recent), profile
-//! (`profile.list` for that workspace), agent (optional), profile patches
-//! (optional, any number), codemax (ADR 0025) and title.
+//! (`profile.list` for that workspace), agent (optional), codemax (ADR
+//! 0025) and title. Patches are the agent's (ADR 0034): none are picked
+//! here.
 
 use std::path::{Path, PathBuf};
 
@@ -12,7 +13,6 @@ use pdh_client::pdh_protocol as proto;
 
 use crate::bridge::Cmd;
 use crate::input::{InputEvent, TextInput};
-use crate::patches::PatchInfo;
 use crate::persist::{DialogState, GuiState};
 use crate::theme;
 use crate::window::{Root, button};
@@ -105,26 +105,6 @@ impl NewSession {
             .or_else(|| list.first().map(|p| p.path.clone()));
     }
 
-    /// Selects or deselects `path`, keeping the selection in `all`'s order.
-    pub fn toggle_patch(&mut self, path: &Path, all: &[PatchInfo]) {
-        let on = !self.patches.iter().any(|p| p == path);
-        let mut chosen = std::mem::take(&mut self.patches);
-        chosen.retain(|p| p != path);
-        if on {
-            chosen.push(path.to_path_buf());
-        }
-        self.patches = all
-            .iter()
-            .filter(|p| chosen.contains(&p.path))
-            .map(|p| p.path.clone())
-            .collect();
-    }
-
-    /// Drops selected patches that are no longer listed.
-    pub fn patches_loaded(&mut self, all: &[PatchInfo]) {
-        self.patches.retain(|p| all.iter().any(|x| &x.path == p));
-    }
-
     /// The fields as typed and chosen, for a restart's handoff.
     pub fn snapshot(&self, cx: &App) -> DialogState {
         DialogState {
@@ -169,12 +149,16 @@ impl NewSession {
 }
 
 impl Root {
+    /// The New session dialog, `p` of the way in (ADR 0034: it fades in
+    /// and grows a little into place).
     pub(crate) fn dialog_view(
         &self,
+        p: f32,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let d = self.dialog.as_ref()?;
+        let (opacity, scale, rise) = crate::motion::pop(p);
         let typed = d.workspace.read(cx).text().trim().to_owned();
         let valid = Path::new(&typed).is_dir();
         let recent: Vec<PathBuf> = self
@@ -261,40 +245,6 @@ impl Root {
                     })),
             );
         }
-        let mut patches = div().flex().flex_wrap().gap_1();
-        for (i, p) in self.patches.iter().enumerate() {
-            let selected = d.patches.contains(&p.path);
-            let path = p.path.clone();
-            let tip = (!p.summary.is_empty()).then(|| Tip {
-                text: p.summary.clone().into(),
-                detail: Some(p.path.display().to_string().into()),
-            });
-            patches = patches.child(
-                div()
-                    .id(SharedString::from(format!("patch-{i}")))
-                    .px_2()
-                    .py_px()
-                    .rounded_md()
-                    .text_xs()
-                    .cursor_pointer()
-                    .bg(if selected {
-                        theme::accent()
-                    } else {
-                        theme::raised()
-                    })
-                    .text_color(if selected { theme::bg() } else { theme::fg() })
-                    .child(p.name.clone())
-                    .when_some(tip, |s, tip| {
-                        s.tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(d) = this.dialog.as_mut() {
-                            d.toggle_patch(&path, &this.patches);
-                        }
-                        cx.notify();
-                    })),
-            );
-        }
         let field = |label: &str, input: Entity<TextInput>| {
             div()
                 .flex()
@@ -320,7 +270,9 @@ impl Root {
         let card =
             div()
                 .id("new-session")
-                .w(px(600.))
+                .debug_selector(|| "new-session-dialog".into())
+                .w(px(600. * scale))
+                .mt(px(rise * 2.))
                 .max_h(px(720.))
                 .overflow_y_scroll()
                 .p_4()
@@ -416,10 +368,6 @@ impl Root {
                 )
                 .child(div().text_xs().text_color(theme::dim()).child("Agent"))
                 .child(agents)
-                .when(!self.patches.is_empty(), |c| {
-                    c.child(div().text_xs().text_color(theme::dim()).child("Patches"))
-                        .child(patches)
-                })
                 .child(
                     div()
                         .id("dialog-codemax")
@@ -491,6 +439,7 @@ impl Root {
                 .absolute()
                 .inset_0()
                 .bg(theme::scrim())
+                .opacity(opacity)
                 .flex()
                 .items_center()
                 .justify_center()

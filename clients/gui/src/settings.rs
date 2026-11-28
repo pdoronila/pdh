@@ -369,7 +369,7 @@ impl Root {
         self.close_settings(cx);
         self.switch_to(&session, cx);
         self.ui.terminal_open = true;
-        self.save_ui();
+        self.show_side_tab(crate::layout::TERMINAL_TAB);
         self.send(Cmd::TerminalRun {
             session,
             cmd: cmd.to_owned(),

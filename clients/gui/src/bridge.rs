@@ -47,6 +47,8 @@ pub enum Cmd {
     SettingsTest(String),
     /// `daemon.info` again (opening the connection light's popover).
     DaemonInfo,
+    /// `spend.summary` now (opening the spend popup; ADR 0034).
+    Spend,
     /// The header's mode for every session (ask or auto): the default for
     /// new ones; open ones switch when idle.
     DefaultMode(String),
@@ -202,6 +204,8 @@ pub enum Update {
     DaemonStatus(proto::DaemonStatus),
     /// How long the last session-list poll took, in ms (the light's health).
     Latency(u64),
+    /// `spend.summary`, or why it failed (a daemon without the method).
+    Spend(Result<proto::SpendSummary, String>),
     Disconnected(String),
     Sessions(Vec<proto::SessionInfo>),
     Event(String, Box<Event>),
@@ -319,8 +323,16 @@ async fn run(
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_millis(1500));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut n: u64 = 0;
                 loop {
                     tick.tick().await;
+                    // Spend every 30 s, on its own: the first read of a
+                    // big home takes a while.
+                    if n.is_multiple_of(SPEND_EVERY) {
+                        let (client, up) = (Arc::clone(&client), up.clone());
+                        tokio::spawn(async move { spend(&client, &up).await });
+                    }
+                    n += 1;
                     let asked = std::time::Instant::now();
                     match client.call(proto::SessionList {}).await {
                         Ok(list) => {
@@ -393,6 +405,18 @@ async fn run(
         let _ = up.send(Update::Disconnected("connection lost; reconnecting".into()));
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+/// Session-list polls (1.5 s each) between spend polls.
+const SPEND_EVERY: u64 = 20;
+
+/// Asks for `spend.summary` and hands on the answer or why it failed.
+async fn spend(client: &Client, up: &mpsc::UnboundedSender<Update>) {
+    let answer = client
+        .call(proto::SpendSummaryParams {})
+        .await
+        .map_err(|e| reason(&e));
+    let _ = up.send(Update::Spend(answer));
 }
 
 async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) {
@@ -612,6 +636,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 ));
             }
         }
+        Cmd::Spend => spend(client, up).await,
         Cmd::DaemonInfo => {
             if let Ok(info) = client.call(proto::DaemonInfo {}).await {
                 let _ = up.send(Update::DaemonStatus(info));

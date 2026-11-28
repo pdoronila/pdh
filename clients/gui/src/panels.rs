@@ -38,7 +38,7 @@ impl Root {
         self.view_body_with(plugin, view, false, cx)
     }
 
-    fn view_body_with(
+    pub(crate) fn view_body_with(
         &self,
         plugin: &str,
         view: &str,
@@ -64,11 +64,29 @@ impl Root {
         Some(render_node(tree, &mut draw, cx))
     }
 
+    /// The session area's views after Chat (ADR 0034 decision 3): Trajectory
+    /// and the rest, then Plan, which shows only when there is a plan (its
+    /// tree has buttons; the "No plan yet" note has none).
+    pub(crate) fn main_views(&self) -> Vec<(String, String, String)> {
+        let Some(t) = self.transcript() else {
+            return Vec::new();
+        };
+        let mut views: Vec<(String, String, String)> = self
+            .region_views(Region::Main)
+            .into_iter()
+            .filter(|(p, v, _)| {
+                p != PLAN_PLUGIN || t.views.get(&(p.clone(), v.clone())).is_some_and(has_button)
+            })
+            .collect();
+        views.sort_by_key(|(p, _, _)| p == PLAN_PLUGIN);
+        views
+    }
+
     /// The `main` view shown instead of the transcript, if one is chosen
     /// (and still exists); `None` is the Chat tab.
     pub(crate) fn main_chosen(&self) -> Option<(String, String)> {
         let chosen = self.main_tab.as_ref()?;
-        self.region_views(Region::Main)
+        self.main_views()
             .into_iter()
             .find(|(p, v, _)| (p, v) == (&chosen.0, &chosen.1))
             .map(|(p, v, _)| (p, v))
@@ -76,18 +94,15 @@ impl Root {
 
     /// Chooses a tab of the centre column: 0 is Chat, then `main` views.
     pub(crate) fn choose_main_tab(&mut self, tab: usize) {
-        self.main_tab = tab.checked_sub(1).and_then(|i| {
-            self.region_views(Region::Main)
-                .into_iter()
-                .nth(i)
-                .map(|(p, v, _)| (p, v))
-        });
+        self.main_tab = tab
+            .checked_sub(1)
+            .and_then(|i| self.main_views().into_iter().nth(i).map(|(p, v, _)| (p, v)));
     }
 
     /// Tabs over the centre column ("Chat", then each `main` view); none
     /// when there are no `main` views.
     pub(crate) fn main_tab_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let views = self.region_views(Region::Main);
+        let views = self.main_views();
         if views.is_empty() {
             return None;
         }
@@ -378,8 +393,8 @@ impl Root {
         views
     }
 
-    /// The header button for the `global` panel: its views' titles, which
-    /// carry their counts ("Tasks 3 · Pipelines 1").
+    /// The header button for the `global` views in the side panel: their
+    /// titles, which carry their counts ("Tasks 3 · Pipelines 1").
     pub(crate) fn global_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let views = self.global_views();
         if views.is_empty() {
@@ -391,69 +406,19 @@ impl Root {
         vec![
             button("toggle-global", &format!("☑ {label}"), theme::accent())
                 .debug_selector(|| "toggle-global".into())
-                .when(!self.global_open && !busy, |b| b.text_color(theme::dim()))
+                .when(!busy, |b| b.text_color(theme::dim()))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.global_open = !this.global_open;
+                    this.toggle_global();
                     cx.notify();
                 }))
                 .into_any_element(),
         ]
     }
 
-    /// The `global` view beside the chat, when its button is on.
-    pub(crate) fn global_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.global_open {
-            return None;
-        }
-        let views = self.global_views();
-        let (bar, chosen) = self.tabs(Region::Global, &views, cx);
-        let (plugin, view) = chosen?;
-        Some(
-            div()
-                .id("global-panel")
-                .debug_selector(|| "global-panel".into())
-                .w(px(self.ui.global_width))
-                .flex_none()
-                .h_full()
-                .overflow_y_scroll()
-                .p_3()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .bg(theme::bg())
-                .border_l_1()
-                .border_color(theme::border())
-                .when(views.len() > 1, |d| d.child(bar))
-                .children(self.view_body_with(&plugin, &view, true, cx))
-                .into_any_element(),
-        )
-    }
-
-    /// The side panel: `right` views as tabs.
-    pub(crate) fn panels_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let views = self.region_views(Region::Right);
-        let (bar, chosen) = self.tabs(Region::Right, &views, cx);
-        div()
-            .id("panels")
-            .w(px(self.ui.panels_width))
-            .flex_none()
-            .h_full()
-            .overflow_y_scroll()
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .bg(theme::bg())
-            .border_l_1()
-            .border_color(theme::border())
-            .when(views.len() > 1, |d| d.child(bar))
-            .children(chosen.and_then(|(p, v)| self.view_body(&p, &v, cx)))
-    }
-
     /// `bottom` views under the transcript, as tabs.
     pub(crate) fn bottom_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let views = self.region_views(Region::Bottom);
-        if views.is_empty() || !self.ui.panels_open {
+        if views.is_empty() {
             return None;
         }
         let (bar, chosen) = self.tabs(Region::Bottom, &views, cx);
@@ -495,6 +460,16 @@ impl Root {
             })
             .collect()
     }
+}
+
+/// The plan plugin (ADR 0018), whose tab comes last and only with a plan.
+pub const PLAN_PLUGIN: &str = "pdh.plan";
+
+/// Whether a view tree has a button anywhere.
+pub fn has_button(tree: &Node) -> bool {
+    let mut found = false;
+    tree.walk(&mut |n| found |= matches!(n, Node::Button { .. }));
+    found
 }
 
 /// What drawing a view needs besides its nodes.

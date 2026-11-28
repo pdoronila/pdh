@@ -24,7 +24,6 @@ use crate::theme;
 use crate::window::{Root, icon_button};
 
 /// The panel's width (it is not resizable).
-pub const PANEL_WIDTH: f32 = 520.;
 pub const FONT_FAMILY: &str = "Menlo";
 pub const FONT_SIZE: f32 = 12.;
 /// A cell's height (the line height).
@@ -33,7 +32,7 @@ pub const LINE_HEIGHT: f32 = 16.;
 const PAD: f32 = 8.;
 /// What sits above the screen: the window header and the tab bar
 /// (approximate; the screen is clipped, so a row too many only hides).
-const CHROME_HEIGHT: f32 = 48. + 32.;
+const CHROME_HEIGHT: f32 = crate::layout::HEADER_H + crate::layout::FOOTER_H + 32. + 32.;
 /// The smallest grid a tab is resized to.
 const MIN_COLS: u16 = 20;
 const MIN_ROWS: u16 = 4;
@@ -572,20 +571,27 @@ impl Root {
         });
     }
 
+    /// Cmd-J, `>_`: the side panel on a Terminal tab (added if missing),
+    /// or, if it is showing, the tab removed.
     pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ui.terminal_open = !self.ui.terminal_open;
-        self.save_ui();
-        if self.ui.terminal_open {
+        if self.terminal_shown() {
+            self.ui.terminal_open = false;
+            if self.terminal_focus.is_focused(window) {
+                self.composer.read(cx).focus_handle(cx).focus(window);
+            }
+        } else {
+            self.ui.terminal_open = true;
+            self.ui.panels_open = true;
+            self.ui.side_tab = Some(crate::layout::TERMINAL_TAB.into());
             self.terminal_focus.focus(window);
             self.ensure_terminal();
-        } else if self.terminal_focus.is_focused(window) {
-            self.composer.read(cx).focus_handle(cx).focus(window);
         }
+        self.save_ui();
         cx.notify();
     }
 
     pub(crate) fn terminal_focused(&self, window: &Window) -> bool {
-        self.ui.terminal_open && self.terminal_focus.is_focused(window)
+        self.terminal_shown() && self.terminal_focus.is_focused(window)
     }
 
     /// Types `data` into the current session's active tab.
@@ -636,13 +642,14 @@ impl Root {
     /// tab's screen.
     pub(crate) fn terminal_view(
         &mut self,
+        width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let session = self.current.clone().unwrap_or_default();
         let height: f32 = window.viewport_size().height.into();
         let grid = grid(
-            PANEL_WIDTH - 2. * PAD - 2.,
+            width - 2. * PAD - 2.,
             height - CHROME_HEIGHT - 2. * PAD,
             cell_width(window),
             LINE_HEIGHT,
@@ -835,14 +842,12 @@ impl Root {
         div()
             .id("terminal-panel")
             .debug_selector(|| "terminal-panel".into())
-            .w(px(PANEL_WIDTH))
-            .flex_none()
-            .h_full()
+            .w_full()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .bg(theme::bg())
-            .border_l_1()
-            .border_color(theme::border())
             .child(bar)
             .children(note.map(|n| {
                 div()

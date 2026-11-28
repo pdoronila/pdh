@@ -383,10 +383,13 @@ impl Root {
                     codemax: None,
                     code_mode: None,
                 }),
+                // Agents pick their patches (ADR 0034): no picker.
                 None => {
-                    self.picker = Some(Picker::Patches);
-                    self.patches =
-                        crate::patches::discover(&crate::patches::dirs(&self.home, &self.profiles));
+                    self.note = Some(
+                        "Agents pick their own patches now (`patches = [...]` in the agent). \
+                         `/patch <name>` still switches one for this session."
+                            .into(),
+                    );
                 }
             },
             "refresh" => self.send(Cmd::Configure {

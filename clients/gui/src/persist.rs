@@ -16,8 +16,8 @@ pub struct GuiState {
     pub sidebar_width: f32,
     pub panels_open: bool,
     pub panels_width: f32,
-    /// The Tasks panel's width (the `global` view, dragged).
-    pub global_width: f32,
+    /// The side panel's chosen tab (ADR 0034): `terminal` or `plugin/view`.
+    pub side_tab: Option<String>,
     pub last_session: Option<String>,
     /// Most recent first.
     pub recent_workspaces: Vec<PathBuf>,
@@ -28,7 +28,7 @@ pub struct GuiState {
     /// Restart into a new build by itself when idle (also
     /// `PDH_GUI_AUTO_RESTART=1`).
     pub auto_restart: bool,
-    /// The terminal side panel (Cmd-J) is shown.
+    /// The side panel has a Terminal tab (Cmd-J adds and removes it).
     pub terminal_open: bool,
     /// The sidebar's Sessions and Agents sections are folded (ADR 0023).
     pub sessions_collapsed: bool,
@@ -46,9 +46,10 @@ impl Default for GuiState {
         Self {
             sidebar_open: true,
             sidebar_width: 260.,
-            panels_open: true,
+            // The side panel opens on demand (ADR 0034).
+            panels_open: false,
             panels_width: 360.,
-            global_width: 420.,
+            side_tab: None,
             last_session: None,
             recent_workspaces: Vec::new(),
             last_profile: None,
@@ -93,7 +94,6 @@ impl GuiState {
     pub fn clamp(&mut self) {
         self.sidebar_width = self.sidebar_width.clamp(180., 480.);
         self.panels_width = self.panels_width.clamp(240., 720.);
-        self.global_width = self.global_width.clamp(300., 900.);
     }
 }
 
