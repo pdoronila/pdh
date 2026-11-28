@@ -98,6 +98,14 @@
       "steps": 6,
       "tokens": 89506,
       "millis": 0
+    },
+    "tokens-calc-long": {
+      "kind": "tokens",
+      "pass": true,
+      "turns": 5,
+      "steps": 11,
+      "tokens": 620025,
+      "millis": 0
     }
   },
   "golden": {
