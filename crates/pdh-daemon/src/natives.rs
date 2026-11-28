@@ -80,13 +80,15 @@ fn factories() -> [Factory; 8] {
         Factory {
             name: "tasks",
             build: |host, _, config| {
+                let orchestrator = parts(host).ok().and_then(|p| p.orchestrator.clone());
                 Ok(Arc::new(
                     crate::tasks::TasksPlugin::new(
                         host.session_id.clone(),
                         host.workspace.clone(),
                         host.home_for(config),
                     )
-                    .factory(config["factory"] == true),
+                    .factory(config["factory"] == true)
+                    .orchestrator(orchestrator),
                 ))
             },
         },

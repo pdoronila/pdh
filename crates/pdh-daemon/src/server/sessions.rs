@@ -755,6 +755,19 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
                     let _ = tx.send(Some(end));
                 });
             }
+            // The mode first; only once it holds does the task go in.
+            if let Some(mode) = spec.mode.clone() {
+                running
+                    .configure(
+                        home,
+                        crate::settings::Change {
+                            mode: Some(mode),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
             running
                 .submit(spec.task, Vec::new(), None)
                 .map_err(|e| e.message)?;

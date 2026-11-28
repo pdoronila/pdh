@@ -62,6 +62,15 @@ Status: proposed (2026-11-27). Builds on ADR 0022 (task list), 0023 (main sessio
 
    Tested by the unit tests (propose new, merged, other repo, closed, denied; the context cut; categories and titles; the list by repo; old task files) and `tasks::agents_propose_todos_with_limits_merging_and_denied_before` (a real session: three filed, the fourth refused, a merge and "denied before" in the next turn, the todos listed, events).
 2. **Starting sessions.** Decision 5: `DaemonOrchestrator::start` with `mode`, the tasks plugin's `start` path. *Done when:* a test starts a todo in plan mode and in the default mode and the new session's first turn has the prompt and mode.
+   **Done.** `orchestrator::Start` gains `mode`, and `sessions.start`/`sessions@1` take it too. `DaemonOrchestrator::start` sets the mode with `configure` before it submits the task, as `session.mode_submit` does.
+
+   The tasks plugin gets the daemon's orchestrator directly (natives: `TasksPlugin::orchestrator`), so it needs no `sessions@1` slot. Its `start` and `plan` commands:
+   - start a top-level session in the todo's repo (the current workspace if the repo is gone), on the default profile, titled after the todo;
+   - give it the prompt as the first turn, or the title and context when there is no prompt (`todo_task`). Plan puts "Research this before anything is built." ahead of it and runs in plan mode;
+   - mark the todo `researching` or `accepted`, with `child_session` and a `resolution`, and emit `task.triaged {action, session}`;
+   - answer `{action: {kind: "open-session", session}}`, which the GUI and TUI already open.
+
+   In a session without a daemon (in-process runs) the buttons say so. Tested by `tasks::a_todo_starts_its_session_in_plan_or_the_default_mode` (through the daemon: Plan's session starts in plan mode with the research line and the prompt, Start's in the default mode with title and context, both in the todo's repo, and the store shows each todo's status and session).
 3. **Panel.** Decision 4 in the tasks view tree, the GUI and the TUI: Todos section, card, Start, Plan, Edit, Deny (with reason), Delete, Done. *Done when:* view-tree tests for each button's result, GUI tests that Start opens the new session, and the TUI lists todos.
 4. **Wrap-up.** Status accepted with an "As built" section, CLAUDE.md line, plugin-authoring skill (`cargo pdh gen-skill`), and an eval task where an agent meets an unrelated failing test and proposes a todo instead of fixing it.
 

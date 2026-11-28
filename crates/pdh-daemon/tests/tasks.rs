@@ -420,3 +420,151 @@ async fn agents_propose_todos_with_limits_merging_and_denied_before() {
     assert_eq!((one.occurrences, one.source_turn), (2, Some(1)));
     assert_eq!(one.prompt.as_deref(), Some("Fix it."));
 }
+
+/// The first `session.user` text and the mode in session `id`'s files,
+/// waiting for its first turn.
+async fn first_turn(home: &Path, id: &str) -> (String, String) {
+    let dir = home.join("sessions").join(id);
+    for _ in 0..300 {
+        if let Ok(events) = pdh_log::Reader::open(dir.join("session.jsonl"))
+            .and_then(|r| r.collect::<Result<Vec<_>, _>>())
+            && let Some(user) = events.iter().find(|e| e.topic == "session.user")
+        {
+            let settings: Value = std::fs::read_to_string(dir.join("settings.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+            return (
+                user.payload["text"].as_str().unwrap_or_default().to_owned(),
+                settings["mode"].as_str().unwrap_or("ask").to_owned(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("session {id} never started a turn");
+}
+
+/// ADR 0032 phase 2: a todo's Plan and Start buttons have the daemon start
+/// a session in the todo's repo, on its prompt, in plan mode or the default
+/// one; the todo is then researching or accepted, with the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_todo_starts_its_session_in_plan_or_the_default_mode() {
+    let home = TempDir::new().unwrap();
+    let repo: PathBuf = home.path().join("repo");
+    std::fs::create_dir_all(repo.join(".pdh")).unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && echo a>a && git add . && git commit -qm init",
+    );
+    std::fs::write(
+        repo.join(".pdh/mock-fix.json"),
+        json!({ "responses": [{ "text": "on it" }, { "text": "on it" }] }).to_string(),
+    )
+    .unwrap();
+    let base = mock_profile(home.path());
+    let patch = home.path().join("tasks.patch.toml");
+    std::fs::write(
+        &patch,
+        format!(
+            "[[plugin]]\nslot = \"tasks\"\nnative = \"tasks\"\nconfig = {{ home = {:?} }}\n",
+            home.path().display().to_string()
+        ),
+    )
+    .unwrap();
+    let composed = pdh_daemon::profile::compose(&base, home.path(), &[patch]).unwrap();
+    let text = toml::to_string(&composed.profile).unwrap();
+    let profile = home.path().join("effective-tasks.toml");
+    std::fs::write(&profile, &text).unwrap();
+    // New sessions start on `coding`: here, the same mock profile.
+    std::fs::create_dir_all(home.path().join("profiles")).unwrap();
+    std::fs::write(home.path().join("profiles/coding.toml"), &text).unwrap();
+
+    let store = pdh_daemon::tasks::Store::new(home.path());
+    let canonical = std::fs::canonicalize(&repo).unwrap();
+    let todo = |id: &str, prompt: Option<&str>| pdh_daemon::tasks::Task {
+        id: id.into(),
+        title: format!("Todo {id}"),
+        kind: pdh_daemon::tasks::Kind::Todo,
+        status: pdh_daemon::tasks::Status::Proposed,
+        repo: Some(canonical.clone()),
+        context: "Seen in test.sh".into(),
+        prompt: prompt.map(str::to_owned),
+        category: Some(pdh_daemon::tasks::Category::FollowUp),
+        occurrences: 1,
+        ..Default::default()
+    };
+    store
+        .put(&mut todo("todo-a", Some("Make the cache warm.")))
+        .unwrap();
+    store.put(&mut todo("todo-b", None)).unwrap();
+
+    let socket = home.path().join("d.sock");
+    let daemon = Daemon::serve(ServeOptions {
+        config: DaemonConfig {
+            home: home.path().to_owned(),
+            token: TOKEN.to_owned(),
+            redaction_key: Some([9; 32]),
+            safe: false,
+            credentials: None,
+        },
+        socket: Some(socket.clone()),
+        websocket: false,
+        write_runtime_info: false,
+    })
+    .await
+    .unwrap();
+    let (client, _notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
+    let id = session(&client, &profile, &repo).await;
+    let press = |command: &'static str, todo: &'static str| {
+        let client = &client;
+        let id = id.clone();
+        async move {
+            client
+                .call(proto::UiCommand {
+                    session_id: id,
+                    plugin: "pdh.tasks".into(),
+                    command: command.into(),
+                    args: json!({ "id": todo }),
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    let out = press("plan", "todo-a").await;
+    assert_eq!(out["action"]["kind"], "open-session", "{out}");
+    let planned = out["action"]["session"].as_str().unwrap().to_owned();
+    let (text, mode) = first_turn(home.path(), &planned).await;
+    assert!(
+        text.starts_with("Research this before anything is built."),
+        "{text}"
+    );
+    assert!(text.contains("Make the cache warm."), "{text}");
+    assert_eq!(mode, "plan");
+
+    let out = press("start", "todo-b").await;
+    let started = out["action"]["session"].as_str().unwrap().to_owned();
+    assert_ne!(started, planned);
+    let (text, mode) = first_turn(home.path(), &started).await;
+    assert!(text.starts_with("Todo todo-b\n\nSeen in test.sh"), "{text}");
+    assert_ne!(mode, "plan");
+
+    let a = store.get("todo-a").unwrap();
+    assert_eq!(a.status, pdh_daemon::tasks::Status::Researching);
+    assert_eq!(a.child_session.as_deref(), Some(planned.as_str()));
+    assert_eq!(a.resolution.unwrap().action, "plan");
+    let b = store.get("todo-b").unwrap();
+    assert_eq!(b.status, pdh_daemon::tasks::Status::Accepted);
+    assert_eq!(b.child_session.as_deref(), Some(started.as_str()));
+    // The new sessions run in the todo's repo.
+    let sessions = client.call(proto::SessionList {}).await.unwrap();
+    let ws_of = |sid: &str| {
+        sessions
+            .iter()
+            .find(|s| s.session_id == sid)
+            .and_then(|s| s.workspace.as_ref())
+            .map(|w| std::fs::canonicalize(w).unwrap())
+    };
+    assert_eq!(ws_of(&planned), Some(canonical.clone()));
+    daemon.shutdown().await;
+}

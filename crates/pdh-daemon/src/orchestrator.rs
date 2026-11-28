@@ -90,6 +90,10 @@ pub struct Start {
     /// Started as the caller's child: it nests under the caller in the
     /// sidebar, and its approvals show there (pipeline stages, reviews).
     pub child: bool,
+    /// The session mode its first turn runs in (`ask | auto | plan`), set
+    /// before the task is submitted as `session.mode_submit` does; none
+    /// keeps the new session's default (ADR 0032).
+    pub mode: Option<String>,
 }
 
 fn svc(name: &str) -> ServiceName {
@@ -207,6 +211,7 @@ impl Tools {
                             agent: text("agent"),
                             notify: input["notify"] != false,
                             child: input["child"] == true,
+                            mode: text("mode"),
                         },
                     )
                     .await?;

@@ -870,6 +870,27 @@ pub fn propose(existing: &[Task], mut todo: Task, now: DateTime<Utc>) -> Propose
     Proposed::New(todo)
 }
 
+/// What a todo's session starts on: its prompt, or its title and context;
+/// for Plan, a request to research first.
+pub fn todo_task(todo: &Task, plan: bool) -> String {
+    let body = match &todo.prompt {
+        Some(p) if !p.trim().is_empty() => p.clone(),
+        _ => format!("{}\n\n{}", todo.title, todo.context),
+    };
+    let body = format!(
+        "{body}\n\n(From the todo `{}`{}.)",
+        todo.id,
+        todo.category
+            .map(|c| format!(", a {}", c.label()))
+            .unwrap_or_default()
+    );
+    if plan {
+        format!("Research this before anything is built.\n\n{body}")
+    } else {
+        body
+    }
+}
+
 /// `task.list {todos: true}`: the open todos (proposed, researching) for
 /// `repo`, newest first.
 fn todo_list(tasks: Vec<Task>, repo: Option<&Path>) -> Value {
@@ -923,6 +944,8 @@ pub struct TasksPlugin {
     workspace: PathBuf,
     home: PathBuf,
     factory: bool,
+    /// The daemon, to start a todo's session (ADR 0032 decision 5).
+    orchestrator: Option<Arc<dyn crate::orchestrator::Orchestrator>>,
 }
 
 impl TasksPlugin {
@@ -937,12 +960,22 @@ impl TasksPlugin {
             workspace,
             home,
             factory: false,
+            orchestrator: None,
         }
     }
 
     /// With the software factory's gate (ADR 0026).
     pub fn factory(mut self, on: bool) -> Self {
         self.factory = on;
+        self
+    }
+
+    /// The daemon's orchestrator, for starting todos' sessions.
+    pub fn orchestrator(
+        mut self,
+        orchestrator: Option<Arc<dyn crate::orchestrator::Orchestrator>>,
+    ) -> Self {
+        self.orchestrator = orchestrator;
         self
     }
 }
@@ -957,6 +990,7 @@ struct Shared {
     factory: bool,
     /// The last tree emitted, so an unchanged view is not logged again.
     last: Mutex<String>,
+    orchestrator: Option<Arc<dyn crate::orchestrator::Orchestrator>>,
     /// `(turn, proposals in it)`: the per-turn limit (ADR 0032).
     proposals: Mutex<(u64, usize)>,
     /// User turns seen (`session.user`), for that limit and `source_turn`.
@@ -977,6 +1011,7 @@ impl Plugin for TasksPlugin {
             home: self.home.clone(),
             factory: self.factory,
             last: Mutex::new(String::new()),
+            orchestrator: self.orchestrator.clone(),
             proposals: Mutex::new((0, 0)),
             turns: std::sync::atomic::AtomicU64::new(0),
         });
@@ -1202,6 +1237,59 @@ impl Shared {
     /// The turn running now (1-based; 0 before the first).
     fn turn(&self) -> u64 {
         self.turns.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Start (`plan: false`) or Plan a todo (ADR 0032 decision 5): a new
+    /// session in its repo on its prompt, in the user's default mode or in
+    /// plan mode; the todo is accepted or researching, with the session.
+    async fn start_todo(&self, todo: &mut Task, plan: bool) -> Result<String, String> {
+        if todo.kind != Kind::Todo {
+            return Err(format!("`{}` is not a todo", todo.id));
+        }
+        let daemon = self
+            .orchestrator
+            .as_ref()
+            .ok_or("starting a session needs the daemon (this session runs without one)")?;
+        let workspace = todo
+            .repo
+            .clone()
+            .filter(|r| r.is_dir())
+            .unwrap_or_else(|| self.workspace.clone());
+        let task = todo_task(todo, plan);
+        let id = daemon
+            .start(
+                &self.session,
+                crate::orchestrator::Start {
+                    workspace,
+                    task,
+                    title: Some(todo.title.clone()),
+                    profile: None,
+                    agent: None,
+                    notify: false,
+                    child: false,
+                    mode: plan.then(|| "plan".to_owned()),
+                },
+            )
+            .await?;
+        let action = if plan { "plan" } else { "start" };
+        todo.status = if plan {
+            Status::Researching
+        } else {
+            Status::Accepted
+        };
+        todo.child_session = Some(id.clone());
+        todo.resolution = Some(Resolution {
+            action: action.into(),
+            by: self.session.clone(),
+            at: Some(Utc::now()),
+            reason: None,
+        });
+        self.put(todo)?;
+        let _ = self.ctx.emit(
+            "task.triaged",
+            json!({ "id": todo.id, "action": action, "session": id }),
+        );
+        Ok(id)
     }
 
     /// `task.propose` (ADR 0032 decisions 2 and 3).
@@ -1815,6 +1903,12 @@ impl Ui {
         }
         let mut task = s.task(args)?;
         match name {
+            // A todo's session (ADR 0032 decision 5): the daemon starts it,
+            // and the client opens it.
+            "start" | "plan" => {
+                let id = s.start_todo(&mut task, name == "plan").await?;
+                Ok(json!({ "action": { "kind": "open-session", "session": id } }))
+            }
             // The gates can take minutes, so they run in the background. The
             // click answers at once: why it can't start (and the card is
             // redrawn, in case it was out of date), or that it started, with
