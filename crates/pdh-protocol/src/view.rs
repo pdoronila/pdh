@@ -97,6 +97,21 @@ pub enum Node {
         #[serde(default)]
         items: Vec<Badge>,
     },
+    /// A meter (ADR 0035): `value` of `max`, a `tone` (ok, warn, error),
+    /// a short `label` and a longer `detail` (tooltip or second line).
+    /// Clients draw a bar; in the `prompt` region the GUI draws a ring.
+    Gauge {
+        #[serde(default)]
+        value: u64,
+        #[serde(default)]
+        max: u64,
+        #[serde(default)]
+        tone: String,
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        detail: String,
+    },
     /// A region that scrolls on its own (docs/adr/0033): in a view's
     /// top-level panel, the nodes before it stay fixed above it. `id` keys
     /// its scroll position; `follow` is `end` (stay at the bottom as rows
@@ -305,6 +320,13 @@ impl Node {
                     })
                     .unwrap_or_default(),
             },
+            "gauge" => Node::Gauge {
+                value: ms(&value["value"]),
+                max: ms(&value["max"]),
+                tone: cell(&value["tone"]),
+                label: cell(&value["label"]),
+                detail: cell(&value["detail"]),
+            },
             "scroll" => Node::Scroll {
                 id: str_of("id"),
                 follow: match value["follow"].as_str() {
@@ -481,6 +503,31 @@ mod tests {
             Node::parse(&json!({"type": "nope"})),
             Node::Unsupported {
                 kind: "nope".into()
+            }
+        );
+    }
+
+    #[test]
+    fn gauges_round_trip_and_parse_leniently() {
+        let g = Node::Gauge {
+            value: 52_000,
+            max: 160_000,
+            tone: "ok".into(),
+            label: "32%".into(),
+            detail: "52k of 160k".into(),
+        };
+        let json = serde_json::to_value(&g).unwrap();
+        assert_eq!(json["type"], "gauge");
+        assert_eq!(Node::parse(&json), g);
+        assert_eq!(serde_json::from_value::<Node>(json).unwrap(), g);
+        assert_eq!(
+            Node::parse(&json!({ "type": "gauge", "value": "7" })),
+            Node::Gauge {
+                value: 7,
+                max: 0,
+                tone: String::new(),
+                label: String::new(),
+                detail: String::new()
             }
         );
     }

@@ -71,6 +71,9 @@ pub enum Region {
     /// Not about this session: a header button opens it beside the chat
     /// (the task list, ADR 0022).
     Global,
+    /// In the prompt area, beside the model picker: a compact `gauge`
+    /// (the context ring, ADR 0035).
+    Prompt,
 }
 
 impl Region {
@@ -81,6 +84,7 @@ impl Region {
             Some("status") => Self::Status,
             Some("main") => Self::Main,
             Some("global") => Self::Global,
+            Some("prompt") => Self::Prompt,
             _ => Self::Right,
         }
     }

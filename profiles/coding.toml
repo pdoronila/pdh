@@ -234,6 +234,12 @@ dirs = ["../skills"]
 slot = "cost"
 wasm = "../plugins-dist/cost-panel"
 
+# What the next request carries, and the prompt area's context ring
+# (ADR 0035).
+[[plugin]]
+slot = "context"
+wasm = "../plugins-dist/context"
+
 # Memory across sessions: memory.* tools and a prompt section with what is
 # remembered about you and this project (kept in $PDH_HOME/data/pdh.memory,
 # never in the workspace). /memory shows it (docs/adr/0018).

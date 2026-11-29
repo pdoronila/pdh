@@ -255,6 +255,28 @@ fn node(
             }
             out.push(Line::from(spans));
         }
+        Node::Gauge {
+            value,
+            max,
+            tone,
+            label,
+            detail,
+        } => {
+            let share = if *max > 0 {
+                (*value as f64 / *max as f64).min(1.0)
+            } else {
+                0.0
+            };
+            let width = 20usize;
+            let filled = (share * width as f64).round() as usize;
+            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(width - filled));
+            out.push(Line::from(vec![
+                Span::raw(pad.clone()),
+                Span::styled(bar, Style::new().fg(tone_color(tone))),
+                Span::raw(format!(" {label}")),
+                Span::styled(format!("  {detail}"), DIM),
+            ]));
+        }
         // The TUI scrolls the whole tab; a scroll region's rows are drawn
         // inline, where they sit (ADR 0033).
         Node::Scroll { children, .. } => {

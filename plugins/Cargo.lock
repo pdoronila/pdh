@@ -154,6 +154,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "context"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "cost-panel"
 version = "0.1.0"
 dependencies = [

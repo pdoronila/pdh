@@ -459,6 +459,30 @@ async fn catalog_window(last: &Value) -> Option<u64> {
     m["context_window"].as_u64()
 }
 
+thread_local! {
+    /// The last `context.limit` this instance logged.
+    static ANNOUNCED: std::cell::RefCell<Option<Value>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Logs `context.limit {limit, window, trim_at, model}` when the numbers
+/// differ from the last ones logged (ADR 0035: the context meter's limit).
+fn announce_limit(limit: u64, window: u64, trim_at: u64, target: &Value) {
+    let now = json!({ "limit": limit, "window": window, "trim_at": trim_at,
+                      "model": target["model"], "provider": target["provider"] });
+    let numbers = json!([limit, window, trim_at]);
+    let changed = ANNOUNCED.with(|a| {
+        let mut a = a.borrow_mut();
+        let changed = a.as_ref() != Some(&numbers);
+        if changed {
+            *a = Some(numbers);
+        }
+        changed
+    });
+    if changed {
+        host::emit("context.limit", &now.to_string());
+    }
+}
+
 /// `model` (`provider/model`): the model the next request goes to, when it
 /// isn't the last one (a codemax handback, ADR 0029); its window decides.
 async fn maybe_compact(
@@ -485,6 +509,7 @@ async fn maybe_compact(
         None => catalog_window(&target).await.unwrap_or(128_000),
     };
     let limit = settings.limit(&target, window);
+    announce_limit(limit, window, settings.trim.threshold(limit), &target);
     let mut messages = messages;
     let mut trimmed_note = None;
     if settings.trim.on && !force && tokens > settings.trim.threshold(limit) {

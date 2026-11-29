@@ -916,6 +916,41 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
                 })
                 .into_any_element()
         }
+        Node::Gauge {
+            value,
+            max,
+            tone,
+            label,
+            detail,
+        } => {
+            let share = if *max > 0 {
+                (*value as f32 / *max as f32).min(1.0)
+            } else {
+                0.0
+            };
+            let color = theme::tone(tone);
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .text_xs()
+                        .child(label.clone())
+                        .child(div().text_color(theme::dim()).child(detail.clone())),
+                )
+                .child(
+                    div()
+                        .h(px(6.))
+                        .w_full()
+                        .rounded_full()
+                        .bg(theme::raised())
+                        .child(div().h_full().w(relative(share)).rounded_full().bg(color)),
+                )
+                .into_any_element()
+        }
         // Not at a view's top level (where `main_view` splits it out): the
         // rows inline.
         Node::Scroll { children, .. } => {

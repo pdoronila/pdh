@@ -1,0 +1,19 @@
+[plugin]
+id = "pdh.ui.context"
+version = "0.1.0"
+kind = "wasm"
+artifact = "context.wasm"
+world = "ui-plugin"
+
+[services]
+provide = ["ui@1"]
+
+# The side panel's Context tab (ADR 0035).
+[ui.views.context]
+region = "right"
+title = "Context"
+
+# The ring in the prompt area: one `gauge` node.
+[ui.views.meter]
+region = "prompt"
+title = "Context"

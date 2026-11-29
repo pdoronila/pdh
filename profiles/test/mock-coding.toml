@@ -55,6 +55,11 @@ wasm = "../../plugins-dist/session-store"
 slot = "tasks"
 native = "tasks"
 
+# The context meter (ADR 0035), as in coding.
+[[plugin]]
+slot = "context"
+wasm = "../../plugins-dist/context"
+
 # As in coding, with truncate so it never needs a scripted summary; the
 # eval tasks stay far below its limits except tokens-calc-long (ADR 0031).
 [[plugin]]
