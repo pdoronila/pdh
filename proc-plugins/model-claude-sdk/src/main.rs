@@ -625,6 +625,28 @@ fn usage_of(u: &Value) -> Value {
     })
 }
 
+/// `model.plan_limits` from a `rate_limit_event`'s info (ADR 0035): one
+/// entry per window in `unifiedWindows` (`five_hour`, `seven_day`, ...),
+/// else the single window the event names.
+fn plan_limits(info: &Value) -> Option<Value> {
+    let entry = |kind: &str, w: &Value| {
+        json!({ "type": kind, "status": w["status"], "utilization": w["utilization"],
+                "resets_at": w["resetsAt"], "surpassed_threshold": w["surpassedThreshold"] })
+    };
+    let mut limits: Vec<Value> = info["unifiedWindows"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(kind, w)| entry(kind, w))
+        .collect();
+    if limits.is_empty() {
+        let kind = info["rateLimitType"].as_str()?;
+        limits.push(entry(kind, info));
+    }
+    Some(json!({ "limits": limits, "status": info["status"],
+                 "using_overage": info["isUsingOverage"] }))
+}
+
 /// The last step's usage, with the output tokens `result` reports for the
 /// whole turn that the earlier steps (`reported`) and this one did not.
 fn settle(mut step: Value, result_usage: &Value, reported: u64) -> Value {
@@ -959,6 +981,10 @@ impl Session {
                         }
                         Some("rate_limit_event") => {
                             let info = &event["rate_limit_info"];
+                            // How much of the plan is used (ADR 0035).
+                            if let Some(limits) = plan_limits(info) {
+                                host.emit("model.plan_limits", limits);
+                            }
                             if info["status"] == "rejected" {
                                 refused = Some(info.clone());
                             }
@@ -1089,6 +1115,30 @@ mod tests {
         let same = settle(json!({ "output_tokens": 900 }), &result, 0);
         assert_eq!(same["output_tokens"], 900);
         assert_eq!(settle(json!({}), &json!({}), 0), json!({}));
+    }
+
+    #[test]
+    fn plan_limits_come_from_every_rate_limit_event() {
+        let info = json!({ "status": "allowed_warning", "rateLimitType": "seven_day", "utilization": 0.93,
+            "resetsAt": 2, "isUsingOverage": false, "unifiedWindows": {
+                "five_hour": { "utilization": 0.37, "resetsAt": 1, "status": "allowed" },
+                "seven_day": { "utilization": 0.93, "resetsAt": 2, "status": "allowed_warning", "surpassedThreshold": 0.75 } } });
+        let v = plan_limits(&info).unwrap();
+        assert_eq!(v["status"], "allowed_warning");
+        let five = &v["limits"][0];
+        assert_eq!(
+            (five["type"].as_str(), five["utilization"].as_f64()),
+            (Some("five_hour"), Some(0.37))
+        );
+        assert_eq!(v["limits"][1]["surpassed_threshold"], 0.75);
+        // An older shape: only the one window.
+        let old = plan_limits(
+            &json!({ "status": "rejected", "rateLimitType": "five_hour", "resetsAt": 9 }),
+        )
+        .unwrap();
+        assert_eq!(old["limits"][0]["type"], "five_hour");
+        assert_eq!(old["limits"][0]["resets_at"], 9);
+        assert!(plan_limits(&json!({})).is_none());
     }
 
     #[test]

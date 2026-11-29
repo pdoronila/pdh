@@ -21,6 +21,10 @@ struct Plugin {
 
 impl Plugin {
     fn start(journal: &std::path::Path) -> Self {
+        Self::start_with(journal, &["--fake-plain"])
+    }
+
+    fn start_with(journal: &std::path::Path, extra: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_model-claude-sdk"))
             .env("FAKE_CLAUDE_LOG", journal)
             .stdin(Stdio::piped())
@@ -40,7 +44,7 @@ impl Plugin {
         p.call(
             "initialize",
             json!({ "config": { "claude_bin": env!("CARGO_BIN_EXE_fake-claude"),
-                                "model": "opus", "extra_args": ["--fake-plain"] },
+                                "model": "opus", "extra_args": extra },
                     "label": "claude-plan" }),
         );
         p
@@ -150,6 +154,37 @@ fn a_swap_and_back_reuses_the_first_process() {
         caught_up.contains("ok sonnet 1") && caught_up.contains("review it"),
         "{caught_up}"
     );
+}
+
+/// ADR 0035: each rate_limit_event becomes model.plan_limits.
+#[test]
+fn plan_limits_are_emitted() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut p = Plugin::start_with(
+        &dir.path().join("claude.log"),
+        &["--fake-plain", "--fake-limits"],
+    );
+    p.complete("opus", &[user("hi")]);
+    p.complete("opus", &[user("hi"), assistant("ok opus 1"), user("again")]);
+    let limits: Vec<&Value> = p
+        .emitted
+        .iter()
+        .filter(|e| e["topic"] == "model.plan_limits")
+        .map(|e| &e["payload"])
+        .collect();
+    assert_eq!(limits.len(), 2, "one per event");
+    let five = |v: &Value| {
+        v["limits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["type"] == "five_hour")
+            .unwrap()["utilization"]
+            .as_f64()
+            .unwrap()
+    };
+    assert!((five(limits[0]) - 0.1).abs() < 1e-9 && (five(limits[1]) - 0.2).abs() < 1e-9);
+    assert_eq!(limits[1]["status"], "allowed_warning");
 }
 
 #[test]

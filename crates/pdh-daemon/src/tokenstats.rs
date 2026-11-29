@@ -102,6 +102,8 @@ pub struct TokenStats {
     pub misses: Vec<Miss>,
     /// `model.provider.restarted` by reason: `(count, seeded tokens)`.
     pub restarts: BTreeMap<String, (u64, u64)>,
+    /// The newest `model.plan_limits` seen (ADR 0035), and its time.
+    pub plan_limits: Option<(DateTime<Utc>, Value)>,
 }
 
 fn text(v: &Value, fallback: &str) -> String {
@@ -155,6 +157,11 @@ impl TokenStats {
                     t.bytes += result_bytes(&p["output"]);
                 }
                 "model.cost" => self.call(e, None),
+                "model.plan_limits" => {
+                    if self.plan_limits.as_ref().is_none_or(|(t, _)| *t <= e.ts) {
+                        self.plan_limits = Some((e.ts, p.clone()));
+                    }
+                }
                 "model.provider.restarted" => {
                     let r = self.restarts.entry(text(&p["reason"], "?")).or_default();
                     r.0 += 1;
@@ -307,6 +314,27 @@ impl TokenStats {
                 .collect();
             let _ = writeln!(out, "claude -p restarts: {}", parts.join(", "));
         }
+        if let Some((at, limits)) = &self.plan_limits {
+            let parts: Vec<String> = limits["limits"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|l| {
+                    format!(
+                        "{} {:.0}% ({})",
+                        l["type"].as_str().unwrap_or("?"),
+                        l["utilization"].as_f64().unwrap_or(0.0) * 100.0,
+                        l["status"].as_str().unwrap_or("?")
+                    )
+                })
+                .collect();
+            let _ = writeln!(
+                out,
+                "plan limits ({}): {}",
+                at.format("%Y-%m-%d %H:%M"),
+                parts.join(", ")
+            );
+        }
         let misses = self.misses_sorted();
         let lost: u64 = misses.iter().map(|m| m.uncached).sum();
         let _ = writeln!(
@@ -373,6 +401,7 @@ impl TokenStats {
             "context": { "median": median, "p90": p90, "max": max, "calls": self.contexts.len() },
             "tools": tools,
             "misses": misses,
+            "plan_limits": self.plan_limits.as_ref().map(|(at, v)| json!({ "at": at.to_rfc3339(), "limits": v["limits"] })),
             "restarts": self.restarts.iter().map(|(reason, (n, seeded))| {
                 json!({ "reason": reason, "count": n, "seeded_tokens": seeded })
             }).collect::<Vec<_>>(),
@@ -506,6 +535,14 @@ mod tests {
                 "model.provider.restarted",
                 json!({ "reason": "resume", "seeded_tokens": 4000 }),
             ),
+            ev(
+                9,
+                8,
+                "model.plan_limits",
+                json!({ "limits": [
+                    { "type": "five_hour", "utilization": 0.37, "status": "allowed" },
+                    { "type": "seven_day", "utilization": 0.93, "status": "allowed_warning" }] }),
+            ),
         ]
     }
 
@@ -549,6 +586,10 @@ mod tests {
         );
         assert!(
             text.contains("claude -p restarts: resume 1 (4000 seeded tokens)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("five_hour 37% (allowed), seven_day 93% (allowed_warning)"),
             "{text}"
         );
         let j = s.to_json();
