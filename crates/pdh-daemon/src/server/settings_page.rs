@@ -26,7 +26,9 @@ pub const REQUIRED: [&str; 9] = [
 
 impl Sessions {
     fn user_settings(&self) -> Result<UserSettings, DaemonError> {
-        Ok(UserSettings::load_or_default(&self.config.home).unwrap_or_default())
+        // Strict: the page writes the file back, so defaulting here would
+        // overwrite a settings.toml that only failed to parse.
+        UserSettings::load(&self.config.home)
     }
 
     /// The default profile's file: Settings' choice, else `coding`.

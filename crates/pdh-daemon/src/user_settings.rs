@@ -452,9 +452,9 @@ impl UserSettings {
         Ok(())
     }
 
-    /// The saved settings; none saved yet is the default, and a file that
-    /// fails to parse warns and runs as if unconfigured — a hand-edit
-    /// mistake must not take a session down.
+    /// The saved settings; none saved yet is the default. A file that fails
+    /// to parse is an error (see [`Self::load_or_default`] for callers that
+    /// must keep running).
     pub fn load(home: &Path) -> Result<Self, DaemonError> {
         let file = path(home);
         match std::fs::read_to_string(&file) {
@@ -465,8 +465,9 @@ impl UserSettings {
         }
     }
 
-    /// The saved settings without failing; `None` when the file is missing
-    /// or unreadable (the caller warns itself).
+    /// The saved settings without failing: `None` (with a warning) when the
+    /// file can't be read or parsed, so a hand-edit mistake can't take a
+    /// session down.
     pub fn load_or_default(home: &Path) -> Option<Self> {
         match Self::load(home) {
             Ok(u) => Some(u),
