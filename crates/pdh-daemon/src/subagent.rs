@@ -554,12 +554,16 @@ impl Service {
                 .map_err(|e| e.to_string())?;
             let agent = crate::agent::load(&path).map_err(|e| e.to_string())?;
             // The user's Settings budgets win per field over the agent's.
-            let budgets = crate::user_settings::UserSettings::load(&self.parent.home)
-                .map(|s| s.budgets())
-                .unwrap_or_else(|e| {
-                    tracing::warn!(%e, "could not read settings; the subagent gets no Settings budgets");
-                    serde_json::json!({})
-                });
+            let budgets = if crate::profile::safe_mode() {
+                serde_json::json!({})
+            } else {
+                crate::user_settings::UserSettings::load(&self.parent.home)
+                    .map(|s| s.budgets())
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(%e, "could not read settings; the subagent gets no Settings budgets");
+                        serde_json::json!({})
+                    })
+            };
             crate::agent::apply_with_settings(&mut profile, &agent, &budgets)
                 .map_err(|e| e.to_string())?;
             inherit &= agent.models.is_empty();

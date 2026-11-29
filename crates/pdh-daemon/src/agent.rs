@@ -499,7 +499,10 @@ wasm = "/d/loop-react"
         apply_with_settings(&mut p, &named("default", Value::Null), &settings).unwrap();
         let cfg = router_cfg(&p);
         assert_eq!(cfg["budget"], json!({ "dollars": 1.0 }));
-        assert_eq!(cfg["session_budget"], json!({ "tokens": 2, "dollars": 3.0 }));
+        assert_eq!(
+            cfg["session_budget"],
+            json!({ "tokens": 2, "dollars": 3.0 })
+        );
         assert_eq!(cfg["daily_budget"], json!({ "dollars": 4.0 }));
         assert_eq!(cfg["ask_to_extend"], false);
         assert!(cfg.get("self_improvement").is_none());

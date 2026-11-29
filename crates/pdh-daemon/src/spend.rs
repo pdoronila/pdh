@@ -425,14 +425,49 @@ mod tests {
         let a = home.join("sessions/a/session.jsonl");
         let million = serde_json::json!({ "input_tokens": 1_000_000, "output_tokens": 1_000_000 });
         // Command Code at $0.15 / $0.60, logged before its price was known.
-        append(&a, &call("commandcode", "deepseek/deepseek-v4-flash", Value::Null, million.clone()));
+        append(
+            &a,
+            &call(
+                "commandcode",
+                "deepseek/deepseek-v4-flash",
+                Value::Null,
+                million.clone(),
+            ),
+        );
         // The Claude plan's old $0: priced at Anthropic's rates ($4 / $20).
-        append(&a, &call("claude-plan", "claude-opus-5-5", serde_json::json!(0.0), million.clone()));
+        append(
+            &a,
+            &call(
+                "claude-plan",
+                "claude-opus-5-5",
+                serde_json::json!(0.0),
+                million.clone(),
+            ),
+        );
         // No layer knows this one.
-        append(&a, &call("local", "mystery-model-xyz", Value::Null, million.clone()));
+        append(
+            &a,
+            &call("local", "mystery-model-xyz", Value::Null, million.clone()),
+        );
         // Priced calls keep their dollars; a call without usage is $0, not unpriced.
-        append(&a, &call("anthropic", "claude-opus-5-5", serde_json::json!(1.25), million));
-        append(&a, &call("local", "mystery-model-xyz", Value::Null, serde_json::json!({})));
+        append(
+            &a,
+            &call(
+                "anthropic",
+                "claude-opus-5-5",
+                serde_json::json!(1.25),
+                million,
+            ),
+        );
+        append(
+            &a,
+            &call(
+                "local",
+                "mystery-model-xyz",
+                Value::Null,
+                serde_json::json!({}),
+            ),
+        );
         let mut index = SpendIndex::default();
         index.refresh(&home);
         let today = Local::now().date_naive();
