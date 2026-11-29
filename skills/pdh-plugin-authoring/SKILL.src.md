@@ -134,11 +134,15 @@ command, args, on}]}` (toggle chips that run commands like buttons) and
 `scroll {id, follow, children}` (ADR 0033: in a `main` view's top panel,
 the nodes before it stay fixed and the region scrolls on its own; `follow:
 "end"` keeps the newest rows in view until the user scrolls up; `id` keys
-the scroll position; the TUI draws it inline). Tones
+the scroll position; the TUI draws it inline) and `gauge {value, max,
+tone, label, detail}` (ADR 0035: a meter, drawn as a bar; in the `prompt`
+region the GUI draws it as a ring beside the model picker, `detail` as its
+tooltip, e.g. `plugins/context`). Tones
 are `user`, `context`, `model`, `tool`, `subagent` and `error`. Unknown
 types render as a placeholder. Place a view with `[ui.views.<id>] region =
-"right" | "bottom" | "status" | "main"`; `main` views are tabs beside the
-chat that replace the transcript (`plugins/trajectory`).
+"right" | "bottom" | "status" | "main" | "prompt"`; `main` views are tabs
+beside the chat that replace the transcript (`plugins/trajectory`);
+`prompt` holds one `gauge` for the prompt area.
 
 ### command-plugin: slash commands and completions for the composer
 

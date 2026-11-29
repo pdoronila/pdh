@@ -1,6 +1,6 @@
 # 0035: Context meter, plan limits and a skills allowlist
 
-Status: proposed (2026-11-28). Builds on ADR 0031 (token burn: `pdh log stats --tokens`, compaction limits), 0034 (GUI layout: prompt area, side panel), 0024 (Settings), 0011 (`claude-plan`).
+Status: accepted (2026-11-29; proposed 2026-11-28). See **As built** at the end. Builds on ADR 0031 (token burn: `pdh log stats --tokens`, compaction limits), 0034 (GUI layout: prompt area, side panel), 0024 (Settings), 0011 (`claude-plan`).
 
 ## Context
 - **What goes into a call is invisible.** The numbers exist, scattered across the log:
@@ -100,8 +100,28 @@ Pros of naming the path (A): one honest answer for every provider; `git`, `cargo
 
    On this machine that is 44 skills: about 2,020 tokens with every one listed (the real session measured 2,005), and 153 with PDH's 2. Tested by the plugin's `listed` test, `skills::tests::found_lists_builtin_then_home_skills_with_their_cost`, `settings::tests::skills_allow_reaches_the_skills_slot`, the settings round trip, the GUI test `the_skills_section_ticks_skills_into_the_index`, and `skills_allow::skills_outside_the_profile_are_listed_only_when_allowed` (an unallowed workspace skill is out of the prompt and loads by name; allowed, it is listed). `prompt::workspace_agent_skills_folders_are_read_too` now allows its skill.
 5. **Wrap-up.** Status accepted with an "As built" section, CLAUDE.md line, the plugin-authoring skill if view nodes or tools changed, and before/after numbers: the skills index tokens and the prompt total on a real session.
+   **Done.** As built below; the CLAUDE.md line; the plugin-authoring skill documents `gauge` and the `prompt` region (`cargo pdh gen-skill`). The numbers are from this machine's folders and a real session's `context.injected` events. No session has run on this build yet.
 
 ## Open questions
 - Should the allowlist be per profile or per agent (a self-improve agent wants different skills from a docs agent)?
 - Workspace path: A, B, both, or neither, after the context view has shown the wrapper's share in real sessions.
 - Should the ring count the `claude -p` wrapper exactly (by asking the CLI) rather than estimating it?
+
+## As built
+All six phases are done; each phase's note above says what was built and how it was tested. Departures from the decisions:
+- **The meter is a view, not a `context.usage` event** (decision 1). A UI plugin is replayed the session's history whenever it mounts, so its emits would be logged again on every resume. The context plugin renders a `meter` view in a new `prompt` region, with one new view node, `gauge`, and the GUI draws that as the ring.
+- **The compactor logs `context.limit`** when its numbers change, because the context plugin can't read the compactor's config.
+- **Plan windows come as utilization on every `rate_limit_event`** (phase 0), for both windows, far from any limit too. The event comes once per `claude` process, though, so the view shows when it was last reported.
+- **The skills allowlist is applied when the daemon composes a session** (the skills slot's `allow`), not when the plugin mounts. That keeps in-process runs and tests clear of your settings.toml.
+
+Numbers on this machine, 2026-11-29:
+
+| | before | after |
+| --- | --- | --- |
+| skills listed in the prompt | 44 | 2 (PDH's own) + whatever you tick |
+| skills index, tokens per request | 2,005 (a real session), ~2,020 (all 44 estimated) | 153 |
+| PDH's prompt, tokens per request | 5,444 | about 3,600 (the same sections, skills at 153) |
+| plan usage seen | only at a refusal | 5-hour 37%, weekly 93% at the probe, on every `claude -p` process |
+
+The workspace path is still open (decision 5): the Context tab now shows how big the `claude -p` wrapper is next to everything else.
+
