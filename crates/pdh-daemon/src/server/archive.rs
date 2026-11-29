@@ -226,10 +226,9 @@ impl Sessions {
         let main = self.find_main();
         let mut archived = Vec::new();
         for info in self.list().await {
-            let expired = info
-                .updated
-                .as_deref()
-                .and_then(|u| chrono::DateTime::parse_from_rfc3339(u).ok())
+            let expired = self
+                .last_active(&info.session_id)
+                .and_then(|u| chrono::DateTime::parse_from_rfc3339(&u).ok())
                 .is_some_and(|u| u < cutoff);
             let resting = info.state != proto::SessionState::Running
                 && info.state != proto::SessionState::Waiting

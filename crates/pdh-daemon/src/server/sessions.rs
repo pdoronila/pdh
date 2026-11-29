@@ -1676,6 +1676,13 @@ impl Sessions {
         out
     }
 
+    /// When someone last did something in session `id` (its last message
+    /// or turn end), else its last event.
+    pub(super) fn last_active(&self, id: &str) -> Option<String> {
+        let meta = read_meta(&self.dir(id).ok()?.join("session.jsonl"))?;
+        meta.active.or(meta.updated)
+    }
+
     /// A session folder's [`proto::SessionInfo`] from its log (state
     /// `Stopped`: the caller knows what runs).
     pub(super) fn info_of(&self, dir: &Path, id: &str) -> Option<proto::SessionInfo> {
@@ -1902,6 +1909,9 @@ struct Meta {
     turns: u64,
     forked_from: Option<String>,
     parent: Option<String>,
+    /// When someone last did something in it (ADR 0036): the last message
+    /// or turn end. Resuming (a restart, an upgrade) does not count.
+    active: Option<String>,
     /// What it is doing now (ADR 0023), see [`Doing::fold`].
     doing: Doing,
 }
@@ -2065,6 +2075,7 @@ fn read_meta_from(log: &Path, offset: u64, mut meta: Option<Meta>) -> Option<(u6
             turns: 0,
             forked_from: None,
             parent: None,
+            active: None,
             doing: Doing::default(),
         });
         m.doing
@@ -2100,6 +2111,9 @@ fn read_meta_from(log: &Path, offset: u64, mut meta: Option<Meta>) -> Option<(u6
                 }
             }
             _ => {}
+        }
+        if event.topic == "session.user" || event.topic.starts_with("session.turn.") {
+            m.active = Some(event.ts.to_rfc3339());
         }
         m.head = Some(event.seq);
         m.updated = Some(event.ts.to_rfc3339());
@@ -2447,6 +2461,36 @@ mod meta_tests {
 
     fn summary(m: &super::Meta) -> (u64, Option<u64>, Option<String>, Option<String>) {
         (m.turns, m.head, m.title.clone(), m.updated.clone())
+    }
+
+    #[test]
+    fn a_resume_is_not_activity() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/sessions/phase3-mock/session.jsonl");
+        let text = std::fs::read_to_string(&fixture).unwrap();
+        let mut events: Vec<pdh_kernel::Event> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let (_, before) = read_meta_from(&fixture, 0, None).unwrap();
+        let before = before.unwrap();
+        let active = before.active.clone().expect("a message or turn end");
+        // A resume a week later: the last event moves, the activity not.
+        let mut resumed = events.last().unwrap().clone();
+        resumed.seq += 1;
+        resumed.ts += chrono::Duration::days(7);
+        resumed.topic = "session.started".into();
+        events.push(resumed);
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("session.jsonl");
+        let lines: Vec<String> = events
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect();
+        std::fs::write(&log, format!("{}\n", lines.join("\n"))).unwrap();
+        let after = read_meta(&log).unwrap();
+        assert_eq!(after.active.as_deref(), Some(active.as_str()));
+        assert_ne!(after.updated, before.updated);
     }
 
     #[test]

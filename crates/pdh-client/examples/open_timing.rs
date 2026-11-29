@@ -18,6 +18,19 @@ async fn main() -> anyhow::Result<()> {
     let mut endpoint = Endpoint::new(home, "open-timing");
     endpoint.pdh_bin = std::env::var_os("PDH_BIN").map(Into::into);
     let (client, mut notices) = connect_or_start(&endpoint).await?;
+    // `--list`: time session.list (the first one reads every log listed).
+    if std::env::args().nth(1).as_deref() == Some("--list") {
+        for round in ["first", "again"] {
+            let t0 = Instant::now();
+            let list = client.call(proto::SessionList {}).await?;
+            println!(
+                "session.list {round}: {} sessions in {}ms",
+                list.len(),
+                t0.elapsed().as_millis()
+            );
+        }
+        return Ok(());
+    }
     for id in std::env::args().skip(1) {
         for round in ["cold", "warm"] {
             let t0 = Instant::now();
