@@ -452,7 +452,9 @@ impl UserSettings {
         Ok(())
     }
 
-    /// The saved settings; none saved yet is the default.
+    /// The saved settings; none saved yet is the default, and a file that
+    /// fails to parse warns and runs as if unconfigured — a hand-edit
+    /// mistake must not take a session down.
     pub fn load(home: &Path) -> Result<Self, DaemonError> {
         let file = path(home);
         match std::fs::read_to_string(&file) {
@@ -460,6 +462,18 @@ impl UserSettings {
                 .map_err(|e| DaemonError::Profile(format!("{}: {e}", file.display()))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(DaemonError::Profile(format!("{}: {e}", file.display()))),
+        }
+    }
+
+    /// The saved settings without failing; `None` when the file is missing
+    /// or unreadable (the caller warns itself).
+    pub fn load_or_default(home: &Path) -> Option<Self> {
+        match Self::load(home) {
+            Ok(u) => Some(u),
+            Err(e) => {
+                tracing::warn!(%e, "settings.toml unreadable; running as unconfigured");
+                None
+            }
         }
     }
 

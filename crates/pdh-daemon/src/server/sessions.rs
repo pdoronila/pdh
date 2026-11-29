@@ -1277,7 +1277,8 @@ impl Sessions {
         let user = if safe {
             crate::user_settings::UserSettings::default()
         } else {
-            crate::user_settings::UserSettings::load(&self.config.home)?
+            crate::user_settings::UserSettings::load_or_default(&self.config.home)
+                .unwrap_or_default()
         };
         let codemax = req.codemax.unwrap_or(user.codemax.on_by_default);
         // Code mode (ADR 0030) mounts a patch, so `--safe` leaves it off.

@@ -206,7 +206,9 @@ async fn run_in_process(args: RunArgs) -> Result<()> {
         let budgets = if profile::safe_mode() {
             serde_json::json!({})
         } else {
-            pdh_daemon::user_settings::UserSettings::load(&home)?.budgets()
+            pdh_daemon::user_settings::UserSettings::load_or_default(&home)
+                .map(|u| u.budgets())
+                .unwrap_or_else(|| serde_json::json!({}))
         };
         pdh_daemon::agent::apply_with_settings(&mut composed.profile, &agent, &budgets)?;
     }

@@ -162,7 +162,7 @@ impl Settings {
     /// Whether codemax starts in plan mode (Settings → Codemax).
     fn plans_first(&self, home: &Path) -> bool {
         self.safe
-            || crate::user_settings::UserSettings::load(home)
+            || crate::user_settings::UserSettings::load_or_default(home)
                 .map(|u| u.codemax.plan_first())
                 .unwrap_or(true)
     }
@@ -253,29 +253,31 @@ pub fn compose(
         crate::profile::compose_with(&source, home, &settings.patches, settings.safe)?.profile
     };
     let mut effective = composed.profile;
+    // Settings are loaded once: used for budgets, codemax and context limits.
+    // A file that fails to parse warns and runs as if unconfigured, so a
+    // hand-edit mistake cannot take a session down.
+    let user = if settings.safe {
+        None
+    } else {
+        crate::user_settings::UserSettings::load_or_default(home)
+    };
     if let Some(a) = &agent {
-        let budgets = if settings.safe {
-            serde_json::json!({})
-        } else {
-            crate::user_settings::UserSettings::load(home)?.budgets()
-        };
+        let budgets = user
+            .as_ref()
+            .map(|u| u.budgets())
+            .unwrap_or(serde_json::json!({}));
         crate::agent::apply_with_settings(&mut effective, a, &budgets)?;
     }
     if settings.codemax {
-        let picks = if settings.safe {
-            crate::user_settings::Codemax::default()
-        } else {
-            crate::user_settings::UserSettings::load(home)?.codemax
-        };
+        let picks = user.as_ref().map(|u| u.codemax.clone()).unwrap_or_default();
         codemax(&mut effective, &picks, home);
     }
     if code_mode_on {
         code_mode(&mut effective);
     }
-    if !settings.safe {
-        let user = crate::user_settings::UserSettings::load(home)?;
-        context_limits(&mut effective, &user.context_limits);
-        global_agent_step_limit(&mut effective, user.agent_step_limit);
+    if let Some(u) = &user {
+        context_limits(&mut effective, &u.context_limits);
+        global_agent_step_limit(&mut effective, u.agent_step_limit);
     }
     crate::mode::apply(&mut effective, &settings.mode)?;
     Ok(Built {
@@ -1080,6 +1082,38 @@ config = { models = ["claude-plan/claude-opus-5-5", "commandcode/x"] }
         assert!(
             built.effective.entry("extra").is_none(),
             "gone with the agent"
+        );
+    }
+
+    /// A settings.toml that does not parse must not take a session down:
+    /// compose warns and runs as if unconfigured.
+    #[test]
+    fn a_broken_settings_toml_composes_as_unconfigured() {
+        let home = tempfile::TempDir::new().unwrap();
+        let dir = home.path();
+        std::fs::write(dir.join("settings.toml"), "[[[ not toml").unwrap();
+        let source = dir.join("p.toml");
+        std::fs::write(
+            &source,
+            "[[plugin]]\nslot = \"model\"\nnative = \"router\"\nconfig = { budget = { dollars = 1 } }\n",
+        )
+        .unwrap();
+        let session = dir.join("s");
+        std::fs::create_dir_all(&session).unwrap();
+        let s = Settings {
+            source: Some(source),
+            patches: vec![],
+            agent: None,
+            mode: "auto".into(),
+            safe: false,
+            codemax: false,
+            code_mode: false,
+        };
+        let built = compose(&s, &session, dir, None).unwrap();
+        assert_eq!(
+            built.effective.entry("model").unwrap().config["budget"]["dollars"],
+            json!(1),
+            "the profile's own limits survive"
         );
     }
 }

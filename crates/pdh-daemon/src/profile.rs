@@ -516,32 +516,35 @@ pub fn compose_with(
     }
     if !safe && settings_file.is_file() {
         let text = read(&settings_file)?;
-        let settings = crate::user_settings::UserSettings::load(home)?;
-        layers.push(Layer {
-            source: settings_file.display().to_string(),
-            hash: hash(&text),
-        });
-        switched_off = settings.disabled();
-        let (later, now): (Vec<PatchEntry>, Vec<PatchEntry>) =
-            settings.plugins.into_iter().partition(|p| {
-                !p.remove
-                    && p.wasm.is_none()
-                    && p.process.is_none()
-                    && p.native.is_none()
-                    && out.entry(&p.slot).is_none()
-                    && BUILT_IN_WASM.iter().any(|(slot, _, _)| *slot == p.slot)
+        // Settings unreadable: skip its layer and carry on — the warn comes from load_or_default.
+        let settings = crate::user_settings::UserSettings::load_or_default(home);
+        if let Some(settings) = settings {
+            layers.push(Layer {
+                source: settings_file.display().to_string(),
+                hash: hash(&text),
             });
-        for_built_ins = later
-            .into_iter()
-            .filter_map(|p| p.config.map(|c| (p.slot, c)))
-            .collect();
-        apply(
-            &mut out,
-            Patch {
-                plugins: now,
-                redaction: Redaction::default(),
-            },
-        );
+            switched_off = settings.disabled();
+            let (later, now): (Vec<PatchEntry>, Vec<PatchEntry>) =
+                settings.plugins.into_iter().partition(|p| {
+                    !p.remove
+                        && p.wasm.is_none()
+                        && p.process.is_none()
+                        && p.native.is_none()
+                        && out.entry(&p.slot).is_none()
+                        && BUILT_IN_WASM.iter().any(|(slot, _, _)| *slot == p.slot)
+                });
+            for_built_ins = later
+                .into_iter()
+                .filter_map(|p| p.config.map(|c| (p.slot, c)))
+                .collect();
+            apply(
+                &mut out,
+                Patch {
+                    plugins: now,
+                    redaction: Redaction::default(),
+                },
+            );
+        }
     }
     for file in cli_patches {
         let text = read(&file)?;
