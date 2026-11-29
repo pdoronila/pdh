@@ -259,6 +259,56 @@ async fn perform(
     let client = c.client.clone();
     let tx = results.clone();
     match action {
+        Action::Archive(id) => match client.call(proto::SessionArchive { session_id: id }).await {
+            Ok(change) => {
+                app.status = format!(
+                    "archived {} session(s) (/archived lists them)",
+                    change.sessions.len()
+                );
+                for gone in &change.sessions {
+                    c.attached.remove(gone);
+                }
+                if let Ok(list) = client.call(proto::SessionList {}).await {
+                    app.sessions = app::nest(list);
+                }
+                if app
+                    .current
+                    .as_ref()
+                    .is_some_and(|cur| change.sessions.contains(cur))
+                {
+                    app.current = None;
+                }
+            }
+            Err(e) => app.status = format!("not archived: {e}"),
+        },
+        Action::ListArchived(query) => match client
+            .call(proto::SessionArchivedList {
+                query: Some(query).filter(|q| !q.is_empty()),
+                limit: None,
+            })
+            .await
+        {
+            Ok(list) => {
+                app.status = crate::app::archived_summary(&list);
+                app.archived = list;
+            }
+            Err(e) => app.status = format!("archive: {e}"),
+        },
+        Action::Unarchive(id) => match client
+            .call(proto::SessionUnarchive {
+                session_id: id.clone(),
+            })
+            .await
+        {
+            Ok(_) => {
+                app.archived.retain(|a| a.info.session_id != id);
+                if let Ok(list) = client.call(proto::SessionList {}).await {
+                    app.sessions = app::nest(list);
+                }
+                app.status = format!("restored {}", pdh_client::sessions::short(&id));
+            }
+            Err(e) => app.status = format!("not restored: {e}"),
+        },
         Action::ShowSettings => match client.call(proto::SettingsGet {}).await {
             Ok(page) => app.status = crate::app::settings_summary(&page),
             Err(e) => app.status = format!("settings: {e}"),

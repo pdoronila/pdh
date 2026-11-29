@@ -930,3 +930,73 @@ fn a_plain_approval_has_no_deny_and_stop() {
         "s does not answer a plain approval"
     );
 }
+
+fn typed(app: &mut App, text: &str) -> Vec<Action> {
+    for c in text.chars() {
+        app.on_key(key(KeyCode::Char(c)));
+    }
+    app.on_key(key(KeyCode::Enter))
+}
+
+fn archived(id: &str, title: &str, folder: &str) -> proto::ArchivedSession {
+    let mut info = app_with(&[]).sessions.remove(0);
+    info.session_id = id.into();
+    info.title = Some(title.into());
+    info.workspace = Some(format!("/src/{folder}").into());
+    proto::ArchivedSession {
+        info,
+        archived_at: "2026-11-01T00:00:00Z".into(),
+        by: "auto".into(),
+        hits: Vec::new(),
+    }
+}
+
+/// ADR 0036: `/archive` archives this session, `/archived [query]` lists
+/// the archive, `/unarchive <n|id>` brings one back.
+#[test]
+fn slash_archive_lists_and_unarchives() {
+    let mut app = app_with(&fixture());
+    assert_eq!(
+        typed(&mut app, "/archive"),
+        vec![Action::Archive(ID.into())]
+    );
+    assert_eq!(
+        typed(&mut app, "/archived"),
+        vec![Action::ListArchived(String::new())]
+    );
+    assert_eq!(
+        typed(&mut app, "/archived old work"),
+        vec![Action::ListArchived("old work".into())]
+    );
+    app.archived = vec![
+        archived("01a00000-0000-7000-8000-00000000000a", "Old work", "api"),
+        archived("01a00000-0000-7000-8000-00000000000b", "Older work", "web"),
+    ];
+    assert_eq!(
+        crate::app::archived_summary(&app.archived),
+        "archived: 1: Old work [api] · 2: Older work [web] · /unarchive <n>"
+    );
+    assert_eq!(
+        crate::app::archived_summary(&[]),
+        "nothing archived matches"
+    );
+    assert_eq!(
+        typed(&mut app, "/unarchive 2"),
+        vec![Action::Unarchive(
+            "01a00000-0000-7000-8000-00000000000b".into()
+        )]
+    );
+    assert_eq!(
+        typed(&mut app, "/unarchive 01a00000-0000-7000-8000-00000000000a"),
+        vec![Action::Unarchive(
+            "01a00000-0000-7000-8000-00000000000a".into()
+        )]
+    );
+    assert!(typed(&mut app, "/unarchive 7").is_empty());
+    assert!(
+        app.status.contains("/archived lists them"),
+        "{}",
+        app.status
+    );
+    assert_eq!(crate::app::parse_slash("/unarchive"), None);
+}

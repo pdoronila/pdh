@@ -92,6 +92,12 @@ pub enum Action {
     OpenMain,
     /// `/settings`: shows a summary of the Settings page in the status line.
     ShowSettings,
+    /// `/archive`: archives the session (ADR 0036).
+    Archive(String),
+    /// `/archived [query]`: lists archived sessions in the status line.
+    ListArchived(String),
+    /// `/unarchive <n|id>`: brings one back to the list.
+    Unarchive(String),
     /// Takes a queued message back, or (`send`) sends it now.
     Unqueue {
         session: String,
@@ -193,6 +199,12 @@ pub enum Slash {
     Codemax(Option<bool>),
     /// `/codemode [on|off]` (ADR 0030); no argument switches it.
     CodeMode(Option<bool>),
+    /// `/archive` (ADR 0036): this session.
+    Archive,
+    /// `/archived [query]`.
+    Archived(String),
+    /// `/unarchive <n|id>`: the n-th of the last `/archived`, or an id.
+    Unarchive(String),
 }
 
 /// `/agent planner`, `/model openrouter/deepseek/deepseek-v4-flash`, ...;
@@ -230,6 +242,9 @@ pub fn parse_slash(text: &str) -> Option<Slash> {
         ("/codemode", "") => Some(Slash::CodeMode(None)),
         ("/codemode", "on") => Some(Slash::CodeMode(Some(true))),
         ("/codemode", "off") => Some(Slash::CodeMode(Some(false))),
+        ("/archive", "") => Some(Slash::Archive),
+        ("/archived", q) => Some(Slash::Archived(q.to_owned())),
+        ("/unarchive", which) if !which.is_empty() => Some(Slash::Unarchive(which.to_owned())),
         ("/unqueue", n) => n.parse().ok().map(|n| Slash::Unqueue(n, false)),
         ("/send", n) => n.parse().ok().map(|n| Slash::Unqueue(n, true)),
         _ => None,
@@ -269,6 +284,8 @@ pub struct App {
     /// Approvals the user put off with Esc (shown again on next request).
     pub deferred: BTreeSet<String>,
     pub status: String,
+    /// The last `/archived` answer (ADR 0036), for `/unarchive <n>`.
+    pub archived: Vec<proto::ArchivedSession>,
     /// The current session's agent and last routed model (status bar).
     pub agent: BTreeMap<String, String>,
     pub model: BTreeMap<String, String>,
@@ -315,6 +332,7 @@ impl App {
             session_sel: 0,
             deferred: BTreeSet::new(),
             status: String::new(),
+            archived: Vec::new(),
             agent: BTreeMap::new(),
             mode: BTreeMap::new(),
             codemax: BTreeMap::new(),
@@ -899,6 +917,25 @@ impl App {
                             }];
                         }
                         Slash::CodeMode(on) => return self.set_code_mode(session, on),
+                        Slash::Archive => {
+                            self.status = "archiving…".into();
+                            return vec![Action::Archive(session)];
+                        }
+                        Slash::Archived(query) => {
+                            self.status = "reading the archive…".into();
+                            return vec![Action::ListArchived(query)];
+                        }
+                        Slash::Unarchive(which) => {
+                            return match self.archived_id(&which) {
+                                Some(id) => vec![Action::Unarchive(id)],
+                                None => {
+                                    self.status = format!(
+                                        "no archived session {which} (/archived lists them)"
+                                    );
+                                    Vec::new()
+                                }
+                            };
+                        }
                         _ => {}
                     }
                     return vec![match slash {
@@ -908,7 +945,10 @@ impl App {
                         | Slash::Main
                         | Slash::Settings
                         | Slash::Codemax(_)
-                        | Slash::CodeMode(_) => {
+                        | Slash::CodeMode(_)
+                        | Slash::Archive
+                        | Slash::Archived(_)
+                        | Slash::Unarchive(_) => {
                             unreachable!("handled above")
                         }
                         Slash::Agents => Action::ListAgents(session),
@@ -1355,6 +1395,55 @@ pub fn codemax_status(mode: &str, driver: &pdh_client::Driver) -> String {
         pdh_client::Driver::Mode if mode == "plan" => "codemax · planning".into(),
         pdh_client::Driver::Mode => "codemax · implementing".into(),
     }
+}
+
+impl App {
+    /// `/unarchive <which>`: the n-th (from 1) of the last `/archived`, or
+    /// a session id (a prefix of one listed is enough).
+    pub fn archived_id(&self, which: &str) -> Option<String> {
+        if let Ok(n) = which.parse::<usize>() {
+            return n
+                .checked_sub(1)
+                .and_then(|i| self.archived.get(i))
+                .map(|a| a.info.session_id.clone());
+        }
+        self.archived
+            .iter()
+            .map(|a| &a.info.session_id)
+            .find(|id| id.starts_with(which))
+            .cloned()
+            .or_else(|| (which.len() == 36).then(|| which.to_owned()))
+    }
+}
+
+/// `/archived`'s status line: numbered, newest activity first.
+pub fn archived_summary(list: &[proto::ArchivedSession]) -> String {
+    if list.is_empty() {
+        return "nothing archived matches".into();
+    }
+    let rows: Vec<String> = list
+        .iter()
+        .take(9)
+        .enumerate()
+        .map(|(i, a)| {
+            let title = a.info.title.as_deref().unwrap_or("(untitled)");
+            let folder = a
+                .info
+                .workspace
+                .as_ref()
+                .and_then(|w| w.file_name())
+                .map(|n| format!(" [{}]", n.to_string_lossy()))
+                .unwrap_or_default();
+            format!("{}: {title}{folder}", i + 1)
+        })
+        .collect();
+    let more = list.len().saturating_sub(9);
+    let more = if more > 0 {
+        format!(" · +{more} more")
+    } else {
+        String::new()
+    };
+    format!("archived: {}{more} · /unarchive <n>", rows.join(" · "))
 }
 
 pub fn settings_summary(page: &serde_json::Value) -> String {
