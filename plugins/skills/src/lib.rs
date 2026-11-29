@@ -28,6 +28,11 @@
 //! and `.agents/skills`) and passes each mount's host path as
 //! `config.locations`. A mount holding a `SKILL.md` itself is one skill (a
 //! linked skill folder the daemon mounted on its own).
+//!
+//! The index (ADR 0035) lists only built-in skills (from the first
+//! `config.builtin_mounts` mounts: the profile's own folders) and those
+//! named in `config.allow`; without `builtin_mounts` it lists every skill.
+//! `load_skill` and `skill@1` still reach every skill by name.
 
 wit_bindgen::generate!({
     path: "../../crates/pdh-wit/wit",
@@ -51,6 +56,8 @@ pub struct Skill {
     pub dir: PathBuf,
     /// Where `dir` is on the host, when the daemon said.
     pub location: Option<PathBuf>,
+    /// The mount it came from (`/dirs/<mount>`).
+    pub mount: usize,
 }
 
 impl Skill {
@@ -96,6 +103,7 @@ pub fn discover_at(dirs: &[PathBuf], locations: &[Option<PathBuf>]) -> Vec<Skill
         // A mount that is itself a skill (a linked skill folder).
         if let Some(mut skill) = read_skill(dir) {
             skill.location = host;
+            skill.mount = i;
             add(skill);
             continue;
         }
@@ -109,6 +117,7 @@ pub fn discover_at(dirs: &[PathBuf], locations: &[Option<PathBuf>]) -> Vec<Skill
                 skill.location = host
                     .as_ref()
                     .and_then(|h| path.file_name().map(|n| h.join(n)));
+                skill.mount = i;
                 add(skill);
             }
         }
@@ -172,6 +181,7 @@ fn read_skill(path: &Path) -> Option<Skill> {
         description: field("description").unwrap_or_default(),
         dir: path.to_owned(),
         location: None,
+        mount: 0,
     })
 }
 
@@ -188,8 +198,27 @@ pub fn split_front_matter(text: &str) -> (&str, &str) {
     }
 }
 
+/// The skills the index lists (ADR 0035): with `builtin_mounts` set, the
+/// ones from those first mounts and the ones `allow` names; without it,
+/// all of them.
+pub fn listed<'a>(skills: &'a [Skill], config: &Value) -> Vec<&'a Skill> {
+    let Some(builtin) = config["builtin_mounts"].as_u64() else {
+        return skills.iter().collect();
+    };
+    let allow: Vec<&str> = config["allow"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    skills
+        .iter()
+        .filter(|s| (s.mount as u64) < builtin || allow.contains(&s.name.as_str()))
+        .collect()
+}
+
 /// The prompt section listing every skill, or none without skills.
-pub fn index(skills: &[Skill]) -> Value {
+pub fn index(skills: &[&Skill]) -> Value {
     if skills.is_empty() {
         return json!([]);
     }
@@ -275,7 +304,7 @@ fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             json!({ "name": skill.name, "description": skill.description, "body": body })
         }
         // prompt-section@1
-        "sections" => index(&skills),
+        "sections" => index(&listed(&skills, &host_config())),
         // tool@1
         "specs" => json!([{
             "name": "load_skill",
@@ -361,7 +390,7 @@ mod tests {
             .collect();
         assert_eq!(names, [("one", "first"), ("two", "replaced")]);
         assert_eq!(skills[1].body().unwrap(), "Body of two.\n");
-        let section = index(&skills);
+        let section = index(&skills.iter().collect::<Vec<_>>());
         assert!(
             section[0]["text"]
                 .as_str()
@@ -369,6 +398,24 @@ mod tests {
                 .contains("- two: replaced")
         );
         assert_eq!(index(&[]), json!([]));
+        // ADR 0035: with builtin_mounts, only those mounts and `allow`.
+        assert_eq!(listed(&skills, &json!({})).len(), 2, "no config: all");
+        let names = |config: Value| -> Vec<String> {
+            listed(&skills, &config)
+                .iter()
+                .map(|s| s.name.clone())
+                .collect()
+        };
+        assert_eq!(
+            names(json!({ "builtin_mounts": 1 })),
+            ["one"],
+            "two came from mount 1"
+        );
+        assert_eq!(
+            names(json!({ "builtin_mounts": 1, "allow": ["two"] })),
+            ["one", "two"]
+        );
+        assert_eq!(names(json!({ "builtin_mounts": 0 })), Vec::<String>::new());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

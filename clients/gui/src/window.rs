@@ -5253,7 +5253,7 @@ mod tests {
         h.root.update(cx, |root, cx| {
             root.open_settings(cx);
             root.apply(Update::SettingsPage(page), cx);
-            root.prefs.section = 5;
+            root.prefs.section = 6;
         });
         paint(cx);
         h.sent();
@@ -5318,6 +5318,38 @@ mod tests {
             root.command_result(json!({ "action": { "kind": "code_mode", "on": true } }), cx);
         });
         assert!(h.sent().contains(&configure(true)));
+    }
+
+    /// ADR 0035: Settings → Skills lists every skill with its cost; PDH's
+    /// own can't be unticked, and ticking another saves it.
+    #[gpui::test]
+    fn the_skills_section_ticks_skills_into_the_index(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let mut page = settings_page();
+        page["skills"] = json!({ "listed_tokens": 40, "all_tokens": 90, "skills": [
+            { "name": "pdh-self-hosting", "description": "the loop", "folder": "/repo/skills", "builtin": true, "on": true, "tokens": 40 },
+            { "name": "grilling", "description": "stress-test a plan", "folder": "/Users/me/.claude/skills", "builtin": false, "on": false, "tokens": 50 },
+        ] });
+        h.root.update(cx, |root, cx| {
+            root.open_settings(cx);
+            root.apply(Update::SettingsPage(page), cx);
+            root.prefs.section = 4;
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("skills-total").is_some());
+        h.sent();
+        let own = cx
+            .debug_bounds("toggle-skill-pdh-self-hosting")
+            .expect("PDH's skill");
+        cx.simulate_click(own.center(), Modifiers::none());
+        assert!(h.sent().is_empty(), "PDH's own skills stay listed");
+        let other = cx
+            .debug_bounds("toggle-skill-grilling")
+            .expect("a home skill");
+        cx.simulate_click(other.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::SettingsGeneral(
+            json!({ "skills": { "grilling": true } })
+        )));
     }
 
     /// ADR 0031 decision 3: each ticked model's compaction limit is shown

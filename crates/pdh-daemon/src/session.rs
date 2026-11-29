@@ -812,7 +812,16 @@ impl Inner {
                         home.as_deref(),
                         &self.native.workspace,
                     );
-                    (crate::skills::config(&entry.config, &dirs), dirs)
+                    // The slot's `allow` (Settings → Skills puts it there
+                    // when the daemon composes the profile, ADR 0035).
+                    let config = crate::skills::config_with(
+                        &entry.config,
+                        &dirs,
+                        &[],
+                        home.as_deref(),
+                        Some(&self.native.workspace),
+                    );
+                    (config, dirs)
                 } else {
                     (entry.config.clone(), entry.dirs.clone())
                 };

@@ -105,6 +105,7 @@ impl Sessions {
             "budgets": s.budgets(),
             "models": s.models,
             "context_limits": s.context_limits,
+            "skills": skills_of(profile.as_deref(), home, &s),
             "context_limit_default": 160_000,
             "codemax": s.codemax.page(),
             "codemax_stats": crate::settings::codemax_stats(home, None),
@@ -205,6 +206,12 @@ impl Sessions {
             }
             if let Some(p) = aws.get("profile") {
                 s.aws.profile = text(p);
+            }
+        }
+        // Settings → Skills (ADR 0035): `{name: true | false}`.
+        if let Some(skills) = general.get("skills").and_then(Value::as_object) {
+            for (name, on) in skills {
+                s.skills.set(name, on.as_bool() == Some(true));
             }
         }
         if let Some(limits) = general.get("context_limits") {
@@ -397,6 +404,34 @@ pub fn picked(
 }
 
 /// The default profile's slots, with the ones switched off in Settings.
+/// Settings → Skills (ADR 0035): every skill new sessions can see, whether
+/// the index lists it, and what the index costs listed and in full.
+fn skills_of(profile: Option<&Path>, home: &Path, s: &UserSettings) -> Value {
+    let profile_dirs: Vec<PathBuf> = profile
+        .and_then(|p| crate::profile::compose(p, home, &[]).ok())
+        .and_then(|c| c.profile.plugins.into_iter().find(|e| e.slot == "skills"))
+        .map(|e| e.dirs)
+        .unwrap_or_default();
+    let user_home = std::env::var_os("HOME").map(PathBuf::from);
+    let found = crate::skills::found(&profile_dirs, user_home.as_deref());
+    let mut listed = 0;
+    let mut all = 0;
+    let rows: Vec<Value> = found
+        .iter()
+        .map(|f| {
+            let on = f.builtin || s.skills.allow.contains(&f.name);
+            let tokens = f.tokens();
+            all += tokens;
+            if on {
+                listed += tokens;
+            }
+            json!({ "name": f.name, "description": f.description, "folder": f.folder,
+                    "builtin": f.builtin, "on": on, "tokens": tokens })
+        })
+        .collect();
+    json!({ "skills": rows, "listed_tokens": listed, "all_tokens": all })
+}
+
 fn plugins_of(profile: &Path, home: &Path, s: &UserSettings) -> Vec<Value> {
     let composed = match crate::profile::compose(profile, home, &[]) {
         Ok(c) => c,

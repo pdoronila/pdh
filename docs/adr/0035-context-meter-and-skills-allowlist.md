@@ -90,6 +90,15 @@ Pros of naming the path (A): one honest answer for every provider; `git`, `cargo
 
    The TUI's status line shows "[ctx 52k/160k]", grey, yellow or red by tone. Tested by the GUI test `the_context_ring_fills_and_opens_the_context_tab` (0%, 50% and 95% fills and tones, the tooltip text, the ring inside the prompt controls left of the model chip, the click opening `pdh.ui.context/context`) and the TUI test `the_status_line_shows_the_context_meter`.
 4. **Skills allowlist.** settings.toml `skills.allow`, `settings.general {skills_allow}`, Settings → Skills (folders, toggles, token totals), the skills plugin honouring it, built-ins always listed, `load_skill` unchanged. *Done when:* unit tests for the filter and the settings round trip, a GUI test toggling a skill, and a daemon test where an unticked home skill is missing from the index but still loads by name.
+   **Done.** Parts of the change:
+   - **The skills plugin's index (`listed`)** keeps skills from the first `builtin_mounts` mounts, which are the profile's own folders and their linked skills, plus those named in `allow`. `load_skill` and `skill@1` still reach every skill. Without `builtin_mounts` (a profile that mounts the plugin itself) nothing changes.
+   - **`skills::config_with`** sets `builtin_mounts` to the number of mounts before the first standard folder.
+   - **settings.toml `[skills] allow = [...]`**: `settings::skills_allow` adds it to the skills slot's `allow` when the daemon composes a session's profile, not in `--safe`. It sits there rather than in session start so in-process runs and tests never read your settings.
+   - **`settings.general {skills: {name: bool}}`** ticks and unticks.
+   - **`settings.get` → `skills {skills: [{name, description, folder, builtin, on, tokens}], listed_tokens, all_tokens}`**, built by `skills::found`.
+   - **Settings → Skills** (a section after Plugins) lists each skill with where it lives, its cost and a toggle. PDH's own skills can't be unticked. The line above the list reads "about N tokens per request now · M with every skill listed".
+
+   On this machine that is 44 skills: about 2,020 tokens with every one listed (the real session measured 2,005), and 153 with PDH's 2. Tested by the plugin's `listed` test, `skills::tests::found_lists_builtin_then_home_skills_with_their_cost`, `settings::tests::skills_allow_reaches_the_skills_slot`, the settings round trip, the GUI test `the_skills_section_ticks_skills_into_the_index`, and `skills_allow::skills_outside_the_profile_are_listed_only_when_allowed` (an unallowed workspace skill is out of the prompt and loads by name; allowed, it is listed). `prompt::workspace_agent_skills_folders_are_read_too` now allows its skill.
 5. **Wrap-up.** Status accepted with an "As built" section, CLAUDE.md line, the plugin-authoring skill if view nodes or tools changed, and before/after numbers: the skills index tokens and the prompt total on a real session.
 
 ## Open questions

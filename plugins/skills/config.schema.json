@@ -3,7 +3,9 @@
   "type": "object",
   "properties": {
     "standard_dirs": { "type": "boolean", "description": "Also read ~/.claude/skills, ~/.agents/skills and the workspace's .claude/skills and .agents/skills (default true)." },
-    "locations": { "type": "array", "items": { "type": "string" }, "description": "Set by the daemon: each mounted folder's host path, by index." }
+    "locations": { "type": "array", "items": { "type": "string" }, "description": "Set by the daemon: each mounted folder's host path, by index." },
+    "allow": { "type": "array", "items": { "type": "string" }, "description": "Skills outside the profile's own folders that the index lists (ADR 0035; Settings → Skills adds to it). load_skill reaches every skill either way." },
+    "builtin_mounts": { "type": "integer", "minimum": 0, "description": "Set by the daemon: how many mounts are the profile's own folders, always listed." }
   },
   "additionalProperties": false
 }

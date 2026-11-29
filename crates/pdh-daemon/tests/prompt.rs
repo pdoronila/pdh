@@ -203,8 +203,9 @@ async fn workspace_agent_skills_folders_are_read_too() {
     .unwrap();
     let profile = compose(
         dir.path(),
-        "[[plugin]]\nslot = \"model\"\nconfig = { fixture = \".pdh/skill.json\" }\n\n[[plugin]]\nslot = \"skills\"\nnative = \"skills\"\nconfig = { dirs = [] }\n\n[[plugin]]\nslot = \"policy\"\nconfig = { rules = [{ tool = \"load_skill\", action = \"allow\" }] }\n",
+        "[[plugin]]\nslot = \"model\"\nconfig = { fixture = \".pdh/skill.json\" }\n\n[[plugin]]\nslot = \"skills\"\nnative = \"skills\"\nconfig = { dirs = [], allow = [\"deploy\"] }\n\n[[plugin]]\nslot = \"policy\"\nconfig = { rules = [{ tool = \"load_skill\", action = \"allow\" }] }\n",
     );
+    // Skills from standard folders are listed when allowed (ADR 0035).
     let log = dir.path().join("s.jsonl");
     run(&profile, ws.path(), &log, "Deploy").await;
     let events = events_hydrated(&log);

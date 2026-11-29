@@ -23,11 +23,12 @@ use crate::window::{Root, button};
 mod codemax;
 
 /// The page's sections, in order.
-pub const SECTIONS: [&str; 6] = [
+pub const SECTIONS: [&str; 7] = [
     "Agent CLIs",
     "Providers & keys",
     "Models",
     "Plugins",
+    "Skills",
     "Budgets",
     "General",
 ];
@@ -418,7 +419,8 @@ impl Root {
                 1 => self.providers_section(&page, cx),
                 2 => self.models_section(&page, cx),
                 3 => self.plugins_section(&page, cx),
-                4 => self.budgets_section(&page, cx),
+                4 => self.skills_section(&page, cx),
+                5 => self.budgets_section(&page, cx),
                 _ => self.general_section(&page, cx),
             },
         };
@@ -803,6 +805,75 @@ impl Root {
             .child(list)
             .child(codemax)
             .into_any_element()
+    }
+
+    /// Settings → Skills (ADR 0035): which skills the prompt's index lists.
+    /// The profile's own are always listed; others only when ticked.
+    /// `load_skill` still loads any skill by name.
+    fn skills_section(&mut self, page: &Value, cx: &mut Context<Self>) -> AnyElement {
+        let skills = &page["skills"];
+        let listed = skills["listed_tokens"].as_u64().unwrap_or(0);
+        let all = skills["all_tokens"].as_u64().unwrap_or(0);
+        let mut col = div().flex().flex_col().gap_3().child(heading(
+            "Skills",
+            "Which skills the prompt lists by name and description. PDH's own are always listed; tick others to list them too. An agent can still load any skill by name.",
+        ));
+        let mut list = card("Skills in the prompt").child(
+            div()
+                .debug_selector(|| "skills-total".into())
+                .text_xs()
+                .text_color(theme::dim())
+                .child(format!(
+                    "about {listed} tokens per request now · {all} with every skill listed"
+                )),
+        );
+        for s in skills["skills"].as_array().cloned().unwrap_or_default() {
+            let name = s["name"].as_str().unwrap_or_default().to_owned();
+            let on = s["on"] == true;
+            let builtin = s["builtin"] == true;
+            let folder = s["folder"].as_str().unwrap_or_default();
+            let where_ = if builtin {
+                "PDH".to_owned()
+            } else {
+                folder
+                    .rsplit('/')
+                    .nth(1)
+                    .map_or_else(|| folder.to_owned(), |p| format!("~/{p}/skills"))
+            };
+            let n = name.clone();
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(200.)).truncate().child(name.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme::dim())
+                            .child(format!(
+                                "{where_} · {} tokens · {}",
+                                s["tokens"].as_u64().unwrap_or(0),
+                                s["description"].as_str().unwrap_or_default()
+                            )),
+                    )
+                    .child(
+                        toggle(&format!("skill-{name}"), on, !builtin).when(!builtin, |d| {
+                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                this.send(Cmd::SettingsGeneral(
+                                    json!({ "skills": { n.clone(): !on } }),
+                                ));
+                                cx.notify();
+                            }))
+                        }),
+                    ),
+            );
+        }
+        col = col.child(list);
+        col.into_any_element()
     }
 
     fn plugins_section(&mut self, page: &Value, cx: &mut Context<Self>) -> AnyElement {

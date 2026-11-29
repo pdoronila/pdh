@@ -277,6 +277,7 @@ pub fn compose(
     }
     if let Some(u) = &user {
         context_limits(&mut effective, &u.context_limits);
+        skills_allow(&mut effective, &u.skills.allow);
         global_agent_step_limit(&mut effective, u.agent_step_limit);
     }
     crate::mode::apply(&mut effective, &settings.mode)?;
@@ -498,6 +499,27 @@ pub fn context_limits(profile: &mut Profile, limits: &BTreeMap<String, u64>) {
         merged.extend(own.clone());
     }
     e.config["model_limits"] = Value::Object(merged);
+}
+
+/// Settings → Skills (ADR 0035) as the skills slot's `allow`, after any the
+/// profile names. A profile without a skills slot is left alone.
+pub fn skills_allow(profile: &mut Profile, allow: &[String]) {
+    if allow.is_empty() {
+        return;
+    }
+    let Some(e) = profile.plugins.iter_mut().find(|e| e.slot == "skills") else {
+        return;
+    };
+    if !e.config.is_object() {
+        e.config = json!({});
+    }
+    let mut names: Vec<Value> = e.config["allow"].as_array().cloned().unwrap_or_default();
+    for a in allow {
+        if !names.iter().any(|n| n == a) {
+            names.push(json!(a));
+        }
+    }
+    e.config["allow"] = Value::Array(names);
 }
 
 /// The guard's slot.
@@ -946,6 +968,22 @@ config = { threshold = 0.75, model_limits = { "a/m" = 5000 } }
                 .get("model_limits")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn skills_allow_reaches_the_skills_slot() {
+        let mut p: Profile = toml::from_str(
+            "[[plugin]]\nslot = \"skills\"\nwasm = \"/d/skills\"\nconfig = { allow = [\"a\"] }\n",
+        )
+        .unwrap();
+        skills_allow(&mut p, &["b".into(), "a".into()]);
+        assert_eq!(
+            p.entry("skills").unwrap().config["allow"],
+            json!(["a", "b"])
+        );
+        let mut none: Profile = toml::from_str("").unwrap();
+        skills_allow(&mut none, &["b".into()]);
+        assert!(none.plugins.is_empty());
     }
 
     #[test]

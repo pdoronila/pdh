@@ -60,6 +60,10 @@ pub struct UserSettings {
     /// The compactor's `max_context_tokens` per `provider/model` (ADR 0031).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub context_limits: BTreeMap<String, u64>,
+    /// Settings → Skills (ADR 0035): skills outside the profile's own
+    /// folders that the skills index lists.
+    #[serde(skip_serializing_if = "SkillsSettings::is_empty")]
+    pub skills: SkillsSettings,
     #[serde(skip_serializing_if = "Codemax::is_empty")]
     pub codemax: Codemax,
     /// A model server of your own (OpenAI-compatible): Settings → Local
@@ -68,6 +72,28 @@ pub struct UserSettings {
     pub local: Local,
     #[serde(rename = "plugin", skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PatchEntry>,
+}
+
+/// `[skills]`: `allow` names skills from `~/.claude/skills`,
+/// `~/.agents/skills` and workspaces that the index lists.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkillsSettings {
+    pub allow: Vec<String>,
+}
+
+impl SkillsSettings {
+    pub fn is_empty(&self) -> bool {
+        self.allow.is_empty()
+    }
+
+    /// Lists (`on`) or unlists a skill, keeping the order.
+    pub fn set(&mut self, name: &str, on: bool) {
+        self.allow.retain(|n| n != name);
+        if on {
+            self.allow.push(name.to_owned());
+        }
+    }
 }
 
 /// Plan on a bigger model, implement on a cheaper one (ADR 0025); hand a
@@ -727,6 +753,22 @@ mod tests {
         assert!(s.models.is_empty());
         assert!(s.plugins.is_empty(), "{:?}", s.plugins);
         assert!(s.patches.is_empty());
+    }
+
+    #[test]
+    fn skills_allow_sets_clears_and_round_trips() {
+        let mut s = UserSettings::default();
+        s.skills.set("grilling", true);
+        s.skills.set("tdd", true);
+        s.skills.set("grilling", true);
+        assert_eq!(s.skills.allow, ["tdd", "grilling"]);
+        let home = tempfile::TempDir::new().unwrap();
+        s.save(home.path()).unwrap();
+        let text = std::fs::read_to_string(path(home.path())).unwrap();
+        assert!(text.contains("[skills]"), "{text}");
+        assert_eq!(UserSettings::load(home.path()).unwrap(), s);
+        s.skills.set("tdd", false);
+        assert_eq!(s.skills.allow, ["grilling"]);
     }
 
     #[test]
