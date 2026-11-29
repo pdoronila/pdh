@@ -213,7 +213,8 @@ async fn run_in_process(args: RunArgs) -> Result<()> {
         pdh_daemon::agent::apply_with_settings(&mut composed.profile, &agent, &budgets)?;
     }
     if !profile::safe_mode() {
-        let saved = pdh_daemon::user_settings::UserSettings::load(&home)?.agent_step_limit;
+        let saved = pdh_daemon::user_settings::UserSettings::load_or_default(&home)
+            .and_then(|u| u.agent_step_limit);
         pdh_daemon::settings::global_agent_step_limit(&mut composed.profile, saved);
     }
     let effective = session_dir.join("profile.toml");

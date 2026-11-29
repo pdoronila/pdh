@@ -571,9 +571,8 @@ impl Service {
         {
             None
         } else {
-            crate::user_settings::UserSettings::load(&self.parent.home)
-                .map_err(|e| e.to_string())?
-                .agent_step_limit
+            crate::user_settings::UserSettings::load_or_default(&self.parent.home)
+                .and_then(|u| u.agent_step_limit)
         };
         crate::settings::agent_step_limit(
             &mut profile,
