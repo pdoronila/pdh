@@ -56,6 +56,22 @@ Pros of naming the path (A): one honest answer for every provider; `git`, `cargo
 
 ## Phases
 0. **Probe.** Record a real `claude -p` stream's `rate_limit_event`s over a few turns in a temp PDH_HOME with a fixture (`fake_claude` replays the shape in tests from then on). Write down the fields and when they arrive. *Done when:* the ADR names the fields, and `fake_claude --fake-limits` emits them.
+   **Done.** I recorded a real stream on 2026-11-29: Claude Code 2.1.330, PDH's flags, Haiku 5.5, two turns in one process. The first turn printed one `rate_limit_event`, before its `result`; the second printed none. So it comes once per process, or when something changes, not on every turn. Its shape:
+   ```json
+   {"type": "rate_limit_event", "rate_limit_info": {
+     "status": "allowed_warning", "resetsAt": 1796248800, "rateLimitType": "seven_day",
+     "utilization": 0.93, "overageStatus": "rejected", "overageDisabledReason": "org_level_disabled",
+     "isUsingOverage": false, "surpassedThreshold": 0.75, "overageEnabled": false,
+     "unifiedWindows": {
+       "five_hour": {"utilization": 0.37, "resetsAt": 1795953600, "status": "allowed"},
+       "seven_day": {"utilization": 0.93, "resetsAt": 1796248800, "status": "allowed_warning", "surpassedThreshold": 0.75}}}}
+   ```
+   - Utilization (0–1) comes for **both** windows on every event, far from any limit too, so decision 3's "under N%" fallback isn't needed.
+   - The top-level fields describe the window closest to its limit.
+   - `resetsAt` is Unix seconds.
+   - `status` is `allowed`, `allowed_warning` (past `surpassedThreshold`) or `rejected`.
+
+   Since it doesn't come every turn, the context view keeps the last one and its time. `fake_claude --fake-limits` prints the same shape, with the five-hour window at 10% × turn.
 1. **Plan limits event.** model-claude-sdk emits `model.plan_limits` from every `rate_limit_event`; `pdh log stats --tokens` lists the last ones. *Done when:* a pool test sees the event with type, status, utilization (when sent) and reset.
 2. **Context plugin.** `plugins/context`, its fold (unit tests over recorded events: sections, tools, skills, messages, trims, compactions, limits, the claude-plan wrapper), the `context` view and `context.usage`. Mounted in `coding` and `mock-coding`. *Done when:* the fold tests pass, a daemon test on the mock profile sees `context.usage` after a turn with parts that add up to the model's input tokens (within the wrapper estimate), and the view lists them.
 3. **Context ring.** pdh-client folds `context.usage` and `model.plan_limits`; the GUI draws the ring in the prompt area, with its tooltip, colours and a click that opens the Context tab; the TUI shows "ctx 52k/160k" in its status line. *Done when:* GUI tests check the fill at 0%, 50% and 95% (colour), the tooltip text and that a click opens the Context tab; a TUI test checks the status text.
@@ -63,7 +79,6 @@ Pros of naming the path (A): one honest answer for every provider; `git`, `cargo
 5. **Wrap-up.** Status accepted with an "As built" section, CLAUDE.md line, the plugin-authoring skill if view nodes or tools changed, and before/after numbers: the skills index tokens and the prompt total on a real session.
 
 ## Open questions
-- Does `claude -p` report utilization before a limit is near? (Phase 0.)
 - Should the allowlist be per profile or per agent (a self-improve agent wants different skills from a docs agent)?
 - Workspace path: A, B, both, or neither, after the context view has shown the wrapper's share in real sessions.
 - Should the ring count the `claude -p` wrapper exactly (by asking the CLI) rather than estimating it?

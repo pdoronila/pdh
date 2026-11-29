@@ -12,6 +12,10 @@
 //! refuses it: a `rate_limit_event` with status `rejected`, then an error
 //! result.
 //!
+//! With `--fake-limits` (and `--fake-plain`), each turn first prints a
+//! `rate_limit_event` shaped like the real CLI's (ADR 0035 phase 0): the
+//! five-hour window at 10% × turn, the weekly one at 90% (a warning).
+//!
 //! With `--fake-plain`, every turn answers "ok <model> <n>" without tools,
 //! and with `FAKE_CLAUDE_LOG=<file>` each process appends `start <model>`
 //! and `user <model> <text>` lines (ADR 0031: which process got what).
@@ -96,6 +100,16 @@ fn main() -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(" ");
             journal(&format!("user {model} {}", text.replace('\n', " ")));
+            if args.iter().any(|a| a == "--fake-limits") {
+                print(json!({ "type": "rate_limit_event", "rate_limit_info": {
+                    "status": "allowed_warning", "resetsAt": 1_796_248_800u64, "rateLimitType": "seven_day",
+                    "utilization": 0.9, "overageStatus": "rejected", "isUsingOverage": false,
+                    "surpassedThreshold": 0.75,
+                    "unifiedWindows": {
+                        "five_hour": { "utilization": 0.1 * f64::from(turn), "resetsAt": 1_795_953_600u64, "status": "allowed" },
+                        "seven_day": { "utilization": 0.9, "resetsAt": 1_796_248_800u64, "status": "allowed_warning", "surpassedThreshold": 0.75 }
+                    }, "overageEnabled": false } }));
+            }
             print(
                 json!({ "type": "assistant", "message": { "id": format!("msg_{turn}"), "content": [
                 { "type": "text", "text": format!("ok {model} {turn}") }
