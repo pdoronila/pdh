@@ -592,7 +592,11 @@ impl Session {
         }
         let from = crate::agent::active(&Profile::read(&path)?);
         let mut profile = Profile::read(&base)?;
-        crate::agent::apply(&mut profile, agent)?;
+        // The user's Settings budgets win per field over the agent's.
+        let budgets = crate::user_settings::UserSettings::load(&self.inner.native.home)
+            .map(|s| s.budgets())
+            .unwrap_or_else(|_| serde_json::json!({}));
+        crate::agent::apply_with_settings(&mut profile, agent, &budgets)?;
         let text = toml::to_string(&profile).map_err(|e| DaemonError::Profile(e.to_string()))?;
         std::fs::write(&path, text)
             .map_err(|e| DaemonError::Profile(format!("writing {}: {e}", path.display())))?;

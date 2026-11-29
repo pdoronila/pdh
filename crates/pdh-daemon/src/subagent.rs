@@ -556,7 +556,10 @@ impl Service {
             // The user's Settings budgets win per field over the agent's.
             let budgets = crate::user_settings::UserSettings::load(&self.parent.home)
                 .map(|s| s.budgets())
-                .unwrap_or_else(|_| serde_json::json!({}));
+                .unwrap_or_else(|e| {
+                    tracing::warn!(%e, "could not read settings; the subagent gets no Settings budgets");
+                    serde_json::json!({})
+                });
             crate::agent::apply_with_settings(&mut profile, &agent, &budgets)
                 .map_err(|e| e.to_string())?;
             inherit &= agent.models.is_empty();
