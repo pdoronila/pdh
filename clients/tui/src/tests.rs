@@ -332,6 +332,21 @@ fn the_panels_tab_lists_todos() {
     }
 }
 
+/// ADR 0035: the status line shows the context meter with its tone.
+#[test]
+fn the_status_line_shows_the_context_meter() {
+    let mut events = fixture();
+    let mut view = events.last().unwrap().clone();
+    view.seq += 1;
+    view.topic = "ui.view.updated".into();
+    view.payload = serde_json::json!({ "plugin": "pdh.ui.context", "view": "meter", "region": "prompt",
+        "tree": { "type": "gauge", "value": 52000, "max": 160000, "tone": "ok", "label": "32%" } });
+    events.push(view);
+    let app = app_with(&events);
+    let s = screen(&app, 140, 30);
+    assert!(s.contains("[ctx 52k/160k]"), "{s}");
+}
+
 /// A scroll region (ADR 0033) draws its rows inline in the Panels tab, and
 /// its buttons stay selectable.
 #[test]

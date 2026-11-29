@@ -312,6 +312,72 @@ impl Root {
         )
     }
 
+    /// The context ring (ADR 0035): the first `gauge` of a `prompt`-region
+    /// view, as an outlined circle filled clockwise by `value / max`, its
+    /// detail as a tooltip. A click opens the plugin's `right` view of the
+    /// same plugin (the Context tab) in the side panel.
+    pub(crate) fn context_ring(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let g = self.context_gauge()?;
+        let color = if g.tone.is_empty() || g.tone == "ok" {
+            theme::dim()
+        } else {
+            theme::tone(&g.tone)
+        };
+        let (share, target) = (g.share, g.target.clone());
+        let tip = crate::dialog::Tip {
+            text: g.title.into(),
+            detail: Some(g.detail.into()),
+        };
+        Some(
+            div()
+                .id("context-ring")
+                .debug_selector(|| "context-ring".into())
+                .size(px(18.))
+                .flex_none()
+                .cursor_pointer()
+                .child(ring(share, color))
+                .tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(key) = &target {
+                        this.show_side_tab(key);
+                    }
+                    cx.notify();
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// What the context ring shows, from the session's `prompt` gauge.
+    pub(crate) fn context_gauge(&self) -> Option<RingState> {
+        let t = self.transcript()?;
+        let (plugin, view, _) = self.region_views(Region::Prompt).into_iter().next()?;
+        let Node::Gauge {
+            value,
+            max,
+            tone,
+            label,
+            detail,
+        } = t.views.get(&(plugin.clone(), view))?.clone()
+        else {
+            return None;
+        };
+        if max == 0 {
+            return None;
+        }
+        let target = self
+            .region_views(Region::Right)
+            .into_iter()
+            .find(|(p, _, _)| *p == plugin)
+            .map(|(p, v, _)| format!("{p}/{v}"));
+        Some(RingState {
+            share: (value as f32 / max as f32).clamp(0., 1.),
+            tone,
+            title: format!("Context {label}"),
+            detail,
+            target,
+        })
+    }
+
     /// Over a `main` view while the open session runs: a spinner, the
     /// session's total time from its start (its `session.started`, else its
     /// first loaded turn), and the running turn's.
@@ -473,6 +539,52 @@ pub fn has_button(tree: &Node) -> bool {
 }
 
 /// What drawing a view needs besides its nodes.
+/// The context ring's state (ADR 0035).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RingState {
+    /// 0–1, how much of the ring is filled.
+    pub share: f32,
+    pub tone: String,
+    pub title: String,
+    pub detail: String,
+    /// The side-panel tab a click opens (`plugin/view`).
+    pub target: Option<String>,
+}
+
+/// An 18px ring: the outline, then an arc from 12 o'clock clockwise over
+/// `share` of the circle (ADR 0035).
+pub fn ring(share: f32, color: Hsla) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let c = bounds.center();
+            let r = (f32::from(bounds.size.width.min(bounds.size.height)) / 2.) - 2.;
+            let at = |turn: f32| {
+                let a = turn * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                gpui::point(c.x + px(r * a.cos()), c.y + px(r * a.sin()))
+            };
+            let arc = |from: f32, to: f32, width: f32| {
+                let steps = (((to - from) * 64.).ceil() as usize).max(1);
+                let mut b = gpui::PathBuilder::stroke(px(width));
+                b.move_to(at(from));
+                for i in 1..=steps {
+                    b.line_to(at(from + (to - from) * i as f32 / steps as f32));
+                }
+                b.build().ok()
+            };
+            if let Some(p) = arc(0., 1., 1.5) {
+                window.paint_path(p, theme::border());
+            }
+            if share > 0.
+                && let Some(p) = arc(0., share.max(0.02), 2.5)
+            {
+                window.paint_path(p, color);
+            }
+        },
+    )
+    .size_full()
+}
+
 /// A view's scroll region state (ADR 0033): its handle and whether it
 /// follows the end.
 #[derive(Clone)]

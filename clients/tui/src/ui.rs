@@ -789,6 +789,14 @@ fn status(f: &mut Frame, app: &App, area: Rect) {
         if app.code_mode.get(cur).copied().unwrap_or(false) {
             spans.push(Span::styled("[code mode] ", Style::new().fg(Color::Yellow)));
         }
+        if let Some((text, tone)) = app.transcripts.get(cur).and_then(context_meter) {
+            let color = match tone.as_str() {
+                "error" => Color::Red,
+                "warn" => Color::Yellow,
+                _ => Color::DarkGray,
+            };
+            spans.push(Span::styled(format!("[{text}] "), Style::new().fg(color)));
+        }
         let queued = app.transcripts.get(cur).map_or(0, |t| t.queued.len());
         if queued > 0 {
             spans.push(Span::styled(
@@ -1128,4 +1136,34 @@ fn clip(s: &str, max: usize) -> String {
         out.push('…');
         out
     }
+}
+
+/// "ctx 52k/160k" from the session's `prompt`-region gauge (ADR 0035), with
+/// its tone.
+fn context_meter(t: &pdh_client::Transcript) -> Option<(String, String)> {
+    use pdh_client::pdh_protocol::view::Node;
+    let short = |n: u64| {
+        if n >= 10_000 {
+            format!("{}k", n / 1000)
+        } else if n >= 1000 {
+            format!("{:.1}k", n as f64 / 1e3)
+        } else {
+            n.to_string()
+        }
+    };
+    t.views.iter().find_map(|(key, node)| {
+        let prompt = t
+            .view_meta
+            .get(key)
+            .is_some_and(|m| m.region == pdh_client::Region::Prompt);
+        match node {
+            Node::Gauge {
+                value, max, tone, ..
+            } if prompt && *max > 0 => Some((
+                format!("ctx {}/{}", short(*value), short(*max)),
+                tone.clone(),
+            )),
+            _ => None,
+        }
+    })
 }

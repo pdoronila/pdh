@@ -2344,6 +2344,7 @@ impl Root {
                 )
             })
             .child(div().flex_1())
+            .children(self.context_ring(cx))
             .when(current.is_some(), |d| {
                 d.child(
                     chip(
@@ -3098,6 +3099,63 @@ mod tests {
             root.expanded.extend(ids);
         });
         paint(cx);
+    }
+
+    /// ADR 0035: the context ring sits in the prompt area, fills by the
+    /// meter's value over max with its tone, says what it counts, and a
+    /// click opens the plugin's Context tab.
+    #[gpui::test]
+    fn the_context_ring_fills_and_opens_the_context_tab(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let meter = |seq: u64, value: u64, tone: &str| {
+            event(
+                seq,
+                "ui.view.updated",
+                json!({ "plugin": "pdh.ui.context", "view": "meter", "region": "prompt",
+                "title": "Context", "tree": { "type": "gauge", "value": value, "max": 160000, "tone": tone,
+                    "label": format!("{}%", value * 100 / 160000), "detail": format!("{}k of 160k · compacts at 160k", value / 1000) } }),
+            )
+        };
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.switch_to("s", cx);
+            root.apply(Update::Event("s".into(), event(1, "ui.view.updated", json!({
+                "plugin": "pdh.ui.context", "view": "context", "region": "right", "title": "Context",
+                "tree": { "type": "panel", "title": "Context", "children": [] } }))), cx);
+        });
+        paint(cx);
+        assert!(
+            h.root.read_with(cx, |r, _| r.context_gauge().is_none()),
+            "no meter, no ring"
+        );
+        let ring =
+            |cx: &mut VisualTestContext| h.root.read_with(cx, |r, _| r.context_gauge().unwrap());
+        for (seq, value, tone) in [(2, 0, "ok"), (3, 80_000, "ok"), (4, 152_000, "error")] {
+            h.root.update(cx, |root, cx| {
+                root.apply(Update::Event("s".into(), meter(seq, value, tone)), cx)
+            });
+            paint(cx);
+            let r = ring(cx);
+            assert!((r.share - value as f32 / 160_000.).abs() < 1e-6, "{r:?}");
+            assert_eq!(r.tone, tone);
+        }
+        let r = ring(cx);
+        assert_eq!(r.title, "Context 95%");
+        assert_eq!(r.detail, "152k of 160k · compacts at 160k");
+        let ring_at = cx.debug_bounds("context-ring").expect("the ring is drawn");
+        let controls = cx
+            .debug_bounds("prompt-controls")
+            .expect("the prompt controls");
+        assert!(controls.contains(&ring_at.center()), "in the prompt area");
+        let model = cx.debug_bounds("model-chip").expect("the model chip");
+        assert!(ring_at.origin.x < model.origin.x, "beside the model picker");
+        cx.simulate_click(ring_at.center(), Modifiers::none());
+        paint(cx);
+        assert_eq!(
+            h.root
+                .read_with(cx, |r, _| (r.side_shown(), r.side_chosen())),
+            (true, Some("pdh.ui.context/context".into()))
+        );
     }
 
     /// A `main` view with a scroll region (ADR 0033): the nodes before it
