@@ -139,8 +139,19 @@ impl Root {
                             .child("Send a message to start."),
                     );
                 }
-                for turn in turns {
-                    col = col.child(self.turn_view(turn, cx));
+                let budget = self
+                    .current
+                    .as_ref()
+                    .and_then(|id| self.shown_steps.get(id))
+                    .copied()
+                    .unwrap_or(WINDOW);
+                let (from, skip, hidden) = window(&turns, budget);
+                if hidden > 0 {
+                    col = col.child(self.show_earlier(hidden, budget, cx));
+                }
+                for (i, turn) in turns.iter().enumerate().skip(from) {
+                    let skip = if i == from { skip } else { 0 };
+                    col = col.child(self.turn_view(turn, skip, cx));
                 }
             }
         }
@@ -171,7 +182,32 @@ impl Root {
             })
     }
 
-    fn turn_view(&self, turn: &Turn, cx: &mut Context<Self>) -> AnyElement {
+    /// The row above a windowed chat: how much is not drawn, and a button
+    /// that draws [`WINDOW`] more.
+    fn show_earlier(&self, hidden: usize, budget: usize, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .justify_center()
+            .child(
+                button(
+                    "show-earlier",
+                    &format!("Show earlier ({hidden} more steps)"),
+                    theme::accent(),
+                )
+                .debug_selector(|| "show-earlier".into())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(id) = this.current.clone() {
+                        this.shown_steps.insert(id, budget + WINDOW);
+                        this.follow = false;
+                        cx.notify();
+                    }
+                })),
+            )
+            .into_any_element()
+    }
+
+    /// One turn; `skip` of its first items are not drawn (a note says so).
+    fn turn_view(&self, turn: &Turn, skip: usize, cx: &mut Context<Self>) -> AnyElement {
         let key = format!("{}-{}", self.current.as_deref().unwrap_or(""), turn.number);
         let user = turn.user.clone();
         // A delegated session's answer handed back to the main session
@@ -226,7 +262,16 @@ impl Root {
                         .child(copy_link(&format!("copy-user-{key}"), user)),
                 ),
         );
-        for (i, item) in turn.items.iter().enumerate() {
+        if skip > 0 {
+            col = col.child(
+                div()
+                    .debug_selector(|| "steps-hidden".into())
+                    .text_xs()
+                    .text_color(theme::dim())
+                    .child(format!("{skip} earlier steps of this turn are not shown")),
+            );
+        }
+        for (i, item) in turn.items.iter().enumerate().skip(skip) {
             let item_key = format!("{key}-{i}");
             col = match item {
                 Item::Text {
@@ -585,6 +630,38 @@ impl Root {
     }
 }
 
+/// Steps a chat draws at first, and how many more each "Show earlier"
+/// adds (ADR 0036): laying out every step of a long session took most of a
+/// frame, and the chat lays out again with each streamed event.
+pub(crate) const WINDOW: usize = 80;
+
+/// Which of `turns` to draw within `budget` steps (a turn's message and
+/// each of its items is one), newest first: the first turn drawn, how many
+/// of its items to skip, and how many steps are not drawn.
+pub(crate) fn window(turns: &[&Turn], budget: usize) -> (usize, usize, usize) {
+    let cost = |t: &Turn| 1 + t.items.len();
+    let total: usize = turns.iter().map(|t| cost(t)).sum();
+    if total <= budget {
+        return (0, 0, 0);
+    }
+    let mut left = budget;
+    for (i, turn) in turns.iter().enumerate().rev() {
+        let c = cost(turn);
+        if c > left {
+            // This turn is cut: its message and its newest items (at least
+            // one, so the newest turn always shows something).
+            let items = left
+                .saturating_sub(1)
+                .max(usize::from(i + 1 == turns.len()));
+            let skip = turn.items.len().saturating_sub(items);
+            let drawn = budget - left + 1 + (turn.items.len() - skip);
+            return (i, skip, total.saturating_sub(drawn));
+        }
+        left -= c;
+    }
+    (0, 0, 0)
+}
+
 fn empty_state(has_session: bool, cx: &mut Context<Root>) -> AnyElement {
     div()
         .flex()
@@ -639,4 +716,36 @@ fn tail(s: &str, max: usize) -> String {
         start += 1;
     }
     format!("… ({} bytes above)\n{}", start, &s[start..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn(number: usize, items: usize) -> Turn {
+        Turn {
+            number,
+            user: String::new(),
+            images: 0,
+            items: (0..items).map(|i| Item::Note(i.to_string())).collect(),
+            status: TurnStatus::Finished,
+            started: chrono::Utc::now(),
+            finished: None,
+            seq: 0,
+        }
+    }
+
+    #[test]
+    fn the_window_keeps_the_newest_steps() {
+        let turns = [turn(1, 9), turn(2, 4), turn(3, 4)];
+        let refs: Vec<&Turn> = turns.iter().collect();
+        // 20 steps in all: everything fits in 20.
+        assert_eq!(window(&refs, 20), (0, 0, 0));
+        // 12: the last two turns (10) and turn 1's message and newest item.
+        assert_eq!(window(&refs, 12), (0, 8, 8));
+        // 3: the newest turn's message and its two newest items.
+        assert_eq!(window(&refs, 3), (2, 2, 17));
+        // 1: the newest turn still shows one item.
+        assert_eq!(window(&refs, 1), (2, 3, 18));
+    }
 }

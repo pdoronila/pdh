@@ -323,6 +323,9 @@ pub struct Root {
     pub(crate) daemon_open: bool,
     /// Expanded tool calls and thinking rows.
     pub(crate) expanded: BTreeSet<String>,
+    /// Steps of each session's chat drawn, newest first (ADR 0036): older
+    /// ones wait behind "Show earlier". Absent: [`crate::transcript::WINDOW`].
+    pub(crate) shown_steps: HashMap<String, usize>,
     /// A view form's text fields, by `plugin/view/field`, kept across redraws.
     pub(crate) form_inputs: std::cell::RefCell<HashMap<String, Entity<crate::input::TextInput>>>,
     pub(crate) agent: HashMap<String, String>,
@@ -529,6 +532,7 @@ impl Root {
             latency: None,
             daemon_open: false,
             expanded: BTreeSet::new(),
+            shown_steps: HashMap::new(),
             form_inputs: Default::default(),
             agent: HashMap::new(),
             model: HashMap::new(),
@@ -4283,6 +4287,132 @@ mod tests {
             Some("No terminal in this session")
         );
     }
+    #[gpui::test]
+    fn a_long_chat_draws_its_newest_steps_and_shows_earlier_on_click(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let mut seq = 1;
+        h.root.update(cx, |root, cx| {
+            root.current = Some("s".into());
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            for turn in 0..30 {
+                seq += 1;
+                root.apply(
+                    Update::Event("s".into(), event(seq, "session.user", json!({ "text": format!("ask {turn}") }))),
+                    cx,
+                );
+                for call in 0..5 {
+                    seq += 1;
+                    root.apply(
+                        Update::Event(
+                            "s".into(),
+                            event(
+                                seq,
+                                "tool.call.requested",
+                                json!({ "call_id": format!("c{turn}-{call}"), "name": "fs.read", "input": {} }),
+                            ),
+                        ),
+                        cx,
+                    );
+                }
+                seq += 1;
+                root.apply(Update::Event("s".into(), event(seq, "turn.finished", json!({}))), cx);
+            }
+        });
+        paint(cx);
+        // 30 turns of 6 steps: the newest 80 are drawn.
+        assert!(
+            cx.debug_bounds("user-s-30").is_some(),
+            "the newest turn shows"
+        );
+        let button = cx.debug_bounds("show-earlier").expect("a Show earlier row");
+        // (GPUI keeps stale debug bounds, so what is not drawn is checked
+        // through the window.)
+        let drawn = |cx: &mut VisualTestContext| {
+            h.root.read_with(cx, |root, _| {
+                let turns: Vec<&pdh_client::Turn> =
+                    root.transcript().unwrap().turns.iter().collect();
+                let budget = root
+                    .shown_steps
+                    .get("s")
+                    .copied()
+                    .unwrap_or(crate::transcript::WINDOW);
+                crate::transcript::window(&turns, budget)
+            })
+        };
+        assert_eq!(
+            drawn(cx),
+            (16, 4, 100),
+            "turns 18-30, and turn 17's message and newest call"
+        );
+        assert!(cx.debug_bounds("user-s-17").is_some());
+        // Scrolled to the top, the row is in view.
+        let _ = button;
+        h.root.update(cx, |root, _| {
+            root.follow = false;
+            root.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        });
+        paint(cx);
+        let button = cx.debug_bounds("show-earlier").unwrap();
+        cx.simulate_click(button.center(), Modifiers::none());
+        paint(cx);
+        assert_eq!(drawn(cx), (3, 2, 20), "80 more");
+        assert!(cx.debug_bounds("user-s-4").is_some());
+    }
+
+    /// Times opening a long session (ADR 0036): folding its backfill and
+    /// laying out the chat. Feed it a backfill the `open_timing` example
+    /// dumped: `PDH_GUI_TIMING_LOG=<file.jsonl> cargo nextest run -p pdh-gui
+    /// --run-ignored only timing_`.
+    #[gpui::test]
+    #[ignore = "timing; needs PDH_GUI_TIMING_LOG"]
+    fn timing_opening_a_long_session(cx: &mut TestAppContext) {
+        let Some(path) = std::env::var_os("PDH_GUI_TIMING_LOG") else {
+            return;
+        };
+        let events: Vec<Event> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let (h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.current = Some("s".into());
+            // PDH_GUI_TIMING_ALL: every step, as before the window.
+            if std::env::var_os("PDH_GUI_TIMING_ALL").is_some_and(|v| !v.is_empty()) {
+                root.shown_steps.insert("s".into(), usize::MAX);
+            }
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+        });
+        cx.run_until_parked();
+        let clock = std::time::Instant::now();
+        h.root.update(cx, |root, cx| {
+            for e in &events {
+                root.apply(Update::Event("s".into(), Box::new(e.clone())), cx);
+            }
+        });
+        let fold = clock.elapsed();
+        let clock = std::time::Instant::now();
+        paint(cx);
+        let first = clock.elapsed();
+        assert!(cx.debug_bounds("transcript").is_some());
+        let clock = std::time::Instant::now();
+        const FRAMES: u32 = 10;
+        for _ in 0..FRAMES {
+            h.root
+                .update(cx, |root, cx| root.chat.update(cx, |_, cx| cx.notify()));
+            paint(cx);
+        }
+        let frame = clock.elapsed() / FRAMES;
+        let renders = h.root.update(cx, |root, cx| root.chat.read(cx).renders);
+        eprintln!(
+            "events={} fold={}ms first_frame={}ms frame={}ms chat_renders={renders}",
+            events.len(),
+            fold.as_millis(),
+            first.as_millis(),
+            frame.as_millis()
+        );
+    }
+
     #[gpui::test]
     fn terminal_output_repaints_the_panel_but_not_the_chat(cx: &mut TestAppContext) {
         let (h, cx) = open(cx);
