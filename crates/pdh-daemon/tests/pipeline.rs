@@ -189,6 +189,7 @@ impl Rig {
                 session_id: id.to_owned(),
                 topics: Vec::new(),
                 from_seq: None,
+                compact: false,
                 env: Default::default(),
             })
             .await
@@ -578,6 +579,7 @@ async fn a_failed_run_retries_from_another_session_and_carries_on_in_the_same_se
             session_id: other.clone(),
             topics: Vec::new(),
             from_seq: Some(0),
+            compact: false,
             env: Default::default(),
         })
         .await

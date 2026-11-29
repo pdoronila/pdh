@@ -167,6 +167,7 @@ async fn checks_and_a_review_gate_the_merge() {
             session_id: id.clone(),
             topics: Vec::new(),
             from_seq: Some(0),
+            compact: false,
             env: Default::default(),
         })
         .await

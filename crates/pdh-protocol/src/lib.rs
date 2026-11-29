@@ -619,6 +619,13 @@ pub struct SessionAttach {
     /// events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_seq: Option<u64>,
+    /// Fold the backfill for display (ADR 0036): runs of `model.chunk`
+    /// merged, a call's `tool.call.output` merged into one, only each view's
+    /// latest `ui.view.updated`, `model.request` blobs left as references.
+    /// The transcript a client folds is the same; seqs skip what was merged.
+    /// `log.read` still returns every event.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact: bool,
     /// Settings: env values for a stopped session that resumes on attach.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -873,6 +880,10 @@ pub struct LogRead {
     /// Topic globs; empty means all.
     #[serde(default)]
     pub topics: Vec<String>,
+    /// Folded for display, as `session.attach {compact}` (ADR 0036); with
+    /// a `limit`, it counts the folded events.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

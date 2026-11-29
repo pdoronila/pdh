@@ -238,6 +238,7 @@ async fn attach(c: &mut Conn, app: &mut App, id: &str) -> Result<(), pdh_client:
             session_id: id.to_owned(),
             topics: Vec::new(),
             from_seq: Some(from),
+            compact: true,
             env,
         })
         .await?;

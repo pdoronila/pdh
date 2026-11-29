@@ -75,6 +75,7 @@ async fn attach(client: &Client, id: &str) {
             session_id: id.into(),
             topics: Vec::new(),
             from_seq: Some(0),
+            compact: false,
             env: Default::default(),
         })
         .await

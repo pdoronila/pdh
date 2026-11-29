@@ -137,6 +137,7 @@ async fn attach(client: &Client, id: &str, from: Option<u64>) -> proto::Attached
             session_id: id.into(),
             topics: Vec::new(),
             from_seq: from,
+            compact: false,
             env: Default::default(),
         })
         .await

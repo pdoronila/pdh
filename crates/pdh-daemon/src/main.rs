@@ -308,6 +308,7 @@ async fn run_client(args: RunArgs) -> Result<()> {
             session_id: session_id.clone(),
             topics: Vec::new(),
             from_seq: None,
+            compact: false,
             env: env.clone(),
         })
         .await?;
@@ -400,6 +401,7 @@ async fn run_client(args: RunArgs) -> Result<()> {
                             session_id: child.clone(),
                             topics: Vec::new(),
                             from_seq: last.map(|s| s + 1),
+                            compact: false,
                             env: env.clone(),
                         };
                         if client.call(attach).await.is_ok() {
@@ -503,6 +505,7 @@ async fn run_client(args: RunArgs) -> Result<()> {
                     session_id: child.clone(),
                     topics: Vec::new(),
                     from_seq: None,
+                    compact: false,
                     env: env.clone(),
                 };
                 match client.call(attach).await {
@@ -723,6 +726,7 @@ async fn reattach(
                     session_id: session_id.to_owned(),
                     topics: Vec::new(),
                     from_seq: last_seq.map(|s| s + 1),
+                    compact: false,
                     env: env.clone(),
                 })
                 .await?;

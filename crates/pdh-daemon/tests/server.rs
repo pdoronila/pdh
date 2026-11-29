@@ -95,6 +95,7 @@ async fn attach(client: &Client, id: &str, from: Option<u64>) -> proto::Attached
             session_id: id.into(),
             topics: Vec::new(),
             from_seq: from,
+            compact: false,
             env: Default::default(),
         })
         .await
@@ -700,6 +701,7 @@ async fn a_stopped_session_resumes_on_attach_and_log_read_pages() {
             from_seq: 0,
             limit: Some(3),
             topics: Vec::new(),
+            compact: false,
         })
         .await
         .unwrap();
@@ -711,6 +713,7 @@ async fn a_stopped_session_resumes_on_attach_and_log_read_pages() {
             from_seq: 0,
             limit: None,
             topics: vec!["session.*".into()],
+            compact: false,
         })
         .await
         .unwrap();
@@ -733,6 +736,7 @@ async fn a_stopped_session_resumes_on_attach_and_log_read_pages() {
             from_seq: 0,
             limit: None,
             topics: Vec::new(),
+            compact: false,
         })
         .await
         .unwrap();

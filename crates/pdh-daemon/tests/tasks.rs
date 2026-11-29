@@ -87,6 +87,7 @@ async fn session(client: &Client, profile: &Path, ws: &Path) -> String {
             session_id: id.clone(),
             topics: Vec::new(),
             from_seq: Some(0),
+            compact: false,
             env: Default::default(),
         })
         .await

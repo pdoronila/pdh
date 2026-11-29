@@ -163,6 +163,7 @@ impl Rig {
                 session_id: id.clone(),
                 topics: Vec::new(),
                 from_seq: None,
+                compact: false,
                 env: Default::default(),
             })
             .await

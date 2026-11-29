@@ -66,6 +66,7 @@ fn every_method_round_trips() {
                 session_id: s(),
                 topics: vec!["tool.call.*".into()],
                 from_seq: Some(4),
+                compact: false,
                 env: Default::default(),
             }
             .into(),
@@ -242,6 +243,7 @@ fn every_method_round_trips() {
                 from_seq: 10,
                 limit: Some(100),
                 topics: vec![],
+                compact: false,
             }
             .into(),
             json!({"method":"log.read","params":{"session_id":"0190-abc","from_seq":10,"limit":100,"topics":[]}}),

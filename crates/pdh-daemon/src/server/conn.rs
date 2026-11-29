@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::sessions::{Running, Sessions, read_events};
+use super::sessions::{Running, Sessions, read_events, read_raw_events};
 use crate::DaemonError;
 
 /// Messages a connection may have queued before it counts as lagging.
@@ -621,8 +621,14 @@ impl Connection {
         let from = req.from_seq;
         let topics = req.topics;
         let limit = req.limit.unwrap_or(usize::MAX);
+        let compact = req.compact;
         tokio::task::spawn_blocking(move || {
-            let events = read_events(&log, from).map_err(failed)?;
+            let events = if compact {
+                let raw = read_raw_events(&log, from).map_err(failed)?;
+                super::backfill::compact(raw, &log)
+            } else {
+                read_events(&log, from).map_err(failed)?
+            };
             let mut page = Vec::new();
             let mut next = None;
             for event in events {
@@ -662,13 +668,21 @@ impl Connection {
         let live = kernel.subscribe("*", 1 << 14).map_err(failed)?;
         let head_at_subscribe = kernel.head_seq();
         kernel.flush_log().map_err(failed)?;
+        let compact = req.compact;
         let backlog = match req.from_seq {
             Some(from) => {
                 let log = running.log();
-                tokio::task::spawn_blocking(move || read_events(&log, from))
-                    .await
-                    .map_err(|e| RpcError::new(code::INTERNAL, e.to_string()))?
-                    .map_err(failed)?
+                tokio::task::spawn_blocking(move || {
+                    if compact {
+                        read_raw_events(&log, from)
+                            .map(|events| super::backfill::compact(events, &log))
+                    } else {
+                        read_events(&log, from)
+                    }
+                })
+                .await
+                .map_err(|e| RpcError::new(code::INTERNAL, e.to_string()))?
+                .map_err(failed)?
             }
             None => Vec::new(),
         };
@@ -717,9 +731,12 @@ impl Connection {
         mut live: pdh_kernel::Subscription,
     ) {
         let mut last = head;
+        // The backlog waits for room (ADR 0036): it is finite, and a long
+        // session's history once overflowed the queue and dropped the
+        // client as lagged. Only the live stream may lag.
         for event in backlog {
-            if !self.send_event(&session_id, &topics, event) {
-                return self.lagged(&session_id, last);
+            if !self.send_backlog_event(&session_id, &topics, event).await {
+                return;
             }
         }
         while let Some(event) = live.recv().await {
@@ -748,8 +765,16 @@ impl Connection {
 
     /// Queues an event if its topic is wanted. False if the queue is full.
     fn send_event(&self, session_id: &str, topics: &[String], event: Event) -> bool {
+        self.notifications(session_id, topics, event)
+            .into_iter()
+            .all(|text| self.out.try_send(text).is_ok())
+    }
+
+    /// The notifications an event goes out as: none if its topic is not
+    /// wanted, else `event` (and `view.update` for a view tree).
+    fn notifications(&self, session_id: &str, topics: &[String], event: Event) -> Vec<String> {
         if !proto::topic_matches(topics, &event.topic) {
-            return true;
+            return Vec::new();
         }
         // View trees also go out as `view.update` (design doc, protocol v1).
         let view = (event.topic == "ui.view.updated").then(|| {
@@ -770,14 +795,21 @@ impl Connection {
             session_id: session_id.to_owned(),
             event: Box::new(event),
         });
-        let sent = match serde_json::to_string(&note) {
-            Ok(text) => self.out.try_send(text).is_ok(),
-            Err(_) => true,
-        };
-        match view.and_then(|v| serde_json::to_string(&v).ok()) {
-            Some(text) => sent && self.out.try_send(text).is_ok(),
-            None => sent,
+        let mut out: Vec<String> = serde_json::to_string(&note).into_iter().collect();
+        out.extend(view.and_then(|v| serde_json::to_string(&v).ok()));
+        out
+    }
+
+    /// [`Self::send_event`] for the backlog: waits for room in the queue.
+    /// False once the connection is gone.
+    async fn send_backlog_event(&self, session_id: &str, topics: &[String], event: Event) -> bool {
+        for text in self.notifications(session_id, topics, event) {
+            tokio::select! {
+                sent = self.out.send(text) => if sent.is_err() { return false },
+                () = self.closed.cancelled() => return false,
+            }
         }
+        true
     }
 
     fn lagged(&self, session_id: &str, last_seq: Option<u64>) {

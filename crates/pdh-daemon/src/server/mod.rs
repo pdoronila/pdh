@@ -5,6 +5,7 @@
 //! (mode 0600) with the socket path, the WebSocket URL and the token every
 //! connection must present. See docs/adr/0005-daemon-protocol.md.
 
+mod backfill;
 mod conn;
 pub(crate) mod queue;
 pub(crate) mod sessions;
