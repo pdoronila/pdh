@@ -107,6 +107,16 @@ pub enum Cmd {
     },
     /// Stop the session and remove it (and its subagents) from disk.
     Delete(String),
+    /// Archive a session (ADR 0036): it leaves the list, stays on disk.
+    Archive(String),
+    /// Bring an archived session back to the list.
+    Unarchive(String),
+    /// The archived sessions matching `query` (all for an empty one).
+    ArchivedList {
+        query: String,
+    },
+    /// An archived session's events, folded, to read without resuming it.
+    ReadArchived(String),
     Rename {
         session: String,
         title: String,
@@ -210,6 +220,18 @@ pub enum Update {
     Sessions(Vec<proto::SessionInfo>),
     Event(String, Box<Event>),
     Created(String),
+    /// `session.archived` answered (for the query it was asked with).
+    Archived {
+        query: String,
+        list: Vec<proto::ArchivedSession>,
+    },
+    /// An archived session's compact log, to show read-only.
+    ArchivedEvents {
+        session: String,
+        events: Vec<Event>,
+    },
+    /// `session.unarchive` succeeded: the session is listed again.
+    Unarchived(String),
     /// The main session's id (`session.main`).
     Main(String),
     /// The Settings page as the daemon sees it.
@@ -745,6 +767,64 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 Err(e) => status(format!("delete failed: {e}")),
             }
         }
+        Cmd::Archive(session) => match client
+            .call(proto::SessionArchive {
+                session_id: session,
+            })
+            .await
+        {
+            Ok(change) => {
+                if let Ok(list) = client.call(proto::SessionList {}).await {
+                    let _ = up.send(Update::Sessions(list));
+                }
+                status(format!("archived {} session(s)", change.sessions.len()));
+            }
+            Err(e) => note(format!("Not archived: {e}")),
+        },
+        Cmd::Unarchive(session) => match client
+            .call(proto::SessionUnarchive {
+                session_id: session.clone(),
+            })
+            .await
+        {
+            Ok(_) => {
+                if let Ok(list) = client.call(proto::SessionList {}).await {
+                    let _ = up.send(Update::Sessions(list));
+                }
+                let _ = up.send(Update::Unarchived(session));
+            }
+            Err(e) => note(format!("Not restored: {e}")),
+        },
+        Cmd::ArchivedList { query } => match client
+            .call(proto::SessionArchivedList {
+                query: Some(query.clone()).filter(|q| !q.trim().is_empty()),
+                limit: None,
+            })
+            .await
+        {
+            Ok(list) => {
+                let _ = up.send(Update::Archived { query, list });
+            }
+            Err(e) => status(format!("archive: {e}")),
+        },
+        Cmd::ReadArchived(session) => match client
+            .call(proto::LogRead {
+                session_id: session.clone(),
+                from_seq: 0,
+                limit: None,
+                topics: Vec::new(),
+                compact: true,
+            })
+            .await
+        {
+            Ok(page) => {
+                let _ = up.send(Update::ArchivedEvents {
+                    session,
+                    events: page.events,
+                });
+            }
+            Err(e) => note(format!("Could not read the session: {e}")),
+        },
         Cmd::Rename { session, title } => {
             match client
                 .call(proto::SessionRename {

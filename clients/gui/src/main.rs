@@ -6,6 +6,7 @@
 
 #[cfg(target_os = "macos")]
 mod activity;
+mod archive;
 #[cfg(target_os = "macos")]
 mod bridge;
 #[cfg(target_os = "macos")]

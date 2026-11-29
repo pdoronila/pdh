@@ -312,7 +312,7 @@ pub struct Root {
     /// Nested (subagents under parents), newest first otherwise.
     pub(crate) sessions: Vec<proto::SessionInfo>,
     pub(crate) transcripts: HashMap<String, Transcript>,
-    attached: HashSet<String>,
+    pub(crate) attached: HashSet<String>,
     pub(crate) current: Option<String>,
     pub(crate) status: String,
     pub(crate) connected: bool,
@@ -416,6 +416,8 @@ pub struct Root {
     pub(crate) motions: crate::layout::Motions,
     /// The Settings page (ADR 0024).
     pub(crate) prefs: crate::settings::SettingsState,
+    /// The Archive page and the archived session being read (ADR 0036).
+    pub(crate) archive: crate::archive::ArchiveState,
     /// Codemax's plan and implement models, short (from Settings).
     pub(crate) codemax_models: (String, String),
     focus: FocusHandle,
@@ -587,6 +589,7 @@ impl Root {
             drawer_open: false,
             motions,
             prefs: Default::default(),
+            archive: Default::default(),
             codemax_models: ("Opus 5.5".into(), "Sonnet 5.5".into()),
             focus,
             _subscriptions: subscriptions,
@@ -853,6 +856,9 @@ impl Root {
                 self.attach_live();
             }
             Update::Event(session, event) => self.on_event(session, &event, cx),
+            Update::Archived { query, list } => self.archived_listed(query, list, cx),
+            Update::ArchivedEvents { session, events } => self.show_archived(session, events, cx),
+            Update::Unarchived(id) => self.unarchived(id, cx),
             Update::SettingsPage(page) => {
                 let cm = &page["codemax"];
                 let on = cm["on_by_default"] == true;
@@ -963,6 +969,10 @@ impl Root {
     }
 
     fn attach(&mut self, id: &str, profile: Option<PathBuf>) {
+        // An archived session is read, not attached (ADR 0036).
+        if self.archive.reading.as_deref() == Some(id) {
+            return;
+        }
         if !self.attached.insert(id.to_owned()) {
             return;
         }
@@ -1034,6 +1044,13 @@ impl Root {
             self.composer.update(cx, |c, cx| c.set_text(&next, cx));
         }
         self.pending_scroll = None;
+        if self.archive.reading.as_deref().is_some_and(|r| r != id) {
+            // Leaving an archived session: it was only read.
+            if let Some(read) = self.archive.reading.take() {
+                self.transcripts.remove(&read);
+            }
+        }
+        self.archive.open = false;
         self.current = Some(id.to_owned());
         self.unread.remove(id);
         self.ui.last_session = Some(id.to_owned());
@@ -1654,6 +1671,9 @@ impl Root {
         if self.prefs.open {
             self.close_settings(cx);
             self.focus_composer(window, cx);
+        } else if self.archive.open {
+            self.close_archive(cx);
+            self.focus_composer(window, cx);
         } else if self.dialog.take().is_some()
             || self.picker.take().is_some()
             || self.renaming.take().is_some()
@@ -1930,6 +1950,7 @@ impl Render for Root {
                             .children(self.main_tab_bar(cx))
                             .child(match self.main_chosen() {
                                 Some((p, v)) => self.main_view(&p, &v, cx),
+                                None if self.archive.open => self.archive_view(cx),
                                 None if self.prefs.open => self.settings_view(cx),
                                 None => ChatPane::element(&self.chat).into_any_element(),
                             })
@@ -1938,8 +1959,14 @@ impl Render for Root {
                             .children(self.queue_view(cx))
                             .children(self.note_view(cx))
                             .children(self.popover_view(cx))
-                            // The Settings page is not a session's: no prompt.
-                            .when(!self.prefs.open, |d| d.child(self.composer_view(cx))),
+                            // The Settings and Archive pages are not a
+                            // session's, nor is an archived one: no prompt.
+                            .when(!self.archive.open && !self.prefs.open, |d| {
+                                match self.archived_bar(cx) {
+                                    Some(bar) => d.child(bar),
+                                    None => d.child(self.composer_view(cx)),
+                                }
+                            }),
                     )
                     .when_some(side_row, |d, s| {
                         d.child(drag_handle("drag-panels", Edge::Panels, cx))
@@ -4357,6 +4384,193 @@ mod tests {
         paint(cx);
         assert_eq!(drawn(cx), (3, 2, 20), "80 more");
         assert!(cx.debug_bounds("user-s-4").is_some());
+    }
+
+    fn archived(id: &str, title: &str) -> proto::ArchivedSession {
+        let mut info = session(id);
+        info.title = Some(title.into());
+        proto::ArchivedSession {
+            info,
+            archived_at: chrono::Utc::now().to_rfc3339(),
+            by: "auto".into(),
+            hits: Vec::new(),
+        }
+    }
+
+    /// ADR 0036: ⊟ on a sidebar row archives the session and takes it (and
+    /// its subagents) off the list at once.
+    #[gpui::test]
+    fn a_sidebar_row_archives_its_session(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let mut child = session("child");
+        child.parent = Some("s".into());
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Sessions(vec![session("s"), child, session("o")]),
+                cx,
+            );
+            root.switch_to("s", cx);
+            root.hovered_row = Some("s".into());
+        });
+        paint(cx);
+        h.sent();
+        let archive = cx
+            .debug_bounds("archive-s")
+            .expect("the ⊟ on a hovered row");
+        cx.simulate_click(archive.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::Archive("s".into())));
+        let (ids, current) = h.root.read_with(cx, |r, _| {
+            (
+                r.sessions
+                    .iter()
+                    .map(|s| s.session_id.clone())
+                    .collect::<Vec<_>>(),
+                r.current.clone(),
+            )
+        });
+        assert_eq!(ids, ["o"], "its subagent goes with it");
+        assert_eq!(current.as_deref(), Some("o"), "the next session opens");
+    }
+
+    /// ADR 0036: the Archive page lists and searches archived sessions;
+    /// Open shows one read-only (no attach, no prompt) and Restore brings
+    /// it back and attaches it.
+    #[gpui::test]
+    fn the_archive_finds_opens_and_restores_a_session(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("o")]), cx);
+        });
+        paint(cx);
+        h.sent();
+        let link = cx
+            .debug_bounds("open-archive")
+            .expect("the sidebar's Archive");
+        cx.simulate_click(link.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::ArchivedList {
+            query: String::new()
+        }));
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Archived {
+                    query: String::new(),
+                    list: vec![archived("a", "Old work"), archived("b", "Older work")],
+                },
+                cx,
+            );
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("archive-page").is_some());
+        assert!(cx.debug_bounds("archived-1").is_some());
+        cx.simulate_keystrokes("escape");
+        assert!(
+            !h.root.read_with(cx, |r, _| r.archive.open),
+            "Escape closes it"
+        );
+        h.root.update(cx, |root, cx| root.open_archive(cx));
+        paint(cx);
+        // Typing searches; a stale answer is dropped.
+        h.root.update(cx, |root, cx| {
+            let (input, _) = root.archive.search.as_ref().unwrap();
+            input.update(cx, |i, cx| i.set_text("older", cx));
+        });
+        cx.run_until_parked();
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Archived {
+                    query: String::new(),
+                    list: vec![archived("a", "Old work")],
+                },
+                cx,
+            );
+            root.archived_listed("older".into(), vec![archived("b", "Older work")], cx);
+        });
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r
+                .archive
+                .list
+                .iter()
+                .map(|a| a.info.session_id.clone())
+                .collect::<Vec<_>>()),
+            ["b"]
+        );
+        paint(cx);
+        h.sent();
+        let open = cx.debug_bounds("archived-open-0").expect("Open");
+        cx.simulate_click(open.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::ReadArchived("b".into())));
+        let events: Vec<Event> = fixture().into_iter().take(40).collect();
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::ArchivedEvents {
+                    session: "b".into(),
+                    events,
+                },
+                cx,
+            );
+        });
+        paint(cx);
+        assert!(
+            cx.debug_bounds("archived-bar").is_some(),
+            "read-only: no prompt"
+        );
+        let (current, open_page) = h
+            .root
+            .read_with(cx, |r, _| (r.current.clone(), r.archive.open));
+        assert_eq!(current.as_deref(), Some("b"));
+        assert!(!open_page);
+        assert!(
+            !h.sent().iter().any(|c| matches!(c, Cmd::Attach { .. })),
+            "an archived session is not attached"
+        );
+        let restore = cx.debug_bounds("archived-restore").expect("Restore");
+        cx.simulate_click(restore.center(), Modifiers::none());
+        assert!(h.sent().contains(&Cmd::Unarchive("b".into())));
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("o"), session("b")]), cx);
+            root.apply(Update::Unarchived("b".into()), cx);
+        });
+        let sent = h.sent();
+        assert!(
+            sent.iter()
+                .any(|c| matches!(c, Cmd::Attach { session, .. } if session == "b")),
+            "restored, it attaches: {sent:?}"
+        );
+        assert!(h.root.read_with(cx, |r, _| r.archive.reading.is_none()));
+    }
+
+    /// ADR 0036: Settings → General → Archive sends the days as a number.
+    #[gpui::test]
+    fn the_archive_days_are_a_setting(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let mut page = settings_page();
+        page["general"]["archive_after_days"] = json!(14);
+        h.root.update(cx, |root, cx| {
+            root.open_settings(cx);
+            root.apply(Update::SettingsPage(page), cx);
+            root.prefs.section = 6;
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("save-archive-after-days").is_some());
+        h.sent();
+        for (typed, sent) in [("30", Some(30)), ("0 days", Some(0)), ("soon", None)] {
+            h.root.update(cx, |root, cx| {
+                let input = root.prefs.inputs.get("archive-after-days").unwrap().clone();
+                input.update(cx, |i, cx| i.set_text(typed, cx));
+                root.save_archive_days(cx);
+            });
+            let cmds = h.sent();
+            match sent {
+                Some(days) => assert!(
+                    cmds.contains(&Cmd::SettingsGeneral(json!({ "archive_after_days": days }))),
+                    "{typed}: {cmds:?}"
+                ),
+                None => {
+                    assert!(cmds.is_empty(), "{cmds:?}");
+                    assert!(h.root.read_with(cx, |r, _| r.note.is_some()));
+                }
+            }
+        }
     }
 
     /// Times opening a long session (ADR 0036): folding its backfill and

@@ -55,6 +55,21 @@ impl Root {
         for s in listed {
             sessions_box = sessions_box.child(self.row(s, cx));
         }
+        // Archived sessions (ADR 0036) are a page away.
+        sessions_box = sessions_box.child(
+            div()
+                .id("open-archive")
+                .debug_selector(|| "open-archive".into())
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .text_color(theme::dim())
+                .hover(|s| s.bg(theme::raised()).text_color(theme::fg()))
+                .child("⊟ Archive")
+                .on_click(cx.listener(|this, _, _, cx| this.open_archive(cx))),
+        );
         let mut agents_box = div()
             .id("agents-list")
             .debug_selector(|| "agents-list".into())
@@ -394,7 +409,7 @@ impl Root {
                     .child("•")
             }))
             .when(hovered && self.renaming.is_none(), |d| {
-                let (rename_id, delete_id) = (id.clone(), id.clone());
+                let (rename_id, delete_id, archive_id) = (id.clone(), id.clone(), id.clone());
                 let confirming = self.confirm_delete.as_deref() == Some(id.as_str());
                 d.child(
                     div()
@@ -405,6 +420,21 @@ impl Root {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.start_rename(&rename_id, window, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("archive-{id}")))
+                        .debug_selector({
+                            let id = id.clone();
+                            move || format!("archive-{id}")
+                        })
+                        .text_color(theme::dim())
+                        .hover(|s| s.text_color(theme::fg()))
+                        .child("⊟")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.archive_session(&archive_id, cx);
                         })),
                 )
                 .child(
@@ -549,7 +579,7 @@ pub(crate) fn remove_with_subagents(list: &mut Vec<SessionInfo>, id: &str) -> Ve
 }
 
 /// "3m", "2h", "5d" since an RFC 3339 time.
-fn ago(ts: &str) -> Option<String> {
+pub(crate) fn ago(ts: &str) -> Option<String> {
     let then = chrono::DateTime::parse_from_rfc3339(ts).ok()?;
     let secs = (chrono::Utc::now() - then.with_timezone(&chrono::Utc))
         .num_seconds()

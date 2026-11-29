@@ -307,6 +307,22 @@ impl Root {
         (!text.is_empty()).then_some(text)
     }
 
+    /// Settings → General → Archive: the days typed, as a number.
+    pub(crate) fn save_archive_days(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.take_field("archive-after-days", cx) else {
+            return;
+        };
+        match text.trim_end_matches("days").trim().parse::<u64>() {
+            Ok(days) => self.send(Cmd::SettingsGeneral(json!({ "archive_after_days": days }))),
+            Err(_) => {
+                self.note = Some(format!(
+                    "Archive after: {text:?} is not a number of days (0 never)"
+                ));
+            }
+        }
+        cx.notify();
+    }
+
     /// Saves a provider card's fields: keys to the keychain, region and
     /// profile to the settings file.
     pub(crate) fn save_provider(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1129,6 +1145,27 @@ impl Root {
                         }),
                     )),
             );
+        // Archive (ADR 0036): days without activity before a session
+        // archives itself.
+        let days = page["general"]["archive_after_days"].as_u64().unwrap_or(14);
+        let hint = if days == 0 {
+            "Never".to_owned()
+        } else {
+            format!("{days} days")
+        };
+        let field = self.field("archive-after-days", &hint, false, cx);
+        field.update(cx, |f, _| f.set_placeholder(&hint));
+        let archive = card("Archive")
+            .child(dim("Sessions without activity for this many days leave the sidebar for the Archive (never one that is working or waiting); 0 never. They stay on disk: the sidebar's Archive finds, opens and restores them."))
+            .child(
+                div().flex().items_center().gap_2()
+                    .child(div().w(px(240.)).child(input_box(field)))
+                    .child(button("save-archive-after-days", "Set", theme::accent())
+                        .debug_selector(|| "save-archive-after-days".into())
+                        .on_click(cx.listener(|this, _, _, cx| this.save_archive_days(cx))))
+                    .child(button("open-archive-settings", "Open the Archive", theme::dim())
+                        .on_click(cx.listener(|this, _, _, cx| this.open_archive(cx)))),
+            );
         let notify = self.ui.notify;
         let restart = self.ui.auto_restart;
         let window = card("This window")
@@ -1172,6 +1209,7 @@ impl Root {
             .child(profiles)
             .child(code)
             .child(steps)
+            .child(archive)
             .child(window)
             .child(file)
             .into_any_element()
