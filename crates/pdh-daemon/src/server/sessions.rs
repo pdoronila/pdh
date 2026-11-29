@@ -1012,7 +1012,7 @@ impl Sessions {
         self.config.home.join("sessions")
     }
 
-    fn dir(&self, id: &str) -> Result<PathBuf, proto::RpcError> {
+    pub(super) fn dir(&self, id: &str) -> Result<PathBuf, proto::RpcError> {
         uuid_of(id)?;
         Ok(self.sessions_dir().join(id))
     }
@@ -1199,7 +1199,7 @@ impl Sessions {
     }
 
     /// The session whose `role` file says `main` (the oldest, if several).
-    fn find_main(&self) -> Option<String> {
+    pub(super) fn find_main(&self) -> Option<String> {
         let mut found: Vec<(std::time::SystemTime, String)> =
             std::fs::read_dir(self.sessions_dir())
                 .ok()?
@@ -1380,6 +1380,9 @@ impl Sessions {
             return Ok((running, false));
         }
         let dir = self.dir(id).map_err(|e| DaemonError::Profile(e.message))?;
+        if super::archive::is_archived(&dir) {
+            return Err(DaemonError::Archived(id.to_owned()));
+        }
         let log = dir.join("session.jsonl");
         let meta =
             read_meta(&log).ok_or_else(|| DaemonError::Profile(format!("no session {id}")))?;
@@ -1601,7 +1604,7 @@ impl Sessions {
     }
 
     /// Ids of the subagent sessions under `id`, at any depth.
-    fn descendants(&self, id: &str) -> Vec<String> {
+    pub(super) fn descendants(&self, id: &str) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(self.sessions_dir()) else {
             return Vec::new();
         };
@@ -1646,6 +1649,8 @@ impl Sessions {
         }
     }
 
+    /// Every session not archived, most recently active first. Archived
+    /// ones (ADR 0036) are not read at all: their logs are most of a home.
     pub async fn list(&self) -> Vec<proto::SessionInfo> {
         self.flush_all().await;
         let running = self.running.lock().await.clone();
@@ -1655,6 +1660,9 @@ impl Sessions {
         };
         for entry in entries.flatten() {
             let dir = entry.path();
+            if super::archive::is_archived(&dir) {
+                continue;
+            }
             let id = entry.file_name().to_string_lossy().into_owned();
             let Some(mut info) = self.info_of(&dir, &id) else {
                 continue;
@@ -1697,6 +1705,16 @@ impl Sessions {
     /// Full-text search over every session's index, best matches first.
     pub fn search(&self, query: &str, limit: usize) -> Vec<proto::SearchHit> {
         self.search_where(query, limit, |_| true)
+    }
+
+    /// [`Self::search`] over the sessions `ids` names.
+    pub(super) fn search_in(
+        &self,
+        ids: &[String],
+        query: &str,
+        limit: usize,
+    ) -> Vec<proto::SearchHit> {
+        self.search_where(query, limit, |id| ids.iter().any(|i| i == id))
     }
 
     fn search_where(

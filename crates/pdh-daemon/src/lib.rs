@@ -61,6 +61,10 @@ pub enum DaemonError {
     #[error("{0}")]
     Busy(String),
 
+    /// The session is archived (ADR 0036; `code::ARCHIVED`).
+    #[error("session {0} is archived; unarchive it to open it")]
+    Archived(String),
+
     /// The turn stopped cleanly without a final answer.
     #[error("{0}")]
     Incomplete(String),

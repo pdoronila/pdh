@@ -5,6 +5,7 @@
 //! (mode 0600) with the socket path, the WebSocket URL and the token every
 //! connection must present. See docs/adr/0005-daemon-protocol.md.
 
+mod archive;
 mod backfill;
 mod conn;
 pub(crate) mod queue;
@@ -96,6 +97,8 @@ impl Daemon {
             Arc::clone(&sessions),
             stop.clone(),
         ))];
+        // Expired sessions archive themselves (ADR 0036), now and hourly.
+        tasks.push(tokio::spawn(Arc::clone(&sessions).sweep(stop.clone())));
         let mut ws_addr = None;
         if options.websocket {
             let tcp = TcpListener::bind("127.0.0.1:0")

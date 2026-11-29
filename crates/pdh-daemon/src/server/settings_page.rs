@@ -112,6 +112,7 @@ impl Sessions {
             "general": { "default_profile": s.default_profile.clone().unwrap_or_else(|| "coding".into()),
                          "default_mode": s.default_mode.clone().unwrap_or_else(|| "ask".into()),
                          "code_mode": s.code_mode,
+                         "archive_after_days": s.archive_after_days.unwrap_or(super::archive::DEFAULT_AFTER_DAYS),
                          "agent_step_limit": s.agent_step_limit,
                          "profiles": profiles, "aws": s.aws, "clis": s.clis, "local": s.local },
             "file": crate::user_settings::path(home),
@@ -217,6 +218,22 @@ impl Sessions {
         if let Some(limits) = general.get("context_limits") {
             s.set_context_limits(limits)?;
         }
+        let mut sweep = false;
+        if let Some(days) = general.get("archive_after_days") {
+            s.archive_after_days = match days {
+                Value::Null => None,
+                d => Some(
+                    d.as_u64()
+                        .and_then(|d| u32::try_from(d).ok())
+                        .ok_or_else(|| {
+                            DaemonError::Profile(format!(
+                                "archive_after_days is a number of days (0 never), not {d}"
+                            ))
+                        })?,
+                ),
+            };
+            sweep = true;
+        }
         if let Some(on) = general.get("code_mode") {
             s.code_mode = on.as_bool().ok_or_else(|| {
                 DaemonError::Profile(format!("code_mode is true or false, not {on}"))
@@ -267,6 +284,9 @@ impl Sessions {
             }
         }
         s.save(&self.config.home)?;
+        if sweep {
+            self.archive_expired(self.archive_after_days()).await;
+        }
         // Codemax sessions pick the change up now, or when their turn ends
         // (ADR 0029 decision 7).
         if codemax_changed {

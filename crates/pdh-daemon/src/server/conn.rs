@@ -227,6 +227,30 @@ impl Connection {
                 Value::Bool(s.delete(&req.session_id).await.map_err(failed)?)
             }
             Call::SessionFork(req) => to_value(s.fork(req).await.map_err(failed)?),
+            Call::SessionArchive(req) => {
+                let change = s.archive(&req.session_id, "user").await?;
+                // Its attach forwarders end with it.
+                for id in &change.sessions {
+                    if let Some(task) = self
+                        .attached
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(id)
+                    {
+                        task.abort();
+                    }
+                }
+                to_value(change)
+            }
+            Call::SessionUnarchive(req) => to_value(s.unarchive(&req.session_id)?),
+            Call::SessionArchivedList(req) => {
+                let sessions = Arc::clone(s);
+                to_value(
+                    tokio::task::spawn_blocking(move || sessions.archived(&req))
+                        .await
+                        .map_err(|e| RpcError::new(code::INTERNAL, e.to_string()))?,
+                )
+            }
             Call::SessionSearch(req) => {
                 // Running sessions buffer their last events; index what
                 // they have written so far.
@@ -840,6 +864,7 @@ impl From<DaemonError> for FailedError {
     fn from(e: DaemonError) -> Self {
         let code = match e {
             DaemonError::Busy(_) => code::BUSY,
+            DaemonError::Archived(_) => code::ARCHIVED,
             _ => code::FAILED,
         };
         Self(code, e.to_string())

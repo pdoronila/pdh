@@ -43,6 +43,10 @@ pub struct UserSettings {
     /// auto; ADR 0027): the header's mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_mode: Option<String>,
+    /// Days without activity before a session archives itself (ADR 0036);
+    /// 0 never. Unset: 14.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_after_days: Option<u32>,
     /// Code mode on for new sessions (ADR 0030).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub code_mode: bool,

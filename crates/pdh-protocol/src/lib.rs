@@ -41,6 +41,8 @@ pub mod code {
     pub const BUSY: i64 = -32004;
     /// The session or plugin operation failed (message says why).
     pub const FAILED: i64 = -32005;
+    /// The session is archived (ADR 0036): `session.unarchive` it first.
+    pub const ARCHIVED: i64 = -32006;
 }
 
 /// The literal `"2.0"`.
@@ -235,6 +237,12 @@ pub enum Call {
     SessionDelete(SessionDelete),
     #[serde(rename = "session.fork")]
     SessionFork(SessionFork),
+    #[serde(rename = "session.archive")]
+    SessionArchive(SessionArchive),
+    #[serde(rename = "session.unarchive")]
+    SessionUnarchive(SessionUnarchive),
+    #[serde(rename = "session.archived")]
+    SessionArchivedList(SessionArchivedList),
     #[serde(rename = "session.search")]
     SessionSearch(SessionSearch),
     #[serde(rename = "turn.submit")]
@@ -325,6 +333,9 @@ impl Call {
             Call::SessionClose(_) => SessionClose::NAME,
             Call::SessionDelete(_) => SessionDelete::NAME,
             Call::SessionFork(_) => SessionFork::NAME,
+            Call::SessionArchive(_) => SessionArchive::NAME,
+            Call::SessionUnarchive(_) => SessionUnarchive::NAME,
+            Call::SessionArchivedList(_) => SessionArchivedList::NAME,
             Call::SessionSearch(_) => SessionSearch::NAME,
             Call::TurnSubmit(_) => TurnSubmit::NAME,
             Call::TurnCancel(_) => TurnCancel::NAME,
@@ -675,6 +686,70 @@ pub struct SessionDelete {
     pub session_id: SessionRef,
 }
 method!(SessionDelete, SessionDelete, "session.delete", bool);
+
+/// Archives a session and its subagent sessions (ADR 0036): they stay on
+/// disk (`sessions/<id>/archived`) but leave `session.list`, and attaching
+/// refuses until `session.unarchive`. A session with a turn running or an
+/// approval waiting is refused.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionArchive {
+    pub session_id: SessionRef,
+}
+
+/// The sessions an archive or unarchive changed (the one named first).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ArchiveChange {
+    pub sessions: Vec<SessionRef>,
+}
+method!(
+    SessionArchive,
+    SessionArchive,
+    "session.archive",
+    ArchiveChange
+);
+
+/// Brings an archived session (and its subagent sessions) back to
+/// `session.list`; it can then be attached and continued.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionUnarchive {
+    pub session_id: SessionRef,
+}
+method!(
+    SessionUnarchive,
+    SessionUnarchive,
+    "session.unarchive",
+    ArchiveChange
+);
+
+/// The archived sessions, most recently active first. `query` keeps those
+/// whose title, workspace or id contains it (any case) or whose log matches
+/// it as a full-text search (`hits`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionArchivedList {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArchivedSession {
+    #[serde(flatten)]
+    pub info: SessionInfo,
+    /// When it was archived (RFC 3339).
+    pub archived_at: String,
+    /// `user` (by hand) or `auto` (expired: Settings → General).
+    pub by: String,
+    /// Full-text matches for `query`, best first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hits: Vec<SearchHit>,
+}
+method!(
+    SessionArchivedList,
+    SessionArchivedList,
+    "session.archived",
+    Vec<ArchivedSession>
+);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionFork {
