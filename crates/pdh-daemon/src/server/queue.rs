@@ -39,6 +39,11 @@ pub struct Queue {
 impl Queue {
     /// The queue a log leaves (its events' `(topic, payload)` in order):
     /// every `session.queued` not yet unqueued.
+    /// The topics [`Self::restore`] folds.
+    pub fn wants(topic: &str) -> bool {
+        matches!(topic, "session.queued" | "session.unqueued")
+    }
+
     pub fn restore<'a>(events: impl IntoIterator<Item = (&'a str, &'a Value)>) -> Self {
         let mut q = Self::default();
         for (topic, payload) in events {

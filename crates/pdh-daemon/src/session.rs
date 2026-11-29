@@ -199,7 +199,13 @@ impl Session {
         for collection in pdh_native::collections() {
             builder = builder.collection(collection);
         }
+        let clock = std::time::Instant::now();
         let kernel = builder.start()?;
+        tracing::debug!(
+            ms = clock.elapsed().as_millis() as u64,
+            resume = options.resume,
+            "session: log opened"
+        );
         let (sandboxes, plugin_network) =
             sandboxes(&profile, &session_key, &options.workspace, &kernel);
 
@@ -283,6 +289,7 @@ impl Session {
         {
             let mut slots = inner.slots.lock().await;
             for entry in &profile.plugins {
+                let clock = std::time::Instant::now();
                 let plugin = inner.load(entry).await?;
                 let manifest = plugin.manifest().clone();
                 started.push(json!({
@@ -295,6 +302,7 @@ impl Session {
                     "artifact_hash": manifest.artifact_hash.map(hex_encode),
                 }));
                 kernel.mount(plugin).await?;
+                tracing::debug!(slot = %entry.slot, ms = clock.elapsed().as_millis() as u64, "session: plugin mounted");
                 slots.insert(entry.slot.clone(), (entry.clone(), manifest.id));
             }
         }
@@ -311,8 +319,12 @@ impl Session {
             }),
         )?;
         kernel.mount(driver(Arc::clone(&inner.driver))).await?;
+        let clock = std::time::Instant::now();
         kernel.settle().await?;
+        tracing::debug!(ms = clock.elapsed().as_millis() as u64, "session: settled");
+        let clock = std::time::Instant::now();
         inner.ensure_ready().await?;
+        tracing::debug!(ms = clock.elapsed().as_millis() as u64, "session: ready");
 
         let (watcher, changes) = watch(&options.profile)?;
         let reloads = tokio::spawn(reload_on_change(Arc::clone(&inner), changes));
@@ -702,10 +714,13 @@ impl Inner {
     fn history(&self) -> pdh_wasm_host::History {
         let kernel = self.kernel.clone();
         let log = self.log_path.clone();
-        pdh_wasm_host::History(Arc::new(move || {
+        pdh_wasm_host::History(Arc::new(move |keep| {
             let _ = kernel.flush_log();
-            pdh_log::Reader::open(&log)
-                .map(|r| r.hydrated().filter_map(Result::ok).collect())
+            crate::server::sessions::scan_events(&log, 0, keep)
+                .map(|scan| pdh_wasm_host::HistoryRead {
+                    events: scan.events,
+                    last: scan.last,
+                })
                 .unwrap_or_default()
         }))
     }

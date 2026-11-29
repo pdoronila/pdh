@@ -293,9 +293,11 @@ impl Plugin for PipelinePlugin {
             last: Mutex::new(String::new()),
         });
         // The log so far: runs from before a restart, and those to resume.
-        if let Ok(events) = crate::server::sessions::read_events(&self.log, 0) {
+        if let Ok(scan) =
+            crate::server::sessions::scan_events(&self.log, 0, |e| e.topic.starts_with("pipeline."))
+        {
             let mut runs = engine.lock();
-            for e in events.iter().filter(|e| e.topic.starts_with("pipeline.")) {
+            for e in &scan.events {
                 runs.apply(&e.topic, &e.payload, &e.ts.to_rfc3339());
             }
         }

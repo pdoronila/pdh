@@ -22,10 +22,20 @@ pub(crate) enum Pre {
     Service(pdh_wit::service::ServicePluginPre<HostState>),
 }
 
-/// The session's events so far, for replaying into a UI plugin at mount.
-/// The daemon flushes the log before reading it.
+/// The session's events so far that `keep` accepts, for replaying into a UI
+/// plugin at mount, and the newest seq read (kept or not). The daemon
+/// flushes the log before reading it, and hydrates only kept events.
+pub type HistoryFn = dyn Fn(&dyn Fn(&pdh_kernel::Event) -> bool) -> HistoryRead + Send + Sync;
+
 #[derive(Clone)]
-pub struct History(pub std::sync::Arc<dyn Fn() -> Vec<pdh_kernel::Event> + Send + Sync>);
+pub struct History(pub std::sync::Arc<HistoryFn>);
+
+/// What a [`History`] read returns.
+#[derive(Debug, Default)]
+pub struct HistoryRead {
+    pub events: Vec<pdh_kernel::Event>,
+    pub last: Option<u64>,
+}
 
 impl std::fmt::Debug for History {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

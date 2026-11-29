@@ -36,7 +36,7 @@ pub use cache::{cached_components, compile_count};
 pub use caps::{EnvVar, Grants, NetRule};
 pub use engine::{HostConfig, WasmHost};
 pub use error::{HostError, LoadError};
-pub use load::{History, LoadOptions, LoadedPlugin, LogRead, LogSource, SessionLog};
+pub use load::{History, HistoryRead, LoadOptions, LoadedPlugin, LogRead, LogSource, SessionLog};
 pub use manifest::{
     Capabilities, EventsSection, Kind, Limits, PluginManifest, UiSection, ViewMeta, World,
 };

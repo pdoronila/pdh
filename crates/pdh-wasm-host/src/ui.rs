@@ -207,18 +207,26 @@ pub(crate) fn start_pump(service: &Arc<Service<UiPlugin>>, ctx: &Context) -> Res
             }
         };
         let own = pump.loaded.manifest.id.as_str().to_owned();
-        let wanted = |e: &Event| e.source.id != own && globs.iter().any(|g| glob(g, &e.topic));
+        let wanted = {
+            let own = own.clone();
+            let globs = globs.clone();
+            move |e: &Event| e.source.id != own && globs.iter().any(|g| glob(g, &e.topic))
+        };
         let mut last: Option<u64> = None;
         if let Some(history) = history {
-            let events = tokio::task::spawn_blocking(move || (history.0)())
+            let clock = std::time::Instant::now();
+            // Only the topics it subscribes to are read whole (ADR 0036).
+            let keep = wanted.clone();
+            let read = tokio::task::spawn_blocking(move || (history.0)(&keep))
                 .await
                 .unwrap_or_default();
-            for e in events.iter().filter(|e| wanted(e)) {
+            for e in &read.events {
                 if let Err(error) = pump.on_event(e).await {
                     tracing::warn!(%error, "ui plugin on-event (history)");
                 }
             }
-            last = events.last().map(|e| e.seq);
+            last = read.last;
+            tracing::debug!(plugin = %own, events = read.events.len(), ms = clock.elapsed().as_millis() as u64, "ui plugin: history replayed");
         }
         // Always publish once: the initial (or rebuilt) views.
         publish(&pump).await;

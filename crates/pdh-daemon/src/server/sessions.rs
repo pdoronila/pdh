@@ -1467,7 +1467,13 @@ impl Sessions {
             return Ok(existing);
         }
         let log = dir.join("session.jsonl");
+        let clock = std::time::Instant::now();
         let turns = if resume { count_turns(&log) } else { 0 };
+        tracing::debug!(
+            ms = clock.elapsed().as_millis() as u64,
+            "resume: turns counted"
+        );
+        let clock = std::time::Instant::now();
         let children: Arc<dyn crate::subagent::Children> =
             Arc::new(DaemonChildren(self.me.clone()));
         let session = Session::start_with(
@@ -1493,19 +1499,30 @@ impl Sessions {
             },
         )
         .await?;
+        tracing::debug!(
+            ms = clock.elapsed().as_millis() as u64,
+            "resume: session started"
+        );
+        let clock = std::time::Instant::now();
         // Messages queued before a restart wait again (nothing starts on
         // its own: the client shows them with Send and ✕).
         let queue = if resume {
-            read_events(&dir.join("session.jsonl"), 0)
-                .map(|events| {
-                    super::queue::Queue::restore(
-                        events.iter().map(|e| (e.topic.as_str(), &e.payload)),
-                    )
-                })
-                .unwrap_or_default()
+            scan_events(&dir.join("session.jsonl"), 0, |e| {
+                super::queue::Queue::wants(&e.topic)
+            })
+            .map(|scan| {
+                super::queue::Queue::restore(
+                    scan.events.iter().map(|e| (e.topic.as_str(), &e.payload)),
+                )
+            })
+            .unwrap_or_default()
         } else {
             super::queue::Queue::default()
         };
+        tracing::debug!(
+            ms = clock.elapsed().as_millis() as u64,
+            "resume: queue restored"
+        );
         let r = Arc::new(Running {
             id: key.clone(),
             dir: dir.to_owned(),
@@ -1638,42 +1655,56 @@ impl Sessions {
         };
         for entry in entries.flatten() {
             let dir = entry.path();
-            let log = dir.join("session.jsonl");
-            let Some(meta) = read_meta(&log) else {
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let Some(mut info) = self.info_of(&dir, &id) else {
                 continue;
             };
-            let id = entry.file_name().to_string_lossy().into_owned();
-            let state = running
-                .get(&id)
-                .map(|r| r.state())
-                .unwrap_or(proto::SessionState::Stopped);
-            let title = std::fs::read_to_string(dir.join("title"))
-                .ok()
-                .or(meta.title);
-            out.push(proto::SessionInfo {
-                session_id: id,
-                title,
-                profile: meta.profile,
-                workspace: meta.workspace,
-                state,
-                head: meta.head,
-                updated: meta.updated,
-                turns: meta.turns,
-                forked_from: meta.forked_from,
-                parent: meta.parent,
-                doing: meta.doing.now,
-                ended: meta.doing.ended,
-                outcome: meta.doing.outcome,
-                role: read_note(&dir, "role"),
-                delegated_by: read_note(&dir, "delegated_by"),
-            });
+            if let Some(r) = running.get(&id) {
+                info.state = r.state();
+            }
+            out.push(info);
         }
         out.sort_by(|a, b| b.updated.cmp(&a.updated));
         out
     }
 
+    /// A session folder's [`proto::SessionInfo`] from its log (state
+    /// `Stopped`: the caller knows what runs).
+    pub(super) fn info_of(&self, dir: &Path, id: &str) -> Option<proto::SessionInfo> {
+        let meta = read_meta(&dir.join("session.jsonl"))?;
+        let title = std::fs::read_to_string(dir.join("title"))
+            .ok()
+            .or(meta.title);
+        Some(proto::SessionInfo {
+            session_id: id.to_owned(),
+            title,
+            profile: meta.profile,
+            workspace: meta.workspace,
+            state: proto::SessionState::Stopped,
+            head: meta.head,
+            updated: meta.updated,
+            turns: meta.turns,
+            forked_from: meta.forked_from,
+            parent: meta.parent,
+            doing: meta.doing.now,
+            ended: meta.doing.ended,
+            outcome: meta.doing.outcome,
+            role: read_note(dir, "role"),
+            delegated_by: read_note(dir, "delegated_by"),
+        })
+    }
+
     /// Full-text search over every session's index, best matches first.
     pub fn search(&self, query: &str, limit: usize) -> Vec<proto::SearchHit> {
+        self.search_where(query, limit, |_| true)
+    }
+
+    fn search_where(
+        &self,
+        query: &str,
+        limit: usize,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Vec<proto::SearchHit> {
         let mut hits = Vec::new();
         let Ok(entries) = std::fs::read_dir(self.sessions_dir()) else {
             return hits;
@@ -1684,6 +1715,9 @@ impl Sessions {
                 continue;
             }
             let id = entry.file_name().to_string_lossy().into_owned();
+            if !wanted(&id) {
+                continue;
+            }
             let index = match pdh_index::Index::open(&log) {
                 Ok(index) => index,
                 Err(error) => {
@@ -2069,11 +2103,45 @@ fn count_turns(log: &Path) -> u64 {
 
 /// Events from `from_seq` on, hydrated, stopping at a partial last line.
 pub fn read_events(log: &Path, from_seq: u64) -> Result<Vec<Event>, DaemonError> {
+    Ok(scan_events(log, from_seq, |_| true)?.events)
+}
+
+/// What [`scan_events`] kept, and the seq of the last event it read (kept
+/// or not).
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub events: Vec<Event>,
+    pub last: Option<u64>,
+}
+
+/// Events from `from_seq` on that `keep` accepts, stopping at a partial
+/// last line. Only kept events are hydrated (ADR 0036): blobs are most of a
+/// long session (UI view trees, model requests), and reading them all was
+/// most of the time a resume took.
+pub fn scan_events(
+    log: &Path,
+    from_seq: u64,
+    keep: impl FnMut(&Event) -> bool,
+) -> Result<Scan, DaemonError> {
+    scan(log, from_seq, keep, true)
+}
+
+/// Events from `from_seq` on as stored: blob references left in place.
+pub fn read_raw_events(log: &Path, from_seq: u64) -> Result<Vec<Event>, DaemonError> {
+    Ok(scan(log, from_seq, |_| true, false)?.events)
+}
+
+fn scan(
+    log: &Path,
+    from_seq: u64,
+    mut keep: impl FnMut(&Event) -> bool,
+    hydrate: bool,
+) -> Result<Scan, DaemonError> {
     let file = std::fs::File::open(log)
         .map_err(|e| DaemonError::Profile(format!("{}: {e}", log.display())))?;
     let blobs = BlobStore::for_log(log);
     let mut reader = BufReader::new(file);
-    let mut out = Vec::new();
+    let mut out = Scan::default();
     let mut line = String::new();
     loop {
         line.clear();
@@ -2088,10 +2156,14 @@ pub fn read_events(log: &Path, from_seq: u64) -> Result<Vec<Event>, DaemonError>
         if event.seq < from_seq {
             continue;
         }
-        if let Err(error) = pdh_log::hydrate(&mut event.payload, &blobs) {
+        out.last = Some(event.seq);
+        if !keep(&event) {
+            continue;
+        }
+        if hydrate && let Err(error) = pdh_log::hydrate(&mut event.payload, &blobs) {
             tracing::warn!(seq = event.seq, %error, "blob missing");
         }
-        out.push(event);
+        out.events.push(event);
     }
     Ok(out)
 }
