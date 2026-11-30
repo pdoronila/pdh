@@ -72,10 +72,22 @@ impl Engine {
         let minutes = self
             .view(&run)
             .map_or(240, |r| r.def.pipeline.limits.minutes);
-        let outcome = tokio::select! {
-            () = token.cancelled() => Err("cancelled".to_owned()),
-            r = tokio::time::timeout(Duration::from_secs(minutes * 60), Arc::clone(&self).execute(run.clone())) =>
-                r.unwrap_or_else(|_| Err(format!("ran out of time ({minutes} min)"))),
+        let mut exec = Arc::clone(&self).execute(run.clone());
+        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(minutes * 60);
+        let outcome = loop {
+            tokio::select! {
+                () = token.cancelled() => break Err("cancelled".to_owned()),
+                r = &mut exec => break r,
+                () = tokio::time::sleep_until(deadline) => {
+                    // A stage waiting for you to continue its paused
+                    // session holds the clock (cancel still stops it).
+                    if self.view(&run).is_some_and(|r| r.stages.iter().any(|s| s.paused.is_some())) {
+                        deadline += Duration::from_secs(60);
+                    } else {
+                        break Err(format!("ran out of time ({minutes} min)"));
+                    }
+                }
+            }
         };
         self.cancels
             .lock()
@@ -93,7 +105,7 @@ impl Engine {
                     .map(|r| {
                         r.stages
                             .into_iter()
-                            .filter(|s| s.status == "waiting")
+                            .filter(|s| s.status == "waiting" && s.paused.is_none())
                             .collect()
                     })
                     .unwrap_or_default();
@@ -276,12 +288,15 @@ impl Engine {
         let idx = item.map(|(n, _)| *n);
         let at = json!({ "run": run, "stage": st.id, "item": idx });
         let prompt = || def::render(st.prompt.as_deref().unwrap_or_default(), ctx).map_err(fail);
-        // A stage the log says is under way (a restart): pick it up.
+        // A stage the log says is under way (a restart): pick it up. One
+        // waiting for you to continue its paused session is under way too.
         // A retried one (`retry`): the same, after a look at what its
         // session did since.
         let in_flight = view
             .stage(&st.id, idx)
-            .filter(|s| matches!(s.status.as_str(), "running" | "retry") && s.session.is_some())
+            .filter(|s| {
+                matches!(s.status.as_str(), "running" | "retry" | "waiting") && s.session.is_some()
+            })
             .cloned();
         let retry = in_flight.as_ref().filter(|s| s.status == "retry").cloned();
         if let Some(s) = &retry {
@@ -305,8 +320,8 @@ impl Engine {
                     }
                 };
                 let text = match &retry {
-                    Some(s) => self.pick_up(&session, st, s).await,
-                    None => self.wait_turn(&session, st.timeout_s, None).await,
+                    Some(s) => self.pick_up(&at, &session, st, s).await,
+                    None => self.wait_turn(&at, &session, st.timeout_s, None).await,
                 }
                 .map_err(fail)?;
                 agent_result(st, session, text)
@@ -350,9 +365,9 @@ impl Engine {
                     }
                 };
                 let text = match &retry {
-                    Some(s) => self.pick_up(&session, st, s).await,
+                    Some(s) => self.pick_up(&at, &session, st, s).await,
                     None => {
-                        self.wait_turn(&session, st.timeout_s.or(Some(3600)), None)
+                        self.wait_turn(&at, &session, st.timeout_s.or(Some(3600)), None)
                             .await
                     }
                 }
@@ -589,8 +604,14 @@ impl Engine {
             )
             .await
             .map_err(|e| e.to_string())?;
+        let at = json!({ "run": run, "stage": st.id, "item": prev.item });
         let text = self
-            .wait_turn(&session, st.timeout_s.or(Some(3600)), sent["turn"].as_u64())
+            .wait_turn(
+                &at,
+                &session,
+                st.timeout_s.or(Some(3600)),
+                sent["turn"].as_u64(),
+            )
             .await?;
         match st.kind {
             Kind::Implement => {
@@ -674,8 +695,15 @@ impl Engine {
 
     /// A retried stage's answer from its session: the turn under way, a
     /// turn that finished after the stage failed (you carried on there
-    /// yourself), or a new one asking it to carry on.
-    async fn pick_up(&self, session: &str, st: &Stage, was: &StageView) -> Result<String, String> {
+    /// yourself), a paused one's "Continue?" still open (waited on), or a
+    /// new one asking it to carry on.
+    async fn pick_up(
+        &self,
+        at: &Value,
+        session: &str,
+        st: &Stage,
+        was: &StageView,
+    ) -> Result<String, String> {
         let timeout = st.timeout_s.or(Some(3600));
         let sessions = self.service("sessions@1")?;
         let now = sessions
@@ -683,7 +711,7 @@ impl Engine {
             .await
             .map_err(|e| e.to_string())?;
         match now["status"].as_str() {
-            Some("timeout") => return self.wait_turn(session, timeout, None).await,
+            Some("timeout" | "paused") => return self.wait_turn(at, session, timeout, None).await,
             Some("finished") => return Ok(now["text"].as_str().unwrap_or_default().to_owned()),
             _ => {}
         }
@@ -714,7 +742,7 @@ impl Engine {
             )
             .await
             .map_err(|e| e.to_string())?;
-        self.wait_turn(session, timeout, sent["turn"].as_u64())
+        self.wait_turn(at, session, timeout, sent["turn"].as_u64())
             .await
     }
 
@@ -741,9 +769,14 @@ impl Engine {
     }
 
     /// The answer to a session's turn in progress (or its last one, if it
-    /// is already over), within `timeout_s` (default 30 minutes).
+    /// is already over), within `timeout_s` (default 30 minutes). A turn
+    /// that paused at `max_steps` (nobody answered its continue ask) puts
+    /// the stage (`at`: `{run, stage, item}`) in `waiting` and waits, with
+    /// no deadline, for the person to answer its "Continue?": a yes goes on
+    /// to the continuation's answer, a no fails as `incomplete`.
     async fn wait_turn(
         &self,
+        at: &Value,
         session: &str,
         timeout_s: Option<u64>,
         turn: Option<u64>,
@@ -751,19 +784,41 @@ impl Engine {
         let total = timeout_s.unwrap_or(1800);
         let deadline = Instant::now() + Duration::from_secs(total);
         let sessions = self.service("sessions@1")?;
+        let mut paused: Option<u64> = None;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now()).as_secs();
-            if left == 0 {
-                return Err(format!("no answer within {total} s"));
-            }
+            let ask = match paused {
+                Some(pause) => json!({ "id": session, "timeout_s": 3600, "paused": pause }),
+                None => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(format!("no answer within {total} s"));
+                    }
+                    let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+                    json!({ "id": session, "timeout_s": secs.clamp(1, 3600), "turn": turn })
+                }
+            };
             let v = sessions
-                .call(
-                    "wait",
-                    json!({ "id": session, "timeout_s": left.clamp(1, 3600), "turn": turn }),
-                )
+                .call("wait", ask)
                 .await
                 .map_err(|e| e.to_string())?;
             match v["status"].as_str() {
+                Some("paused") => {
+                    let pause = v["pause"]
+                        .as_u64()
+                        .ok_or_else(|| format!("sessions@1.wait: paused with no pause: {v}"))?;
+                    if paused != Some(pause) {
+                        self.emit(
+                            "pipeline.stage.waiting",
+                            with(
+                                at,
+                                json!({ "session": session, "reason": v["reason"],
+                                        "steps": v["steps"], "pause": pause }),
+                            ),
+                        );
+                    }
+                    paused = Some(pause);
+                }
+                Some("timeout") if paused.is_some() => {}
                 Some("finished") => return Ok(v["text"].as_str().unwrap_or_default().to_owned()),
                 Some("incomplete") => {
                     return Err(format!(

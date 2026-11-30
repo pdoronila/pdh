@@ -208,24 +208,70 @@ pub async fn review(
         .map_err(|e| format!("the review could not start: {e}"))?;
     let session = session["id"].as_str().unwrap_or_default().to_owned();
     started(&session);
-    let ended = sessions
-        .call("wait", json!({ "id": session, "timeout_s": 1800 }))
+    let total = std::time::Duration::from_secs(1800);
+    let clock = std::time::Instant::now();
+    let failed = |e: pdh_kernel::ServiceError| format!("the review failed: {e}");
+    let mut ended = sessions
+        .call("wait", json!({ "id": session, "timeout_s": total.as_secs() }))
         .await
-        .map_err(|e| format!("the review failed: {e}"))?;
-    if ended["status"] != "finished" {
-        let why = ended["error"]
-            .as_str()
-            .unwrap_or(ended["status"].as_str().unwrap_or("?"));
-        return Err(format!("the review did not finish: {why}"));
+        .map_err(failed)?;
+    // Paused at max_steps (nobody answered its continue ask): its question
+    // waits for you; keep waiting, within the same half hour, for a yes.
+    while ended["status"] == "paused"
+        && let Some(pause) = ended["pause"].as_u64()
+    {
+        let left = total.saturating_sub(clock.elapsed()).as_secs();
+        if left == 0 {
+            break;
+        }
+        let next = sessions
+            .call(
+                "wait",
+                json!({ "id": session, "timeout_s": left, "paused": pause }),
+            )
+            .await
+            .map_err(failed)?;
+        if next["status"] == "timeout" {
+            break;
+        }
+        ended = next;
     }
-    let mut v = verdict(ended["text"].as_str().unwrap_or_default())
-        .unwrap_or_else(|| json!({ "verdict": "changes", "findings": [], "missing": true }));
-    v["session"] = json!(session);
-    Ok(v)
+    review_outcome(&ended, &session)
 }
 
-/// Why `verdict` stops a merge under `review`, if it does.
+/// A reviewer session's `sessions@1.wait` answer as the review's outcome:
+/// its verdict; a `paused` review (not a failure, and not a verdict: the
+/// merge waits for you to continue it); or why it did not finish.
+fn review_outcome(ended: &Value, session: &str) -> Result<Value, String> {
+    match ended["status"].as_str() {
+        Some("finished") => {
+            let mut v = verdict(ended["text"].as_str().unwrap_or_default()).unwrap_or_else(
+                || json!({ "verdict": "changes", "findings": [], "missing": true }),
+            );
+            v["session"] = json!(session);
+            Ok(v)
+        }
+        Some("paused") => Ok(json!({ "verdict": "paused", "paused": true, "findings": [],
+            "session": session,
+            "message": format!("the review is paused at max_steps, waiting for you: continue it in session {session}, then Check/Merge again") })),
+        other => {
+            let why = ended["error"].as_str().unwrap_or(other.unwrap_or("?"));
+            Err(format!("the review did not finish: {why}"))
+        }
+    }
+}
+
+/// Why `verdict` stops a merge under `review`, if it does. A paused review
+/// stops it until you continue it (whatever `block_on` says).
 pub fn blocked_by(review: &Review, verdict: &Value) -> Option<String> {
+    if verdict["paused"] == true {
+        return Some(
+            verdict["message"]
+                .as_str()
+                .unwrap_or("the review is paused, waiting for you")
+                .to_owned(),
+        );
+    }
     let said = verdict["verdict"].as_str().unwrap_or("changes");
     if !review.blocks(said) {
         return None;
@@ -333,6 +379,33 @@ mod tests {
         assert_eq!(
             blocked_by(&strict, &missing).unwrap(),
             "the reviewer gave no verdict"
+        );
+    }
+
+    #[test]
+    fn a_paused_review_is_pending_not_failed() {
+        let paused = json!({ "status": "paused", "pause": 9, "text": "half way" });
+        let v = review_outcome(&paused, "s1").unwrap();
+        assert_eq!((v["verdict"].as_str(), v["paused"].as_bool()), (Some("paused"), Some(true)));
+        let why = blocked_by(&Review::default(), &v).unwrap();
+        assert_eq!(
+            why,
+            "the review is paused at max_steps, waiting for you: continue it in session s1, then Check/Merge again"
+        );
+        let done = json!({ "status": "finished", "text": "```json\n{\"verdict\":\"approve\",\"findings\":[]}\n```" });
+        let v = review_outcome(&done, "s1").unwrap();
+        assert_eq!((v["verdict"].as_str(), v["session"].as_str()), (Some("approve"), Some("s1")));
+        assert_eq!(blocked_by(&Review::default(), &v), None);
+        // Refused (incomplete), or out of time: the review did not finish.
+        let refused = json!({ "status": "incomplete", "error": "Stopped after 12 steps" });
+        assert_eq!(
+            review_outcome(&refused, "s1").unwrap_err(),
+            "the review did not finish: Stopped after 12 steps"
+        );
+        let timeout = json!({ "status": "timeout" });
+        assert_eq!(
+            review_outcome(&timeout, "s1").unwrap_err(),
+            "the review did not finish: timeout"
         );
     }
 }

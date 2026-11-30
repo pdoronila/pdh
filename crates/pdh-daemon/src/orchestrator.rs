@@ -24,7 +24,10 @@
 //! `pdh.sessions` (native `sessions`, ADR 0026) is the same as a service,
 //! `sessions@1`, for plugins: `list`, `start` (with `notify: false` the
 //! answer is not pushed back as a turn), `send`, `read`, and `wait {id,
-//! timeout_s}` for the session's turn to end.
+//! timeout_s, turn?, paused?}` for the session's turn to end
+//! (`finished|failed|incomplete|paused|timeout|idle`). `paused`: the turn
+//! stopped at `max_steps` with nobody to answer, and a "Continue?" is open
+//! in the session; `wait {paused: <its pause>}` waits through it.
 
 use std::sync::Arc;
 
@@ -52,15 +55,30 @@ pub trait Orchestrator: Send + Sync {
     /// The last `turns` turns of session `id`: `[{asked, answered}]`.
     fn read(&self, id: &str, turns: usize) -> Result<Value, String>;
     /// Waits for session `id`'s turn to end (the first one, for a session
-    /// started with `notify: false`): `{status: finished|failed|timeout|idle,
-    /// text, error?}`.
+    /// started with `notify: false`): `{status: finished|failed|incomplete|
+    /// paused|timeout|idle, text, error?}`.
     /// With `turn`, waits for that turn (from `send`) to be over instead.
+    /// `paused` (`{pause, reason, steps, additional_steps}`): the turn
+    /// stopped at `max_steps` with nobody to answer its continue ask, and a
+    /// "Continue?" question is open in the session for the person.
     fn wait(
         &self,
         id: &str,
         timeout: std::time::Duration,
         turn: Option<u64>,
     ) -> BoxFuture<'_, Result<Value, String>>;
+    /// After a `paused` answer: waits while its question (`pause`) is open
+    /// and through the continuation a yes starts; that turn's end, or
+    /// `incomplete` after a no.
+    fn wait_past(
+        &self,
+        id: &str,
+        timeout: std::time::Duration,
+        pause: u64,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        let _ = pause;
+        self.wait(id, timeout, None)
+    }
     /// A UI plugin's command in session `id`, as its panel's button would
     /// run it (a plugin acting on a run another session hosts). Not a tool.
     fn command(
@@ -252,6 +270,11 @@ impl Tools {
             "sessions.wait" => {
                 let id = text("id").ok_or("needs `id`")?;
                 let secs = input["timeout_s"].as_u64().unwrap_or(600).clamp(1, 3600);
+                if let Some(pause) = input["paused"].as_u64() {
+                    return daemon
+                        .wait_past(&id, std::time::Duration::from_secs(secs), pause)
+                        .await;
+                }
                 daemon
                     .wait(
                         &id,

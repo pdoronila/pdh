@@ -1786,6 +1786,13 @@ impl Shared {
                 return self.blocked(task, why);
             }
         };
+        // Paused at max_steps: no verdict yet, and not a failed review. The
+        // merge waits for you to continue the reviewer's session.
+        if verdict["paused"] == true {
+            let why = crate::project::blocked_by(review, &verdict).unwrap_or_default();
+            task.review = Some(verdict);
+            return self.blocked(task, why);
+        }
         self.emit(
             "task.review",
             json!({ "id": task.id, "commit": task.commit, "verdict": verdict["verdict"],
