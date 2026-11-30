@@ -170,6 +170,9 @@ enum Turn {
     /// Paused at max_steps, its "Continue?" open; then answered yes (the
     /// continuation's answer) or no (`None`: incomplete).
     Paused(Option<String>),
+    /// Paused, then (by the second wait on it) answered yes, its
+    /// continuation running on and on.
+    Continues,
 }
 
 #[derive(Default)]
@@ -178,6 +181,8 @@ struct FakeSession {
     turns: Vec<Turn>,
     /// The task, then every message sent to it.
     said: Vec<String>,
+    /// The waits on it so far.
+    waits: usize,
 }
 
 /// What a script is told about a turn: the stage, its turn count over all
@@ -206,6 +211,7 @@ impl Sessions {
                 stage: stage.to_owned(),
                 turns,
                 said: Vec::new(),
+                waits: 0,
             },
         ));
     }
@@ -235,8 +241,10 @@ impl Sessions {
         match t {
             Some(Turn::Answer(text)) => json!({ "status": "finished", "text": text }),
             Some(Turn::Fail(e)) => json!({ "status": "failed", "error": e }),
-            Some(Turn::Paused(_)) => json!({ "status": "paused", "pause": 7, "steps": 12,
-                "reason": "Paused at 12 steps while you were away. Continue this task for up to 12 more steps?" }),
+            Some(Turn::Paused(_) | Turn::Continues) => {
+                json!({ "status": "paused", "pause": 7, "steps": 12,
+                "reason": "Paused at 12 steps while you were away. Continue this task for up to 12 more steps?" })
+            }
             None => json!({ "status": "idle" }),
         }
     }
@@ -262,6 +270,7 @@ impl Sessions {
                     stage,
                     turns: vec![first],
                     said: vec![a["task"].as_str().unwrap_or_default().to_owned()],
+                    waits: 0,
                 },
             ));
             return json!({ "id": id });
@@ -277,6 +286,13 @@ impl Sessions {
             .find(|(i, _)| *i == id)
             .expect("a known session")
             .1;
+        s.waits += 1;
+        if method == "wait" && matches!(s.turns.last(), Some(Turn::Continues)) && s.waits > 1 {
+            // The continuation is under way: no end within any wait (a
+            // short nap, as a real wait would take its time).
+            std::thread::sleep(Duration::from_millis(20));
+            return json!({ "status": "timeout" });
+        }
         match method {
             "send" => {
                 s.said
@@ -300,7 +316,9 @@ impl Sessions {
                 let (ended, answered) = match s.turns.last() {
                     Some(Turn::Answer(t)) => ("finished", json!(t)),
                     Some(Turn::Paused(Some(t))) => ("finished", json!(t)),
-                    Some(Turn::Fail(_) | Turn::Paused(None)) => ("failed", Value::Null),
+                    Some(Turn::Fail(_) | Turn::Paused(None) | Turn::Continues) => {
+                        ("failed", Value::Null)
+                    }
                     None => ("none", Value::Null),
                 };
                 json!([{ "ended": ended, "answered": answered }])
@@ -345,6 +363,8 @@ struct Rig {
     manifest: Manifest,
     sessions: Arc<Sessions>,
     registry: Arc<Registry>,
+    /// `tasks@1`'s answers.
+    tasks: Arc<Handler>,
     ctx: OnceLock<Context>,
 }
 
@@ -368,7 +388,11 @@ impl Plugin for Rig {
                 json!({ "approved": r.approve })
             }))),
         )?;
-        ctx.provide(svc("tasks@1"), Arc::new(Fake(Box::new(|_, _| Value::Null))))?;
+        let t = Arc::clone(&self.tasks);
+        ctx.provide(
+            svc("tasks@1"),
+            Arc::new(Fake(Box::new(move |m, a| t(m, a)))),
+        )?;
         let _ = self.ctx.set(ctx.clone());
         Ok(())
     }
@@ -402,6 +426,17 @@ impl World {
         sessions: Arc<Sessions>,
         approve: bool,
     ) -> Self {
+        Self::with_tasks(dir, resume, sessions, approve, Arc::new(|_, _| Value::Null)).await
+    }
+
+    /// [`World::new`] with `tasks@1` answering by `tasks`.
+    async fn with_tasks(
+        dir: tempfile::TempDir,
+        resume: bool,
+        sessions: Arc<Sessions>,
+        approve: bool,
+        tasks: Arc<Handler>,
+    ) -> Self {
         let repo = dir.path().join("repo");
         let home = dir.path().join("home");
         let log = dir.path().join("session.jsonl");
@@ -424,6 +459,7 @@ impl World {
                 approve,
                 asked: Mutex::new(Vec::new()),
             }),
+            tasks,
             ctx: OnceLock::new(),
         });
         kernel
@@ -898,4 +934,167 @@ async fn a_paused_stage_you_refuse_fails_incomplete() {
         "{s}"
     );
     assert!(w.topics().contains(&"pipeline.stage.waiting".to_owned()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stage_back_from_a_pause_is_on_its_clock_again() {
+    // Paused, then a yes: the continuation runs on past the stage's 1 s.
+    let sessions = Sessions::new(|_, _, _| Turn::Continues);
+    let w = World::new(
+        tempfile::tempdir().unwrap(),
+        false,
+        Arc::clone(&sessions),
+        true,
+    )
+    .await;
+    let run = w
+        .run(
+            json!({ "stage": [{ "id": "write", "kind": "agent", "prompt": "write", "timeout_s": 1 }] }),
+            "x",
+        )
+        .await;
+    let s = w.ended(&run).await;
+    assert_eq!(s["status"], "failed", "{s}");
+    assert!(
+        s["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no answer within 1 s"),
+        "{s}"
+    );
+    assert_eq!(
+        w.topics(),
+        [
+            "pipeline.run.started",
+            "pipeline.stage.started",
+            "pipeline.stage.waiting",
+            "pipeline.stage.resumed",
+            "pipeline.stage.finished",
+            "pipeline.run.finished",
+        ]
+    );
+
+    // Folded: resumed, the stage runs again and holds no clock (the run's
+    // deadline stops only while a stage is `paused`).
+    let mut runs = Runs::default();
+    runs.apply(
+        "pipeline.run.started",
+        &json!({ "run": "r1", "name": "inline", "input": "x",
+                 "def": serde_json::to_value(two_agents()).unwrap() }),
+        "t",
+    );
+    for (topic, p) in [
+        ("pipeline.stage.started", json!({ "session": "s1" })),
+        (
+            "pipeline.stage.waiting",
+            json!({ "session": "s1", "steps": 12, "pause": 7 }),
+        ),
+        (
+            "pipeline.stage.resumed",
+            json!({ "session": "s1", "pause": 7 }),
+        ),
+    ] {
+        let mut p = p;
+        p["run"] = json!("r1");
+        p["stage"] = json!("write");
+        runs.apply(topic, &p, "t");
+    }
+    let st = runs.0["r1"].stage("write", None).unwrap();
+    assert_eq!((st.status.as_str(), st.paused), ("running", None));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_review_waits_for_you_then_checks_again() {
+    // A run whose `code` stage made task t1; its `review` stage is next.
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    git_repo(&repo);
+    let log = dir.path().join("session.jsonl");
+    let d = def(json!({ "stage": [
+        { "id": "code", "kind": "implement", "prompt": "code" },
+        { "id": "review", "kind": "review",
+          "on_fail": { "goto": "code", "max": 2, "say": "fix it" } },
+    ] }));
+    {
+        let k = KernelBuilder::new(&log).start().unwrap();
+        for (topic, p) in [
+            (
+                "pipeline.run.started",
+                json!({ "run": "r-rev", "name": "inline", "def": serde_json::to_value(&d).unwrap(),
+                        "input": "x", "repo": repo, "base": "main", "depth": 0 }),
+            ),
+            (
+                "pipeline.stage.started",
+                json!({ "run": "r-rev", "stage": "code", "session": "s1", "task": "t1" }),
+            ),
+            (
+                "pipeline.stage.finished",
+                json!({ "run": "r-rev", "stage": "code", "status": "ok",
+                        "result": { "text": "coded", "session": "s1", "task": "t1" } }),
+            ),
+        ] {
+            k.emit(topic, p).unwrap();
+        }
+        k.flush_log().unwrap();
+        k.shutdown().await.unwrap();
+    }
+    // The reviewer paused at max_steps; you say yes and it gives a verdict.
+    let sessions = Sessions::new(|_, _, _| Turn::Fail("nothing else runs".into()));
+    sessions.add("s1", "code", vec![Turn::Answer("coded".into())]);
+    sessions.add(
+        "rv",
+        "review",
+        vec![Turn::Paused(Some(
+            "```json\n{\"verdict\": \"approve\"}\n```".into(),
+        ))],
+    );
+    let checks = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = Arc::clone(&checks);
+    let tasks: Arc<Handler> = Arc::new(move |m, a| {
+        assert_eq!(m, "check");
+        let mut seen = seen.lock().unwrap();
+        seen.push(a.clone());
+        if seen.len() == 1 {
+            json!({ "passed": false, "why": "the review is paused",
+                    "review": { "verdict": "paused", "paused": true, "session": "rv", "pause": 7 } })
+        } else {
+            json!({ "passed": true,
+                    "review": { "verdict": "approve", "session": "rv", "findings": [] } })
+        }
+    });
+    let w = World::with_tasks(dir, true, Arc::clone(&sessions), true, tasks).await;
+    let s = w.ended("r-rev").await;
+    assert_eq!(s["status"], "ok", "{s}");
+    // Checked twice (before and after you continued it), no fix loop.
+    let checks = checks.lock().unwrap().clone();
+    assert_eq!(checks.len(), 2, "{checks:?}");
+    assert!(
+        checks
+            .iter()
+            .all(|c| c["id"] == "t1" && c["only"] == "review")
+    );
+    assert!(sessions.log().iter().all(|(_, _, said)| said.is_empty()));
+    let topics = w.topics();
+    assert_eq!(
+        topics[topics.len() - 5..],
+        [
+            "pipeline.stage.started",
+            "pipeline.stage.waiting",
+            "pipeline.stage.resumed",
+            "pipeline.stage.finished",
+            "pipeline.run.finished",
+        ]
+    );
+    let waiting = crate::server::sessions::read_events(&w.log, 0)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.topic == "pipeline.stage.waiting")
+        .unwrap();
+    assert_eq!(
+        (
+            waiting.payload["stage"].as_str(),
+            waiting.payload["session"].as_str()
+        ),
+        (Some("review"), Some("rv"))
+    );
 }

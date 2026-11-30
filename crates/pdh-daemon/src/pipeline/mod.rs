@@ -222,6 +222,14 @@ impl Runs {
                     s.session = Some(x.to_owned());
                 }
             }
+            // You said yes (or it was not paused after all): running again,
+            // on the stage's and the run's clocks.
+            "pipeline.stage.resumed" => {
+                let s = r.stage_mut(&stage, item);
+                s.status = "running".into();
+                s.paused = None;
+                s.reason = None;
+            }
             "pipeline.stage.finished" => {
                 let s = r.stage_mut(&stage, item);
                 s.paused = None;

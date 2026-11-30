@@ -188,11 +188,12 @@ impl Running {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
         // Dispatch is synchronous: once the turn is over, its paused end
-        // (if it paused) is already in here.
+        // (if it paused) is already in here, or, if this filled up, in the
+        // log (`paused_end`).
         let ends = self
             .session
             .kernel()
-            .subscribe("session.turn.incomplete", 16)
+            .subscribe("session.turn.incomplete", TURN_ENDS)
             .ok();
         let running = Arc::clone(self);
         *slot = Some(tokio::spawn(async move {
@@ -209,8 +210,9 @@ impl Running {
                 }
             };
             let paused = ends
-                .and_then(|mut ends| std::iter::from_fn(|| ends.try_recv()).last())
-                .filter(|e| e.payload["paused"] == true && result.is_some());
+                .map(|mut ends| std::iter::from_fn(|| ends.try_recv()).collect())
+                .and_then(|ends| paused_end(ends, running.session.kernel(), &running.log()))
+                .filter(|_| result.is_some());
             running.after_turn(result, paused);
         }));
         turn
@@ -739,6 +741,38 @@ fn pause_in(events: &[Event]) -> Option<later::Pause> {
     later::last_pause(events.iter().map(|e| (e.seq, e.topic.as_str(), &e.payload)))
 }
 
+/// The `session.turn.incomplete` events a turn's end keeps (the bus drops
+/// what comes past a full subscription, without a word to it).
+const TURN_ENDS: usize = 16;
+
+/// A turn's paused end, if it paused: the last of `ends` (what its
+/// `session.turn.incomplete` subscription heard), or, when that filled up
+/// and may have dropped the last ones, the log's (`log`, of `kernel`).
+fn paused_end(
+    ends: Vec<Arc<Event>>,
+    kernel: &pdh_kernel::Kernel,
+    log: &Path,
+) -> Option<Arc<Event>> {
+    if ends.len() < TURN_ENDS {
+        return ends
+            .into_iter()
+            .last()
+            .filter(|e| e.payload["paused"] == true);
+    }
+    if let Err(error) = kernel.flush_log() {
+        tracing::warn!(%error, "reading a turn's end from the log");
+    }
+    let scan = scan_events(log, 0, |e| later::wants(&e.topic, &e.payload))
+        .inspect_err(|error| tracing::warn!(%error, "reading a turn's end from the log"))
+        .ok()?;
+    let pause =
+        pause_in(&scan.events).filter(|p| p.answer == later::Answer::Open && p.offer.is_none())?;
+    scan.events
+        .into_iter()
+        .find(|e| e.seq == pause.seq)
+        .map(Arc::new)
+}
+
 /// A paused turn's open "Continue?" request in a log, and its step count.
 fn open_offer(log: &Path) -> Option<(Event, u64)> {
     let scan = scan_events(log, 0, |e| later::wants(&e.topic, &e.payload)).ok()?;
@@ -751,7 +785,9 @@ fn open_offer(log: &Path) -> Option<(Event, u64)> {
 
 /// Hears the answers to a session's "Continue?" questions (`offers`: call
 /// id → steps it offers): a yes continues the session with a new turn, as
-/// `sessions@1.send` would; a no leaves the turn incomplete.
+/// `sessions@1.send` would; a no leaves the turn incomplete. A yes whose
+/// continuation cannot start leaves it incomplete too (`not_continued`),
+/// so waits on it end.
 async fn continue_when_approved(
     me: std::sync::Weak<Running>,
     mut events: pdh_kernel::Subscription,
@@ -785,10 +821,24 @@ async fn continue_when_approved(
                     Some(proto::When::Queue),
                 ) {
                     tracing::warn!(error = %error.message, "continuing a paused turn");
+                    not_continued(running.session.kernel(), e.seq, &error.message);
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// Records that the continuation a yes (the `tool.call.approval.resolved`
+/// at `cause`) asked for could not start: the paused turn ends incomplete
+/// with why, so the log no longer reads `continuing`.
+fn not_continued(kernel: &pdh_kernel::Kernel, cause: u64, error: &str) {
+    if let Err(error) = kernel.emit_caused(
+        "session.turn.incomplete",
+        later::not_continued(error),
+        cause,
+    ) {
+        tracing::warn!(%error, "recording a continuation that did not start");
     }
 }
 
@@ -2711,6 +2761,87 @@ mod meta_tests {
             .unwrap();
         kernel.emit("session.turn.finished", json!({})).unwrap();
         assert_eq!(end(), json!({ "status": "finished", "text": "all done" }));
+        kernel.shutdown().await.unwrap();
+    }
+
+    /// A yes whose continuation cannot start ends the paused turn
+    /// incomplete, so waits on it (which read `continuing`) end.
+    #[tokio::test]
+    async fn a_continuation_that_cannot_start_ends_the_paused_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let kernel = pdh_kernel::KernelBuilder::new(&path).start().unwrap();
+        let paused = json!({ "steps": 1, "additional_steps": 1, "paused": true });
+        kernel
+            .emit("session.user", json!({ "text": "go" }))
+            .unwrap();
+        kernel
+            .emit("session.assistant", json!({ "text": "half way" }))
+            .unwrap();
+        let seq = kernel
+            .emit("session.turn.incomplete", paused.clone())
+            .unwrap();
+        let offer = super::later::offer(seq, &paused);
+        let call_id = offer["call_id"].clone();
+        kernel.emit("tool.call.approval.requested", offer).unwrap();
+        let yes = kernel
+            .emit(
+                "tool.call.approval.resolved",
+                json!({ "call_id": call_id, "approved": true }),
+            )
+            .unwrap();
+        let end = || super::logged_turn_end(&kernel, &path).unwrap();
+        assert_eq!(end()["status"], "continuing");
+        super::not_continued(&kernel, yes, "the session is shutting down");
+        assert_eq!(
+            end(),
+            json!({ "status": "incomplete", "text": "half way",
+                    "error": "Could not continue the paused turn: the session is shutting down" })
+        );
+        assert!(super::open_offer(&path).is_none());
+        kernel.shutdown().await.unwrap();
+    }
+
+    /// A turn's paused end comes from its subscription, or from the log
+    /// when the subscription filled up (the bus drops what is past it).
+    #[tokio::test]
+    async fn a_paused_end_past_a_full_subscription_is_read_from_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let kernel = pdh_kernel::KernelBuilder::new(&path).start().unwrap();
+        kernel
+            .emit("session.user", json!({ "text": "go" }))
+            .unwrap();
+        for n in 0..super::TURN_ENDS {
+            kernel
+                .emit("session.turn.incomplete", json!({ "n": n }))
+                .unwrap();
+        }
+        let pause = kernel
+            .emit(
+                "session.turn.incomplete",
+                json!({ "steps": 3, "paused": true }),
+            )
+            .unwrap();
+        kernel.flush_log().unwrap();
+        let all: Vec<std::sync::Arc<pdh_log::Event>> = super::read_events(&path, 0)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.topic == "session.turn.incomplete")
+            .map(std::sync::Arc::new)
+            .collect();
+        // What a full subscription kept: the first TURN_ENDS, not the pause.
+        let heard = all[..super::TURN_ENDS].to_vec();
+        let found = super::paused_end(heard, &kernel, &path).unwrap();
+        assert_eq!(
+            (found.seq, found.payload["steps"].as_u64()),
+            (pause, Some(3))
+        );
+        // Heard in full: the last one, paused or not.
+        let last = all[all.len() - 2..].to_vec();
+        assert_eq!(super::paused_end(last, &kernel, &path).unwrap().seq, pause);
+        let not_paused = all[..2].to_vec();
+        assert!(super::paused_end(not_paused, &kernel, &path).is_none());
         kernel.shutdown().await.unwrap();
     }
 

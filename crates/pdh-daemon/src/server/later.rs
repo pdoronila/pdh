@@ -36,6 +36,14 @@ pub fn continuation(more: u64) -> String {
     format!("Continue the task from where you stopped; you have {more} more steps.")
 }
 
+/// The `session.turn.incomplete` payload that ends a paused turn whose
+/// yes could not start its continuation (`error`): not paused, so
+/// [`last_pause`] reads the turn as over.
+pub fn not_continued(error: &str) -> Value {
+    json!({ "message": format!("Could not continue the paused turn: {error}"),
+            "continued": false })
+}
+
 /// The `tool.call.approval.requested` payload for a paused turn's
 /// `session.turn.incomplete` (`seq`, `paused`): guarded, so automatic
 /// approval (`--yes`) refuses it.

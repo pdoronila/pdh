@@ -208,16 +208,56 @@ pub async fn review(
         .map_err(|e| format!("the review could not start: {e}"))?;
     let session = session["id"].as_str().unwrap_or_default().to_owned();
     started(&session);
-    let total = std::time::Duration::from_secs(1800);
-    let clock = std::time::Instant::now();
-    let failed = |e: pdh_kernel::ServiceError| format!("the review failed: {e}");
-    let mut ended = sessions
+    let total = std::time::Duration::from_secs(TIMEOUT_S);
+    let ended = sessions
         .call(
             "wait",
             json!({ "id": session, "timeout_s": total.as_secs() }),
         )
         .await
-        .map_err(failed)?;
+        .map_err(review_failed)?;
+    settle(sessions, &session, ended, total).await
+}
+
+/// Takes up a review that paused (`paused`: its verdict's `session` and
+/// `pause`) again: still paused (its question open), it is still paused;
+/// past a yes, its continuation's verdict (waited for); after a no, why
+/// it did not finish.
+pub async fn resume_review(
+    sessions: &dyn pdh_kernel::ServiceObj,
+    session: &str,
+    pause: u64,
+) -> Result<Value, String> {
+    let now = sessions
+        .call("wait", json!({ "id": session, "timeout_s": 1 }))
+        .await
+        .map_err(review_failed)?;
+    if now["status"] == "paused" {
+        return review_outcome(&now, session);
+    }
+    let past = json!({ "status": "paused", "pause": pause });
+    settle(
+        sessions,
+        session,
+        past,
+        std::time::Duration::from_secs(TIMEOUT_S),
+    )
+    .await
+}
+
+fn review_failed(e: pdh_kernel::ServiceError) -> String {
+    format!("the review failed: {e}")
+}
+
+/// The review's outcome from its session's `ended` wait answer, waiting
+/// (within `total`) past a pause for the continuation a yes starts.
+async fn settle(
+    sessions: &dyn pdh_kernel::ServiceObj,
+    session: &str,
+    mut ended: Value,
+    total: std::time::Duration,
+) -> Result<Value, String> {
+    let clock = std::time::Instant::now();
     // Paused at max_steps (nobody answered its continue ask): its question
     // waits for you; keep waiting, within the same half hour, for a yes.
     while ended["status"] == "paused"
@@ -233,13 +273,13 @@ pub async fn review(
                 json!({ "id": session, "timeout_s": left, "paused": pause }),
             )
             .await
-            .map_err(failed)?;
+            .map_err(review_failed)?;
         if next["status"] == "timeout" {
             break;
         }
         ended = next;
     }
-    review_outcome(&ended, &session)
+    review_outcome(&ended, session)
 }
 
 /// A reviewer session's `sessions@1.wait` answer as the review's outcome:
@@ -255,7 +295,7 @@ fn review_outcome(ended: &Value, session: &str) -> Result<Value, String> {
             Ok(v)
         }
         Some("paused") => Ok(json!({ "verdict": "paused", "paused": true, "findings": [],
-            "session": session,
+            "session": session, "pause": ended["pause"],
             "message": format!("the review is paused at max_steps, waiting for you: continue it in session {session}, then Check/Merge again") })),
         other => {
             let why = ended["error"].as_str().unwrap_or(other.unwrap_or("?"));
@@ -415,6 +455,70 @@ mod tests {
         assert_eq!(
             review_outcome(&timeout, "s1").unwrap_err(),
             "the review did not finish: timeout"
+        );
+        assert_eq!(v["pause"], Value::Null, "only a paused one has a pause");
+        assert_eq!(
+            review_outcome(&paused, "s1").unwrap()["pause"],
+            9,
+            "kept, to take it up again"
+        );
+    }
+
+    /// `sessions@1` answering `wait` from a list, remembering what it got.
+    struct Waits(std::sync::Mutex<(Vec<Value>, Vec<Value>)>);
+
+    impl pdh_kernel::ServiceObj for Waits {
+        fn call<'a>(
+            &'a self,
+            method: &'a str,
+            args: Value,
+        ) -> pdh_kernel::BoxFuture<'a, Result<Value, pdh_kernel::ServiceError>> {
+            assert_eq!(method, "wait");
+            let mut g = self.0.lock().unwrap();
+            g.1.push(args);
+            let out = g.0.remove(0);
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_paused_review_is_taken_up_again() {
+        // Still paused (its question open): still paused, answered at once.
+        let open = Waits(std::sync::Mutex::new((
+            vec![json!({ "status": "paused", "pause": 9, "text": "" })],
+            Vec::new(),
+        )));
+        let v = resume_review(&open, "rv", 9).await.unwrap();
+        assert_eq!(
+            (v["verdict"].as_str(), v["pause"].as_u64()),
+            (Some("paused"), Some(9))
+        );
+        assert_eq!(open.0.lock().unwrap().1.len(), 1);
+        // Past a yes: the continuation's verdict, waited for past pause 9.
+        let yes = Waits(std::sync::Mutex::new((
+            vec![
+                json!({ "status": "timeout" }),
+                json!({ "status": "finished", "text": "```json\n{\"verdict\":\"approve\",\"findings\":[]}\n```" }),
+            ],
+            Vec::new(),
+        )));
+        let v = resume_review(&yes, "rv", 9).await.unwrap();
+        assert_eq!(
+            (v["verdict"].as_str(), v["session"].as_str()),
+            (Some("approve"), Some("rv"))
+        );
+        assert_eq!(yes.0.lock().unwrap().1[1]["paused"], 9);
+        // After a no: it did not finish.
+        let no = Waits(std::sync::Mutex::new((
+            vec![
+                json!({ "status": "idle" }),
+                json!({ "status": "incomplete", "error": "Stopped after 12 steps" }),
+            ],
+            Vec::new(),
+        )));
+        assert_eq!(
+            resume_review(&no, "rv", 9).await.unwrap_err(),
+            "the review did not finish: Stopped after 12 steps"
         );
     }
 }

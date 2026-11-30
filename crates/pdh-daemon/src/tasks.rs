@@ -1751,6 +1751,18 @@ impl Shared {
         let (Some(base), Some(branch)) = (task.base.clone(), task.branch.clone()) else {
             return Ok(());
         };
+        // A review of this commit that paused (waiting for you to continue
+        // its reviewer) is taken up again, not started over.
+        let commit = fingerprint(task).map(|f| f["commit"].clone());
+        let resume = task
+            .review
+            .as_ref()
+            .filter(|r| {
+                r["paused"] == true
+                    && r["verdict"] == "paused"
+                    && commit.as_ref().is_some_and(|c| r["commit"] == *c)
+            })
+            .and_then(|r| Some((r["session"].as_str()?.to_owned(), r["pause"].as_u64()?)));
         task.status = Status::Merging;
         task.note = Some("review: starting the reviewer…".into());
         task.review = None;
@@ -1773,7 +1785,13 @@ impl Shared {
             title: &task.title.clone(),
             summary: &task.summary.clone(),
         };
-        let reviewed = crate::project::review(sessions.as_ref(), &of, review, &started).await;
+        let reviewed = match &resume {
+            Some((session, pause)) => {
+                started(session);
+                crate::project::resume_review(sessions.as_ref(), session, *pause).await
+            }
+            None => crate::project::review(sessions.as_ref(), &of, review, &started).await,
+        };
         if let Some(t) = self.store.get(&task.id) {
             *task = t;
         }
@@ -1787,9 +1805,12 @@ impl Shared {
             }
         };
         // Paused at max_steps: no verdict yet, and not a failed review. The
-        // merge waits for you to continue the reviewer's session.
+        // merge waits for you to continue the reviewer's session (a Check
+        // or Merge then takes it up again, for the same commit).
         if verdict["paused"] == true {
             let why = crate::project::blocked_by(review, &verdict).unwrap_or_default();
+            let mut verdict = verdict;
+            verdict["commit"] = commit.unwrap_or(Value::Null);
             task.review = Some(verdict);
             return self.blocked(task, why);
         }
