@@ -25,7 +25,7 @@
     "max_context_tokens": {
       "type": "integer",
       "minimum": 256,
-      "description": "Compact above this many tokens even when threshold × context_window is higher (default 160000), so a 1M-window model doesn't wait for 750k."
+      "description": "Compact above this many tokens even when threshold × context_window is higher (default 512000), so a 1M-window model doesn't wait for 750k."
     },
     "model_limits": {
       "type": "object",

@@ -5704,7 +5704,7 @@ mod tests {
         let mut page = settings_page();
         page["models"] = json!(["claude-plan/claude-opus-5-5", "commandcode/glm"]);
         page["context_limits"] = json!({ "claude-plan/claude-opus-5-5": 120_000 });
-        page["context_limit_default"] = json!(160_000);
+        page["context_limit_default"] = json!(512_000);
         page["codemax"] = json!({});
         h.root.update(cx, |root, cx| {
             root.open_settings(cx);
@@ -5726,7 +5726,7 @@ mod tests {
         );
         assert_eq!(
             placeholder(cx, "commandcode/glm"),
-            "compacts at 160000 (default)"
+            "compacts at 512000 (default)"
         );
         h.root.update(cx, |root, cx| {
             root.prefs.inputs["limit:commandcode/glm"].update(cx, |i, cx| i.set_text("90000", cx));

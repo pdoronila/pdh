@@ -3,7 +3,7 @@
 //! replaced by a summary.
 //!
 //! The trigger is `min(threshold × context_window, max_context_tokens)`
-//! (ADR 0031): `max_context_tokens` (default 160,000) is an absolute cap, so
+//! (ADR 0031): `max_context_tokens` (default 512,000) is an absolute cap, so
 //! a model with a 1M window doesn't wait for 750k. `model_limits`
 //! (`{"provider/model": tokens}`, from Settings → Models) sets it per model.
 //!
@@ -76,7 +76,7 @@ pub struct Settings {
 }
 
 /// The default absolute trigger.
-pub const MAX_CONTEXT_TOKENS: u64 = 160_000;
+pub const MAX_CONTEXT_TOKENS: u64 = 512_000;
 
 /// Tool-result trimming (ADR 0031 decision 4).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -842,7 +842,7 @@ mod tests {
         assert!(trim_candidates(&m[..18], &trim).is_empty());
         let off = Settings::from_config(&json!({ "trim": false, "trim_at": 5 })).trim;
         assert!(!off.on && off.at == 5);
-        // Before compaction: at 100k under Opus's 160k limit, at 72k under
+        // Before compaction: at 100k under a 160k limit, at 72k under
         // a 128k window's 96k.
         assert_eq!(trim.threshold(160_000), 100_000);
         assert_eq!(trim.threshold(96_000), 72_000);
@@ -852,8 +852,9 @@ mod tests {
     fn a_big_window_compacts_at_the_absolute_cap() {
         let s = Settings::from_config(&json!({ "threshold": 0.75 }));
         let opus = json!({ "provider": "claude-plan", "model": "claude-opus-5-5" });
-        assert_eq!(s.limit(&opus, 1_000_000), 160_000);
+        assert_eq!(s.limit(&opus, 1_000_000), 512_000);
         // A small window still uses its share.
+        assert_eq!(s.limit(&opus, 200_000), 150_000);
         assert_eq!(s.limit(&opus, 128_000), 96_000);
         let s = Settings::from_config(&json!({
             "threshold": 0.75,

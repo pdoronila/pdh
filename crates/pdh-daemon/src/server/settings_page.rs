@@ -106,7 +106,8 @@ impl Sessions {
             "models": s.models,
             "context_limits": s.context_limits,
             "skills": skills_of(profile.as_deref(), home, &s),
-            "context_limit_default": 160_000,
+            // plugins/compactor MAX_CONTEXT_TOKENS
+            "context_limit_default": 512_000,
             "codemax": s.codemax.page(),
             "codemax_stats": crate::settings::codemax_stats(home, None),
             "general": { "default_profile": s.default_profile.clone().unwrap_or_else(|| "coding".into()),

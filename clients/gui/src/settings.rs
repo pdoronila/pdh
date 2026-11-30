@@ -752,7 +752,7 @@ impl Root {
         } else {
             "Untick one to hide it. A ticked model whose provider a profile lacks brings that provider into new sessions when its key is saved."
         }));
-        let default_limit = page["context_limit_default"].as_u64().unwrap_or(160_000);
+        let default_limit = page["context_limit_default"].as_u64().unwrap_or(512_000);
         for id in &ticked {
             let un = id.clone();
             let limit = page["context_limits"][id.as_str()].as_u64();
