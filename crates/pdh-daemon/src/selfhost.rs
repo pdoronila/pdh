@@ -1287,10 +1287,20 @@ mod tests {
         let started = std::time::Instant::now();
         let (passed, results) = run_tests(&config, wt.path(), &sink).await;
         assert!(passed, "{results:?}");
-        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
         let seen = seen.into_inner().unwrap();
-        assert!(seen.contains("sweep failed") && seen.contains("timed out after 1s"), "{seen}");
-        assert!(seen.find("timed out").unwrap() < seen.find("tested").unwrap(), "{seen}");
+        assert!(
+            seen.contains("sweep failed") && seen.contains("timed out after 1s"),
+            "{seen}"
+        );
+        assert!(
+            seen.find("timed out").unwrap() < seen.find("tested").unwrap(),
+            "{seen}"
+        );
         // Ten minutes unless configured.
         assert_eq!(
             Config::from_json(&json!({}), std::env::temp_dir()).sweep_timeout,
