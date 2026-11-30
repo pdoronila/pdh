@@ -41,7 +41,7 @@
 //! `sweep` commands run in `repo` before self.check's tests and self.eval's
 //! build: the repo's own `target/` grows with every build there (and
 //! `target_dir` with every judged build). A failing sweep is reported,
-//! never fatal.
+//! never fatal; each command is cut off after `sweep_timeout_s` (default 600).
 //!
 //! A judged build keeps `pdh` and the `clients` built next to it under
 //! `$PDH_HOME/builds/<commit>/`, so after an upgrade `pdh tui` / `pdh gui`
@@ -132,6 +132,9 @@ pub struct Config {
     pub require_self_improvement: bool,
     pub build_timeout: Duration,
     pub test_timeout: Duration,
+    /// How long each `sweep` command may run before it is cut off (the
+    /// check or build goes on either way).
+    pub sweep_timeout: Duration,
 }
 
 impl Config {
@@ -218,6 +221,7 @@ impl Config {
             require_self_improvement: config["require_self_improvement"].as_bool().unwrap_or(true),
             build_timeout: Duration::from_secs(config["build_timeout_s"].as_u64().unwrap_or(1800)),
             test_timeout: Duration::from_secs(config["test_timeout_s"].as_u64().unwrap_or(3600)),
+            sweep_timeout: Duration::from_secs(config["sweep_timeout_s"].as_u64().unwrap_or(600)),
         }
     }
 }
@@ -761,7 +765,7 @@ pub async fn judge(
 /// rest, and a failure is shown but does not stop the check or build.
 async fn sweep(config: &Config, sink: Sink<'_>) {
     for command in &config.sweep {
-        let r = run(command, &config.repo, &[], Duration::from_secs(600), sink).await;
+        let r = run(command, &config.repo, &[], config.sweep_timeout, sink).await;
         if !r.ok {
             sink(
                 "stderr",
@@ -871,6 +875,7 @@ fn check_key(config: &Config, wt: &Path, commands: &[Vec<String>]) -> String {
         .collect();
     let what = json!({ "sweep": config.sweep, "test": commands, "env": env,
                        "timeout_s": config.test_timeout.as_secs(),
+                       "sweep_timeout_s": config.sweep_timeout.as_secs(),
                        "rustc": version("rustc"), "cargo": version("cargo") });
     blake3::hash(what.to_string().as_bytes())
         .to_hex()
@@ -1260,6 +1265,36 @@ mod tests {
             Config::from_json(&json!({}), std::env::temp_dir())
                 .sweep
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_sweep_is_cut_off_and_the_tests_still_run() {
+        let repo = tempfile::TempDir::new().unwrap();
+        let wt = tempfile::TempDir::new().unwrap();
+        let config = Config::from_json(
+            &json!({
+                "repo": repo.path(),
+                "sweep": [["sleep", "30"]],
+                "sweep_timeout_s": 1,
+                "test": [["sh", "-c", "echo tested"]],
+            }),
+            std::env::temp_dir(),
+        );
+        assert_eq!(config.sweep_timeout, Duration::from_secs(1));
+        let seen = Mutex::new(String::new());
+        let sink = |_: &'static str, text: &str| seen.lock().unwrap().push_str(text);
+        let started = std::time::Instant::now();
+        let (passed, results) = run_tests(&config, wt.path(), &sink).await;
+        assert!(passed, "{results:?}");
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+        let seen = seen.into_inner().unwrap();
+        assert!(seen.contains("sweep failed") && seen.contains("timed out after 1s"), "{seen}");
+        assert!(seen.find("timed out").unwrap() < seen.find("tested").unwrap(), "{seen}");
+        // Ten minutes unless configured.
+        assert_eq!(
+            Config::from_json(&json!({}), std::env::temp_dir()).sweep_timeout,
+            Duration::from_secs(600)
         );
     }
 

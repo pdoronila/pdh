@@ -3,15 +3,24 @@
 
 Cargo writes each compiled unit under a hash of its dependencies, features
 and flags (`.fingerprint/<name>-<hash>/`, `deps/<name>-<hash>[.ext]`,
-`build/<name>-<hash>/`, `examples/<name>-<hash>[.ext]`) and never deletes old ones, so target/ grows by
-gigabytes a day. Every build reads the fingerprint of every unit in its
-graph, which updates the files' access time; a unit whose files nobody has
-read or written for `--days` is not part of any build that ran since. Such a
-unit is deleted whole (fingerprint, deps files and build folder together, as
-cargo-sweep does), so cargo sees it as never built rather than half there.
+`build/<name>-<hash>/`, `examples/<name>-<hash>[.ext]`) and never deletes old
+ones, so target/ grows by gigabytes a day. Every build reads the fingerprint
+of every unit in its graph, which updates those files' access time; a unit
+none of whose files was read or written for `--days` is not part of any build
+that ran since. Such a unit is deleted whole (fingerprint first, then its
+deps files and build folder, as cargo-sweep does), so cargo sees it as never
+built rather than half there.
 
-`incremental/` is a cache cargo rebuilds as needed; its folders get the same
-age rule.
+A unit's last use is the newest access or modification time among the files
+in its `.fingerprint/<unit>/` folder, the flat `deps/` and `examples/` entries
+and the `build/<unit>/` folder itself (its `out/` is never walked). A unit
+without a fingerprint is kept: cargo no longer tracks it, so we can't tell.
+Folders the sweep lists itself count by modification time only, since
+listing them updates their access time.
+
+`incremental/` is a cache cargo rebuilds as needed; a `<crate>-<hash>/`
+folder gets the same age rule, judged by the folder and the `s-*` session
+folders directly inside it.
 
 Linked executables in `deps/` (test binaries, 100-200 MB each) go sooner,
 after `--bin-hours` (default 6) unused: every rebuild links a new one under a
@@ -25,43 +34,81 @@ Builds link a fresh set of test binaries under new hashes, so age alone can
 let a busy day fill the disk. (Agent worktrees build into target/ dirs of
 their own, seeded from this one by copy-on-write clone.)
 
+Each profile folder is listed once; sizes are measured only for what is
+deleted. One sweep at a time: it holds a non-blocking lock on the first target's
+`.sweep-lock` and skips (exit 0) when another sweep holds it.
+
 Usage: sweep-target.py [--dry-run] [--days N] [--bin-hours H]
                        [--min-free-gb G] [--keep-minutes M] <target dir>...
 """
 
 import argparse
+import fcntl
 import os
 import re
 import shutil
+import stat
 import sys
 import time
-from pathlib import Path
 
 HASHED = re.compile(r"^.+-(?P<hash>[0-9a-f]{16})(\..*)?$")
 INCR = re.compile(r"^.+-[0-9a-z]{13}$")
+UNIT_DIRS = (".fingerprint", "deps", "build", "examples")
 
 
-def last_use(path: Path) -> float:
-    """Newest access or modification time of a file, or of anything in a folder."""
-    newest = 0.0
-    paths = [path] if not path.is_dir() else [
-        Path(root) / f for root, _, files in os.walk(path) for f in files
-    ] or [path]
-    for p in paths:
-        try:
-            st = p.lstat()
-        except OSError:
-            continue
-        newest = max(newest, st.st_atime, st.st_mtime)
+def say(text: str) -> None:
+    print(text, flush=True)
+
+
+def used(st: os.stat_result) -> float:
+    return max(st.st_atime, st.st_mtime)
+
+
+def entries(folder: str) -> list[os.DirEntry]:
+    try:
+        with os.scandir(folder) as it:
+            return list(it)
+    except OSError:
+        return []
+
+
+def entry_stat(e: os.DirEntry):
+    try:
+        return e.stat(follow_symlinks=False)
+    except OSError:
+        return None
+
+
+def listed_folder_use(e: os.DirEntry, inner=None) -> float:
+    """A folder we list ourselves: its modification time (listing it updates
+    its access time), and the newest use of the entries `inner` keeps."""
+    st = entry_stat(e)
+    newest = st.st_mtime if st else 0.0
+    for child in entries(e.path):
+        if inner is None or inner(child):
+            cst = entry_stat(child)
+            if cst:
+                newest = max(newest, used(cst))
     return newest
 
 
-def disk(path: Path) -> int:
-    if not path.is_dir() or path.is_symlink():
-        try:
-            return path.lstat().st_blocks * 512
-        except OSError:
-            return 0
+def fingerprint_use(e: os.DirEntry) -> float:
+    """Newest use of the files in `.fingerprint/<unit>/` (the folder's own
+    modification time when it has none)."""
+    files = [c for c in entries(e.path) if not c.is_dir(follow_symlinks=False)]
+    if not files:
+        st = entry_stat(e)
+        return st.st_mtime if st else 0.0
+    return max((used(st) for st in map(entry_stat, files) if st), default=0.0)
+
+
+def disk(path: str) -> int:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return 0
+    if not stat.S_ISDIR(st.st_mode):
+        return st.st_blocks * 512
     total = 0
     for root, _, files in os.walk(path):
         for f in files:
@@ -72,89 +119,117 @@ def disk(path: Path) -> int:
     return total
 
 
-def remove(path: Path) -> None:
-    if path.is_dir() and not path.is_symlink():
+def remove(path: str) -> None:
+    if os.path.isdir(path) and not os.path.islink(path):
         shutil.rmtree(path)
     else:
-        path.unlink()
+        os.unlink(path)
 
 
-def profiles(target: Path):
+def profiles(target: str):
     """Profile folders: target/<profile>/ and target/<triple>/<profile>/."""
-    for child in target.iterdir():
-        if not child.is_dir():
+    for child in entries(target):
+        if not child.is_dir(follow_symlinks=False):
             continue
-        if (child / ".fingerprint").is_dir():
-            yield child
+        if os.path.isdir(os.path.join(child.path, ".fingerprint")):
+            yield child.path
         else:
-            for sub in child.iterdir():
-                if sub.is_dir() and (sub / ".fingerprint").is_dir():
-                    yield sub
+            for sub in entries(child.path):
+                if sub.is_dir(follow_symlinks=False) and os.path.isdir(
+                    os.path.join(sub.path, ".fingerprint")
+                ):
+                    yield sub.path
 
 
-def is_linked_binary(p: Path) -> bool:
-    try:
-        return p.is_file() and "." not in p.name and os.access(p, os.X_OK)
-    except OSError:
-        return False
+class Scan:
+    """One listing of a profile: every deletable thing with its last use.
 
+    `units`: (last use, paths) of each fingerprinted unit, fingerprint
+    first, linked executables left out; `binaries` and `incremental`:
+    (last use, path)."""
 
-def stale_units(profile: Path, cutoff: float, bin_cutoff: float) -> list[Path]:
-    units: dict[str, list[Path]] = {}
-    for sub in (".fingerprint", "deps", "build", "examples"):
-        folder = profile / sub
-        if not folder.is_dir():
-            continue
-        for entry in folder.iterdir():
-            m = HASHED.match(entry.name)
-            if m:
-                units.setdefault(m["hash"], []).append(entry)
-    out = []
-    deps = profile / "deps"
-    if deps.is_dir():
-        out += [e for e in deps.iterdir() if is_linked_binary(e) and last_use(e) < bin_cutoff]
-    for entries in units.values():
-        # Only units cargo still tracks: without a fingerprint we can't tell.
-        if not any(e.parent.name == ".fingerprint" for e in entries):
-            continue
-        if max(last_use(e) for e in entries) < cutoff:
-            out.extend(e for e in entries if e not in out)
-    incremental = profile / "incremental"
-    if incremental.is_dir():
-        out += [
-            e for e in incremental.iterdir()
-            if INCR.match(e.name) and last_use(e) < cutoff
+    def __init__(self, profile: str):
+        groups: dict[str, list[tuple[str, str, float, bool]]] = {}
+        self.binaries: list[tuple[float, str]] = []
+        for sub in UNIT_DIRS:
+            for e in entries(os.path.join(profile, sub)):
+                m = HASHED.match(e.name)
+                if not m:
+                    continue
+                binary = False
+                if sub == ".fingerprint":
+                    t = fingerprint_use(e)
+                else:
+                    st = entry_stat(e)
+                    if st is None:
+                        continue
+                    t = used(st)
+                    binary = (
+                        sub == "deps"
+                        and stat.S_ISREG(st.st_mode)
+                        and "." not in e.name
+                        and bool(st.st_mode & 0o111)
+                    )
+                    if binary:
+                        self.binaries.append((t, e.path))
+                groups.setdefault(m["hash"], []).append((sub, e.path, t, binary))
+        self.units: list[tuple[float, list[str]]] = []
+        self.unit_bins: list[list[str]] = []
+        for group in groups.values():
+            # Only units cargo still tracks: without a fingerprint we can't tell.
+            if not any(sub == ".fingerprint" for sub, *_ in group):
+                continue
+            last = max(t for _, _, t, _ in group)
+            self.units.append((last, [p for _, p, _, b in group if not b]))
+            self.unit_bins.append([p for _, p, _, b in group if b])
+        self.incremental = [
+            (listed_folder_use(e, lambda c: c.name.startswith("s-")), e.path)
+            for e in entries(os.path.join(profile, "incremental"))
+            if INCR.match(e.name) and e.is_dir(follow_symlinks=False)
         ]
-    return out
 
 
-def all_units(profile: Path) -> list[tuple[float, int, list[Path]]]:
-    """Every deletable thing in a profile as (last use, rank, paths): rank 0
-    for linked executables (cargo relinks them cheaply), 1 for the rest."""
-    units: dict[str, list[Path]] = {}
-    for sub in (".fingerprint", "deps", "build", "examples"):
-        folder = profile / sub
-        if folder.is_dir():
-            for entry in folder.iterdir():
-                m = HASHED.match(entry.name)
-                if m and not is_linked_binary(entry):
-                    units.setdefault(m["hash"], []).append(entry)
-    out = []
-    deps = profile / "deps"
-    if deps.is_dir():
-        out += [(last_use(e), 0, [e]) for e in deps.iterdir() if is_linked_binary(e)]
-    for entries in units.values():
-        if any(e.parent.name == ".fingerprint" for e in entries):
-            out.append((max(last_use(e) for e in entries), 1, entries))
-    incremental = profile / "incremental"
-    if incremental.is_dir():
-        out += [(last_use(e), 1, [e]) for e in incremental.iterdir() if INCR.match(e.name)]
-    return out
+class Sweeper:
+    def __init__(self, dry_run: bool):
+        self.dry_run = dry_run
+        self.listed: set[str] = set()
+
+    def delete(self, paths: list[str]) -> tuple[int, int]:
+        """Deletes (or in a dry run, only measures) the paths not listed yet;
+        returns (bytes, entries)."""
+        freed = count = 0
+        for p in paths:
+            if p in self.listed:
+                continue
+            self.listed.add(p)
+            n = disk(p)
+            if not self.dry_run:
+                try:
+                    remove(p)
+                except FileNotFoundError:
+                    continue
+                except OSError as e:
+                    print(f"skip {p}: {e}", file=sys.stderr, flush=True)
+                    continue
+            freed += n
+            count += 1
+        return freed, count
 
 
-def free_bytes(path: Path) -> int:
+def free_bytes(path: str) -> int:
     st = os.statvfs(path)
     return st.f_bavail * st.f_frsize
+
+
+def lock(target: str):
+    """A non-blocking exclusive lock on `<target>/.sweep-lock`, or None."""
+    f = open(os.path.join(target, ".sweep-lock"), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
 
 
 def main() -> int:
@@ -164,54 +239,74 @@ def main() -> int:
     ap.add_argument("--bin-hours", type=float, default=6)
     ap.add_argument("--min-free-gb", type=float, default=0)
     ap.add_argument("--keep-minutes", type=float, default=30)
-    ap.add_argument("targets", nargs="+", type=Path)
+    ap.add_argument("targets", nargs="+")
     args = ap.parse_args()
 
-    cutoff = time.time() - args.days * 86400
-    freed = count = 0
-    for target in args.targets:
-        if not target.is_dir():
-            continue
-        for profile in profiles(target):
-            for p in stale_units(profile, cutoff, time.time() - args.bin_hours * 3600):
-                n = disk(p)
-                if not args.dry_run:
-                    try:
-                        remove(p)
-                    except OSError as e:
-                        print(f"skip {p}: {e}", file=sys.stderr)
-                        continue
-                freed += n
-                count += 1
-    verb = "would free" if args.dry_run else "freed"
-    print(f"sweep: {count} entries unused for {args.days:g} days, {verb} {freed / 1e9:.1f} GB")
+    started = time.monotonic()
+    targets = [t for t in args.targets if os.path.isdir(t)]
+    # One lock on the first target is enough: every sweep names the same ones.
+    held = lock(targets[0]) if targets else None
+    if targets and held is None:
+        say("sweep: another sweep is running; skipped")
+        return 0
 
-    targets = [t for t in args.targets if t.is_dir()]
+    now = time.time()
+    cutoff = now - args.days * 86400
+    bin_cutoff = now - args.bin_hours * 3600
+    sweeper = Sweeper(args.dry_run)
+    verb = "would free" if args.dry_run else "freed"
+    scans: list[Scan] = []
+    freed = count = 0
+    for target in targets:
+        for profile in profiles(target):
+            t0 = time.monotonic()
+            scan = Scan(profile)
+            scans.append(scan)
+            n_bytes = n_stale = 0
+            stale = [[p] for t, p in scan.binaries if t < bin_cutoff]
+            stale += [
+                paths + bins
+                for (t, paths), bins in zip(scan.units, scan.unit_bins)
+                if t < cutoff
+            ]
+            stale += [[p] for t, p in scan.incremental if t < cutoff]
+            for paths in stale:
+                b, c = sweeper.delete(paths)
+                n_bytes += b
+                n_stale += 1 if c else 0
+                count += c
+            freed += n_bytes
+            total = len(scan.units) + len(scan.incremental)
+            say(f"sweep: {profile}: {total:,} units, {n_stale:,} stale, "
+                f"{n_bytes / 1e9:.1f} GB, {time.monotonic() - t0:.1f} s")
+    say(f"sweep: {count:,} entries unused for {args.days:g} days, {verb} {freed / 1e9:.1f} GB, "
+        f"{time.monotonic() - started:.1f} s")
+
     want = int(args.min_free_gb * 1e9)
-    if want and targets and free_bytes(targets[0]) - (freed if args.dry_run else 0) < want:
-        recent = time.time() - args.keep_minutes * 60
-        pool = sorted(
-            (u for t in targets for p in profiles(t) for u in all_units(p) if u[0] < recent),
-            key=lambda u: (u[1], u[0]),
-        )
-        short = want - free_bytes(targets[0])
-        more = n_more = 0
-        for _, _, paths in pool:
-            if short - more <= 0:
-                break
-            for p in paths:
-                size = disk(p)
-                if not args.dry_run:
-                    try:
-                        remove(p)
-                    except OSError as e:
-                        print(f"skip {p}: {e}", file=sys.stderr)
-                        continue
-                more += size
-                n_more += 1
-        left = free_bytes(targets[0]) / 1e9
-        print(f"sweep: under {args.min_free_gb:g} GB free; {verb} {more / 1e9:.1f} GB more "
-              f"({n_more} entries, least recently used first); {left:.1f} GB free")
+    if want and targets:
+        # In a dry run nothing was deleted yet: count what would have been.
+        free = free_bytes(targets[0]) + (freed if args.dry_run else 0)
+        if free < want:
+            recent = time.time() - args.keep_minutes * 60
+            pool = [(0, t, [p]) for s in scans for t, p in s.binaries]
+            pool += [(1, t, paths) for s in scans for t, paths in s.units]
+            pool += [(1, t, [p]) for s in scans for t, p in s.incremental]
+            pool = sorted(
+                (u for u in pool if u[1] < recent and not set(u[2]) <= sweeper.listed),
+                key=lambda u: (u[0], u[1]),
+            )
+            short = want - free
+            more = n_more = 0
+            for _, _, paths in pool:
+                if more >= short:
+                    break
+                b, c = sweeper.delete(paths)
+                more += b
+                n_more += c
+            left = (free_bytes(targets[0]) + (freed + more if args.dry_run else 0)) / 1e9
+            say(f"sweep: under {args.min_free_gb:g} GB free; {verb} {more / 1e9:.1f} GB more "
+                f"({n_more:,} entries, least recently used first); {left:.1f} GB free")
+    say(f"sweep: done in {time.monotonic() - started:.1f} s")
     return 0
 
 
