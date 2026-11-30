@@ -46,6 +46,19 @@ pub struct Settings {
     /// times out after [`UNATTENDED_CONTINUE_TIMEOUT_S`] and pauses the turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unattended: bool,
+    /// A subagent's session (`agent.run`): every rebuild keeps what its
+    /// start set, see [`ChildLimits`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child: Option<ChildLimits>,
+}
+
+/// What a subagent's rebuilt profile keeps (a mode switch, a codemax
+/// refresh): no `subagent` slot (no recursion), and the step limit its
+/// task pinned, over the agent's and the global one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChildLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u64>,
 }
 
 /// How long an unattended session's loop waits for approval to go past
@@ -120,6 +133,7 @@ impl Settings {
             codemax: false,
             code_mode: false,
             unattended: false,
+            child: None,
         })
     }
 
@@ -257,7 +271,7 @@ pub fn compose(
     let composed = crate::profile::compose_with(&source, home, &patches, settings.safe)?;
     // The base is the session without its agent and code mode, so without
     // their patches too.
-    let base = if patches.len() == settings.patches.len() {
+    let mut base = if patches.len() == settings.patches.len() {
         composed.profile.clone()
     } else {
         crate::profile::compose_with(&source, home, &settings.patches, settings.safe)?.profile
@@ -292,6 +306,14 @@ pub fn compose(
     }
     if settings.unattended {
         unattended_continue_timeout(&mut effective);
+    }
+    if let Some(child) = &settings.child {
+        let no_subagent = |e: &crate::profile::Entry| e.native.as_deref() != Some("subagent");
+        base.plugins.retain(no_subagent);
+        effective.plugins.retain(no_subagent);
+        if child.max_steps.is_some() {
+            agent_step_limit(&mut effective, child.max_steps);
+        }
     }
     crate::mode::apply(&mut effective, &settings.mode)?;
     Ok(Built {
@@ -600,6 +622,7 @@ mod tests {
             codemax: false,
             code_mode: false,
             unattended: false,
+            child: None,
         };
         let home = dir.path();
         s.apply(
@@ -722,6 +745,7 @@ mod tests {
             codemax: false,
             code_mode: false,
             unattended: true,
+            child: None,
         };
         let timeout = |s: &Settings| {
             compose(s, &session, home, None)
@@ -757,6 +781,7 @@ mod tests {
             codemax: false,
             code_mode: false,
             unattended: false,
+            child: None,
         };
         s.save(dir.path()).unwrap();
         let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
@@ -790,6 +815,7 @@ mod tests {
             codemax: false,
             code_mode: false,
             unattended: false,
+            child: None,
         };
         let limit = |s: &Settings| {
             compose(s, &session, home, None)
@@ -874,6 +900,7 @@ mod tests {
             codemax: false,
             code_mode: true,
             unattended: false,
+            child: None,
         };
         let built = compose(&s, &session, dir, None).unwrap();
         let p = &built.effective;
@@ -969,6 +996,7 @@ mod tests {
             codemax: false,
             code_mode: false,
             unattended: false,
+            child: None,
         };
         s.apply(
             Change {
@@ -1003,6 +1031,7 @@ mod tests {
             codemax: false,
             code_mode: true,
             unattended: false,
+            child: None,
         };
         // The deciding helper, with dirs that surely lack the patch.
         assert_eq!(code_mode_patch(&s, &[home.path().join("patches")]), None);
@@ -1059,6 +1088,7 @@ config = { threshold = 0.75, model_limits = { "a/m" = 5000 } }
             codemax: false,
             code_mode: false,
             unattended: false,
+            child: None,
         };
         let built = compose(&s, &session, dir, None).unwrap();
         assert_eq!(
@@ -1216,6 +1246,7 @@ config = { models = ["claude-plan/claude-opus-5-5", "commandcode/x"] }
             codemax: false,
             code_mode: false,
             unattended: false,
+            child: None,
         };
         let built = compose(&s, &session, dir, None).unwrap();
         assert!(
@@ -1256,6 +1287,7 @@ config = { models = ["claude-plan/claude-opus-5-5", "commandcode/x"] }
             codemax: false,
             code_mode: false,
             unattended: false,
+            child: None,
         };
         let built = compose(&s, &session, dir, None).unwrap();
         assert_eq!(

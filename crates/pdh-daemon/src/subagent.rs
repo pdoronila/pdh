@@ -80,6 +80,31 @@ pub struct ChildSpec {
     pub settings: Option<crate::settings::Settings>,
 }
 
+/// Writes a child's `profile.toml`: with settings, composed from them (and
+/// `settings.json` saved), as every later rebuild will be, so the two
+/// agree; without, `spec.profile` as it is.
+pub(crate) fn write_child(
+    dir: &Path,
+    home: &Path,
+    spec: &ChildSpec,
+) -> Result<PathBuf, DaemonError> {
+    let path = dir.join("profile.toml");
+    match &spec.settings {
+        Some(settings) => {
+            let built = crate::settings::compose(settings, dir, home, Some(&spec.workspace))?;
+            crate::settings::write(dir, settings, &built)?;
+            settings.save(dir)?;
+        }
+        None => {
+            let text =
+                toml::to_string(&spec.profile).map_err(|e| DaemonError::Profile(e.to_string()))?;
+            std::fs::write(&path, text)
+                .map_err(|e| DaemonError::Profile(format!("writing child profile: {e}")))?;
+        }
+    }
+    Ok(path)
+}
+
 /// A started child session.
 pub struct Child {
     pub id: String,
@@ -120,14 +145,7 @@ impl Children for LocalChildren {
             let dir = self.home.join("sessions").join(&key);
             std::fs::create_dir_all(&dir)
                 .map_err(|e| DaemonError::Profile(format!("{}: {e}", dir.display())))?;
-            let profile_path = dir.join("profile.toml");
-            let text =
-                toml::to_string(&spec.profile).map_err(|e| DaemonError::Profile(e.to_string()))?;
-            std::fs::write(&profile_path, text)
-                .map_err(|e| DaemonError::Profile(format!("writing child profile: {e}")))?;
-            if let Some(settings) = &spec.settings {
-                settings.save(&dir)?;
-            }
+            let profile_path = write_child(&dir, &self.home, &spec)?;
             let log = dir.join("session.jsonl");
             let session = Session::start_with(
                 SessionOptions {
@@ -591,24 +609,31 @@ impl ParentInfo {
         Ok((profile, inherit))
     }
 
-    /// The child's session settings: the parent's (mode, codemax, code
-    /// mode, safe, patches, unattended), with the task's agent if it names
-    /// one. `None` when the task names a profile of its own, or the parent's
-    /// settings can't be read.
-    fn child_settings(&self, t: &Task) -> Option<crate::settings::Settings> {
+    /// The child's session settings: the parent's (source, patches, mode,
+    /// codemax, code mode, safe, unattended), with the task's agent if it
+    /// names one, marked as a child so rebuilds keep the `subagent` slot
+    /// out and `profile`'s step limit (from [`Self::child_profile`]) when
+    /// the task pinned one. The child's profile is then composed from them.
+    /// `None` (the child runs on `profile` as it is) when the task names a
+    /// profile of its own, or the parent has no settings with a source.
+    fn child_settings(&self, t: &Task, profile: &Profile) -> Option<crate::settings::Settings> {
         if t.profile.is_some() {
             return None;
         }
         let dir = self.profile_path.parent()?;
-        let parent = match crate::settings::Settings::load_or_legacy(dir) {
-            Ok(s) => s,
-            Err(error) => {
-                tracing::warn!(%error, "subagent: reading the parent's settings");
-                return None;
-            }
+        let parent = crate::settings::Settings::load(dir)?;
+        parent.source.as_ref()?;
+        let max_steps = if t.max_steps.is_some() || !self.saved_step_limit {
+            profile
+                .entry("loop")
+                .and_then(|e| e.config.get("max_steps"))
+                .and_then(Value::as_u64)
+        } else {
+            None
         };
         Some(crate::settings::Settings {
             agent: t.agent.clone().or(parent.agent.clone()),
+            child: Some(crate::settings::ChildLimits { max_steps }),
             ..parent
         })
     }
@@ -661,13 +686,13 @@ impl Service {
             }
         };
         let spec = ChildSpec {
-            profile,
             workspace: workspace.clone(),
             parent: json!({ "session": self.parent.session_id, "call_id": call_id }),
             env: self.parent.env.clone(),
             approvals: self.parent.approvals,
             credentials: self.parent.credentials.clone(),
-            settings: self.parent.child_settings(&t),
+            settings: self.parent.child_settings(&t, &profile),
+            profile,
         };
         let child = match self.parent.children.start(spec).await {
             Ok(c) => c,
@@ -987,6 +1012,7 @@ mod tests {
             codemax: true,
             code_mode: true,
             unattended: false,
+            child: None,
         }
         .save(&dir)
         .unwrap();
@@ -1021,7 +1047,9 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let parent = parent_session(home.path());
         let t = task(None);
-        let settings = parent.child_settings(&t).unwrap();
+        let settings = parent
+            .child_settings(&t, &parent.child_profile(&t).unwrap().0)
+            .unwrap();
         // What the child's start writes as its settings.json.
         let child = home.path().join("sessions/c");
         std::fs::create_dir_all(&child).unwrap();
@@ -1046,7 +1074,66 @@ mod tests {
             profile: Some("other.toml".into()),
             ..task(None)
         };
-        assert!(parent.child_settings(&own).is_none());
+        assert!(parent.child_settings(&own, &profile).is_none());
+    }
+
+    #[test]
+    fn a_rebuilt_child_keeps_out_the_subagent_slot_and_its_step_limit() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let parent = parent_session(home);
+        let source = home.join("coding.toml");
+        std::fs::write(
+            &source,
+            "[[plugin]]\nslot = \"model\"\nnative = \"router\"\nconfig = { models = [\"m/a\"] }\n\n[[plugin]]\nslot = \"loop\"\nwasm = \"/d/loop-react\"\nconfig = { max_steps = 12 }\n\n[[plugin]]\nslot = \"subagent\"\nnative = \"subagent\"\n",
+        )
+        .unwrap();
+        std::fs::copy(&source, &parent.profile_path).unwrap();
+        let dir = parent.profile_path.parent().unwrap();
+        crate::settings::Settings {
+            source: Some(source),
+            patches: vec![],
+            agent: None,
+            mode: "ask".into(),
+            safe: false,
+            codemax: false,
+            code_mode: false,
+            unattended: false,
+            child: None,
+        }
+        .save(dir)
+        .unwrap();
+        let t = Task {
+            max_steps: Some(5),
+            ..task(None)
+        };
+        let (profile, _) = parent.child_profile(&t).unwrap();
+        let settings = parent.child_settings(&t, &profile);
+        let spec = ChildSpec {
+            profile,
+            workspace: home.to_owned(),
+            parent: json!({}),
+            env: BTreeMap::new(),
+            approvals: Approvals::Always(true),
+            credentials: None,
+            settings,
+        };
+        let child = home.join("sessions/c");
+        std::fs::create_dir_all(&child).unwrap();
+        write_child(&child, home, &spec).unwrap();
+        let no_subagent =
+            |p: &Profile| !p.plugins.iter().any(|e| e.native.as_deref() == Some("subagent"));
+        let steps = |p: &Profile| p.entry("loop").unwrap().config["max_steps"].clone();
+        let written = Profile::read(&child.join("profile.toml")).unwrap();
+        assert!(no_subagent(&written));
+        assert_eq!(steps(&written), json!(5));
+        // A mode switch rebuilds the child from its saved settings.
+        let mut saved = crate::settings::Settings::load(&child).unwrap();
+        assert!(saved.child.is_some());
+        saved.mode = "auto".into();
+        let built = crate::settings::compose(&saved, &child, home, Some(home)).unwrap();
+        assert!(no_subagent(&built.base) && no_subagent(&built.effective));
+        assert_eq!(steps(&built.effective), json!(5));
     }
 
     #[test]
@@ -1061,7 +1148,9 @@ mod tests {
         )
         .unwrap();
         let t = task(Some("fixer"));
-        let settings = parent.child_settings(&t).unwrap();
+        let settings = parent
+            .child_settings(&t, &parent.child_profile(&t).unwrap().0)
+            .unwrap();
         assert_eq!(settings.agent.as_deref(), Some("fixer"));
         assert!(settings.codemax && settings.code_mode);
         let (profile, inherit) = parent.child_profile(&t).unwrap();

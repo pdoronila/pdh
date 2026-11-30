@@ -1614,6 +1614,7 @@ impl Sessions {
             codemax,
             code_mode,
             unattended,
+            child: None,
         };
         let mut built =
             crate::settings::compose(&settings, &dir, &self.config.home, Some(&req.workspace))?;
@@ -2575,10 +2576,7 @@ impl crate::subagent::Children for DaemonChildren {
             let dir = sessions.sessions_dir().join(id.0.to_string());
             std::fs::create_dir_all(&dir)
                 .map_err(|e| DaemonError::Profile(format!("{}: {e}", dir.display())))?;
-            write_profile(&dir, &spec.profile)?;
-            if let Some(settings) = &spec.settings {
-                settings.save(&dir)?;
-            }
+            crate::subagent::write_child(&dir, &sessions.config.home, &spec)?;
             let running = sessions
                 .start_linked(
                     id,
