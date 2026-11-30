@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 
-use pdh_daemon::server::leftovers::{Removed, remove_leftovers};
+use pdh_daemon::server::leftovers::{Removed, owner_tag, remove_leftovers};
 use pdh_kernel::BoxFuture;
 use pdh_log::{EventDraft, JsonlSink, PluginRef, Reader, ScopeId, SessionId};
 use pdh_sandbox::{Backend, Labelled, SandboxError, Spec};
@@ -82,48 +82,48 @@ fn labelled(id: &str, session: &str, home: Option<&str>) -> Labelled {
 async fn leftover_sweep_takes_only_this_homes_dead_sessions_containers() {
     let home = TempDir::new().unwrap();
     let tag = pdh_sandbox::home_tag(home.path());
-    let (dead_log, sink) = session_log(home.path(), "dead");
+    let [dead, stuck, held, live, gone] = std::array::from_fn(|_| SessionId::new().to_string());
+    let (dead_log, sink) = session_log(home.path(), &dead);
+    drop(sink);
+    let (_, sink) = session_log(home.path(), &stuck);
     drop(sink);
     // flock is per open file description, so a second open in this same
     // process conflicts just as another process's would.
-    let (_, _held) = session_log(home.path(), "held");
+    let (_, _held) = session_log(home.path(), &held);
     let fake = Fake {
         listed: vec![
-            labelled("c-dead", "dead", Some(&tag)),
-            labelled("c-stuck", "nolog", Some(&tag)),
-            labelled("c-held", "held", Some(&tag)),
-            labelled("c-live", "live", Some(&tag)),
-            labelled("c-other", "dead", Some("0000000000000000")),
-            labelled("c-unowned", "dead", None),
-            labelled("c-nolog", "gone", Some(&tag)),
+            labelled("c-dead", &dead, Some(&tag)),
+            labelled("c-stuck", &stuck, Some(&tag)),
+            labelled("c-held", &held, Some(&tag)),
+            labelled("c-live", &live, Some(&tag)),
+            labelled("c-other", &dead, Some("0000000000000000")),
+            labelled("c-unowned", &dead, None),
+            // No log under this home: an eval, replay or test session may
+            // still be using it.
+            labelled("c-nolog", &gone, Some(&tag)),
+            // Not a session id: never turned into a path.
+            labelled("c-escape", "../..", Some(&tag)),
+            labelled("c-name", "dead", Some(&tag)),
         ],
         destroyed: Mutex::new(Vec::new()),
         stuck: "c-stuck",
     };
 
-    let removed = remove_leftovers(&fake, "sandbox-fake", home.path(), |s| s == "live").await;
+    let removed = remove_leftovers(&fake, "sandbox-fake", home.path(), |s| s == live).await;
 
-    assert_eq!(
-        *fake.destroyed.lock().unwrap(),
-        ["c-dead", "c-stuck", "c-nolog"]
-    );
+    assert_eq!(*fake.destroyed.lock().unwrap(), ["c-dead", "c-stuck"]);
     assert_eq!(
         removed,
         [
             Removed {
                 sandbox_id: "c-dead".into(),
-                session: "dead".into(),
+                session: dead.clone(),
                 error: None,
             },
             Removed {
                 sandbox_id: "c-stuck".into(),
-                session: "nolog".into(),
+                session: stuck.clone(),
                 error: Some("XPC timeout".into()),
-            },
-            Removed {
-                sandbox_id: "c-nolog".into(),
-                session: "gone".into(),
-                error: None,
             },
         ]
     );
@@ -140,4 +140,38 @@ async fn leftover_sweep_takes_only_this_homes_dead_sessions_containers() {
     // The log still verifies and can be resumed after the sweep.
     pdh_log::verify(&dead_log).unwrap();
     drop(JsonlSink::open_waiting(&dead_log, std::time::Duration::ZERO).unwrap());
+    // The sweep created nothing for the sessions it kept.
+    assert!(!home.path().join("sessions").join(&gone).exists());
+    let mut top: Vec<_> = std::fs::read_dir(home.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    top.sort();
+    assert_eq!(top, ["sessions"]);
+    assert!(!home.path().join("session.jsonl").exists());
+    assert!(!home.path().parent().unwrap().join("session.jsonl").exists());
+}
+
+#[test]
+fn leftover_owner_only_for_sessions_logged_under_a_home() {
+    let home = TempDir::new().unwrap();
+    let id = SessionId::new().to_string();
+    let log = home.path().join("sessions").join(&id).join("session.jsonl");
+    assert_eq!(
+        owner_tag(&log, &id),
+        Some(pdh_sandbox::home_tag(home.path()))
+    );
+    // Eval, replay and test logs live elsewhere: no owner, never swept.
+    for other in [
+        home.path().join("evals").join(&id).join("session.jsonl"),
+        home.path().join("session.jsonl"),
+        home.path().join("sessions").join(&id).join("other.jsonl"),
+        home.path()
+            .join("sessions")
+            .join("another")
+            .join("session.jsonl"),
+        Path::new("session.jsonl").to_owned(),
+    ] {
+        assert_eq!(owner_tag(&other, &id), None, "{}", other.display());
+    }
 }

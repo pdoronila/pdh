@@ -140,12 +140,19 @@ fn redactor(profile: &Profile, key: Option<[u8; 32]>) -> Result<Redactor, Daemon
 /// [`pdh_sandbox::for_slot`] knows as a backend), as this session's
 /// [`pdh_sandbox::Sandboxes`], and whether sandboxed process plugins may
 /// have network.
+///
+/// Containers are labelled with the owning home only when the session is
+/// logged under one (`<home>/sessions/<id>/session.jsonl`), so the
+/// leftover sweep of that home finds the log; eval, replay and test
+/// sessions logged elsewhere get no owner and are never swept.
 fn sandboxes(
     profile: &Profile,
     session: &str,
     workspace: &Path,
+    log_path: &Path,
     kernel: &Kernel,
 ) -> (Option<Arc<pdh_sandbox::Sandboxes>>, bool) {
+    let owner = crate::server::leftovers::owner_tag(log_path, session);
     let events = kernel.clone();
     let events: pdh_sandbox::EventSink = Arc::new(move |topic, payload| {
         if let Err(error) = events.emit(topic, payload) {
@@ -162,7 +169,7 @@ fn sandboxes(
                 session,
                 workspace,
                 Arc::clone(&events),
-                Some(pdh_sandbox::home_tag(&crate::pdh_home())),
+                owner.clone(),
             )
         })
         .map_or((None, false), |(s, net)| (Some(Arc::new(s)), net))
@@ -207,8 +214,13 @@ impl Session {
             resume = options.resume,
             "session: log opened"
         );
-        let (sandboxes, plugin_network) =
-            sandboxes(&profile, &session_key, &options.workspace, &kernel);
+        let (sandboxes, plugin_network) = sandboxes(
+            &profile,
+            &session_key,
+            &options.workspace,
+            &options.log_path,
+            &kernel,
+        );
 
         let printer = match options.transcript {
             Some(out) => {
