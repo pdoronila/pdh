@@ -119,8 +119,10 @@ def disk(path: str) -> int:
     return total
 
 
-def remove(path: str) -> None:
-    if os.path.isdir(path) and not os.path.islink(path):
+def remove(path: str, st=None) -> None:
+    if st is not None and not stat.S_ISDIR(st.st_mode):
+        os.unlink(path)
+    elif os.path.isdir(path) and not os.path.islink(path):
         shutil.rmtree(path)
     else:
         os.unlink(path)
@@ -148,7 +150,9 @@ class Scan:
     first, linked executables left out; `binaries` and `incremental`:
     (last use, path)."""
 
-    def __init__(self, profile: str):
+    # `stats` gets the stat of every flat deps/, build/ and examples/ entry,
+    # so the sweeper deletes a file without a second one.
+    def __init__(self, profile: str, stats: dict[str, os.stat_result]):
         groups: dict[str, list[tuple[str, str, float, bool]]] = {}
         self.binaries: list[tuple[float, str]] = []
         for sub in UNIT_DIRS:
@@ -163,6 +167,7 @@ class Scan:
                     st = entry_stat(e)
                     if st is None:
                         continue
+                    stats[e.path] = st
                     t = used(st)
                     binary = (
                         sub == "deps"
@@ -190,9 +195,12 @@ class Scan:
 
 
 class Sweeper:
-    def __init__(self, dry_run: bool):
+    def __init__(self, dry_run: bool, stats: dict[str, os.stat_result]):
         self.dry_run = dry_run
         self.listed: set[str] = set()
+        # The scans' stats of flat entries: a file's size comes from there;
+        # only folders are walked.
+        self.stats = stats
 
     def delete(self, paths: list[str]) -> tuple[int, int]:
         """Deletes (or in a dry run, only measures) the paths not listed yet;
@@ -202,10 +210,14 @@ class Sweeper:
             if p in self.listed:
                 continue
             self.listed.add(p)
-            n = disk(p)
+            st = self.stats.get(p)
+            if st is not None and not stat.S_ISDIR(st.st_mode):
+                n = st.st_blocks * 512
+            else:
+                n = disk(p)
             if not self.dry_run:
                 try:
-                    remove(p)
+                    remove(p, st)
                 except FileNotFoundError:
                     continue
                 except OSError as e:
@@ -253,14 +265,15 @@ def main() -> int:
     now = time.time()
     cutoff = now - args.days * 86400
     bin_cutoff = now - args.bin_hours * 3600
-    sweeper = Sweeper(args.dry_run)
+    stats: dict[str, os.stat_result] = {}
+    sweeper = Sweeper(args.dry_run, stats)
     verb = "would free" if args.dry_run else "freed"
     scans: list[Scan] = []
     freed = count = 0
     for target in targets:
         for profile in profiles(target):
             t0 = time.monotonic()
-            scan = Scan(profile)
+            scan = Scan(profile, stats)
             scans.append(scan)
             n_bytes = n_stale = 0
             stale = [[p] for t, p in scan.binaries if t < bin_cutoff]
