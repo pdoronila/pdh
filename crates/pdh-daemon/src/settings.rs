@@ -59,6 +59,13 @@ pub struct Settings {
 pub struct ChildLimits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_steps: Option<u64>,
+    /// Where its agent is looked up: the parent's workspace (a worktree
+    /// child's own checkout lacks the parent's uncommitted agents).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+    /// The global agent step limit stays out (eval runs).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_global_step_limit: bool,
 }
 
 /// How long an unattended session's loop waits for approval to go past
@@ -233,6 +240,11 @@ pub fn compose(
             base
         }
     };
+    let workspace = settings
+        .child
+        .as_ref()
+        .and_then(|c| c.workspace.as_deref())
+        .or(workspace);
     let agent = match &settings.agent {
         Some(name) => Some(crate::agent::load(&crate::agent::locate(
             name, home, workspace,
@@ -302,7 +314,9 @@ pub fn compose(
     if let Some(u) = &user {
         context_limits(&mut effective, &u.context_limits);
         skills_allow(&mut effective, &u.skills.allow);
-        global_agent_step_limit(&mut effective, u.agent_step_limit);
+        if !settings.child.as_ref().is_some_and(|c| c.no_global_step_limit) {
+            global_agent_step_limit(&mut effective, u.agent_step_limit);
+        }
     }
     if settings.unattended {
         unattended_continue_timeout(&mut effective);

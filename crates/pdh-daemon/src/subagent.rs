@@ -633,7 +633,11 @@ impl ParentInfo {
         };
         Some(crate::settings::Settings {
             agent: t.agent.clone().or(parent.agent.clone()),
-            child: Some(crate::settings::ChildLimits { max_steps }),
+            child: Some(crate::settings::ChildLimits {
+                max_steps,
+                workspace: Some(self.workspace.clone()),
+                no_global_step_limit: !self.saved_step_limit,
+            }),
             ..parent
         })
     }
@@ -1129,7 +1133,11 @@ mod tests {
         assert_eq!(steps(&written), json!(5));
         // A mode switch rebuilds the child from its saved settings.
         let mut saved = crate::settings::Settings::load(&child).unwrap();
-        assert!(saved.child.is_some());
+        let limits = saved.child.clone().unwrap();
+        // Agents are found in the parent's workspace; eval's parent keeps
+        // the global step limit out.
+        assert_eq!(limits.workspace.as_deref(), Some(home));
+        assert!(limits.no_global_step_limit);
         saved.mode = "auto".into();
         let built = crate::settings::compose(&saved, &child, home, Some(home)).unwrap();
         assert!(no_subagent(&built.base) && no_subagent(&built.effective));
