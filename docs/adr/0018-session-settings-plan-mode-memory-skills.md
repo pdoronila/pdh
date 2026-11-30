@@ -22,7 +22,7 @@ Comparing PDH with Claude Code, Hermes, Orca and DeepSeek Harness showed four ga
    - **`plan`:** read-only. Reading, search, git status/diff/log, web, skills, memory and `plan.submit` are allowed; everything else is denied with a reason.
 
    Guarded tools still ask a human in every mode.
-   - **Past `max_steps`:** `auto` sets the loop's `auto_continue`, so it takes another batch without asking (noted as `session.note {source: "loop", auto_continue: true}`); `ask` and `plan` still ask (added 2026-11-29).
+   - **Past `max_steps`:** `auto` sets the native tool-registry's `auto_continue`, so the registry approves the loop's `loop.continue` ask itself (`{approved: true, auto: true}`, nobody is asked) and the loop takes another batch. Not the loop's own config: a loop plugin's schema may reject the key (older loop-react builds, the loop template) (noted as `session.note {source: "loop", auto_continue: true}`); `ask` and `plan` still ask (added 2026-11-29).
 3. **Models per mode:** the router's `mode_models = { plan = [...] }` replaces `models` for that mode. This is applied after the agent, so it wins over the agent's list, and `/model` still wins over both.
 4. **Profiles can `extends` another profile.** The parent composes first and the child is a layer with patch merge rules (a cycle or more than 4 levels is an error).
    - **`default_mode`:** a top-level key that sets a new session's mode.

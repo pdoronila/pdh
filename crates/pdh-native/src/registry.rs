@@ -42,6 +42,10 @@ pub struct ToolRegistry {
     /// (config `script_only`, ADR 0031 decision 6). Presentation only: a
     /// direct call to one is still dispatched.
     script_only: Vec<String>,
+    /// Auto mode (config `auto_continue`, set by the daemon's mode): a
+    /// loop's `loop.continue` ask past `max_steps` is approved without
+    /// asking anyone, answered `{approved: true, auto: true}`.
+    auto_continue: bool,
 }
 
 /// Recorded calls, each with whether replay has used it yet.
@@ -79,6 +83,7 @@ impl ToolRegistry {
             callable: vec!["*".into()],
             mode_callable: None,
             script_only: Vec::new(),
+            auto_continue: false,
         }
     }
 
@@ -113,6 +118,7 @@ impl ToolRegistry {
             .flatten()
             .filter_map(|t| t.as_str().map(str::to_owned))
             .collect();
+        self.auto_continue = config["auto_continue"] == true;
         self
     }
 
@@ -243,6 +249,7 @@ impl Plugin for ToolRegistry {
             callable: self.callable.clone(),
             mode_callable: self.mode_callable.clone(),
             script_only: self.script_only.clone(),
+            auto_continue: self.auto_continue,
         });
         ctx.provide(svc("tool-registry@1"), service)?;
         Ok(())
@@ -258,6 +265,7 @@ struct Registry {
     callable: Vec<String>,
     mode_callable: Option<Vec<String>>,
     script_only: Vec<String>,
+    auto_continue: bool,
 }
 
 impl ServiceObj for Registry {
@@ -381,11 +389,15 @@ impl Registry {
     /// decision for something PDH didn't dispatch itself (an external
     /// agent's permission request), through the same approval round-trip
     /// and events as a tool call (`external: true` on the request).
+    /// In auto mode a `loop.continue` ask is approved at once (`auto: true`).
     async fn ask(&self, args: Value) -> Result<Value, ServiceError> {
         let call_id = args["call_id"]
             .as_str()
             .ok_or_else(|| ServiceError::Failed("ask needs a `call_id`".into()))?
             .to_owned();
+        if self.auto_continue && args["name"] == "loop.continue" {
+            return Ok(json!({ "approved": true, "auto": true }));
+        }
         let (tx, rx) = oneshot::channel();
         self.pending
             .lock()

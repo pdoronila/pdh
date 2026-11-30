@@ -1,7 +1,7 @@
 //! A plain tool-use loop: ask the model, run the tools it calls, repeat until
 //! it answers without tools. At `max_steps`, a person can approve another
-//! batch in the same turn. In auto mode (config `auto_continue`) the loop
-//! takes the next batch without asking and notes it (`session.note`,
+//! batch in the same turn. In auto mode the registry approves that ask
+//! itself (`{approved, auto: true}`) and the loop notes it (`session.note`,
 //! source `loop`). An ask that times out (`continue_timeout_s`) pauses the
 //! turn: it ends incomplete with `paused: true`.
 //!
@@ -129,22 +129,21 @@ fn continue_request(config: &Value, turn: u64, steps: u64, more: u64) -> Value {
     ask
 }
 
-/// Auto mode (ADR 0018): go past `max_steps` without asking.
-fn continue_without_asking(config: &Value) -> bool {
-    config["auto_continue"] == true
-}
-
 /// What the loop does with the answer to a continue ask.
 #[derive(Debug, PartialEq, Eq)]
 enum AfterAsk {
     Continue,
+    /// Auto mode (ADR 0018): the registry approved it without asking.
+    AutoContinue,
     /// The ask timed out: nobody answered, so the turn waits for the person.
     Paused,
     Refused,
 }
 
 fn after_ask(answer: &Value) -> AfterAsk {
-    if answer["approved"] == true {
+    if answer["approved"] == true && answer["auto"] == true {
+        AfterAsk::AutoContinue
+    } else if answer["approved"] == true {
         AfterAsk::Continue
     } else if answer["timed_out"] == true {
         AfterAsk::Paused
@@ -192,18 +191,17 @@ async fn steps(session_id: &str, config: &Value, batch: u64, turn: u64) -> Resul
             let more = batch.min(u64::MAX - completed);
             let next = if more == 0 {
                 AfterAsk::Refused
-            } else if continue_without_asking(config) {
+            } else {
+                let ask = continue_request(config, turn, completed, more);
+                after_ask(&optional("tool-registry@1", "ask", ask).await)
+            };
+            if next == AfterAsk::AutoContinue {
                 emit(
                     "session.note",
                     json!({ "session": session_id, "source": "loop", "auto_continue": true,
                             "text": format!("Auto mode: continuing past {completed} steps (up to {})", completed + more) }),
                 );
-                AfterAsk::Continue
-            } else {
-                let ask = continue_request(config, turn, completed, more);
-                after_ask(&optional("tool-registry@1", "ask", ask).await)
-            };
-            if next != AfterAsk::Continue {
+            } else if next != AfterAsk::Continue {
                 let (event, out) =
                     stopped(session_id, completed, more, next == AfterAsk::Paused, seen);
                 emit("session.turn.incomplete", event);
@@ -327,16 +325,17 @@ mod tests {
     }
 
     #[test]
-    fn auto_continue_skips_the_ask() {
-        assert!(continue_without_asking(&json!({ "auto_continue": true })));
-        for config in [json!({}), json!({ "auto_continue": false })] {
-            assert!(!continue_without_asking(&config), "{config}");
-        }
-    }
-
-    #[test]
     fn ask_answers_continue_pause_or_refuse() {
         assert_eq!(after_ask(&json!({ "approved": true })), AfterAsk::Continue);
+        assert_eq!(
+            after_ask(&json!({ "approved": true, "auto": true })),
+            AfterAsk::AutoContinue,
+            "auto mode: the registry approved it"
+        );
+        assert_eq!(
+            after_ask(&json!({ "approved": false, "auto": true })),
+            AfterAsk::Refused
+        );
         assert_eq!(
             after_ask(&json!({ "approved": false, "timed_out": true })),
             AfterAsk::Paused

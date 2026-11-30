@@ -386,6 +386,30 @@ async fn answered_ask_is_not_timed_out() {
     assert_eq!(out, json!({ "approved": true }));
 }
 
+/// Auto mode: the registry approves a loop's continue ask without asking
+/// (no approval request); other asks still wait for a person.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_continue_approves_loop_continue_without_asking() {
+    let rig = rig_with_config(json!({ "auto_continue": true })).await;
+    let out = rig.ask("a4", json!({ "guarded": true })).await;
+    assert_eq!(out, json!({ "approved": true, "auto": true }));
+    rig.kernel.flush_log().unwrap();
+    assert!(
+        !pdh_log::Reader::open(&rig.path)
+            .unwrap()
+            .map(Result::unwrap)
+            .any(|e| e.topic == "tool.call.approval.requested"),
+        "nobody is asked"
+    );
+    let out = rig
+        .ask("a5", json!({ "name": "budget.extend", "timeout_s": 1 }))
+        .await;
+    assert_eq!(out, json!({ "approved": false, "timed_out": true }));
+    let plain = rig_with_config(json!({})).await;
+    let out = plain.ask("a6", json!({ "timeout_s": 1 })).await;
+    assert_eq!(out, json!({ "approved": false, "timed_out": true }));
+}
+
 impl Rig {
     /// Like `lifecycle`, but the resolution comes from outside (a UI), so
     /// only the registry's own records are cause-checked.

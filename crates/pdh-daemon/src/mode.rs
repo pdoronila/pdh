@@ -3,8 +3,10 @@
 //!
 //! - `ask`: the profile's policy as it is.
 //! - `auto`: everything the policy would ask about runs; deny rules stand.
-//!   The loop also continues past `max_steps` without asking (its config
-//!   gets `auto_continue = true`).
+//!   The loop also continues past `max_steps` without asking: the native
+//!   tool-registry gets `auto_continue = true` and approves `loop.continue`
+//!   asks itself. (Not the loop's own config: a loop plugin's schema may not
+//!   know the key, and an older or third-party loop would fail to mount.)
 //! - `plan`: read-only. Reading, searching, web lookups, skills, memory and
 //!   `plan.submit` are allowed; everything else is denied until the plan is
 //!   approved (which switches the mode). Plan and ask still ask a person
@@ -71,31 +73,29 @@ pub fn apply(profile: &mut Profile, mode: &str) -> Result<(), DaemonError> {
         if e.native.as_deref() == Some("tool-registry") {
             registry(&mut e.config, mode);
         }
-        if e.slot == "loop" {
-            agent_loop(&mut e.config, mode);
-        }
     }
     Ok(())
-}
-
-/// In `auto` the loop goes past `max_steps` without asking; `ask` and
-/// `plan` clear the flag so switching back asks again.
-fn agent_loop(config: &mut Value, mode: &str) {
-    if mode == "auto" {
-        config["auto_continue"] = json!(true);
-    } else if let Some(c) = config.as_object_mut() {
-        c.remove("auto_continue");
-    }
 }
 
 /// Scripts run by `code.run` may call only plan-allowed tools in plan mode:
 /// the registry filters its catalog and refuses nested calls by
 /// `mode_callable`. Other modes clear it, so switching back lifts it.
+/// In `auto` the registry approves the loop's continue ask past
+/// `max_steps` (`auto_continue`); `ask` and `plan` clear it so switching
+/// back asks again.
 fn registry(config: &mut Value, mode: &str) {
+    let Some(c) = config.as_object_mut() else {
+        return;
+    };
     if mode == "plan" {
-        config["mode_callable"] = json!(PLAN_ALLOWED);
-    } else if let Some(c) = config.as_object_mut() {
+        c.insert("mode_callable".into(), json!(PLAN_ALLOWED));
+    } else {
         c.remove("mode_callable");
+    }
+    if mode == "auto" {
+        c.insert("auto_continue".into(), json!(true));
+    } else {
+        c.remove("auto_continue");
     }
 }
 
@@ -244,15 +244,20 @@ config = { max_steps = 24 }
     fn mode_auto_continues_past_max_steps_and_others_ask() {
         let mut p = profile();
         apply(&mut p, "auto").unwrap();
-        let c = &p.entry("loop").unwrap().config;
-        assert_eq!(c["auto_continue"], true);
-        assert_eq!(c["max_steps"], 24);
+        assert_eq!(p.entry("registry").unwrap().config["auto_continue"], true);
+        // The loop's config is left as it is: its schema may not allow
+        // extra keys (an older loop-react, a loop from the template).
+        assert_eq!(p.entry("loop").unwrap().config, json!({ "max_steps": 24 }));
         for mode in ["ask", "plan"] {
             let mut q = p.clone();
             apply(&mut q, mode).unwrap();
-            let c = &q.entry("loop").unwrap().config;
-            assert!(c.get("auto_continue").is_none(), "{mode}");
-            assert_eq!(c["max_steps"], 24, "{mode}");
+            let reg = &q.entry("registry").unwrap().config;
+            assert!(reg.get("auto_continue").is_none(), "{mode}");
+            assert_eq!(
+                q.entry("loop").unwrap().config,
+                json!({ "max_steps": 24 }),
+                "{mode}"
+            );
         }
     }
 }
