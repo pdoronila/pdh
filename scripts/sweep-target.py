@@ -19,8 +19,9 @@ Folders the sweep lists itself count by modification time only, since
 listing them updates their access time.
 
 `incremental/` is a cache cargo rebuilds as needed; a `<crate>-<hash>/`
-folder gets the same age rule, judged by the folder and the `s-*` session
-folders directly inside it.
+folder gets the same age rule, judged by the modification time only of the
+folder and the `s-*` session folders directly inside it (cargo writes a new
+`s-*` session folder when it uses the cache).
 
 Linked executables in `deps/` (test binaries, 100-200 MB each) go sooner,
 after `--bin-hours` (default 6) unused: every rebuild links a new one under a
@@ -80,15 +81,16 @@ def entry_stat(e: os.DirEntry):
 
 
 def listed_folder_use(e: os.DirEntry, inner=None) -> float:
-    """A folder we list ourselves: its modification time (listing it updates
-    its access time), and the newest use of the entries `inner` keeps."""
+    """A folder we list ourselves and the entries `inner` keeps count by
+    modification time only, since listing them (or sizing them in a dry run)
+    updates their access time."""
     st = entry_stat(e)
     newest = st.st_mtime if st else 0.0
     for child in entries(e.path):
         if inner is None or inner(child):
             cst = entry_stat(child)
             if cst:
-                newest = max(newest, used(cst))
+                newest = max(newest, cst.st_mtime)
     return newest
 
 

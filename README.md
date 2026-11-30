@@ -173,7 +173,7 @@ just lint                    # fmt check and clippy, for the workspace and plugi
 | `skills/` | `pdh-plugin-authoring` (generated) and `pdh-self-hosting` |
 | `docs/` | The design doc and the ADRs |
 | `xtask/` | `cargo pdh` (`new-plugin`, `gen-skill`) |
-| `scripts/` | Build helpers: WASI SDK setup, target sweeping |
+| `scripts/` | Build helpers: WASI SDK setup, target sweeping (and its test) |
 
 ## Docs
 

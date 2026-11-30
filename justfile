@@ -26,6 +26,7 @@ fmt:
 # per profile as it goes (`-u`: unbuffered); a second sweep while one runs skips. Runs at the
 # start of `just test` (so also when tests keep failing) and before every self.check / self.eval
 # (profiles/patches/selfhost.toml, cut off after sweep_timeout_s).
+# The script's test is scripts/sweep-target-test.py (run by cargo nextest via crates/pdh-daemon/tests/sweep_target.rs).
 [doc("Delete stale build artifacts in target/ and plugins/target (`just sweep true` previews)")]
 sweep dry="false":
     @python3 -u scripts/sweep-target.py --min-free-gb 20 {{ if dry == "true" { "--dry-run" } else { "" } }} target plugins/target
