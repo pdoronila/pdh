@@ -9,6 +9,7 @@ mod archive;
 mod backfill;
 mod conn;
 pub(crate) mod later;
+pub mod leftovers;
 pub(crate) mod queue;
 pub(crate) mod sessions;
 mod settings_page;
@@ -100,6 +101,11 @@ impl Daemon {
         ))];
         // Expired sessions archive themselves (ADR 0036), now and hourly.
         tasks.push(tokio::spawn(Arc::clone(&sessions).sweep(stop.clone())));
+        // Containers a crashed daemon of this home left behind.
+        tasks.push(tokio::spawn(sweep_leftovers(
+            Arc::clone(&sessions),
+            stop.clone(),
+        )));
         let mut ws_addr = None;
         if options.websocket {
             let tcp = TcpListener::bind("127.0.0.1:0")
@@ -163,6 +169,27 @@ impl Daemon {
                 let _ = std::fs::remove_file(info);
             }
         }
+    }
+}
+
+/// Removes leftover Apple containers of this home (when the runtime is up),
+/// in the background: startup never waits for it, and it never fails.
+async fn sweep_leftovers(sessions: Arc<Sessions>, stop: CancellationToken) {
+    let sweep = async {
+        if !pdh_sandbox::apple::AppleContainers::available().await {
+            return;
+        }
+        let live: std::collections::HashSet<String> =
+            sessions.running.lock().await.keys().cloned().collect();
+        let backend = pdh_sandbox::apple::AppleContainers::new();
+        leftovers::remove_leftovers(&backend, "sandbox-apple", &sessions.config.home, |s| {
+            live.contains(s)
+        })
+        .await;
+    };
+    tokio::select! {
+        () = stop.cancelled() => {}
+        () = sweep => {}
     }
 }
 

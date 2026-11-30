@@ -10,7 +10,7 @@ use std::process::Stdio;
 use pdh_kernel::BoxFuture;
 use tokio::process::Command;
 
-use crate::{Backend, SandboxError, Spec};
+use crate::{Backend, Labelled, SandboxError, Spec};
 
 /// Host-only network for sandboxes without network access.
 pub const NO_NETWORK: &str = "pdh-none";
@@ -65,6 +65,23 @@ impl AppleContainers {
         &self,
         session: Option<&str>,
     ) -> Result<Vec<String>, SandboxError> {
+        let ids: Vec<String> = self
+            .list_labelled()
+            .await?
+            .into_iter()
+            .filter(|c| session.is_none_or(|s| s == c.session))
+            .map(|c| c.id)
+            .collect();
+        for id in &ids {
+            self.run(&["delete".into(), "--force".into(), id.clone()])
+                .await?;
+        }
+        Ok(ids)
+    }
+
+    /// `container list --all --format json`, keeping the containers with a
+    /// `pdh.session` label (an unparsable listing counts as none).
+    async fn list_labelled(&self) -> Result<Vec<Labelled>, SandboxError> {
         let out = self
             .run(&[
                 "list".into(),
@@ -74,24 +91,20 @@ impl AppleContainers {
             ])
             .await?;
         let list: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
-        let ids: Vec<String> = list
+        Ok(list
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|c| {
                 let cfg = &c["configuration"];
-                let label = cfg["labels"]["pdh.session"].as_str()?;
-                session
-                    .is_none_or(|s| s == label)
-                    .then(|| cfg["id"].as_str().map(str::to_owned))
-                    .flatten()
+                let labels = &cfg["labels"];
+                Some(Labelled {
+                    id: cfg["id"].as_str()?.to_owned(),
+                    session: labels["pdh.session"].as_str()?.to_owned(),
+                    home: labels["pdh.home"].as_str().map(str::to_owned),
+                })
             })
-            .collect();
-        for id in &ids {
-            self.run(&["delete".into(), "--force".into(), id.clone()])
-                .await?;
-        }
-        Ok(ids)
+            .collect())
     }
 
     async fn run(&self, args: &[String]) -> Result<String, SandboxError> {
@@ -147,6 +160,12 @@ impl AppleContainers {
             name.into(),
             "--label".into(),
             format!("pdh.session={}", spec.session),
+        ];
+        if let Some(owner) = &spec.owner {
+            a.push("--label".into());
+            a.push(format!("pdh.home={owner}"));
+        }
+        a.extend([
             "--read-only".into(),
             "--tmpfs".into(),
             "/tmp".into(),
@@ -156,7 +175,7 @@ impl AppleContainers {
             "PYTHONDONTWRITEBYTECODE=1".into(),
             "--env".into(),
             "HOME=/tmp".into(),
-        ];
+        ]);
         for m in &spec.mounts {
             let mut mount = format!("type=bind,source={},target={}", m.host.display(), m.guest);
             if m.readonly {
@@ -258,6 +277,10 @@ impl Backend for AppleContainers {
         }
         c.arg(id).args(argv);
         c
+    }
+
+    fn labelled(&self) -> BoxFuture<'_, Result<Vec<Labelled>, SandboxError>> {
+        Box::pin(self.list_labelled())
     }
 
     fn destroy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), SandboxError>> {

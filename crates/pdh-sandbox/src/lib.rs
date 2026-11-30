@@ -33,13 +33,15 @@ pub use plugin::{SandboxExec, SandboxPlugin};
 /// is a backend (`sandbox-apple`, `sandbox-local`). Config: `image`,
 /// `memory_mb`, `cpus`, `pids`, and `plugin_network` (returned: whether
 /// sandboxed process plugins that ask for network get it). `events` records
-/// what the sandboxes do.
+/// what the sandboxes do; `owner` (see [`home_tag`]) labels the containers
+/// with the `$PDH_HOME` they belong to.
 pub fn for_slot(
     name: &str,
     config: &serde_json::Value,
     session: &str,
     workspace: &Path,
     events: EventSink,
+    owner: Option<String>,
 ) -> Option<(Sandboxes, bool)> {
     let backend: Arc<dyn Backend> = match name {
         "sandbox-apple" => Arc::new(apple::AppleContainers::new()),
@@ -49,7 +51,9 @@ pub fn for_slot(
     let image = config["image"]
         .as_str()
         .unwrap_or("docker.io/library/python:3.13-slim");
-    let mut sandboxes = Sandboxes::new(backend, session, workspace, image).with_events(events);
+    let mut sandboxes = Sandboxes::new(backend, session, workspace, image)
+        .with_events(events)
+        .with_owner(owner);
     sandboxes.limits = Limits {
         memory_mb: config["memory_mb"].as_u64(),
         cpus: config["cpus"].as_u64().map(|n| n as u32),
@@ -81,6 +85,27 @@ pub fn factories() -> [pdh_native::Factory; 2] {
             },
         },
     ]
+}
+
+/// A short, stable tag for a `$PDH_HOME`: the first 16 hex digits of the
+/// SHA-256 of its canonical path (the path as given if it cannot be
+/// resolved). Containers carry it as `pdh.home`, so a daemon only removes
+/// leftovers of its own home.
+pub fn home_tag(home: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let path = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_owned());
+    let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// A container a backend reports with PDH's labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Labelled {
+    pub id: String,
+    /// `pdh.session`.
+    pub session: String,
+    /// `pdh.home` ([`home_tag`]), absent on containers made before it.
+    pub home: Option<String>,
 }
 
 /// Where the workspace appears inside every sandbox.
@@ -129,6 +154,9 @@ pub struct Spec {
     pub limits: Limits,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// The owning home's [`home_tag`], labelled `pdh.home`.
+    #[serde(default)]
+    pub owner: Option<String>,
 }
 
 /// A container runtime.
@@ -156,6 +184,12 @@ pub trait Backend: Send + Sync {
     ) -> Command;
 
     fn destroy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), SandboxError>>;
+
+    /// Every container carrying a `pdh.session` label, running or not
+    /// (backends without persistent containers report none).
+    fn labelled(&self) -> BoxFuture<'_, Result<Vec<Labelled>, SandboxError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// Result of [`Sandboxes::exec`].
@@ -194,6 +228,7 @@ pub struct Sandboxes {
     pub limits: Limits,
     containers: Mutex<HashMap<String, Container>>,
     events: Option<EventSink>,
+    owner: Option<String>,
 }
 
 /// Receives `(topic, payload)` for sandbox lifecycle events, so they are
@@ -215,7 +250,14 @@ impl Sandboxes {
             limits: Limits::default(),
             containers: Mutex::new(HashMap::new()),
             events: None,
+            owner: None,
         }
+    }
+
+    /// Labels every container with `owner` (a [`home_tag`]).
+    pub fn with_owner(mut self, owner: Option<String>) -> Self {
+        self.owner = owner;
+        self
     }
 
     /// Reports `sandbox.created` / `sandbox.destroyed` to `sink`.
@@ -290,6 +332,7 @@ impl Sandboxes {
             network,
             limits: self.limits.clone(),
             env: BTreeMap::new(),
+            owner: self.owner.clone(),
         };
         let id = self.backend.create(&spec).await?;
         self.event(

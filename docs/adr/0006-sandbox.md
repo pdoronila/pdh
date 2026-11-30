@@ -47,7 +47,13 @@ Phase 6 adds a sandbox service with a provider for macOS, and supervision for pr
    - **Waiting:** calls made while restarting wait up to 10 s.
    - **Giving up:** more than 5 exits in 60 s logs `plugin.failed` and stops. The plugin's tools then disappear from `specs`, so a model calling one gets "unknown tool" rather than a hang.
    - **Workspace path:** `initialize` now carries `workspace` (the host path, or `/workspace` in a sandbox).
-7. **The local backend** runs on the host with guest paths mapped to their mounts. It provides **no isolation**. It exists so the contract runs in CI (Linux has no Apple Containers) and on machines without a runtime. Its `isolated()` is false, so process plugins get host paths.
+7. **Leftovers after a crash.** A session destroys its containers on close; a panic, crash or `kill -9` leaves them running. Every container carries `pdh.session=<id>` and `pdh.home=<tag>`, the first 16 hex digits of the SHA-256 of the canonical `$PDH_HOME` (`pdh_sandbox::home_tag`). At start the daemon (in the background, never delaying or failing startup, and only when `container system status` says Apple Containers is up) lists the labelled containers (`Backend::labelled`) and removes, best effort, those that:
+   - carry its own home's tag (containers without the label, or with another home's, are left alone: another daemon may be using them);
+   - belong to a session not running in this daemon;
+   - belong to a session whose log no other writer holds (the sweep takes the log's writer lock without waiting; a busy lock means another process has the session open, so its containers stay).
+
+   Each removal is recorded as `sandbox.leftover.removed {sandbox_id, backend, reason: "daemon start"}` in that session's log, written through the lock it took; a session without a log only gets a tracing line. A container that will not go is logged and skipped. The sweep is `pdh_daemon::server::leftovers::remove_leftovers`.
+8. **The local backend** runs on the host with guest paths mapped to their mounts. It provides **no isolation**. It exists so the contract runs in CI (Linux has no Apple Containers) and on machines without a runtime. Its `isolated()` is false, so process plugins get host paths.
 
 ## Consequences
 
@@ -59,5 +65,4 @@ Phase 6 adds a sandbox service with a provider for macOS, and supervision for pr
   - `sh test.sh` through `sandbox-exec`.
 - **Not done yet:**
   - the Docker backend;
-  - removing leftover containers at daemon start after a crash. Sessions clean up on close, and `AppleContainers::remove_labelled` exists, but the label doesn't yet say which `$PDH_HOME` owns a container, so a daemon can't tell its own leftovers from another daemon's live ones;
   - a per-call network grant (the grant is per container).

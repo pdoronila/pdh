@@ -225,6 +225,7 @@ fn apple_run_args_lock_everything_down() {
             pids: Some(256),
         },
         env: BTreeMap::new(),
+        owner: None,
     };
     let a = AppleContainers::run_args(&spec, "pdh-x").join(" ");
     for want in [
@@ -241,6 +242,19 @@ fn apple_run_args_lock_everything_down() {
     ] {
         assert!(a.contains(want), "missing {want:?} in {a}");
     }
+    assert!(!a.contains("pdh.home"), "no owner, no home label: {a}");
+    let owned = AppleContainers::run_args(
+        &Spec {
+            owner: Some("0123456789abcdef".into()),
+            ..spec.clone()
+        },
+        "pdh-x",
+    )
+    .join(" ");
+    assert!(
+        owned.contains("--label pdh.session=0199-abcd --label pdh.home=0123456789abcdef"),
+        "{owned}"
+    );
     let open = AppleContainers::run_args(
         &Spec {
             network: true,
@@ -250,6 +264,85 @@ fn apple_run_args_lock_everything_down() {
     )
     .join(" ");
     assert!(!open.contains("--network"), "{open}");
+}
+
+#[test]
+fn a_home_tag_is_short_stable_and_per_home() {
+    let a = TempDir::new().unwrap();
+    let b = TempDir::new().unwrap();
+    let tag = pdh_sandbox::home_tag(a.path());
+    assert_eq!(tag.len(), 16);
+    assert!(tag.chars().all(|c| c.is_ascii_hexdigit()), "{tag}");
+    assert_eq!(tag, pdh_sandbox::home_tag(&a.path().join(".")));
+    assert_ne!(tag, pdh_sandbox::home_tag(b.path()));
+    // A home that does not exist yet still gets a tag.
+    assert_eq!(pdh_sandbox::home_tag(&a.path().join("nope")).len(), 16);
+}
+
+/// A fake `container` CLI whose `list` prints `listing`; logs its calls.
+fn listing_cli(dir: &std::path::Path, listing: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("container");
+    std::fs::write(dir.join("listing.json"), listing).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> {log}\ncase \"$1\" in\n  list) cat {listing} ;;\nesac\nexit 0\n",
+            log = dir.join("calls").display(),
+            listing = dir.join("listing.json").display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.display().to_string()
+}
+
+#[tokio::test]
+async fn labelled_containers_are_listed_with_their_home() {
+    let listing = serde_json::json!([
+        { "configuration": { "id": "pdh-a", "labels": { "pdh.session": "s1", "pdh.home": "h1" } } },
+        { "configuration": { "id": "pdh-b", "labels": { "pdh.session": "s2" } } },
+        { "configuration": { "id": "other", "labels": { "app": "x" } } },
+        { "configuration": { "id": "plain" } },
+    ]);
+    let dir = TempDir::new().unwrap();
+    let apple = AppleContainers::with_cli(listing_cli(dir.path(), &listing.to_string()));
+    let all = apple.labelled().await.unwrap();
+    assert_eq!(
+        all,
+        [
+            pdh_sandbox::Labelled {
+                id: "pdh-a".into(),
+                session: "s1".into(),
+                home: Some("h1".into()),
+            },
+            pdh_sandbox::Labelled {
+                id: "pdh-b".into(),
+                session: "s2".into(),
+                home: None,
+            },
+        ]
+    );
+    // remove_labelled deletes the session's containers, or every labelled one.
+    assert_eq!(apple.remove_labelled(Some("s2")).await.unwrap(), ["pdh-b"]);
+    assert_eq!(
+        apple.remove_labelled(None).await.unwrap(),
+        ["pdh-a", "pdh-b"]
+    );
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+    let deletes: Vec<_> = calls.lines().filter(|l| l.starts_with("delete")).collect();
+    assert_eq!(
+        deletes,
+        [
+            "delete --force pdh-b",
+            "delete --force pdh-a",
+            "delete --force pdh-b"
+        ]
+    );
+    // An unparsable listing is no containers.
+    let dir = TempDir::new().unwrap();
+    let apple = AppleContainers::with_cli(listing_cli(dir.path(), "not json"));
+    assert!(apple.labelled().await.unwrap().is_empty());
 }
 
 /// A fake `container` CLI that logs its calls and fails `run` the way the
@@ -289,6 +382,7 @@ fn bare_spec() -> Spec {
         network: false,
         limits: Limits::default(),
         env: BTreeMap::new(),
+        owner: None,
     }
 }
 
@@ -317,6 +411,31 @@ async fn a_runtime_timeout_cleans_up_and_retries_once() {
 
 const IMAGE: &str = "docker.io/library/python:3.13-slim";
 
+/// Removes the test's containers when it ends, also when it panics
+/// midway (a failed assertion skips `destroy_all`).
+struct ContainerGuard(&'static [&'static str]);
+
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        let sessions = self.0;
+        let _ = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async {
+                let apple = AppleContainers::new();
+                for session in sessions {
+                    let _ = apple.remove_labelled(Some(session)).await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn apple_containers_meet_the_contract_and_isolate() {
     if !AppleContainers::available().await {
@@ -328,6 +447,7 @@ async fn apple_containers_meet_the_contract_and_isolate() {
     for session in ["test-session", "isolation"] {
         apple.remove_labelled(Some(session)).await.unwrap();
     }
+    let _guard = ContainerGuard(&["test-session", "isolation"]);
     let backend: Arc<dyn Backend> = Arc::new(AppleContainers::new());
     contract(Arc::clone(&backend), IMAGE).await;
 

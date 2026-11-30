@@ -162,6 +162,7 @@ fn sandboxes(
                 session,
                 workspace,
                 Arc::clone(&events),
+                Some(pdh_sandbox::home_tag(&crate::pdh_home())),
             )
         })
         .map_or((None, false), |(s, net)| (Some(Arc::new(s)), net))

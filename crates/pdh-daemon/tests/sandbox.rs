@@ -49,6 +49,35 @@ process = "{}"
     out
 }
 
+/// Removes a session's Apple containers if the test stops before the
+/// session shuts down (a panic skips `destroy_all`).
+struct ContainerGuard {
+    backend: String,
+    session: String,
+    armed: bool,
+}
+
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        if !self.armed || self.backend != "sandbox-apple" {
+            return;
+        }
+        let session = self.session.clone();
+        let _ = std::thread::spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            let _ = rt.block_on(
+                pdh_sandbox::apple::AppleContainers::new().remove_labelled(Some(&session)),
+            );
+        })
+        .join();
+    }
+}
+
 pub async fn run_in(
     backend: &str,
     fixture: &str,
@@ -57,6 +86,12 @@ pub async fn run_in(
     let ws = workspace("sample-repo");
     let dir = TempDir::new().unwrap();
     let log = dir.path().join("session.jsonl");
+    let id = pdh_log::SessionId::new();
+    let mut guard = ContainerGuard {
+        backend: backend.to_owned(),
+        session: id.0.to_string(),
+        armed: true,
+    };
     let session = Session::start(SessionOptions {
         profile: profile(dir.path(), backend, fixture, policy_extra),
         workspace: ws.path().to_owned(),
@@ -66,7 +101,7 @@ pub async fn run_in(
         transcript: None,
         redaction_key: Some([4; 32]),
         replay: None,
-        session_id: None,
+        session_id: Some(id),
         env: Default::default(),
         layers: None,
     })
@@ -74,6 +109,7 @@ pub async fn run_in(
     .unwrap();
     session.run_turn("Fix the failing test").await.unwrap();
     session.shutdown().await.unwrap();
+    guard.armed = false;
     (ws, dir, events(&log))
 }
 
