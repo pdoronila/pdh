@@ -125,6 +125,13 @@ impl Rig {
             )
             .unwrap();
         }
+        // The patch the suite's `[task.code_mode]` tasks mount.
+        std::fs::create_dir_all(r.join("profiles/patches")).unwrap();
+        std::fs::copy(
+            repo_root().join("profiles/patches/code-mode.toml"),
+            r.join("profiles/patches/code-mode.toml"),
+        )
+        .unwrap();
         std::fs::write(r.join("build.sh"), GOOD_BUILD).unwrap();
         std::fs::write(
             r.join("test.sh"),
