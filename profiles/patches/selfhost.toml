@@ -13,8 +13,9 @@
 # their binaries in target/selfhost, so they never replace the running
 # target/debug/pdh. Kept builds go to $PDH_HOME/builds/<commit>/. `just sweep`
 # runs first (stale units in target/, then least recently used ones while
-# under 20 GB are free), cut off after sweep_timeout_s (2x the p90 dry run
-# of the main checkout's target/ + plugins/target, 104 s on 2026-11-30).
+# under 20 GB are free), cut off after sweep_timeout_s: 2x the p90 (slowest of
+# 3) dry run of the main checkout's target/ + plugins/target, 115.8 s on
+# 2026-11-30 before its first sweep (about 2 s once swept).
 
 # ui.screenshot: builds the worktree's pdh-gui and shows the model a
 # screenshot of it (macOS; Screen Recording permission for the app that
@@ -26,4 +27,4 @@ wasm = "../../plugins-dist/tool-ui"
 [[plugin]]
 slot = "selfhost"
 native = "selfhost"
-config = { repo = "../..", evals = "../../evals", dist = "../../plugins-dist", target_dir = "../../target/selfhost", sweep = [["just", "sweep"]], sweep_timeout_s = 209 }
+config = { repo = "../..", evals = "../../evals", dist = "../../plugins-dist", target_dir = "../../target/selfhost", sweep = [["just", "sweep"]], sweep_timeout_s = 232 }

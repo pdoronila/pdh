@@ -168,7 +168,9 @@ class Scan:
                     if st is None:
                         continue
                     stats[e.path] = st
-                    t = used(st)
+                    # A folder (build/<unit>/) by modification time only:
+                    # sizing it in a dry run walks it, which bumps its atime.
+                    t = st.st_mtime if stat.S_ISDIR(st.st_mode) else used(st)
                     binary = (
                         sub == "deps"
                         and stat.S_ISREG(st.st_mode)
@@ -234,8 +236,13 @@ def free_bytes(path: str) -> int:
 
 
 def lock(target: str):
-    """A non-blocking exclusive lock on `<target>/.sweep-lock`, or None."""
-    f = open(os.path.join(target, ".sweep-lock"), "w")
+    """A non-blocking exclusive lock on `<target>/.sweep-lock`, or None when
+    another sweep holds it. A lock file we can't open doesn't stop the sweep."""
+    try:
+        f = open(os.path.join(target, ".sweep-lock"), "w")
+    except OSError as e:
+        print(f"sweep: no lock ({e}); going on unlocked", file=sys.stderr, flush=True)
+        return True
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
