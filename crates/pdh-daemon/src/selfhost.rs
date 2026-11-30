@@ -282,6 +282,7 @@ impl Plugin for SelfHost {
                 profile: self.profile.clone(),
                 upgrader: self.upgrader.clone(),
                 passes: Mutex::new(BTreeMap::new()),
+                reviews: Mutex::new(BTreeMap::new()),
                 latest,
             }),
         )?;
@@ -295,6 +296,9 @@ struct Service {
     profile: PathBuf,
     upgrader: Option<Arc<dyn Upgrader>>,
     passes: Mutex<BTreeMap<String, Pass>>,
+    /// Reviews that paused at max_steps, by commit: the next self.eval of
+    /// that commit takes the review up again (as a task's Check does).
+    reviews: Mutex<BTreeMap<String, Value>>,
     /// This session's most recent agent.run worktree.
     latest: Arc<Mutex<Option<PathBuf>>>,
 }
@@ -455,9 +459,29 @@ impl Service {
             title: &title,
             summary: &log,
         };
-        let mut verdict = crate::project::review(sessions.as_ref(), &of, &review, &|_| {})
-            .await
-            .map_err(refuse)?;
+        let earlier = self
+            .reviews
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(commit);
+        let mut verdict = crate::project::review_or_resume(
+            sessions.as_ref(),
+            &of,
+            &review,
+            earlier.as_ref(),
+            Some(&json!(commit)),
+            &|_| {},
+        )
+        .await
+        .map_err(refuse)?;
+        if verdict["paused"] == true {
+            let mut paused = verdict.clone();
+            paused["commit"] = json!(commit);
+            self.reviews
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(commit.to_owned(), paused);
+        }
         if let Some(why) = crate::project::blocked_by(&review, &verdict) {
             verdict["blocked"] = json!(why);
         }

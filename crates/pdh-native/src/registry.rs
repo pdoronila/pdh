@@ -42,6 +42,10 @@ pub struct ToolRegistry {
     /// (config `script_only`, ADR 0031 decision 6). Presentation only: a
     /// direct call to one is still dispatched.
     script_only: Vec<String>,
+    /// Auto mode (config `auto_continue`, set by the daemon's mode): a
+    /// loop's `loop.continue` ask past `max_steps` is approved without
+    /// asking anyone, answered `{approved: true, auto: true}`.
+    auto_continue: bool,
 }
 
 /// Recorded calls, each with whether replay has used it yet.
@@ -79,6 +83,7 @@ impl ToolRegistry {
             callable: vec!["*".into()],
             mode_callable: None,
             script_only: Vec::new(),
+            auto_continue: false,
         }
     }
 
@@ -113,6 +118,7 @@ impl ToolRegistry {
             .flatten()
             .filter_map(|t| t.as_str().map(str::to_owned))
             .collect();
+        self.auto_continue = config["auto_continue"] == true;
         self
     }
 
@@ -243,6 +249,7 @@ impl Plugin for ToolRegistry {
             callable: self.callable.clone(),
             mode_callable: self.mode_callable.clone(),
             script_only: self.script_only.clone(),
+            auto_continue: self.auto_continue,
         });
         ctx.provide(svc("tool-registry@1"), service)?;
         Ok(())
@@ -258,6 +265,7 @@ struct Registry {
     callable: Vec<String>,
     mode_callable: Option<Vec<String>>,
     script_only: Vec<String>,
+    auto_continue: bool,
 }
 
 impl ServiceObj for Registry {
@@ -340,6 +348,19 @@ struct UnansweredAsk<'a> {
     registry: &'a Registry,
     id: &'a str,
     request: Option<u64>,
+    /// The wait ended at its deadline (`timeout_s`), not by a cancel.
+    timed_out: bool,
+}
+
+impl UnansweredAsk<'_> {
+    fn resolution(&self) -> Value {
+        let mut out =
+            json!({ "call_id": self.id, "approved": false, "reason": "approval wait ended" });
+        if self.timed_out {
+            out["timed_out"] = json!(true);
+        }
+        out
+    }
 }
 
 impl Drop for UnansweredAsk<'_> {
@@ -354,7 +375,7 @@ impl Drop for UnansweredAsk<'_> {
             && let Some(request) = self.request
             && let Err(error) = self.registry.emit(
                 "tool.call.approval.resolved",
-                json!({ "call_id": self.id, "approved": false, "reason": "approval wait ended" }),
+                self.resolution(),
                 Some(request),
             )
         {
@@ -364,15 +385,19 @@ impl Drop for UnansweredAsk<'_> {
 }
 
 impl Registry {
-    /// `ask {call_id, name, input, reason, cause, timeout_s?}` → `{approved}`: a human
+    /// `ask {call_id, name, input, reason, cause, timeout_s?}` → `{approved, timed_out?}`: a human
     /// decision for something PDH didn't dispatch itself (an external
     /// agent's permission request), through the same approval round-trip
     /// and events as a tool call (`external: true` on the request).
+    /// In auto mode a `loop.continue` ask is approved at once (`auto: true`).
     async fn ask(&self, args: Value) -> Result<Value, ServiceError> {
         let call_id = args["call_id"]
             .as_str()
             .ok_or_else(|| ServiceError::Failed("ask needs a `call_id`".into()))?
             .to_owned();
+        if self.auto_continue && args["name"] == "loop.continue" {
+            return Ok(json!({ "approved": true, "auto": true }));
+        }
         let (tx, rx) = oneshot::channel();
         self.pending
             .lock()
@@ -382,6 +407,7 @@ impl Registry {
             registry: self,
             id: &call_id,
             request: None,
+            timed_out: false,
         };
         let request = json!({
             "call_id": call_id, "name": args["name"], "input": args["input"],
@@ -407,10 +433,20 @@ impl Registry {
         let answer = tokio::select! {
             () = cancel.cancelled() => None,
             answer = rx => answer.ok(),
-            () = deadline => None,
+            () = deadline => {
+                waiting.timed_out = true;
+                None
+            }
         };
+        let timed_out = waiting.timed_out;
         drop(waiting);
-        Ok(json!({ "approved": answer.is_some_and(|(approved, _, _)| approved) }))
+        let mut out = json!({ "approved": answer.is_some_and(|(approved, _, _)| approved) });
+        // Nobody answered in time: callers tell this apart from a refusal
+        // (the loop pauses the turn instead of failing it).
+        if timed_out {
+            out["timed_out"] = json!(true);
+        }
+        Ok(out)
     }
 
     fn allowed(&self, name: &str) -> bool {

@@ -17,6 +17,14 @@ use super::{Engine, RunView, StageView};
 /// A failed stage: what it found, and why it failed.
 type Failed = (Value, String);
 
+/// How long a wait past a pause (`wait {paused}`) runs before the stage
+/// looks again whether you said yes: past a yes, the continuation is on
+/// the stage's clock again, at most this late.
+const PAUSED_POLL_S: u64 = if cfg!(test) { 1 } else { 10 };
+
+/// A minute of a run's `limits.minutes` (a second in tests).
+const RUN_MINUTE_S: u64 = if cfg!(test) { 1 } else { 60 };
+
 fn fail(why: impl Into<String>) -> Failed {
     (Value::Null, why.into())
 }
@@ -72,10 +80,40 @@ impl Engine {
         let minutes = self
             .view(&run)
             .map_or(240, |r| r.def.pipeline.limits.minutes);
-        let outcome = tokio::select! {
-            () = token.cancelled() => Err("cancelled".to_owned()),
-            r = tokio::time::timeout(Duration::from_secs(minutes * 60), Arc::clone(&self).execute(run.clone())) =>
-                r.unwrap_or_else(|_| Err(format!("ran out of time ({minutes} min)"))),
+        let mut exec = Arc::clone(&self).execute(run.clone());
+        // The run's time, from now (a resumed run starts its clock again),
+        // without the time its stages wait for you to continue a paused
+        // session: that is folded from the log's times, so a pause that
+        // spans a restart counts only from here.
+        let start = tokio::time::Instant::now();
+        let limit = Duration::from_secs(minutes * RUN_MINUTE_S);
+        let paused_before = self
+            .view(&run)
+            .map(|r| r.paused_for(chrono::Utc::now()))
+            .unwrap_or_default();
+        let mut wake = start + limit;
+        let outcome = loop {
+            tokio::select! {
+                () = token.cancelled() => break Err("cancelled".to_owned()),
+                r = &mut exec => break r,
+                () = tokio::time::sleep_until(wake) => {
+                    let Some(view) = self.view(&run) else {
+                        break Err("the run is gone".to_owned());
+                    };
+                    let now = tokio::time::Instant::now();
+                    let paused = view.paused_for(chrono::Utc::now()).saturating_sub(paused_before);
+                    let deadline = start + limit + paused;
+                    // A stage waiting for you to continue its paused
+                    // session holds the clock (cancel still stops it).
+                    if view.stages.iter().any(|s| s.paused.is_some()) {
+                        wake = now + Duration::from_secs(PAUSED_POLL_S);
+                    } else if now < deadline {
+                        wake = deadline;
+                    } else {
+                        break Err(format!("ran out of time ({minutes} min)"));
+                    }
+                }
+            }
         };
         self.cancels
             .lock()
@@ -93,7 +131,7 @@ impl Engine {
                     .map(|r| {
                         r.stages
                             .into_iter()
-                            .filter(|s| s.status == "waiting")
+                            .filter(|s| s.status == "waiting" && s.paused.is_none())
                             .collect()
                     })
                     .unwrap_or_default();
@@ -276,12 +314,15 @@ impl Engine {
         let idx = item.map(|(n, _)| *n);
         let at = json!({ "run": run, "stage": st.id, "item": idx });
         let prompt = || def::render(st.prompt.as_deref().unwrap_or_default(), ctx).map_err(fail);
-        // A stage the log says is under way (a restart): pick it up.
+        // A stage the log says is under way (a restart): pick it up. One
+        // waiting for you to continue its paused session is under way too.
         // A retried one (`retry`): the same, after a look at what its
         // session did since.
         let in_flight = view
             .stage(&st.id, idx)
-            .filter(|s| matches!(s.status.as_str(), "running" | "retry") && s.session.is_some())
+            .filter(|s| {
+                matches!(s.status.as_str(), "running" | "retry" | "waiting") && s.session.is_some()
+            })
             .cloned();
         let retry = in_flight.as_ref().filter(|s| s.status == "retry").cloned();
         if let Some(s) = &retry {
@@ -305,8 +346,8 @@ impl Engine {
                     }
                 };
                 let text = match &retry {
-                    Some(s) => self.pick_up(&session, st, s).await,
-                    None => self.wait_turn(&session, st.timeout_s, None).await,
+                    Some(s) => self.pick_up(&at, &session, st, s).await,
+                    None => self.wait_turn(&at, &session, st.timeout_s, None).await,
                 }
                 .map_err(fail)?;
                 agent_result(st, session, text)
@@ -350,9 +391,9 @@ impl Engine {
                     }
                 };
                 let text = match &retry {
-                    Some(s) => self.pick_up(&session, st, s).await,
+                    Some(s) => self.pick_up(&at, &session, st, s).await,
                     None => {
-                        self.wait_turn(&session, st.timeout_s.or(Some(3600)), None)
+                        self.wait_turn(&at, &session, st.timeout_s.or(Some(3600)), None)
                             .await
                     }
                 }
@@ -496,11 +537,37 @@ impl Engine {
         };
         let (mut answers, mut failed, mut findings) = (Vec::new(), Vec::new(), Vec::new());
         let mut verdict = "approve".to_owned();
+        let at = json!({ "run": view.id, "stage": st.id, "item": idx });
         for t in &tasks {
-            let v = svc
-                .call("check", json!({ "id": t, "only": only }))
-                .await
-                .map_err(|e| fail(e.to_string()))?;
+            let check = || async {
+                svc.call("check", json!({ "id": t, "only": only }))
+                    .await
+                    .map_err(|e| fail(e.to_string()))
+            };
+            let mut v = check().await?;
+            // A review paused at max_steps (nobody answered its reviewer's
+            // continue ask) is no verdict yet: the stage waits for you to
+            // continue it (`waiting`, no deadline while paused), then
+            // checks again, which takes the continued review's verdict.
+            while st.kind == Kind::Review
+                && v["review"]["paused"] == true
+                && let Some(reviewer) = v["review"]["session"].as_str().map(str::to_owned)
+            {
+                let timeout = st.timeout_s.or(Some(crate::project::TIMEOUT_S));
+                if let Err(why) = self.wait_turn(&at, &reviewer, timeout, None).await {
+                    return Err((
+                        json!({ "verdict": "paused", "session": reviewer, "results": [v] }),
+                        format!("the review did not finish: {why}"),
+                    ));
+                }
+                if self.stage_paused(&at) {
+                    self.emit(
+                        "pipeline.stage.resumed",
+                        with(&at, json!({ "session": reviewer })),
+                    );
+                }
+                v = check().await?;
+            }
             let head = if tasks.len() > 1 {
                 format!("[{t}] ")
             } else {
@@ -589,8 +656,14 @@ impl Engine {
             )
             .await
             .map_err(|e| e.to_string())?;
+        let at = json!({ "run": run, "stage": st.id, "item": prev.item });
         let text = self
-            .wait_turn(&session, st.timeout_s.or(Some(3600)), sent["turn"].as_u64())
+            .wait_turn(
+                &at,
+                &session,
+                st.timeout_s.or(Some(3600)),
+                sent["turn"].as_u64(),
+            )
             .await?;
         match st.kind {
             Kind::Implement => {
@@ -674,8 +747,15 @@ impl Engine {
 
     /// A retried stage's answer from its session: the turn under way, a
     /// turn that finished after the stage failed (you carried on there
-    /// yourself), or a new one asking it to carry on.
-    async fn pick_up(&self, session: &str, st: &Stage, was: &StageView) -> Result<String, String> {
+    /// yourself), a paused one's "Continue?" still open (waited on), or a
+    /// new one asking it to carry on.
+    async fn pick_up(
+        &self,
+        at: &Value,
+        session: &str,
+        st: &Stage,
+        was: &StageView,
+    ) -> Result<String, String> {
         let timeout = st.timeout_s.or(Some(3600));
         let sessions = self.service("sessions@1")?;
         let now = sessions
@@ -683,7 +763,7 @@ impl Engine {
             .await
             .map_err(|e| e.to_string())?;
         match now["status"].as_str() {
-            Some("timeout") => return self.wait_turn(session, timeout, None).await,
+            Some("timeout" | "paused") => return self.wait_turn(at, session, timeout, None).await,
             Some("finished") => return Ok(now["text"].as_str().unwrap_or_default().to_owned()),
             _ => {}
         }
@@ -714,7 +794,7 @@ impl Engine {
             )
             .await
             .map_err(|e| e.to_string())?;
-        self.wait_turn(session, timeout, sent["turn"].as_u64())
+        self.wait_turn(at, session, timeout, sent["turn"].as_u64())
             .await
     }
 
@@ -740,30 +820,112 @@ impl Engine {
             .ok_or_else(|| "sessions@1.start gave no id".into())
     }
 
+    /// Whether the log has the stage at `at` waiting on a paused session.
+    fn stage_paused(&self, at: &Value) -> bool {
+        let (Some(run), Some(stage)) = (at["run"].as_str(), at["stage"].as_str()) else {
+            return false;
+        };
+        let item = at["item"].as_u64().and_then(|n| usize::try_from(n).ok());
+        self.view(run)
+            .and_then(|r| r.stage(stage, item).map(|s| s.paused.is_some()))
+            .unwrap_or(false)
+    }
+
     /// The answer to a session's turn in progress (or its last one, if it
-    /// is already over), within `timeout_s` (default 30 minutes).
+    /// is already over), within `timeout_s` (default 30 minutes). A turn
+    /// that paused at `max_steps` (nobody answered its continue ask) puts
+    /// the stage (`at`: `{run, stage, item}`) in `waiting` and waits, its
+    /// clock stopped, for the person to answer its "Continue?": a yes
+    /// (`pipeline.stage.resumed`) starts the clock again with the time it
+    /// had left and goes on to the continuation's answer, a no fails as
+    /// `incomplete`.
     async fn wait_turn(
         &self,
+        at: &Value,
         session: &str,
         timeout_s: Option<u64>,
         turn: Option<u64>,
     ) -> Result<String, String> {
         let total = timeout_s.unwrap_or(1800);
-        let deadline = Instant::now() + Duration::from_secs(total);
+        let mut deadline = Instant::now() + Duration::from_secs(total);
         let sessions = self.service("sessions@1")?;
+        // The pause it waits past, and the time the stage had left then.
+        let mut paused: Option<(u64, Duration)> = None;
+        // Logged as waiting before a restart: running again unless the
+        // session says it is still paused.
+        let mut stale = self.stage_paused(at);
+        let resumed = |pause: Option<u64>| {
+            self.emit(
+                "pipeline.stage.resumed",
+                with(at, json!({ "session": session, "pause": pause })),
+            );
+        };
         loop {
-            let left = deadline.saturating_duration_since(Instant::now()).as_secs();
-            if left == 0 {
-                return Err(format!("no answer within {total} s"));
-            }
-            let v = sessions
-                .call(
-                    "wait",
-                    json!({ "id": session, "timeout_s": left.clamp(1, 3600), "turn": turn }),
-                )
+            let ask = match paused {
+                Some((pause, _)) => {
+                    json!({ "id": session, "timeout_s": PAUSED_POLL_S, "paused": pause })
+                }
+                None => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(format!("no answer within {total} s"));
+                    }
+                    let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+                    json!({ "id": session, "timeout_s": secs.clamp(1, 3600), "turn": turn })
+                }
+            };
+            let mut v = sessions
+                .call("wait", ask)
                 .await
                 .map_err(|e| e.to_string())?;
+            // Still past the pause: answered yet? A plain wait says
+            // `paused` while its question is open; after a yes, the
+            // continuation is the turn, on the stage's clock again.
+            if let Some((pause, left)) = paused
+                && v["status"] == "timeout"
+            {
+                v = sessions
+                    .call("wait", json!({ "id": session, "timeout_s": 1 }))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if v["status"] == "paused" && v["pause"].as_u64() == Some(pause) {
+                    continue;
+                }
+                paused = None;
+                deadline = Instant::now() + left;
+                resumed(Some(pause));
+            }
             match v["status"].as_str() {
+                Some("paused") => {
+                    let pause = v["pause"]
+                        .as_u64()
+                        .ok_or_else(|| format!("sessions@1.wait: paused with no pause: {v}"))?;
+                    match paused {
+                        Some((p, _)) if p == pause => {}
+                        _ => {
+                            self.emit(
+                                "pipeline.stage.waiting",
+                                with(
+                                    at,
+                                    json!({ "session": session, "reason": v["reason"],
+                                            "steps": v["steps"], "pause": pause }),
+                                ),
+                            );
+                            // A pause right after another (never seen
+                            // running) keeps the time left at the first.
+                            let left = paused.map_or_else(
+                                || deadline.saturating_duration_since(Instant::now()),
+                                |(_, left)| left,
+                            );
+                            paused = Some((pause, left));
+                        }
+                    }
+                    stale = false;
+                }
+                Some("timeout") if stale => {
+                    stale = false;
+                    resumed(None);
+                }
                 Some("finished") => return Ok(v["text"].as_str().unwrap_or_default().to_owned()),
                 Some("incomplete") => {
                     return Err(format!(

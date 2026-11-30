@@ -13,6 +13,7 @@
 //! budget = { tokens = 2_000_000, dollars = 5.0 }
 //! session_budget = { dollars = 20.0 }
 //! max_steps = 40
+//! continue_timeout_s = 300                # the loop's continue ask times out (pauses the turn)
 //! patches = ["rust-hooks"]                # profile patches it brings (by name)
 //! ```
 //!
@@ -26,7 +27,7 @@
 //!
 //! Applying an agent sets the router's `models`, `agent` and budgets, the
 //! registry's tool allowlist, prompt-base's persona and instructions, the
-//! policy rules and the loop's `max_steps`. Agents are found by name under
+//! policy rules and the loop's `max_steps` and `continue_timeout_s`. Agents are found by name under
 //! `$PDH_HOME/agents`, `<workspace>/agents`, `<workspace>/.pdh/agents` and
 //! `./agents`, or by path.
 //!
@@ -53,6 +54,9 @@ pub struct Agent {
     pub budget: Value,
     pub session_budget: Value,
     pub max_steps: Option<u64>,
+    /// Seconds the loop waits for approval to go past `max_steps` before it
+    /// pauses the turn; for agents that run unattended (the reviewer).
+    pub continue_timeout_s: Option<u64>,
     /// `self-improvement` turns on the router's hard limits.
     pub kind: Option<String>,
     pub task_budget: Value,
@@ -150,6 +154,7 @@ pub fn load(path: &Path) -> Result<Agent, DaemonError> {
         budget: a["budget"].clone(),
         session_budget: a["session_budget"].clone(),
         max_steps: a["max_steps"].as_u64(),
+        continue_timeout_s: a["continue_timeout_s"].as_u64(),
         kind: a["kind"].as_str().map(str::to_owned),
         task_budget: a["task_budget"].clone(),
         daily_budget: a["daily_budget"].clone(),
@@ -353,6 +358,12 @@ pub fn apply(profile: &mut Profile, agent: &Agent) -> Result<(), DaemonError> {
         ensure_object(&mut e.config);
         e.config["max_steps"] = json!(n);
     }
+    if let Some(s) = agent.continue_timeout_s
+        && let Some(e) = profile.plugins.iter_mut().find(|e| e.slot == "loop")
+    {
+        ensure_object(&mut e.config);
+        e.config["continue_timeout_s"] = json!(s);
+    }
     Ok(())
 }
 
@@ -374,7 +385,7 @@ mod tests {
         let path = dir.path().join("planner.toml");
         std::fs::write(
             &path,
-            "[agent]\ndescription = \"plans\"\nmodels = [\"a/x\", \"b\"]\ntools = [\"fs.*\"]\ninstructions = \"Delegate.\"\npolicy = [{ tool = \"agent.run\", action = \"allow\" }]\nbudget = { dollars = 5.0 }\nmax_steps = 7\n",
+            "[agent]\ndescription = \"plans\"\nmodels = [\"a/x\", \"b\"]\ntools = [\"fs.*\"]\ninstructions = \"Delegate.\"\npolicy = [{ tool = \"agent.run\", action = \"allow\" }]\nbudget = { dollars = 5.0 }\nmax_steps = 7\ncontinue_timeout_s = 90\n",
         )
         .unwrap();
         let agent = load(&path).unwrap();
@@ -420,6 +431,8 @@ wasm = "/d/loop-react"
         assert_eq!(cfg("policy")["rules"][1]["tool"], "fs.*");
         assert_eq!(cfg("prompt-base")["instructions"], "Delegate.");
         assert_eq!(cfg("loop")["max_steps"], 7);
+        assert_eq!(agent.continue_timeout_s, Some(90));
+        assert_eq!(cfg("loop")["continue_timeout_s"], 90);
         assert_eq!(active(&p).as_deref(), Some("planner"));
         // Without the router, an agent naming models is refused.
         let mut direct: Profile =

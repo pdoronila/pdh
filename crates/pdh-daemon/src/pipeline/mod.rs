@@ -97,6 +97,9 @@ pub struct StageView {
     pub reason: Option<String>,
     /// What `stage.started` recorded (a worktree, its start commit, …).
     pub started: Value,
+    /// Waiting for you to continue its session, paused at this many steps
+    /// (`pipeline.stage.waiting`).
+    pub paused: Option<u64>,
 }
 
 /// A run as the log tells it.
@@ -116,9 +119,24 @@ pub struct RunView {
     pub stages: Vec<StageView>,
     /// Retries so far per (stage, item).
     pub attempts: HashMap<(String, Option<usize>), u32>,
+    /// Time its stages spent waiting for you to continue a paused session
+    /// (from `pipeline.stage.waiting` until none is paused, by the events'
+    /// times): off the run's clock.
+    pub paused_total: std::time::Duration,
+    /// Since when a stage of it is paused, if one is now.
+    pub paused_since: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl RunView {
+    /// How long its stages have waited paused, up to `now`.
+    pub fn paused_for(&self, now: chrono::DateTime<chrono::Utc>) -> std::time::Duration {
+        let open = self
+            .paused_since
+            .and_then(|since| (now - since).to_std().ok())
+            .unwrap_or_default();
+        self.paused_total + open
+    }
+
     pub fn stage(&self, stage: &str, item: Option<usize>) -> Option<&StageView> {
         self.stages
             .iter()
@@ -189,6 +207,8 @@ impl Runs {
                     started: ts.to_owned(),
                     stages: Vec::new(),
                     attempts: HashMap::new(),
+                    paused_total: std::time::Duration::ZERO,
+                    paused_since: None,
                 },
             );
             return;
@@ -198,18 +218,56 @@ impl Runs {
         };
         let stage = p["stage"].as_str().unwrap_or_default().to_owned();
         let item = item_of(p);
+        let was_paused = r.stages.iter().any(|s| s.paused.is_some());
+        Self::fold(r, topic, p, stage, item);
+        // The run's clock stops while any stage of it is paused.
+        let is_paused = r.stages.iter().any(|s| s.paused.is_some());
+        if was_paused != is_paused
+            && let Ok(at) = chrono::DateTime::parse_from_rfc3339(ts)
+        {
+            let at = at.with_timezone(&chrono::Utc);
+            if is_paused {
+                r.paused_since = Some(at);
+            } else {
+                r.paused_total = r.paused_for(at);
+                r.paused_since = None;
+            }
+        }
+    }
+
+    fn fold(r: &mut RunView, topic: &str, p: &Value, stage: String, item: Option<usize>) {
         match topic {
             "pipeline.stage.started" => {
                 let s = r.stage_mut(&stage, item);
                 s.status = "running".into();
                 s.reason = None;
+                s.paused = None;
                 s.session = p["session"].as_str().map(str::to_owned);
                 s.task = p["task"].as_str().map(str::to_owned);
                 s.started = p.clone();
             }
             "pipeline.gate.waiting" => r.stage_mut(&stage, item).status = "waiting".into(),
+            // Its session paused at max_steps: waiting for you to continue.
+            "pipeline.stage.waiting" => {
+                let s = r.stage_mut(&stage, item);
+                s.status = "waiting".into();
+                s.paused = Some(p["steps"].as_u64().unwrap_or(0));
+                s.reason = p["reason"].as_str().map(str::to_owned);
+                if let Some(x) = p["session"].as_str() {
+                    s.session = Some(x.to_owned());
+                }
+            }
+            // You said yes (or it was not paused after all): running again,
+            // on the stage's and the run's clocks.
+            "pipeline.stage.resumed" => {
+                let s = r.stage_mut(&stage, item);
+                s.status = "running".into();
+                s.paused = None;
+                s.reason = None;
+            }
             "pipeline.stage.finished" => {
                 let s = r.stage_mut(&stage, item);
+                s.paused = None;
                 s.status = p["status"].as_str().unwrap_or("ok").to_owned();
                 s.result = p["result"].clone();
                 s.reason = p["reason"].as_str().map(str::to_owned);
@@ -688,8 +746,17 @@ fn run_card(r: &RunView) -> Value {
         r.input.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(160).collect::<String>()) })];
     children.push(json!({ "type": "badges", "items": badges(r) }));
     if let Some(waiting) = r.stages.iter().find(|s| s.status == "waiting") {
-        children.push(json!({ "type": "markdown", "text": format!(
-            "**Waiting for you:** approve `{}` in the approval bar (Y / N).", waiting.stage) }));
+        let text = match waiting.paused {
+            Some(steps) => format!(
+                "**Waiting for you:** continue `{}` (paused at {steps} steps).",
+                waiting.stage
+            ),
+            None => format!(
+                "**Waiting for you:** approve `{}` in the approval bar (Y / N).",
+                waiting.stage
+            ),
+        };
+        children.push(json!({ "type": "markdown", "text": text }));
     }
     if let Some(reason) = &r.reason {
         children.push(

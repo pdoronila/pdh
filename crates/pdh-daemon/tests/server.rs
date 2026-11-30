@@ -216,6 +216,45 @@ async fn step_limit_approval_continues_the_same_turn_and_decline_ends_it() {
     h.stop().await;
 }
 
+/// Auto mode (ADR 0018): past the step limit the loop goes on without
+/// asking and says so in a note.
+#[tokio::test(flavor = "multi_thread")]
+async fn step_limit_in_auto_mode_continues_without_asking() {
+    let h = Harness::start().await;
+    std::fs::write(
+        h.home.path().join("settings.toml"),
+        "agent_step_limit = 1\ndefault_mode = \"auto\"\n",
+    )
+    .unwrap();
+    let ws = workspace("sample-repo");
+    let (client, mut notices) = h.client().await;
+    let id = h.create(&client, ws.path()).await;
+    attach(&client, &id, Some(0)).await;
+    assert_eq!(submit(&client, &id, "Fix the failing test").await, 1);
+    let events = until(&mut notices, |e| {
+        e.topic == "session.turn.finished" || e.topic == "session.turn.incomplete"
+    })
+    .await;
+    assert_eq!(events.last().unwrap().topic, "session.turn.finished");
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.topic == "tool.call.approval.requested"
+                && e.payload["name"] == "loop.continue"),
+        "auto mode does not ask to continue"
+    );
+    let note = events
+        .iter()
+        .find(|e| e.topic == "session.note" && e.payload["auto_continue"] == true)
+        .expect("a note says the loop went on");
+    assert_eq!(note.payload["source"], "loop");
+    assert_eq!(
+        note.payload["text"],
+        "Auto mode: continuing past 1 steps (up to 2)"
+    );
+    h.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_streams_every_event_in_order() {
     let h = Harness::start().await;

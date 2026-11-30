@@ -1,6 +1,9 @@
 //! A plain tool-use loop: ask the model, run the tools it calls, repeat until
 //! it answers without tools. At `max_steps`, a person can approve another
-//! batch in the same turn.
+//! batch in the same turn. In auto mode the registry approves that ask
+//! itself (`{approved, auto: true}`) and the loop notes it (`session.note`,
+//! source `loop`). An ask that times out (`continue_timeout_s`) pauses the
+//! turn: it ends incomplete with `paused: true`.
 //!
 //! Before each model request it asks `codemax-guard@1` (when there is one,
 //! ADR 0029) to `check` the turn, which may hand it to the plan model, then
@@ -126,9 +129,55 @@ fn continue_request(config: &Value, turn: u64, steps: u64, more: u64) -> Value {
     ask
 }
 
-async fn ask_to_continue(config: &Value, turn: u64, steps: u64, more: u64) -> bool {
-    let ask = continue_request(config, turn, steps, more);
-    optional("tool-registry@1", "ask", ask).await["approved"] == true
+/// What the loop does with the answer to a continue ask.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterAsk {
+    Continue,
+    /// Auto mode (ADR 0018): the registry approved it without asking.
+    AutoContinue,
+    /// The ask timed out: nobody answered, so the turn waits for the person.
+    Paused,
+    Refused,
+}
+
+fn after_ask(answer: &Value) -> AfterAsk {
+    if answer["approved"] == true && answer["auto"] == true {
+        AfterAsk::AutoContinue
+    } else if answer["approved"] == true {
+        AfterAsk::Continue
+    } else if answer["timed_out"] == true {
+        AfterAsk::Paused
+    } else {
+        AfterAsk::Refused
+    }
+}
+
+/// The `session.turn.incomplete` payload and the turn's result when the loop
+/// stops at `max_steps` (refused, or paused when `paused`).
+fn stopped(
+    session_id: &str,
+    steps: u64,
+    more: u64,
+    paused: bool,
+    seen: Option<u64>,
+) -> (Value, Value) {
+    let message = if paused {
+        format!("Paused after {steps} steps: waiting for you to continue")
+    } else {
+        format!(
+            "Stopped after {steps} steps without a final answer: continuation was not approved."
+        )
+    };
+    let mut event = json!({ "session": session_id, "steps": steps, "reason": "max_steps",
+                            "message": message, "seen": seen });
+    let mut out =
+        json!({ "status": "incomplete", "message": message, "steps": steps, "seen": seen });
+    if paused {
+        event["paused"] = json!(true);
+        event["additional_steps"] = json!(more);
+        out["paused"] = json!(true);
+    }
+    (event, out)
 }
 
 async fn steps(session_id: &str, config: &Value, batch: u64, turn: u64) -> Result<String, String> {
@@ -140,15 +189,23 @@ async fn steps(session_id: &str, config: &Value, batch: u64, turn: u64) -> Resul
     loop {
         if completed == max_steps {
             let more = batch.min(u64::MAX - completed);
-            if more == 0 || !ask_to_continue(config, turn, completed, more).await {
-                let message = format!(
-                    "Stopped after {completed} steps without a final answer: continuation was not approved."
-                );
+            let next = if more == 0 {
+                AfterAsk::Refused
+            } else {
+                let ask = continue_request(config, turn, completed, more);
+                after_ask(&optional("tool-registry@1", "ask", ask).await)
+            };
+            if next == AfterAsk::AutoContinue {
                 emit(
-                    "session.turn.incomplete",
-                    json!({ "session": session_id, "steps": completed, "reason": "max_steps", "message": message, "seen": seen }),
+                    "session.note",
+                    json!({ "session": session_id, "source": "loop", "auto_continue": true,
+                            "text": format!("Auto mode: continuing past {completed} steps (up to {})", completed + more) }),
                 );
-                return Ok(json!({ "status": "incomplete", "message": message, "steps": completed, "seen": seen }).to_string());
+            } else if next != AfterAsk::Continue {
+                let (event, out) =
+                    stopped(session_id, completed, more, next == AfterAsk::Paused, seen);
+                emit("session.turn.incomplete", event);
+                return Ok(out.to_string());
             }
             max_steps += more;
         }
@@ -265,6 +322,53 @@ mod tests {
         }
         let ask = continue_request(&json!({ "continue_timeout_s": 600 }), 7, 24, 24);
         assert_eq!(ask["timeout_s"], 600);
+    }
+
+    #[test]
+    fn ask_answers_continue_pause_or_refuse() {
+        assert_eq!(after_ask(&json!({ "approved": true })), AfterAsk::Continue);
+        assert_eq!(
+            after_ask(&json!({ "approved": true, "auto": true })),
+            AfterAsk::AutoContinue,
+            "auto mode: the registry approved it"
+        );
+        assert_eq!(
+            after_ask(&json!({ "approved": false, "auto": true })),
+            AfterAsk::Refused
+        );
+        assert_eq!(
+            after_ask(&json!({ "approved": false, "timed_out": true })),
+            AfterAsk::Paused
+        );
+        assert_eq!(after_ask(&json!({ "approved": false })), AfterAsk::Refused);
+        assert_eq!(after_ask(&Value::Null), AfterAsk::Refused, "no registry");
+    }
+
+    #[test]
+    fn timed_out_ask_pauses_the_turn() {
+        let (event, out) = stopped("s1", 24, 24, true, Some(9));
+        assert_eq!(event["paused"], true);
+        assert_eq!(event["reason"], "max_steps");
+        assert_eq!(event["additional_steps"], 24);
+        assert_eq!(
+            event["message"],
+            "Paused after 24 steps: waiting for you to continue"
+        );
+        assert_eq!(out["status"], "incomplete");
+        assert_eq!(out["paused"], true);
+        assert_eq!(out["seen"], 9);
+    }
+
+    #[test]
+    fn refused_ask_keeps_todays_message() {
+        let (event, out) = stopped("s1", 24, 24, false, None);
+        let message =
+            "Stopped after 24 steps without a final answer: continuation was not approved.";
+        assert_eq!(event["message"], message);
+        assert_eq!(event["reason"], "max_steps");
+        assert!(event.get("paused").is_none());
+        assert_eq!(out["message"], message);
+        assert!(out.get("paused").is_none());
     }
 
     #[test]

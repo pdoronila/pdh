@@ -537,6 +537,25 @@ impl Session {
         self.resolve(call_id, answer)
     }
 
+    /// Refuses a pending approval nobody needs any more (a paused turn's
+    /// "Continue?" once a new turn starts): `{approved: false, superseded}`.
+    pub fn dismiss(&self, call_id: &str, reason: &str) -> Result<u64, DaemonError> {
+        let answer =
+            json!({ "call_id": call_id, "approved": false, "reason": reason, "superseded": true });
+        self.resolve(call_id, answer)
+    }
+
+    /// Puts a logged request back among the pending ones (a resumed
+    /// session's open question: the bus never saw it in this process).
+    pub fn restore_pending(&self, request: pdh_kernel::Event) {
+        if let Some(call_id) = request.payload["call_id"].as_str().map(str::to_owned) {
+            self.pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(call_id, request);
+        }
+    }
+
     fn resolve(&self, call_id: &str, answer: Value) -> Result<u64, DaemonError> {
         let request = self
             .pending

@@ -13,6 +13,8 @@
 description = "Reviews a task's change before it merges (read-only)"
 tools = ["fs.read", "fs.list", "fs.search", "search.*", "git.diff", "git.log", "git.status", "task.propose"]
 max_steps = 80
+# Unattended: past max_steps, a continue ask nobody answers pauses the review after 5 minutes.
+continue_timeout_s = 300
 policy = [
   { tool = "fs.read", action = "allow" },
   { tool = "fs.list", action = "allow" },

@@ -41,7 +41,16 @@ pub struct Settings {
     /// the prompt hint. Not one of `patches`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub code_mode: bool,
+    /// An unattended background session (an orchestrator child started
+    /// with `notify: false`): nobody watches it, so the loop's continue ask
+    /// times out after [`UNATTENDED_CONTINUE_TIMEOUT_S`] and pauses the turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
 }
+
+/// How long an unattended session's loop waits for approval to go past
+/// `max_steps` before it pauses the turn.
+pub const UNATTENDED_CONTINUE_TIMEOUT_S: u64 = 300;
 
 fn ask() -> String {
     "ask".into()
@@ -110,6 +119,7 @@ impl Settings {
             safe: false,
             codemax: false,
             code_mode: false,
+            unattended: false,
         })
     }
 
@@ -280,6 +290,9 @@ pub fn compose(
         skills_allow(&mut effective, &u.skills.allow);
         global_agent_step_limit(&mut effective, u.agent_step_limit);
     }
+    if settings.unattended {
+        unattended_continue_timeout(&mut effective);
+    }
     crate::mode::apply(&mut effective, &settings.mode)?;
     Ok(Built {
         base,
@@ -431,6 +444,24 @@ pub fn agent_step_limit(profile: &mut Profile, limit: Option<u64>) {
     }
 }
 
+/// Unattended sessions: the loop's continue ask times out after
+/// [`UNATTENDED_CONTINUE_TIMEOUT_S`] unless the profile or agent already set
+/// a positive `continue_timeout_s`. A profile without a loop is left alone.
+pub fn unattended_continue_timeout(profile: &mut Profile) {
+    let Some(entry) = profile.plugins.iter_mut().find(|e| e.slot == "loop") else {
+        return;
+    };
+    if !entry.config.is_object() {
+        entry.config = json!({});
+    }
+    if entry.config["continue_timeout_s"]
+        .as_u64()
+        .is_none_or(|s| s == 0)
+    {
+        entry.config["continue_timeout_s"] = json!(UNATTENDED_CONTINUE_TIMEOUT_S);
+    }
+}
+
 /// Record the inherited loop default before baking the setting into the
 /// effective profile. A child may start after the global setting changed,
 /// without its parent having refreshed. An empty snapshot means no max_steps
@@ -568,6 +599,7 @@ mod tests {
             safe: false,
             codemax: false,
             code_mode: false,
+            unattended: false,
         };
         let home = dir.path();
         s.apply(
@@ -665,6 +697,77 @@ mod tests {
     }
 
     #[test]
+    fn unattended_sessions_get_a_continue_timeout() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path();
+        let session = home.join("session");
+        std::fs::create_dir(&session).unwrap();
+        let write_profile = |config: &str| {
+            let source = home.join("profile.toml");
+            std::fs::write(
+                &source,
+                format!(
+                    "[[plugin]]\nslot = \"loop\"\nwasm = \"/d/loop-react\"\nconfig = {config}\n"
+                ),
+            )
+            .unwrap();
+            source
+        };
+        let mut s = Settings {
+            source: Some(write_profile("{ max_steps = 12 }")),
+            patches: vec![],
+            agent: None,
+            mode: ask(),
+            safe: false,
+            codemax: false,
+            code_mode: false,
+            unattended: true,
+        };
+        let timeout = |s: &Settings| {
+            compose(s, &session, home, None)
+                .unwrap()
+                .effective
+                .entry("loop")
+                .unwrap()
+                .config
+                .get("continue_timeout_s")
+                .cloned()
+        };
+        assert_eq!(timeout(&s), Some(json!(UNATTENDED_CONTINUE_TIMEOUT_S)));
+        assert_eq!(UNATTENDED_CONTINUE_TIMEOUT_S, 300);
+        s.unattended = false;
+        assert_eq!(timeout(&s), None, "off leaves the key absent");
+        // An explicit positive value in the profile is kept; 0 is not one.
+        s.unattended = true;
+        s.source = Some(write_profile("{ continue_timeout_s = 60 }"));
+        assert_eq!(timeout(&s), Some(json!(60)));
+        s.source = Some(write_profile("{ continue_timeout_s = 0 }"));
+        assert_eq!(timeout(&s), Some(json!(300)));
+    }
+
+    #[test]
+    fn unattended_round_trips_and_off_is_not_written() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut s = Settings {
+            source: None,
+            patches: vec![],
+            agent: None,
+            mode: ask(),
+            safe: false,
+            codemax: false,
+            code_mode: false,
+            unattended: false,
+        };
+        s.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+        assert!(!text.contains("unattended"), "off is not written");
+        assert!(!Settings::load(dir.path()).unwrap().unattended);
+        s.unattended = true;
+        s.save(dir.path()).unwrap();
+        assert_eq!(Settings::load(dir.path()).unwrap(), s);
+    }
+
+    #[test]
     fn agent_step_limit_uses_saved_override_or_agent_default() {
         let dir = tempfile::TempDir::new().unwrap();
         let home = dir.path();
@@ -686,6 +789,7 @@ mod tests {
             safe: false,
             codemax: false,
             code_mode: false,
+            unattended: false,
         };
         let limit = |s: &Settings| {
             compose(s, &session, home, None)
@@ -769,6 +873,7 @@ mod tests {
             safe: false,
             codemax: false,
             code_mode: true,
+            unattended: false,
         };
         let built = compose(&s, &session, dir, None).unwrap();
         let p = &built.effective;
@@ -863,6 +968,7 @@ mod tests {
             safe: true,
             codemax: false,
             code_mode: false,
+            unattended: false,
         };
         s.apply(
             Change {
@@ -896,6 +1002,7 @@ mod tests {
             safe: false,
             codemax: false,
             code_mode: true,
+            unattended: false,
         };
         // The deciding helper, with dirs that surely lack the patch.
         assert_eq!(code_mode_patch(&s, &[home.path().join("patches")]), None);
@@ -951,6 +1058,7 @@ config = { threshold = 0.75, model_limits = { "a/m" = 5000 } }
             safe: false,
             codemax: false,
             code_mode: false,
+            unattended: false,
         };
         let built = compose(&s, &session, dir, None).unwrap();
         assert_eq!(
@@ -1107,6 +1215,7 @@ config = { models = ["claude-plan/claude-opus-5-5", "commandcode/x"] }
             safe: false,
             codemax: false,
             code_mode: false,
+            unattended: false,
         };
         let built = compose(&s, &session, dir, None).unwrap();
         assert!(
@@ -1146,6 +1255,7 @@ config = { models = ["claude-plan/claude-opus-5-5", "commandcode/x"] }
             safe: false,
             codemax: false,
             code_mode: false,
+            unattended: false,
         };
         let built = compose(&s, &session, dir, None).unwrap();
         assert_eq!(

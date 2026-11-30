@@ -190,3 +190,382 @@ async fn the_main_session_starts_a_session_and_follows_up_when_it_is_done() {
     assert_eq!(child_info.doing, None);
     daemon.shutdown().await;
 }
+
+/// The loop config of session `id`'s composed profile, and its settings.
+fn loop_and_settings(home: &Path, id: &str) -> (serde_json::Value, serde_json::Value) {
+    let dir = home.join("sessions").join(id);
+    let profile: toml::Table = std::fs::read_to_string(dir.join("profile.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let profile = serde_json::to_value(profile).unwrap();
+    let config = profile["plugin"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["slot"] == "loop")
+        .unwrap()["config"]
+        .clone();
+    let settings: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+    (config, settings)
+}
+
+/// A background child (`notify: false, child: true`, as `sessions@1` starts
+/// pipeline stages and reviews) is unattended: its loop's continue ask times
+/// out after 300 s. A watched child and a plain session wait for the person.
+#[tokio::test(flavor = "multi_thread")]
+async fn unattended_children_get_a_continue_timeout() {
+    let home = TempDir::new().unwrap();
+    let profile = main_profile(home.path());
+    let project = workspace("sample-repo");
+    script(
+        project.path(),
+        json!([{ "text": "Done." }, { "text": "Done." }]),
+    );
+    let start = |title: &str, notify: bool| {
+        json!({ "name": "sessions.start",
+                "input": { "workspace": project.path(), "task": "Look around", "title": title,
+                           "profile": profile, "notify": notify, "child": true } })
+    };
+    script(
+        &home.path().join("main"),
+        json!([
+            { "text": "Starting two.", "tool_calls": [start("background", false), start("watched", true)] },
+            { "text": "Started." },
+            { "text": "Noted." },
+            { "text": "Noted." },
+        ]),
+    );
+    let socket = home.path().join("d.sock");
+    let daemon = Daemon::serve(ServeOptions {
+        config: DaemonConfig {
+            home: home.path().to_owned(),
+            token: TOKEN.to_owned(),
+            redaction_key: Some([9; 32]),
+            safe: false,
+            credentials: None,
+        },
+        socket: Some(socket.clone()),
+        websocket: false,
+        write_runtime_info: false,
+    })
+    .await
+    .unwrap();
+    let (client, mut notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
+    let main = client
+        .call(proto::SessionMain {
+            profile: Some(profile.clone()),
+        })
+        .await
+        .unwrap();
+    let id = main.session_id;
+    attach(&client, &id).await;
+    client
+        .call(proto::TurnSubmit {
+            session_id: id.clone(),
+            text: "Start two sessions.".into(),
+            images: Vec::new(),
+            when: None,
+        })
+        .await
+        .unwrap();
+    let events = until(&mut notices, |e| e.topic == "session.turn.finished").await;
+    let started: Vec<String> = events
+        .iter()
+        .filter(|e| e.topic == "orchestrator.delegated")
+        .map(|e| e.payload["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(started.len(), 2, "both sessions start");
+
+    let (config, settings) = loop_and_settings(home.path(), &started[0]);
+    assert_eq!(settings["unattended"], true);
+    assert_eq!(config["continue_timeout_s"], 300);
+    assert_eq!(config["max_steps"], 12);
+    let (config, settings) = loop_and_settings(home.path(), &started[1]);
+    assert!(settings.get("unattended").is_none(), "{settings}");
+    assert!(config.get("continue_timeout_s").is_none(), "{config}");
+
+    let plain = client
+        .call(proto::SessionCreate {
+            profile: profile.clone(),
+            workspace: project.path().to_owned(),
+            env: Default::default(),
+            title: None,
+            patches: Vec::new(),
+            safe: false,
+            agent: None,
+            codemax: None,
+            code_mode: None,
+        })
+        .await
+        .unwrap();
+    let (config, settings) = loop_and_settings(home.path(), &plain.session_id);
+    assert!(settings.get("unattended").is_none(), "{settings}");
+    assert!(config.get("continue_timeout_s").is_none(), "{config}");
+    daemon.shutdown().await;
+}
+
+// ---- a paused child's "Continue?" ------------------------------------------
+
+/// The main profile with a loop that stops after one step and gives up on
+/// its continue ask after a second (as an unattended child's would after 300).
+fn paused_profile(home: &Path) -> PathBuf {
+    let base = mock_profile(home);
+    let text = std::fs::read_to_string(&base)
+        .unwrap()
+        .replace("max_steps = 12", "max_steps = 1, continue_timeout_s = 1");
+    let short = home.join("short-loop.toml");
+    std::fs::write(&short, text).unwrap();
+    let patch = home.join("main.patch.toml");
+    std::fs::write(
+        &patch,
+        concat!(
+            "[[plugin]]\nslot = \"orchestrator\"\nnative = \"orchestrator\"\n\n",
+            "[[plugin]]\nslot = \"policy\"\nconfig = { default = \"allow\", rules = [] }\n",
+        ),
+    )
+    .unwrap();
+    let composed = pdh_daemon::profile::compose(&short, home, &[patch]).unwrap();
+    let out = home.join("paused-profile.toml");
+    std::fs::write(&out, toml::to_string(&composed.profile).unwrap()).unwrap();
+    out
+}
+
+/// Notices until `stop` (on the event's session and the event).
+async fn until_in(notices: &mut Notices, stop: impl Fn(&str, &Event) -> bool) -> Vec<Event> {
+    let mut out = Vec::new();
+    loop {
+        let Ok(notice) = tokio::time::timeout(Duration::from_secs(60), notices.recv()).await else {
+            let seen: Vec<String> = out
+                .iter()
+                .map(|e: &Event| {
+                    format!("{} {}", e.topic, e.payload)
+                        .chars()
+                        .take(200)
+                        .collect()
+                })
+                .collect();
+            panic!("timed out; saw:\n{}", seen.join("\n"));
+        };
+        if let Notice::Event { session_id, event } = notice.expect("connection closed") {
+            let done = stop(&session_id, &event);
+            out.push(*event);
+            if done {
+                return out;
+            }
+        }
+    }
+}
+
+async fn serve(home: &Path) -> (Daemon, Client, Notices) {
+    let socket = home.join("d.sock");
+    let daemon = Daemon::serve(ServeOptions {
+        config: DaemonConfig {
+            home: home.to_owned(),
+            token: TOKEN.to_owned(),
+            redaction_key: Some([9; 32]),
+            safe: false,
+            credentials: None,
+        },
+        socket: Some(socket.clone()),
+        websocket: false,
+        write_runtime_info: false,
+    })
+    .await
+    .unwrap();
+    let (client, notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
+    (daemon, client, notices)
+}
+
+/// A background child whose turn paused at its one step: the daemon, the
+/// child's id and its open offer's call id. The child's script then answers
+/// "Done after continuing.".
+async fn a_paused_child(home: &Path, project: &Path) -> (Daemon, Client, Notices, String, String) {
+    let profile = paused_profile(home);
+    script(
+        project,
+        json!([
+            { "text": "Looking.", "tool_calls": [{ "name": "fs.read", "input": { "path": "README.md" } }] },
+            { "text": "Done after continuing." },
+        ]),
+    );
+    script(
+        &home.join("main"),
+        json!([
+            { "text": "Starting one.", "tool_calls": [{ "name": "sessions.start",
+              "input": { "workspace": project, "task": "Look around", "title": "background",
+                         "profile": profile, "notify": false, "child": true } }] },
+            { "text": "Started." },
+        ]),
+    );
+    let (daemon, client, mut notices) = serve(home).await;
+    let main = client
+        .call(proto::SessionMain {
+            profile: Some(main_profile(home)),
+        })
+        .await
+        .unwrap();
+    attach(&client, &main.session_id).await;
+    client
+        .call(proto::TurnSubmit {
+            session_id: main.session_id.clone(),
+            text: "Start one.".into(),
+            images: Vec::new(),
+            when: None,
+        })
+        .await
+        .unwrap();
+    let events = until(&mut notices, |e| e.topic == "session.turn.finished").await;
+    let child = events
+        .iter()
+        .find(|e| e.topic == "orchestrator.delegated")
+        .unwrap()
+        .payload["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    attach(&client, &child).await;
+    let events = until_in(&mut notices, |s, e| {
+        s == child && e.topic == "tool.call.approval.requested" && e.payload["later"] == true
+    })
+    .await;
+    let paused = events
+        .iter()
+        .find(|e| e.topic == "session.turn.incomplete")
+        .expect("the turn ended");
+    assert_eq!(paused.payload["paused"], true, "{}", paused.payload);
+    let offer = &events.last().unwrap().payload;
+    assert_eq!(offer["name"], "loop.continue");
+    assert_eq!(offer["guarded"], true);
+    assert_eq!(offer["input"]["steps"], 1);
+    assert_eq!(
+        offer["reason"],
+        "Paused at 1 steps while you were away. Continue this task for up to 1 more steps?"
+    );
+    let call_id = offer["call_id"].as_str().unwrap().to_owned();
+    assert!(call_id.ends_with("-later"), "{call_id}");
+    (daemon, client, notices, child, call_id)
+}
+
+/// The child's open approvals, as a client attaching now sees them.
+async fn pending_in(home: &Path, id: &str) -> Vec<proto::PendingApproval> {
+    let (other, _notices) = Client::connect(&home.join("d.sock"), TOKEN, "look")
+        .await
+        .unwrap();
+    other
+        .call(proto::SessionAttach {
+            session_id: id.into(),
+            topics: vec!["session.turn.*".into()],
+            from_seq: None,
+            compact: false,
+            env: Default::default(),
+        })
+        .await
+        .unwrap()
+        .pending_approvals
+}
+
+/// A background child that paused at max_steps (its continue ask timed
+/// out) leaves a `later` "Continue?" open; yes continues the same session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_child_waits_for_you_and_yes_continues_it() {
+    let home = TempDir::new().unwrap();
+    let project = workspace("sample-repo");
+    let (daemon, client, mut notices, child, call_id) =
+        a_paused_child(home.path(), project.path()).await;
+    let pending = pending_in(home.path(), &child).await;
+    assert!(
+        pending
+            .iter()
+            .any(|p| p.call_id == call_id && p.guarded && p.name == "loop.continue"),
+        "{pending:?}"
+    );
+    client
+        .call(proto::ApprovalRespond {
+            session_id: child.clone(),
+            call_id: call_id.clone(),
+            approved: true,
+            stop: false,
+        })
+        .await
+        .unwrap();
+    let events = until_in(&mut notices, |s, e| {
+        s == child && e.topic.starts_with("session.turn.") && e.topic != "session.turn.started"
+    })
+    .await;
+    let asked = events
+        .iter()
+        .find(|e| e.topic == "session.user")
+        .expect("a continuation turn");
+    assert_eq!(
+        asked.payload["text"],
+        "Continue the task from where you stopped; you have 1 more steps."
+    );
+    let last = events.last().unwrap();
+    assert_eq!(last.topic, "session.turn.finished", "{}", last.payload);
+    let answer = events
+        .iter()
+        .rev()
+        .find(|e| e.topic == "session.assistant")
+        .unwrap();
+    assert_eq!(answer.payload["text"], "Done after continuing.");
+    assert!(pending_in(home.path(), &child).await.is_empty());
+    daemon.shutdown().await;
+}
+
+/// The offer is still open after a daemon restart; no ends it, and nothing
+/// continues.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_child_keeps_its_offer_across_a_restart_and_no_ends_it() {
+    let home = TempDir::new().unwrap();
+    let project = workspace("sample-repo");
+    let (daemon, client, notices, child, call_id) =
+        a_paused_child(home.path(), project.path()).await;
+    drop((client, notices));
+    daemon.shutdown().await;
+
+    let (daemon, client, mut notices) = serve(home.path()).await;
+    let attached = client
+        .call(proto::SessionAttach {
+            session_id: child.clone(),
+            topics: Vec::new(),
+            from_seq: None,
+            compact: false,
+            env: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        attached
+            .pending_approvals
+            .iter()
+            .any(|p| p.call_id == call_id && p.guarded),
+        "{:?}",
+        attached.pending_approvals
+    );
+    client
+        .call(proto::ApprovalRespond {
+            session_id: child.clone(),
+            call_id: call_id.clone(),
+            approved: false,
+            stop: false,
+        })
+        .await
+        .unwrap();
+    until_in(&mut notices, |s, e| {
+        s == child
+            && e.topic == "tool.call.approval.resolved"
+            && e.payload["call_id"] == call_id.as_str()
+    })
+    .await;
+    // No continuation turn.
+    let more = tokio::time::timeout(
+        Duration::from_secs(2),
+        until_in(&mut notices, |s, e| s == child && e.topic == "session.user"),
+    )
+    .await;
+    assert!(more.is_err(), "no turn after a no");
+    assert!(pending_in(home.path(), &child).await.is_empty());
+    daemon.shutdown().await;
+}

@@ -348,6 +348,69 @@ async fn ask_then_reject_denies() {
 }
 
 impl Rig {
+    async fn ask(&self, call_id: &str, extra: Value) -> Value {
+        let ctx = self.ctx.lock().unwrap().clone().unwrap();
+        let registry = ctx.inject(&svc("tool-registry@1")).unwrap().unwrap();
+        let mut args =
+            json!({ "call_id": call_id, "name": "loop.continue", "input": {}, "reason": "more?" });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        registry.call("ask", args).await.unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_that_times_out_answers_timed_out() {
+    let rig = rig().await;
+    let out = rig.ask("a1", json!({ "timeout_s": 1 })).await;
+    assert_eq!(out, json!({ "approved": false, "timed_out": true }));
+    rig.kernel.flush_log().unwrap();
+    let resolved = pdh_log::Reader::open(&rig.path)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|e| e.topic == "tool.call.approval.resolved" && e.payload["call_id"] == "a1")
+        .unwrap();
+    assert_eq!(resolved.payload["timed_out"], true);
+    assert_eq!(resolved.payload["approved"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn answered_ask_is_not_timed_out() {
+    let rig = rig().await;
+    answer_approvals(&rig.kernel, false);
+    let out = rig.ask("a2", json!({ "timeout_s": 30 })).await;
+    assert_eq!(out, json!({ "approved": false }));
+    answer_approvals(&rig.kernel, true);
+    let out = rig.ask("a3", json!({})).await;
+    assert_eq!(out, json!({ "approved": true }));
+}
+
+/// Auto mode: the registry approves a loop's continue ask without asking
+/// (no approval request); other asks still wait for a person.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_continue_approves_loop_continue_without_asking() {
+    let rig = rig_with_config(json!({ "auto_continue": true })).await;
+    let out = rig.ask("a4", json!({ "guarded": true })).await;
+    assert_eq!(out, json!({ "approved": true, "auto": true }));
+    rig.kernel.flush_log().unwrap();
+    assert!(
+        !pdh_log::Reader::open(&rig.path)
+            .unwrap()
+            .map(Result::unwrap)
+            .any(|e| e.topic == "tool.call.approval.requested"),
+        "nobody is asked"
+    );
+    let out = rig
+        .ask("a5", json!({ "name": "budget.extend", "timeout_s": 1 }))
+        .await;
+    assert_eq!(out, json!({ "approved": false, "timed_out": true }));
+    let plain = rig_with_config(json!({})).await;
+    let out = plain.ask("a6", json!({ "timeout_s": 1 })).await;
+    assert_eq!(out, json!({ "approved": false, "timed_out": true }));
+}
+
+impl Rig {
     /// Like `lifecycle`, but the resolution comes from outside (a UI), so
     /// only the registry's own records are cause-checked.
     fn lifecycle_unchecked(&self, call_id: &str) -> Vec<String> {

@@ -54,10 +54,11 @@ Status: accepted (2026-11-23). Phase 2 of `ROADMAP.md`.
    - `pipeline.stage.started` and `pipeline.stage.finished` (with `status` and `result`);
    - `pipeline.stage.retry` and `pipeline.stage.reset`;
    - `pipeline.gate.waiting` and `pipeline.gate.resolved`;
+   - `pipeline.stage.waiting {run, stage, item, session, reason, steps, pause}`: the stage's session paused at `max_steps` (`sessions@1.wait` said `paused`, ADR 0026). The stage shows ⏸ and the run card says "Waiting for you: continue `<stage>` (paused at N steps)". It then waits (`wait {paused}`, looking again every 10 s) with its stage and run deadlines stopped (`pipeline.cancel` still stops it): a yes logs `pipeline.stage.resumed {run, stage, item, session, pause}` once the continuation is under way (the stage is `running` again), and the stage's deadline goes on with the time it had left, as does the run's (the run's `limits.minutes` excludes the time any of its stages spent paused, folded from the `waiting`/`resumed`/`finished` events' times, so a pause across a restart counts too; a resumed run's clock starts again); the stage completes with the continuation's answer. A no fails it as `incomplete` (retryable). A **review stage** whose review paused (`tasks@1.check` gives `review.paused`) does the same on the reviewer's session instead of failing (no on_fail loop), then checks again, which takes up that reviewer's verdict (ADR 0026). Added 2026-11-29;
    - `pipeline.run.finished` and `pipeline.run.cancelled`.
 
    `Runs` folds those events live and on mount. A stage the log says is done is never done again.
-   - **On a restart,** an agent or implement stage waits on its session again, a gate asks again, and a check runs again.
+   - **On a restart,** an agent or implement stage (also one `waiting` on a paused session) waits on its session again, a gate asks again, and a check runs again.
    - **A resumed run** first waits for the session's services to mount.
 7. **Starting and seeing runs:**
    - **Tools:** `pipeline.list`, `pipeline.run {name | definition, input, repo?}`, `pipeline.status` and `pipeline.cancel`. Main's policy allows `list`, `status` and `run`.
