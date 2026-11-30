@@ -1344,6 +1344,22 @@ pub struct SpendBucket {
     /// as $0 in `dollars`).
     #[serde(default)]
     pub unpriced: u64,
+    /// The period's spend per model, most dollars first (then tokens).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<SpendModel>,
+}
+
+/// One model's share of a [`SpendBucket`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpendModel {
+    /// The model id (the provider when the call named no model).
+    pub model: String,
+    pub provider: String,
+    /// Unpriced calls count as $0.
+    pub dollars: f64,
+    /// Input plus output tokens.
+    pub tokens: u64,
+    pub calls: u64,
 }
 
 /// What `spend.summary` answers. Lists are oldest first and end with the

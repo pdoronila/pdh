@@ -408,6 +408,8 @@ pub struct Root {
     pub(crate) spend: Option<Result<proto::SpendSummary, String>>,
     pub(crate) spend_open: bool,
     pub(crate) spend_range: crate::layout::SpendRange,
+    /// A bar picked in the spend chart (its index in the range), or the current period.
+    pub(crate) spend_pick: Option<usize>,
     /// The last status changes, newest first, and whether the footer's
     /// drawer shows them.
     pub(crate) status_log: std::collections::VecDeque<(String, chrono::DateTime<chrono::Local>)>,
@@ -585,6 +587,7 @@ impl Root {
             spend: None,
             spend_open: false,
             spend_range: Default::default(),
+            spend_pick: None,
             status_log: Default::default(),
             drawer_open: false,
             motions,
@@ -6009,6 +6012,7 @@ mod tests {
             dollars,
             tokens: 1200,
             calls: 3,
+            models: vec![],
         };
         proto::SpendSummary {
             today: b("2026-11-27", "Fri 27", 1.25),
@@ -6030,6 +6034,93 @@ mod tests {
             avg_month: 45.6,
             since: Some("2026-11-01".into()),
         }
+    }
+
+    #[gpui::test]
+    fn the_spend_popup_breaks_the_period_down_by_model(cx: &mut TestAppContext) {
+        let m = |model: &str, dollars: f64| proto::SpendModel {
+            model: model.into(),
+            provider: "anthropic".into(),
+            dollars,
+            tokens: 100,
+            calls: 1,
+        };
+        let mut s = spend_summary();
+        s.today.models = vec![m("claude-opus-5-5", 1.0), m("claude-sonnet-5", 0.25)];
+        s.days[4] = s.today.clone();
+        s.days[0].models = vec![m("glm-5", 4.0)];
+        s.weeks[3].models = vec![
+            m("claude-opus-5-5", 3.0),
+            m("claude-sonnet-5", 1.5),
+            m("glm-5", 0.5),
+        ];
+        let (h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.receive(Update::Spend(Ok(s)), cx);
+            root.spend_open = true;
+            cx.notify();
+        });
+        paint(cx);
+        paint(cx);
+        let rows = |cx: &mut VisualTestContext| {
+            (0..8)
+                .filter(|i| {
+                    let id = format!("spend-model-{i}");
+                    cx.debug_bounds(Box::leak(id.into_boxed_str())).is_some()
+                })
+                .count()
+        };
+        let width = |cx: &mut VisualTestContext, i: usize| {
+            let id = format!("spend-model-seg-{i}");
+            bounds(cx, Box::leak(id.into_boxed_str())).size.width
+        };
+        // Under the chart, inside the popup: today's two models.
+        let popup = bounds(cx, "spend-popup");
+        let section = bounds(cx, "spend-models");
+        assert!(inside(section, popup), "in the popup");
+        assert!(
+            section.origin.y
+                >= bounds(cx, "spend-chart").origin.y + bounds(cx, "spend-chart").size.height
+        );
+        assert!(inside(bounds(cx, "spend-models-bar"), section));
+        assert_eq!(rows(cx), 2);
+        let bar = bounds(cx, "spend-models-bar").size.width;
+        let (w0, w1) = (width(cx, 0), width(cx, 1));
+        assert!(w0 > w1, "most dollars first: {w0:?} {w1:?}");
+        assert!(
+            (f32::from(w0) - f32::from(bar) * 0.8).abs() < 1.5,
+            "$1 of $1.25"
+        );
+        // Weekly: this week's three models.
+        click(cx, "spend-range-weekly");
+        paint(cx);
+        assert_eq!(rows(cx), 3);
+        let (w0, w1, w2) = (width(cx, 0), width(cx, 1), width(cx, 2));
+        assert!(w0 > w1 && w1 > w2, "{w0:?} {w1:?} {w2:?}");
+        // Daily again, and a click on Monday's bar: Monday's one model.
+        click(cx, "spend-range-daily");
+        paint(cx);
+        click(cx, "spend-bar-daily-0");
+        paint(cx);
+        // (GPUI keeps the debug bounds of rows no longer drawn: compare
+        // widths and heights, which each frame redraws.)
+        assert_eq!(h.root.read_with(cx, |r, _| r.spend_pick), Some(0));
+        let one_model = bounds(cx, "spend-models").size.height;
+        assert!((f32::from(width(cx, 0)) - f32::from(bar)).abs() < 1.5);
+        // Clicking it again goes back to today.
+        click(cx, "spend-bar-daily-0");
+        paint(cx);
+        assert_eq!(h.root.read_with(cx, |r, _| r.spend_pick), None);
+        assert!((f32::from(width(cx, 0)) - f32::from(bar) * 0.8).abs() < 1.5);
+        assert!(bounds(cx, "spend-models").size.height > one_model);
+        // A day without calls says so: no bar, no rows.
+        click(cx, "spend-bar-daily-2");
+        paint(cx);
+        assert_eq!(h.root.read_with(cx, |r, _| r.spend_pick), Some(2));
+        assert!(bounds(cx, "spend-models").size.height < one_model);
+        // The range switch forgets the pick.
+        click(cx, "spend-range-monthly");
+        assert_eq!(h.root.read_with(cx, |r, _| r.spend_pick), None);
     }
 
     #[gpui::test]

@@ -53,11 +53,13 @@ The Plan tab (`pdh.plan`'s `main` view) shows when its tree has a plan, which is
   ```text
   { today: Bucket, days: [Bucket; 5], weeks: [Bucket; 4], months: [Bucket; 4],
     avg_day, avg_week, avg_month: f64, since: Option<date> }
-  Bucket { start: "YYYY-MM-DD", label: String, dollars: f64, tokens: u64, calls: u64 }
+  Bucket { start: "YYYY-MM-DD", label: String, dollars: f64, tokens: u64, calls: u64,
+           models: [{ model, provider, dollars, tokens, calls }] }
   ```
   Days, weeks and months are local time. A week starts on Monday and a month on the 1st. Each list is oldest first and ends with the current period. The averages are total dollars divided by the number of days from the first recorded spend to today (at most 90 days back), times 1, 7 and 365.25/12. `since` is that first day.
 - **Client.** The bridge asks on connect, every 30 s, and when the chip is clicked (`Cmd::Spend` → `Update::Spend`). A daemon without the method answers "method not found"; the chip then reads "$— Today" and the popup says the daemon is too old. `PROTOCOL_VERSION` doesn't change, because adding a method is compatible.
 - **Popup.** Clicking the chip shows the average per day, week and month; a Daily / Weekly / Monthly switch (5 days, 4 weeks, 4 months); one bar chart of dollars for the chosen range, with each bar labelled and its value on hover; and the tokens for the period. It is drawn with plain divs, with no chart library.
+- **By model (amendment 2026-11-30).** The index also keeps each day's totals per model (keyed by the model id, or the provider when a call names none), and every `Bucket` carries `models` (`#[serde(default, skip_serializing_if = "Vec::is_empty")]`): the period's dollars, tokens and calls per model, most dollars first, then tokens. Unpriced calls add $0 to their model but still count as calls. Under the chart the popup shows "Models · <period>" for the current period (today, this week, this month) or a bar picked in the chart (click a bar to pick it, click it again or switch the range to go back): one stacked bar (`spend-models-bar`, segments `spend-model-seg-<i>`) of each model's share of the dollars (of the tokens when the period cost $0), and one row per model (`spend-model-<i>`: colour dot, model, share, dollars; tooltip provider · tokens · calls), or "No model calls in this period.". Colours come by rank from `theme::series` (accent, green, purple, yellow, blue, red, then dim). The popup scrolls past 620 px.
 
 ### 5. Status history and drawer
 `Root` keeps the last 8 distinct status texts with their times (`status_log`). Each `receive` and each render records `status` if it changed. Clicking the footer's status text slides a drawer up from the footer, newest first, scrollable. It closes on a second click, on Esc, or when clicking outside it.

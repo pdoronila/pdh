@@ -35,6 +35,19 @@ pub fn yellow() -> Hsla {
 pub fn purple() -> Hsla {
     rgb(0xc678dd).into()
 }
+/// The colour of the `i`th series in a chart (by rank): six distinct colours,
+/// then dim for the rest.
+pub fn series(i: usize) -> Hsla {
+    match i {
+        0 => accent(),
+        1 => green(),
+        2 => purple(),
+        3 => yellow(),
+        4 => blue(),
+        5 => red(),
+        _ => dim(),
+    }
+}
 pub fn code_bg() -> Hsla {
     rgb(0x16171a).into()
 }

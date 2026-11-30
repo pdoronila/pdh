@@ -1887,25 +1887,51 @@ async fn spend_summary_sums_model_cost_across_sessions() {
         (5, 4, 4)
     );
     let now = chrono::Utc::now();
-    let line = |seq: u64, dollars: f64| {
+    let line = |seq: u64, model: &str, dollars: f64| {
         format!(
             "{}\n",
             json!({ "seq": seq, "ts": now, "topic": "model.cost",
-                    "payload": { "dollars": dollars, "usage": { "input_tokens": 40, "output_tokens": 2 } } })
+                    "payload": { "provider": "anthropic", "model": model, "dollars": dollars,
+                                 "usage": { "input_tokens": 40, "output_tokens": 2 } } })
         )
     };
-    for (id, dollars) in [
-        ("01a00000-0000-7000-8000-000000000001", 0.5),
-        ("01a00000-0000-7000-8000-000000000002", 0.25),
+    for (id, model, dollars) in [
+        (
+            "01a00000-0000-7000-8000-000000000001",
+            "claude-sonnet-5",
+            0.25,
+        ),
+        (
+            "01a00000-0000-7000-8000-000000000002",
+            "claude-opus-5-5",
+            0.5,
+        ),
     ] {
         let dir = h.home.path().join("sessions").join(id);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("session.jsonl"), line(1, dollars)).unwrap();
+        std::fs::write(dir.join("session.jsonl"), line(1, model, dollars)).unwrap();
     }
     let s = client.call(proto::SpendSummaryParams {}).await.unwrap();
     assert_eq!(s.today.dollars, 0.75);
     assert_eq!(s.today.tokens, 84);
     assert_eq!(s.today.calls, 2);
+    assert_eq!(
+        s.today
+            .models
+            .iter()
+            .map(|m| (
+                m.model.as_str(),
+                m.provider.as_str(),
+                m.dollars,
+                m.tokens,
+                m.calls
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("claude-opus-5-5", "anthropic", 0.5, 42, 1),
+            ("claude-sonnet-5", "anthropic", 0.25, 42, 1)
+        ]
+    );
     assert_eq!(s.days.last().unwrap(), &s.today);
     assert!((s.avg_day - 0.75).abs() < 1e-9, "one day of history: {s:?}");
     // A log that grows is read on the next call.
@@ -1914,9 +1940,10 @@ async fn spend_summary_sums_model_cost_across_sessions() {
         .path()
         .join("sessions/01a00000-0000-7000-8000-000000000001/session.jsonl");
     let mut text = std::fs::read_to_string(&log).unwrap();
-    text.push_str(&line(2, 1.0));
+    text.push_str(&line(2, "claude-sonnet-5", 1.0));
     std::fs::write(&log, text).unwrap();
     let s = client.call(proto::SpendSummaryParams {}).await.unwrap();
     assert_eq!(s.today.dollars, 1.75);
+    assert_eq!(s.today.models[0].model, "claude-sonnet-5");
     h.stop().await;
 }

@@ -566,7 +566,8 @@ impl Root {
             }))
     }
 
-    /// The spend popup: averages, the range switch and one bar chart.
+    /// The spend popup: averages, the range switch, one bar chart and the
+    /// picked period's spend by model.
     pub(crate) fn spend_popup(&self, p: f32, cx: &mut Context<Self>) -> AnyElement {
         const WIDTH: f32 = 380.;
         const CHART: f32 = 110.;
@@ -580,6 +581,8 @@ impl Root {
             .top(px(HEADER_H + 4. + rise))
             .left(px(left + WIDTH * (1. - scale) / 2.))
             .w(px(WIDTH * scale))
+            .max_h(px(620.))
+            .overflow_y_scroll()
             .opacity(opacity)
             .p_3()
             .rounded_lg()
@@ -709,6 +712,7 @@ impl Root {
                         .child(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.spend_range = range;
+                            this.spend_pick = None;
                             cx.notify();
                         }))
                 }),
@@ -724,6 +728,11 @@ impl Root {
             SpendRange::Weekly => "weekly",
             SpendRange::Monthly => "monthly",
         };
+        // The picked bar, or the current period (the last bar).
+        let picked = self
+            .spend_pick
+            .filter(|i| *i < bars.len())
+            .unwrap_or(bars.len().saturating_sub(1));
         let chart = div()
             .id("spend-chart")
             .debug_selector(|| "spend-chart".into())
@@ -737,11 +746,12 @@ impl Root {
                 } else {
                     0.
                 };
-                let last = i + 1 == bars.len();
+                let last = i == picked;
                 let id = format!("spend-bar-{}-{i}", range_name);
                 div()
                     .id(SharedString::from(id.clone()))
                     .debug_selector(move || id)
+                    .cursor_pointer()
                     .flex_1()
                     .h_full()
                     .flex()
@@ -797,9 +807,132 @@ impl Root {
                         };
                         move |_, cx| cx.new(|_| tip.clone()).into()
                     })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.spend_pick = if i == picked { None } else { Some(i) };
+                        cx.notify();
+                    }))
             }));
-        card.child(switch).child(chart).into_any_element()
+        let models = bars.get(picked).map(|b| {
+            let label = if self.spend_pick.is_some_and(|i| i < bars.len()) {
+                b.label.clone()
+            } else {
+                match self.spend_range {
+                    SpendRange::Daily => "today",
+                    SpendRange::Weekly => "this week",
+                    SpendRange::Monthly => "this month",
+                }
+                .to_owned()
+            };
+            model_breakdown(b, &label)
+        });
+        card.child(switch)
+            .child(chart)
+            .children(models)
+            .into_any_element()
     }
+}
+
+/// Each model's share of `b`: by dollars, or by tokens when the period
+/// cost $0 (then evenly when it had no tokens either).
+fn model_shares(b: &proto::SpendBucket) -> Vec<f32> {
+    let dollars: f64 = b.models.iter().map(|m| m.dollars).sum();
+    let tokens: u64 = b.models.iter().map(|m| m.tokens).sum();
+    b.models
+        .iter()
+        .map(|m| {
+            if dollars > 0. {
+                (m.dollars / dollars) as f32
+            } else if tokens > 0 {
+                m.tokens as f32 / tokens as f32
+            } else {
+                1. / b.models.len() as f32
+            }
+        })
+        .collect()
+}
+
+/// The popup's section under the chart: a stacked share bar and one row
+/// per model, coloured by rank.
+fn model_breakdown(b: &proto::SpendBucket, label: &str) -> AnyElement {
+    let section = div()
+        .id("spend-models")
+        .debug_selector(|| "spend-models".into())
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::dim())
+                .child(format!("Models · {label}")),
+        );
+    if b.models.is_empty() {
+        return section
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::dim())
+                    .child("No model calls in this period."),
+            )
+            .into_any_element();
+    }
+    let shares = model_shares(b);
+    let bar = div()
+        .id("spend-models-bar")
+        .debug_selector(|| "spend-models-bar".into())
+        .flex()
+        .w_full()
+        .h(px(8.))
+        .rounded_sm()
+        .overflow_hidden()
+        .bg(theme::surface())
+        .children(shares.iter().enumerate().map(|(i, s)| {
+            let id = format!("spend-model-seg-{i}");
+            div()
+                .debug_selector(move || id)
+                .flex_none()
+                .h_full()
+                .w(gpui::relative(*s))
+                .bg(theme::series(i))
+        }));
+    let rows = b.models.iter().zip(&shares).enumerate().map(|(i, (m, s))| {
+        let id = format!("spend-model-{i}");
+        let tip = crate::dialog::Tip {
+            text: m.model.clone().into(),
+            detail: Some(
+                format!(
+                    "{} · {} tokens · {} calls",
+                    m.provider,
+                    tokens(m.tokens),
+                    m.calls
+                )
+                .into(),
+            ),
+        };
+        div()
+            .id(SharedString::from(id.clone()))
+            .debug_selector(move || id)
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .child(div().size(px(8.)).rounded_full().bg(theme::series(i)))
+            .child(div().flex_1().truncate().child(m.model.clone()))
+            .child(
+                div()
+                    .text_color(theme::dim())
+                    .child(format!("{:.0}%", s * 100.)),
+            )
+            .child(
+                div()
+                    .w(px(56.))
+                    .flex()
+                    .justify_end()
+                    .child(money(m.dollars)),
+            )
+            .tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
+    });
+    section.child(bar).children(rows).into_any_element()
 }
 
 #[cfg(test)]
