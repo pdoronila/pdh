@@ -174,7 +174,9 @@ impl Running {
     fn start(self: &Arc<Self>, slot: &mut Option<JoinHandle<()>>, input: Value) -> u64 {
         // A new turn answers an open "Continue?" (the person moved on).
         for e in self.session.pending_approvals() {
-            if let Some(id) = e.payload["call_id"].as_str().filter(|id| later::is_later(id))
+            if let Some(id) = e.payload["call_id"]
+                .as_str()
+                .filter(|id| later::is_later(id))
                 && let Err(error) = self.session.dismiss(id, "a new turn started")
             {
                 tracing::warn!(%error, "dismissing a paused turn's offer");
@@ -756,7 +758,10 @@ async fn continue_when_approved(
     mut offers: HashMap<String, u64>,
 ) {
     while let Some(e) = events.recv().await {
-        let Some(id) = e.payload["call_id"].as_str().filter(|id| later::is_later(id)) else {
+        let Some(id) = e.payload["call_id"]
+            .as_str()
+            .filter(|id| later::is_later(id))
+        else {
             continue;
         };
         match e.topic.as_str() {
@@ -1756,7 +1761,11 @@ impl Sessions {
             }
             r.session.restore_pending(request);
         }
-        match r.session.kernel().subscribe("tool.call.approval.*", 1 << 10) {
+        match r
+            .session
+            .kernel()
+            .subscribe("tool.call.approval.*", 1 << 10)
+        {
             Ok(events) => {
                 tokio::spawn(continue_when_approved(Arc::downgrade(&r), events, offers));
             }
@@ -2632,12 +2641,13 @@ mod meta_tests {
                 .emit("session.turn.incomplete", paused.clone())
                 .unwrap();
             // Paused even before the offer is logged.
-            assert_eq!(super::logged_turn_end(kernel, path).unwrap()["status"], "paused");
+            assert_eq!(
+                super::logged_turn_end(kernel, path).unwrap()["status"],
+                "paused"
+            );
             let offer = super::later::offer(seq, &paused);
             let call_id = offer["call_id"].as_str().unwrap().to_owned();
-            kernel
-                .emit("tool.call.approval.requested", offer)
-                .unwrap();
+            kernel.emit("tool.call.approval.requested", offer).unwrap();
             (seq, call_id)
         };
         let kernel = pdh_kernel::KernelBuilder::new(&path).start().unwrap();
@@ -2645,13 +2655,25 @@ mod meta_tests {
         let (seq, call_id) = pause(&kernel, &path);
         let open = end();
         assert_eq!(
-            (open["status"].as_str(), open["pause"].as_u64(), open["text"].as_str()),
+            (
+                open["status"].as_str(),
+                open["pause"].as_u64(),
+                open["text"].as_str()
+            ),
             (Some("paused"), Some(seq), Some("half way"))
         );
-        assert!(open["reason"].as_str().unwrap().starts_with("Paused at 1 steps"));
+        assert!(
+            open["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("Paused at 1 steps")
+        );
         kernel.flush_log().unwrap();
         let (request, more) = super::open_offer(&path).unwrap();
-        assert_eq!((request.payload["call_id"].as_str(), more), (Some(call_id.as_str()), 1));
+        assert_eq!(
+            (request.payload["call_id"].as_str(), more),
+            (Some(call_id.as_str()), 1)
+        );
 
         // A no: incomplete, and nothing left to answer.
         let no = dir.path().join("no.jsonl");
@@ -2662,7 +2684,10 @@ mod meta_tests {
             json!({ "call_id": refused, "approved": false }),
         )
         .unwrap();
-        assert_eq!(super::logged_turn_end(&k2, &no).unwrap()["status"], "incomplete");
+        assert_eq!(
+            super::logged_turn_end(&k2, &no).unwrap()["status"],
+            "incomplete"
+        );
         assert!(super::open_offer(&no).is_none());
         k2.shutdown().await.unwrap();
 
@@ -2676,7 +2701,10 @@ mod meta_tests {
         assert_eq!(end(), json!({ "status": "continuing", "pause": seq }));
         assert!(super::open_offer(&path).is_none());
         kernel
-            .emit("session.user", json!({ "text": super::later::continuation(1) }))
+            .emit(
+                "session.user",
+                json!({ "text": super::later::continuation(1) }),
+            )
             .unwrap();
         kernel
             .emit("session.assistant", json!({ "text": "all done" }))

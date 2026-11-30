@@ -103,7 +103,9 @@ pub fn wants(topic: &str, payload: &Value) -> bool {
 
 /// The last turn's pause in `events` (`(seq, topic, payload)` in log
 /// order), if it ended paused and no turn started since.
-pub fn last_pause<'a>(events: impl IntoIterator<Item = (u64, &'a str, &'a Value)>) -> Option<Pause> {
+pub fn last_pause<'a>(
+    events: impl IntoIterator<Item = (u64, &'a str, &'a Value)>,
+) -> Option<Pause> {
     let mut last: Option<Pause> = None;
     for (seq, topic, payload) in events {
         match topic {

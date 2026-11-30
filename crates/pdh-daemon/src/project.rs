@@ -212,7 +212,10 @@ pub async fn review(
     let clock = std::time::Instant::now();
     let failed = |e: pdh_kernel::ServiceError| format!("the review failed: {e}");
     let mut ended = sessions
-        .call("wait", json!({ "id": session, "timeout_s": total.as_secs() }))
+        .call(
+            "wait",
+            json!({ "id": session, "timeout_s": total.as_secs() }),
+        )
         .await
         .map_err(failed)?;
     // Paused at max_steps (nobody answered its continue ask): its question
@@ -386,7 +389,10 @@ mod tests {
     fn a_paused_review_is_pending_not_failed() {
         let paused = json!({ "status": "paused", "pause": 9, "text": "half way" });
         let v = review_outcome(&paused, "s1").unwrap();
-        assert_eq!((v["verdict"].as_str(), v["paused"].as_bool()), (Some("paused"), Some(true)));
+        assert_eq!(
+            (v["verdict"].as_str(), v["paused"].as_bool()),
+            (Some("paused"), Some(true))
+        );
         let why = blocked_by(&Review::default(), &v).unwrap();
         assert_eq!(
             why,
@@ -394,7 +400,10 @@ mod tests {
         );
         let done = json!({ "status": "finished", "text": "```json\n{\"verdict\":\"approve\",\"findings\":[]}\n```" });
         let v = review_outcome(&done, "s1").unwrap();
-        assert_eq!((v["verdict"].as_str(), v["session"].as_str()), (Some("approve"), Some("s1")));
+        assert_eq!(
+            (v["verdict"].as_str(), v["session"].as_str()),
+            (Some("approve"), Some("s1"))
+        );
         assert_eq!(blocked_by(&Review::default(), &v), None);
         // Refused (incomplete), or out of time: the review did not finish.
         let refused = json!({ "status": "incomplete", "error": "Stopped after 12 steps" });

@@ -339,7 +339,12 @@ async fn until_in(notices: &mut Notices, stop: impl Fn(&str, &Event) -> bool) ->
         let Ok(notice) = tokio::time::timeout(Duration::from_secs(60), notices.recv()).await else {
             let seen: Vec<String> = out
                 .iter()
-                .map(|e: &Event| format!("{} {}", e.topic, e.payload).chars().take(200).collect())
+                .map(|e: &Event| {
+                    format!("{} {}", e.topic, e.payload)
+                        .chars()
+                        .take(200)
+                        .collect()
+                })
                 .collect();
             panic!("timed out; saw:\n{}", seen.join("\n"));
         };
@@ -376,10 +381,7 @@ async fn serve(home: &Path) -> (Daemon, Client, Notices) {
 /// A background child whose turn paused at its one step: the daemon, the
 /// child's id and its open offer's call id. The child's script then answers
 /// "Done after continuing.".
-async fn a_paused_child(
-    home: &Path,
-    project: &Path,
-) -> (Daemon, Client, Notices, String, String) {
+async fn a_paused_child(home: &Path, project: &Path) -> (Daemon, Client, Notices, String, String) {
     let profile = paused_profile(home);
     script(
         project,
@@ -448,7 +450,9 @@ async fn a_paused_child(
 
 /// The child's open approvals, as a client attaching now sees them.
 async fn pending_in(home: &Path, id: &str) -> Vec<proto::PendingApproval> {
-    let (other, _notices) = Client::connect(&home.join("d.sock"), TOKEN, "look").await.unwrap();
+    let (other, _notices) = Client::connect(&home.join("d.sock"), TOKEN, "look")
+        .await
+        .unwrap();
     other
         .call(proto::SessionAttach {
             session_id: id.into(),
@@ -472,7 +476,9 @@ async fn a_paused_child_waits_for_you_and_yes_continues_it() {
         a_paused_child(home.path(), project.path()).await;
     let pending = pending_in(home.path(), &child).await;
     assert!(
-        pending.iter().any(|p| p.call_id == call_id && p.guarded && p.name == "loop.continue"),
+        pending
+            .iter()
+            .any(|p| p.call_id == call_id && p.guarded && p.name == "loop.continue"),
         "{pending:?}"
     );
     client
@@ -548,7 +554,9 @@ async fn a_paused_child_keeps_its_offer_across_a_restart_and_no_ends_it() {
         .await
         .unwrap();
     until_in(&mut notices, |s, e| {
-        s == child && e.topic == "tool.call.approval.resolved" && e.payload["call_id"] == call_id.as_str()
+        s == child
+            && e.topic == "tool.call.approval.resolved"
+            && e.payload["call_id"] == call_id.as_str()
     })
     .await;
     // No continuation turn.
@@ -561,4 +569,3 @@ async fn a_paused_child_keeps_its_offer_across_a_restart_and_no_ends_it() {
     assert!(pending_in(home.path(), &child).await.is_empty());
     daemon.shutdown().await;
 }
-
