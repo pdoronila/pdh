@@ -3,7 +3,8 @@
   "type": "object",
   "properties": {
     "max_steps": { "type": "integer", "minimum": 1 },
-    "continue_timeout_s": { "type": "integer", "minimum": 0, "description": "Seconds to wait for approval to continue past max_steps; 0 or unset waits for the person." },
+    "continue_timeout_s": { "type": "integer", "minimum": 0, "description": "Seconds to wait for approval to continue past max_steps; 0 or unset waits for the person. Unattended background sessions get 300. A timeout pauses the turn (incomplete, paused: true) rather than failing it." },
+    "auto_continue": { "type": "boolean", "description": "Continue past max_steps without asking (set by auto mode)." },
     "model": { "type": "string" },
     "params": { "type": "object" }
   },

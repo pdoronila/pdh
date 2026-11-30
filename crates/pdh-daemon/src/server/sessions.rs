@@ -745,6 +745,9 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
                         code_mode: None,
                     },
                     parent,
+                    // Started in the background with nobody to answer its
+                    // asks: its loop's continue ask times out (and pauses).
+                    !spec.notify && spec.child,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1260,14 +1263,17 @@ impl Sessions {
     }
 
     pub async fn create(&self, req: proto::SessionCreate) -> Result<proto::Created, DaemonError> {
-        self.create_child(req, None).await
+        self.create_child(req, None, false).await
     }
 
     /// [`Self::create`], as `parent`'s child (`{session, ...}`) when given.
+    /// An `unattended` session (a background child nobody watches) gets a
+    /// loop continue timeout (`Settings::unattended`).
     pub async fn create_child(
         &self,
         req: proto::SessionCreate,
         parent: Option<Value>,
+        unattended: bool,
     ) -> Result<proto::Created, DaemonError> {
         let id = SessionId::new();
         let dir = self.sessions_dir().join(id.0.to_string());
@@ -1317,6 +1323,7 @@ impl Sessions {
             safe,
             codemax,
             code_mode,
+            unattended,
         };
         let mut built =
             crate::settings::compose(&settings, &dir, &self.config.home, Some(&req.workspace))?;

@@ -3,9 +3,12 @@
 //!
 //! - `ask`: the profile's policy as it is.
 //! - `auto`: everything the policy would ask about runs; deny rules stand.
+//!   The loop also continues past `max_steps` without asking (its config
+//!   gets `auto_continue = true`).
 //! - `plan`: read-only. Reading, searching, web lookups, skills, memory and
 //!   `plan.submit` are allowed; everything else is denied until the plan is
-//!   approved (which switches the mode).
+//!   approved (which switches the mode). Plan and ask still ask a person
+//!   before going past `max_steps`.
 //!
 //! Guarded tools (`self.merge`, `plugin_promote`, budget extensions, ...)
 //! ask a human in every mode: the registry overrides policy for them.
@@ -68,8 +71,21 @@ pub fn apply(profile: &mut Profile, mode: &str) -> Result<(), DaemonError> {
         if e.native.as_deref() == Some("tool-registry") {
             registry(&mut e.config, mode);
         }
+        if e.slot == "loop" {
+            agent_loop(&mut e.config, mode);
+        }
     }
     Ok(())
+}
+
+/// In `auto` the loop goes past `max_steps` without asking; `ask` and
+/// `plan` clear the flag so switching back asks again.
+fn agent_loop(config: &mut Value, mode: &str) {
+    if mode == "auto" {
+        config["auto_continue"] = json!(true);
+    } else if let Some(c) = config.as_object_mut() {
+        c.remove("auto_continue");
+    }
 }
 
 /// Scripts run by `code.run` may call only plan-allowed tools in plan mode:
@@ -142,6 +158,11 @@ wasm = "/d/plan"
 slot = "registry"
 native = "tool-registry"
 config = { callable = ["*"] }
+
+[[plugin]]
+slot = "loop"
+wasm = "/d/loop-react"
+config = { max_steps = 24 }
 "#,
         )
         .unwrap()
@@ -216,6 +237,22 @@ config = { callable = ["*"] }
             let reg = &q.entry("registry").unwrap().config;
             assert!(reg.get("mode_callable").is_none(), "{mode}");
             assert_eq!(reg["callable"], json!(["*"]), "{mode}");
+        }
+    }
+
+    #[test]
+    fn mode_auto_continues_past_max_steps_and_others_ask() {
+        let mut p = profile();
+        apply(&mut p, "auto").unwrap();
+        let c = &p.entry("loop").unwrap().config;
+        assert_eq!(c["auto_continue"], true);
+        assert_eq!(c["max_steps"], 24);
+        for mode in ["ask", "plan"] {
+            let mut q = p.clone();
+            apply(&mut q, mode).unwrap();
+            let c = &q.entry("loop").unwrap().config;
+            assert!(c.get("auto_continue").is_none(), "{mode}");
+            assert_eq!(c["max_steps"], 24, "{mode}");
         }
     }
 }

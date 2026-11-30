@@ -190,3 +190,118 @@ async fn the_main_session_starts_a_session_and_follows_up_when_it_is_done() {
     assert_eq!(child_info.doing, None);
     daemon.shutdown().await;
 }
+
+/// The loop config of session `id`'s composed profile, and its settings.
+fn loop_and_settings(home: &Path, id: &str) -> (serde_json::Value, serde_json::Value) {
+    let dir = home.join("sessions").join(id);
+    let profile: toml::Table = std::fs::read_to_string(dir.join("profile.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let profile = serde_json::to_value(profile).unwrap();
+    let config = profile["plugin"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["slot"] == "loop")
+        .unwrap()["config"]
+        .clone();
+    let settings: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+    (config, settings)
+}
+
+/// A background child (`notify: false, child: true`, as `sessions@1` starts
+/// pipeline stages and reviews) is unattended: its loop's continue ask times
+/// out after 300 s. A watched child and a plain session wait for the person.
+#[tokio::test(flavor = "multi_thread")]
+async fn unattended_children_get_a_continue_timeout() {
+    let home = TempDir::new().unwrap();
+    let profile = main_profile(home.path());
+    let project = workspace("sample-repo");
+    script(
+        project.path(),
+        json!([{ "text": "Done." }, { "text": "Done." }]),
+    );
+    let start = |title: &str, notify: bool| {
+        json!({ "name": "sessions.start",
+                "input": { "workspace": project.path(), "task": "Look around", "title": title,
+                           "profile": profile, "notify": notify, "child": true } })
+    };
+    script(
+        &home.path().join("main"),
+        json!([
+            { "text": "Starting two.", "tool_calls": [start("background", false), start("watched", true)] },
+            { "text": "Started." },
+            { "text": "Noted." },
+            { "text": "Noted." },
+        ]),
+    );
+    let socket = home.path().join("d.sock");
+    let daemon = Daemon::serve(ServeOptions {
+        config: DaemonConfig {
+            home: home.path().to_owned(),
+            token: TOKEN.to_owned(),
+            redaction_key: Some([9; 32]),
+            safe: false,
+            credentials: None,
+        },
+        socket: Some(socket.clone()),
+        websocket: false,
+        write_runtime_info: false,
+    })
+    .await
+    .unwrap();
+    let (client, mut notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
+    let main = client
+        .call(proto::SessionMain {
+            profile: Some(profile.clone()),
+        })
+        .await
+        .unwrap();
+    let id = main.session_id;
+    attach(&client, &id).await;
+    client
+        .call(proto::TurnSubmit {
+            session_id: id.clone(),
+            text: "Start two sessions.".into(),
+            images: Vec::new(),
+            when: None,
+        })
+        .await
+        .unwrap();
+    let events = until(&mut notices, |e| e.topic == "session.turn.finished").await;
+    let started: Vec<String> = events
+        .iter()
+        .filter(|e| e.topic == "orchestrator.delegated")
+        .map(|e| e.payload["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(started.len(), 2, "both sessions start");
+
+    let (config, settings) = loop_and_settings(home.path(), &started[0]);
+    assert_eq!(settings["unattended"], true);
+    assert_eq!(config["continue_timeout_s"], 300);
+    assert_eq!(config["max_steps"], 12);
+    let (config, settings) = loop_and_settings(home.path(), &started[1]);
+    assert!(settings.get("unattended").is_none(), "{settings}");
+    assert!(config.get("continue_timeout_s").is_none(), "{config}");
+
+    let plain = client
+        .call(proto::SessionCreate {
+            profile: profile.clone(),
+            workspace: project.path().to_owned(),
+            env: Default::default(),
+            title: None,
+            patches: Vec::new(),
+            safe: false,
+            agent: None,
+            codemax: None,
+            code_mode: None,
+        })
+        .await
+        .unwrap();
+    let (config, settings) = loop_and_settings(home.path(), &plain.session_id);
+    assert!(settings.get("unattended").is_none(), "{settings}");
+    assert!(config.get("continue_timeout_s").is_none(), "{config}");
+    daemon.shutdown().await;
+}

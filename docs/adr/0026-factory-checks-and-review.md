@@ -36,6 +36,7 @@ Status: accepted (2026-11-23). Phase 1 of `ROADMAP.md`.
    - **Methods:** `list`, `start` (with `notify: false`, the answer is not pushed back as a turn), `send`, `read`, and **`wait {id, timeout_s}`**.
    - **`wait`** answers `{status: finished|failed|timeout|idle, text, error?}`.
    - **No missed answers:** for a session started with `notify: false`, `wait` listens from before its task goes in.
+   - **Unattended children:** a session started with `notify: false, child: true` (pipeline stages, reviews) gets `unattended` in its settings and a loop `continue_timeout_s = 300` (unless its profile or agent sets one; the reviewer agent does). A continue ask nobody answers then times out (`{approved: false, timed_out: true}` from the registry) and the turn ends incomplete with `paused: true` instead of waiting forever (added 2026-11-29).
    - **Who may call it:** a plugin that lists it in its manifest (the tasks plugin, optionally). There's no capability flag yet; one comes when a WASM plugin first calls it (phase 2).
 6. **Self-hosting gets the same review.** With the factory on (the `sessions@1` slot is present) and a `[review]` in the repo's `.pdh/project.toml`:
    - **`self.eval` runs the review** once the eval gate passes. Its title and summary are the branch's commit messages since the main checkout's branch.
