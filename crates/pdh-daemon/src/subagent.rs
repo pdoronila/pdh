@@ -10,6 +10,12 @@
 //!   profile is the task's `profile`, or the parent's minus the `subagent`
 //!   slot (no recursion). `max_steps` overrides the loop's; `max_tokens`
 //!   cancels the child's turn once its model calls pass it.
+//! - **Children inherit the parent's settings** (`settings.json`: mode,
+//!   codemax, code mode, safe, patches, unattended) and its model pick
+//!   (`/model`, never a codemax handback's), with the `subagent` slot
+//!   excluded, unless the task names an agent or a profile: a task's agent
+//!   becomes the child's agent (one with `models` pins its own), a task's
+//!   profile starts the child from that profile alone.
 //! - **With `worktree: true`**, the child works in
 //!   `$PDH_HOME/worktrees/<id>/<repo>` on a new branch `pdh/sub-<id8>` from
 //!   the parent workspace's HEAD; whatever it changed is committed there, so
@@ -68,6 +74,10 @@ pub struct ChildSpec {
     pub env: BTreeMap<String, String>,
     pub approvals: Approvals,
     pub credentials: Option<pdh_credentials::Credentials>,
+    /// The child's session settings (`settings.json`): the parent's mode,
+    /// codemax, code mode, safe, patches and agent. `None` when the task
+    /// names a profile, or the parent has none.
+    pub settings: Option<crate::settings::Settings>,
 }
 
 /// A started child session.
@@ -115,6 +125,9 @@ impl Children for LocalChildren {
                 toml::to_string(&spec.profile).map_err(|e| DaemonError::Profile(e.to_string()))?;
             std::fs::write(&profile_path, text)
                 .map_err(|e| DaemonError::Profile(format!("writing child profile: {e}")))?;
+            if let Some(settings) = &spec.settings {
+                settings.save(&dir)?;
+            }
             let log = dir.join("session.jsonl");
             let session = Session::start_with(
                 SessionOptions {
@@ -513,9 +526,9 @@ fn existing_worktree(repo: &Path, path: &str) -> Result<(PathBuf, String), Strin
     Ok((top, branch))
 }
 
-impl Service {
-    /// The child's profile: the task's, or the parent's without `subagent`.
-    /// The child's profile, and whether it runs on the parent's picked
+impl ParentInfo {
+    /// The child's profile (the task's, or the parent's without `subagent`),
+    /// and whether it runs on the parent's picked
     /// model: yes, unless the task names a profile or an agent with models
     /// of its own.
     fn child_profile(&self, t: &Task) -> Result<(Profile, bool), String> {
@@ -526,20 +539,19 @@ impl Service {
                 let path = if path.is_absolute() {
                     path.to_owned()
                 } else {
-                    self.parent.workspace.join(path)
+                    self.workspace.join(path)
                 };
-                crate::profile::compose_with(&path, &self.parent.home, &[], false)
+                crate::profile::compose_with(&path, &self.home, &[], false)
                     .map_err(|e| e.to_string())?
                     .profile
             }
             None => {
                 let base = self
-                    .parent
                     .profile_path
                     .parent()
                     .unwrap_or(Path::new("."))
                     .to_owned();
-                let mut inherited = Profile::read(&self.parent.profile_path)
+                let mut inherited = Profile::read(&self.profile_path)
                     .map_err(|e| e.to_string())?
                     .absolute(&base);
                 crate::settings::restore_inherited_step_limit(&mut inherited);
@@ -550,14 +562,14 @@ impl Service {
             .plugins
             .retain(|e| e.native.as_deref() != Some("subagent"));
         if let Some(name) = &t.agent {
-            let path = crate::agent::locate(name, &self.parent.home, Some(&self.parent.workspace))
+            let path = crate::agent::locate(name, &self.home, Some(&self.workspace))
                 .map_err(|e| e.to_string())?;
             let agent = crate::agent::load(&path).map_err(|e| e.to_string())?;
             // The user's Settings budgets win per field over the agent's.
             let budgets = if crate::profile::safe_mode() {
                 serde_json::json!({})
             } else {
-                crate::user_settings::UserSettings::load_or_default(&self.parent.home)
+                crate::user_settings::UserSettings::load_or_default(&self.home)
                     .map(|s| s.budgets())
                     .unwrap_or_else(|| serde_json::json!({}))
             };
@@ -565,15 +577,13 @@ impl Service {
                 .map_err(|e| e.to_string())?;
             inherit &= agent.models.is_empty();
         }
-        let saved = if t.max_steps.is_some()
-            || crate::profile::safe_mode()
-            || !self.parent.saved_step_limit
-        {
-            None
-        } else {
-            crate::user_settings::UserSettings::load_or_default(&self.parent.home)
-                .and_then(|u| u.agent_step_limit)
-        };
+        let saved =
+            if t.max_steps.is_some() || crate::profile::safe_mode() || !self.saved_step_limit {
+                None
+            } else {
+                crate::user_settings::UserSettings::load_or_default(&self.home)
+                    .and_then(|u| u.agent_step_limit)
+            };
         crate::settings::agent_step_limit(
             &mut profile,
             t.max_steps.or(saved.map(std::num::NonZeroU64::get)),
@@ -581,6 +591,30 @@ impl Service {
         Ok((profile, inherit))
     }
 
+    /// The child's session settings: the parent's (mode, codemax, code
+    /// mode, safe, patches, unattended), with the task's agent if it names
+    /// one. `None` when the task names a profile of its own, or the parent's
+    /// settings can't be read.
+    fn child_settings(&self, t: &Task) -> Option<crate::settings::Settings> {
+        if t.profile.is_some() {
+            return None;
+        }
+        let dir = self.profile_path.parent()?;
+        let parent = match crate::settings::Settings::load_or_legacy(dir) {
+            Ok(s) => s,
+            Err(error) => {
+                tracing::warn!(%error, "subagent: reading the parent's settings");
+                return None;
+            }
+        };
+        Some(crate::settings::Settings {
+            agent: t.agent.clone().or(parent.agent.clone()),
+            ..parent
+        })
+    }
+}
+
+impl Service {
     async fn run_one(&self, t: Task, call_id: String, cause: Option<u64>) -> Value {
         let mut branch = None;
         let mut workspace = self.parent.workspace.clone();
@@ -620,7 +654,7 @@ impl Service {
                 }
             }
         }
-        let (profile, inherit) = match self.child_profile(&t) {
+        let (profile, inherit) = match self.parent.child_profile(&t) {
             Ok(p) => p,
             Err(e) => {
                 return json!({ "task": t.task, "status": "error", "error": format!("child profile: {e}") });
@@ -633,6 +667,7 @@ impl Service {
             env: self.parent.env.clone(),
             approvals: self.parent.approvals,
             credentials: self.parent.credentials.clone(),
+            settings: self.parent.child_settings(&t),
         };
         let child = match self.parent.children.start(spec).await {
             Ok(c) => c,
@@ -931,6 +966,110 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// A parent session under `<home>/sessions/p` on a codemax + code mode
+    /// session in `auto`, whose profile routes to `claude-plan/impl` (the
+    /// implement model, as codemax left it).
+    fn parent_session(home: &Path) -> ParentInfo {
+        let dir = home.join("sessions/p");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("profile.toml"),
+            "[[plugin]]\nslot = \"model\"\nnative = \"router\"\nconfig = { models = [\"claude-plan/impl\"], agent = \"default\" }\n\n[[plugin]]\nslot = \"subagent\"\nnative = \"subagent\"\n",
+        )
+        .unwrap();
+        crate::settings::Settings {
+            source: Some(home.join("coding.toml")),
+            patches: vec![home.join("rust-hooks.toml")],
+            agent: Some("reviewer".into()),
+            mode: "auto".into(),
+            safe: false,
+            codemax: true,
+            code_mode: true,
+            unattended: false,
+        }
+        .save(&dir)
+        .unwrap();
+        ParentInfo {
+            session_id: "p".into(),
+            workspace: home.to_owned(),
+            profile_path: dir.join("profile.toml"),
+            env: BTreeMap::new(),
+            approvals: Approvals::Always(true),
+            children: Arc::new(LocalChildren {
+                home: home.to_owned(),
+            }),
+            home: home.to_owned(),
+            credentials: None,
+            saved_step_limit: false,
+        }
+    }
+
+    fn task(agent: Option<&str>) -> Task {
+        Task {
+            task: "do it".into(),
+            profile: None,
+            agent: agent.map(str::to_owned),
+            worktree: Worktree::No,
+            max_steps: None,
+            max_tokens: None,
+        }
+    }
+
+    #[test]
+    fn a_child_inherits_the_parents_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let parent = parent_session(home.path());
+        let t = task(None);
+        let settings = parent.child_settings(&t).unwrap();
+        // What the child's start writes as its settings.json.
+        let child = home.path().join("sessions/c");
+        std::fs::create_dir_all(&child).unwrap();
+        settings.save(&child).unwrap();
+        let saved = crate::settings::Settings::load(&child).unwrap();
+        assert_eq!(saved.mode, "auto");
+        assert!(saved.codemax);
+        assert!(saved.code_mode);
+        assert_eq!(saved.agent.as_deref(), Some("reviewer"));
+        assert_eq!(saved.patches, vec![home.path().join("rust-hooks.toml")]);
+        // The profile is the parent's, on its (implement) model, with no
+        // subagent slot of its own.
+        let (profile, inherit) = parent.child_profile(&t).unwrap();
+        assert!(inherit);
+        assert_eq!(
+            profile.entry("model").unwrap().config["models"][0],
+            "claude-plan/impl"
+        );
+        assert!(profile.entry("subagent").is_none());
+        // A task with a profile of its own starts from that, not these.
+        let own = Task {
+            profile: Some("other.toml".into()),
+            ..task(None)
+        };
+        assert!(parent.child_settings(&own).is_none());
+    }
+
+    #[test]
+    fn a_task_agent_with_models_names_the_childs_agent_and_models() {
+        let home = tempfile::tempdir().unwrap();
+        let parent = parent_session(home.path());
+        let agents = home.path().join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("fixer.toml"),
+            "[agent]\ndescription = \"fixes\"\nmodels = [\"anthropic/fixer-model\"]\n",
+        )
+        .unwrap();
+        let t = task(Some("fixer"));
+        let settings = parent.child_settings(&t).unwrap();
+        assert_eq!(settings.agent.as_deref(), Some("fixer"));
+        assert!(settings.codemax && settings.code_mode);
+        let (profile, inherit) = parent.child_profile(&t).unwrap();
+        assert!(!inherit, "an agent with models keeps its own");
+        let router = &profile.entry("model").unwrap().config;
+        assert_eq!(router["models"][0], "anthropic/fixer-model");
+        assert_eq!(router["agent"], "fixer");
+    }
 
     #[test]
     fn a_task_can_continue_in_an_existing_worktree_on_its_branch() {

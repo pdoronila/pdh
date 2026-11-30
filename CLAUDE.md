@@ -57,7 +57,7 @@ Read docs/design.md before changing architecture. Decisions live in docs/adr/.
 - pdh run --profile coding --patch profiles/patches/rust-hooks.toml ...   # cargo check fed back after Rust edits (also mcp-github.toml)
 - pdh auth add <provider> ; pdh auth list   # keys in the OS keychain (profiles name env vars; never put keys in files)
 - pdh models [--refresh]                    # the model catalog (context, tools, prices) for a profile's providers
-- pdh run --profile coding --agent <name> ...   # router + providers + agents: built in `default` and `self-improve` (agents/), yours in $PDH_HOME/agents or <workspace>/agents, listed after; TUI /agent, /model
+- pdh run --profile coding --agent <name> ...   # router + providers + agents: built in `default`, `self-improve` and `plugin-maker` (agents/; plugin-maker = Creator tools for people with only the binary), yours in $PDH_HOME/agents or <workspace>/agents, listed after; agents without `models` inherit the session's model, mode, codemax and code mode (agent.run children too, via the parent's settings.json); TUI /agent, /model
 - pdh eval run [--agent <name>] [--dist <plugins-dist>] [--task <glob>]   # eval suite (evals/), gated on evals/baseline.json; --record-golden then --update-baseline after an intended change (own commit)
 - pdh run --profile coding --agent self-improve ...   # self-hosting (the agent brings the selfhost patch; agents name patches with `patches = [...]`): agent.run worktree → self.check → self.eval → self.merge/self.upgrade (human approves); skill pdh-self-hosting
 - pdh upgrade --from <worktree> ; pdh daemon info   # build, test, gate, hand the daemon over (sessions resume; ADR 0013)

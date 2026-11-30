@@ -2576,6 +2576,9 @@ impl crate::subagent::Children for DaemonChildren {
             std::fs::create_dir_all(&dir)
                 .map_err(|e| DaemonError::Profile(format!("{}: {e}", dir.display())))?;
             write_profile(&dir, &spec.profile)?;
+            if let Some(settings) = &spec.settings {
+                settings.save(&dir)?;
+            }
             let running = sessions
                 .start_linked(
                     id,

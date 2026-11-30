@@ -1379,10 +1379,62 @@ impl pdh_creator::CreatorHost for CreatorBridge {
 }
 
 /// The model a session's log says it picked (`model.selected`), unless
-/// that was cleared since: `(provider, model)`.
+/// that was cleared since: `(provider, model)`. The codemax guard's
+/// handbacks and their clears (`by: "codemax"`) are not the user's pick
+/// and are skipped.
 pub fn selected_model(log: &std::path::Path) -> Option<(String, Option<String>)> {
     let events = crate::server::sessions::read_events(log, 0).ok()?;
-    let last = events.iter().rev().find(|e| e.topic == "model.selected")?;
+    let last = events
+        .iter()
+        .rev()
+        .find(|e| e.topic == "model.selected" && e.payload["by"] != "codemax")?;
     let provider = last.payload["provider"].as_str()?.to_owned();
     Some((provider, last.payload["model"].as_str().map(str::to_owned)))
+}
+
+#[cfg(test)]
+mod selected_model_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use serde_json::{Value, json};
+
+    fn log_of(events: &[Value]) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let kernel = pdh_kernel::KernelBuilder::new(&path).start().unwrap();
+        for payload in events {
+            kernel.emit("model.selected", payload.clone()).unwrap();
+        }
+        kernel.flush_log().unwrap();
+        (dir, path)
+    }
+
+    #[tokio::test]
+    async fn selected_model_skips_an_active_codemax_handback() {
+        let (_dir, log) =
+            log_of(&[json!({ "provider": "anthropic", "model": "opus", "by": "codemax" })]);
+        assert_eq!(super::selected_model(&log), None);
+    }
+
+    #[tokio::test]
+    async fn selected_model_keeps_the_users_pick_after_a_cleared_handback() {
+        let (_dir, log) = log_of(&[
+            json!({ "provider": "bedrock", "model": "sonnet" }),
+            json!({ "provider": "anthropic", "model": "opus", "by": "codemax" }),
+            json!({ "provider": null, "model": null, "cleared": true, "by": "codemax" }),
+        ]);
+        assert_eq!(
+            super::selected_model(&log),
+            Some(("bedrock".to_owned(), Some("sonnet".to_owned())))
+        );
+    }
+
+    #[tokio::test]
+    async fn selected_model_returns_a_plain_pick() {
+        let (_dir, log) = log_of(&[json!({ "provider": "anthropic", "model": "haiku" })]);
+        assert_eq!(
+            super::selected_model(&log),
+            Some(("anthropic".to_owned(), Some("haiku".to_owned())))
+        );
+    }
 }

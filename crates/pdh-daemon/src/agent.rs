@@ -31,9 +31,14 @@
 //! `$PDH_HOME/agents`, `<workspace>/agents`, `<workspace>/.pdh/agents` and
 //! `./agents`, or by path.
 //!
-//! Built in: `default` (the profile as it is) and `self-improve` in
-//! `./agents`; agents you make (`$PDH_HOME/agents`, the workspace's) list
-//! after them.
+//! An agent without `models` (and no mode or codemax of its own) runs on
+//! the session's current choices: its picked model, mode, codemax and code
+//! mode. Agents that set `models` pin them.
+//!
+//! Built in, in `./agents`: `default` (the profile as it is),
+//! `self-improve` (changes PDH itself) and `plugin-maker` (makes plugins
+//! with the Creator tools, for people with only the downloaded binary);
+//! agents you make (`$PDH_HOME/agents`, the workspace's) list after them.
 
 use std::path::{Path, PathBuf};
 
@@ -458,6 +463,27 @@ wasm = "/d/loop-react"
 
     fn self_improve() -> Agent {
         load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agents/self-improve.toml")).unwrap()
+    }
+
+    #[test]
+    fn plugin_maker_agent_brings_creator_and_runs_on_the_sessions_model() {
+        let agent =
+            load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agents/plugin-maker.toml"))
+                .unwrap();
+        assert_eq!(agent.name, "plugin-maker");
+        assert!(agent.models.is_empty());
+        assert_eq!(agent.patches, vec!["creator".to_owned()]);
+        assert_eq!(agent.kind, None);
+        assert!(!agent.self_improvement());
+        assert_eq!(agent.max_steps, Some(80));
+        let allowed: Vec<&str> = agent
+            .policy
+            .iter()
+            .filter_map(|r| r["tool"].as_str())
+            .collect();
+        assert!(allowed.contains(&"plugin_trial"));
+        assert!(!allowed.contains(&"plugin_promote"));
+        assert!(!allowed.contains(&"plugin_rollback"));
     }
 
     fn named(name: &str, budget: Value) -> Agent {
