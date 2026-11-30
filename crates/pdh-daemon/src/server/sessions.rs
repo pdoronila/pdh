@@ -783,6 +783,38 @@ fn open_offer(log: &Path) -> Option<(Event, u64)> {
     Some((request, more))
 }
 
+/// After a restart: a yes to a paused turn's "Continue?" logged just
+/// before the daemon stopped, whose continuation never started (no turn
+/// since), ends the paused turn incomplete (`not_continued`), so the log
+/// stops reading `continuing` and waits on it return. Not submitted again:
+/// nothing starts on its own after a restart (as with queued messages).
+/// True if it did.
+fn close_unstarted_yes(kernel: &pdh_kernel::Kernel, log: &Path) -> bool {
+    if let Err(error) = kernel.flush_log() {
+        tracing::warn!(%error, "reading a paused turn's answer from the log");
+    }
+    let Ok(scan) = scan_events(log, 0, |e| later::wants(&e.topic, &e.payload)) else {
+        return false;
+    };
+    let Some(pause) = pause_in(&scan.events).filter(|p| p.answer == later::Answer::Approved) else {
+        return false;
+    };
+    let id = later::call_id(pause.seq);
+    let Some(yes) = scan
+        .events
+        .iter()
+        .find(|e| e.topic == "tool.call.approval.resolved" && e.payload["call_id"] == id.as_str())
+    else {
+        return false;
+    };
+    not_continued(
+        kernel,
+        yes.seq,
+        "the daemon restarted before it started; send the session a message to carry on",
+    );
+    true
+}
+
 /// Hears the answers to a session's "Continue?" questions (`offers`: call
 /// id → steps it offers): a yes continues the session with a new turn, as
 /// `sessions@1.send` would; a no leaves the turn incomplete. A yes whose
@@ -1811,6 +1843,9 @@ impl Sessions {
             }
             r.session.restore_pending(request);
         }
+        if resume {
+            close_unstarted_yes(r.session.kernel(), &r.log());
+        }
         match r
             .session
             .kernel()
@@ -2799,6 +2834,64 @@ mod meta_tests {
                     "error": "Could not continue the paused turn: the session is shutting down" })
         );
         assert!(super::open_offer(&path).is_none());
+        kernel.shutdown().await.unwrap();
+    }
+
+    /// A yes logged just before a restart, its continuation never started:
+    /// on resume the paused turn ends incomplete (waits on it return); a
+    /// yes whose continuation started is left alone.
+    #[tokio::test]
+    async fn a_yes_before_a_restart_with_no_continuation_ends_the_paused_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let kernel = pdh_kernel::KernelBuilder::new(&path).start().unwrap();
+        let paused = json!({ "steps": 1, "additional_steps": 1, "paused": true });
+        let pause_and_yes = |kernel: &pdh_kernel::Kernel| {
+            kernel
+                .emit("session.user", json!({ "text": "go" }))
+                .unwrap();
+            kernel
+                .emit("session.assistant", json!({ "text": "half way" }))
+                .unwrap();
+            let seq = kernel
+                .emit("session.turn.incomplete", paused.clone())
+                .unwrap();
+            let offer = super::later::offer(seq, &paused);
+            let call_id = offer["call_id"].clone();
+            kernel.emit("tool.call.approval.requested", offer).unwrap();
+            kernel
+                .emit(
+                    "tool.call.approval.resolved",
+                    json!({ "call_id": call_id, "approved": true }),
+                )
+                .unwrap();
+        };
+        let end = || super::logged_turn_end(&kernel, &path).unwrap();
+        // Nothing paused: nothing to do.
+        assert!(!super::close_unstarted_yes(&kernel, &path));
+        pause_and_yes(&kernel);
+        assert_eq!(end()["status"], "continuing");
+        assert!(super::close_unstarted_yes(&kernel, &path));
+        let ended = end();
+        assert_eq!(ended["status"], "incomplete", "{ended}");
+        assert!(
+            ended["error"]
+                .as_str()
+                .unwrap()
+                .contains("the daemon restarted before it started"),
+            "{ended}"
+        );
+        // Once only.
+        assert!(!super::close_unstarted_yes(&kernel, &path));
+        // A continuation that started (its turn under way) is left alone.
+        pause_and_yes(&kernel);
+        kernel
+            .emit(
+                "session.user",
+                json!({ "text": super::later::continuation(1) }),
+            )
+            .unwrap();
+        assert!(!super::close_unstarted_yes(&kernel, &path));
         kernel.shutdown().await.unwrap();
     }
 

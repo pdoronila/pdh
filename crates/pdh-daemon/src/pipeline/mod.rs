@@ -119,9 +119,24 @@ pub struct RunView {
     pub stages: Vec<StageView>,
     /// Retries so far per (stage, item).
     pub attempts: HashMap<(String, Option<usize>), u32>,
+    /// Time its stages spent waiting for you to continue a paused session
+    /// (from `pipeline.stage.waiting` until none is paused, by the events'
+    /// times): off the run's clock.
+    pub paused_total: std::time::Duration,
+    /// Since when a stage of it is paused, if one is now.
+    pub paused_since: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl RunView {
+    /// How long its stages have waited paused, up to `now`.
+    pub fn paused_for(&self, now: chrono::DateTime<chrono::Utc>) -> std::time::Duration {
+        let open = self
+            .paused_since
+            .and_then(|since| (now - since).to_std().ok())
+            .unwrap_or_default();
+        self.paused_total + open
+    }
+
     pub fn stage(&self, stage: &str, item: Option<usize>) -> Option<&StageView> {
         self.stages
             .iter()
@@ -192,6 +207,8 @@ impl Runs {
                     started: ts.to_owned(),
                     stages: Vec::new(),
                     attempts: HashMap::new(),
+                    paused_total: std::time::Duration::ZERO,
+                    paused_since: None,
                 },
             );
             return;
@@ -201,6 +218,24 @@ impl Runs {
         };
         let stage = p["stage"].as_str().unwrap_or_default().to_owned();
         let item = item_of(p);
+        let was_paused = r.stages.iter().any(|s| s.paused.is_some());
+        Self::fold(r, topic, p, stage, item);
+        // The run's clock stops while any stage of it is paused.
+        let is_paused = r.stages.iter().any(|s| s.paused.is_some());
+        if was_paused != is_paused
+            && let Ok(at) = chrono::DateTime::parse_from_rfc3339(ts)
+        {
+            let at = at.with_timezone(&chrono::Utc);
+            if is_paused {
+                r.paused_since = Some(at);
+            } else {
+                r.paused_total = r.paused_for(at);
+                r.paused_since = None;
+            }
+        }
+    }
+
+    fn fold(r: &mut RunView, topic: &str, p: &Value, stage: String, item: Option<usize>) {
         match topic {
             "pipeline.stage.started" => {
                 let s = r.stage_mut(&stage, item);

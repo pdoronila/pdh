@@ -1754,15 +1754,7 @@ impl Shared {
         // A review of this commit that paused (waiting for you to continue
         // its reviewer) is taken up again, not started over.
         let commit = fingerprint(task).map(|f| f["commit"].clone());
-        let resume = task
-            .review
-            .as_ref()
-            .filter(|r| {
-                r["paused"] == true
-                    && r["verdict"] == "paused"
-                    && commit.as_ref().is_some_and(|c| r["commit"] == *c)
-            })
-            .and_then(|r| Some((r["session"].as_str()?.to_owned(), r["pause"].as_u64()?)));
+        let earlier = task.review.clone();
         task.status = Status::Merging;
         task.note = Some("review: starting the reviewer…".into());
         task.review = None;
@@ -1785,13 +1777,15 @@ impl Shared {
             title: &task.title.clone(),
             summary: &task.summary.clone(),
         };
-        let reviewed = match &resume {
-            Some((session, pause)) => {
-                started(session);
-                crate::project::resume_review(sessions.as_ref(), session, *pause).await
-            }
-            None => crate::project::review(sessions.as_ref(), &of, review, &started).await,
-        };
+        let reviewed = crate::project::review_or_resume(
+            sessions.as_ref(),
+            &of,
+            review,
+            earlier.as_ref(),
+            commit.as_ref(),
+            &started,
+        )
+        .await;
         if let Some(t) = self.store.get(&task.id) {
             *task = t;
         }

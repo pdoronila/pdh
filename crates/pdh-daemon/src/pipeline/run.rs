@@ -22,6 +22,9 @@ type Failed = (Value, String);
 /// the stage's clock again, at most this late.
 const PAUSED_POLL_S: u64 = if cfg!(test) { 1 } else { 10 };
 
+/// A minute of a run's `limits.minutes` (a second in tests).
+const RUN_MINUTE_S: u64 = if cfg!(test) { 1 } else { 60 };
+
 fn fail(why: impl Into<String>) -> Failed {
     (Value::Null, why.into())
 }
@@ -78,16 +81,34 @@ impl Engine {
             .view(&run)
             .map_or(240, |r| r.def.pipeline.limits.minutes);
         let mut exec = Arc::clone(&self).execute(run.clone());
-        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(minutes * 60);
+        // The run's time, from now (a resumed run starts its clock again),
+        // without the time its stages wait for you to continue a paused
+        // session: that is folded from the log's times, so a pause that
+        // spans a restart counts only from here.
+        let start = tokio::time::Instant::now();
+        let limit = Duration::from_secs(minutes * RUN_MINUTE_S);
+        let paused_before = self
+            .view(&run)
+            .map(|r| r.paused_for(chrono::Utc::now()))
+            .unwrap_or_default();
+        let mut wake = start + limit;
         let outcome = loop {
             tokio::select! {
                 () = token.cancelled() => break Err("cancelled".to_owned()),
                 r = &mut exec => break r,
-                () = tokio::time::sleep_until(deadline) => {
+                () = tokio::time::sleep_until(wake) => {
+                    let Some(view) = self.view(&run) else {
+                        break Err("the run is gone".to_owned());
+                    };
+                    let now = tokio::time::Instant::now();
+                    let paused = view.paused_for(chrono::Utc::now()).saturating_sub(paused_before);
+                    let deadline = start + limit + paused;
                     // A stage waiting for you to continue its paused
                     // session holds the clock (cancel still stops it).
-                    if self.view(&run).is_some_and(|r| r.stages.iter().any(|s| s.paused.is_some())) {
-                        deadline += Duration::from_secs(60);
+                    if view.stages.iter().any(|s| s.paused.is_some()) {
+                        wake = now + Duration::from_secs(PAUSED_POLL_S);
+                    } else if now < deadline {
+                        wake = deadline;
                     } else {
                         break Err(format!("ran out of time ({minutes} min)"));
                     }
