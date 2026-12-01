@@ -5356,7 +5356,7 @@ mod tests {
     }
 
     /// ADR 0037: the session's checklist shows one line above the prompt;
-    /// a click opens the side panel on Todos, the first `right` tab.
+    /// a click opens the Todos tab beside Chat (not a side-panel tab).
     #[gpui::test]
     fn the_todo_strip_opens_the_todos_tab(cx: &mut TestAppContext) {
         let (h, cx) = open(cx);
@@ -5372,10 +5372,12 @@ mod tests {
         h.root.update(cx, |root, cx| {
             root.apply(Update::Sessions(vec![session("s")]), cx);
             root.current = Some("s".into());
-            for (n, (plugin, view, title)) in
-                [("pdh.cost", "cost", "Cost"), ("pdh.todos", "todos", "Todos 1/2")]
-                    .into_iter()
-                    .enumerate()
+            for (n, (plugin, view, title, region)) in [
+                ("pdh.cost", "cost", "Cost", "right"),
+                ("pdh.todos", "todos", "Todos", "main"),
+            ]
+            .into_iter()
+            .enumerate()
             {
                 root.apply(
                     Update::Event(
@@ -5383,7 +5385,7 @@ mod tests {
                         event(
                             n as u64 + 1,
                             "ui.view.updated",
-                            json!({ "plugin": plugin, "view": view, "region": "right", "title": title,
+                            json!({ "plugin": plugin, "view": view, "region": region, "title": title,
                                     "tree": { "type": "text", "text": title } }),
                         ),
                     ),
@@ -5394,14 +5396,26 @@ mod tests {
         });
         paint(cx);
         let tabs = h.root.read_with(cx, |r, _| r.side_tabs());
-        assert_eq!(tabs[0].0, "pdh.todos/todos", "Todos first: {tabs:?}");
+        assert!(
+            tabs.iter().all(|(k, _)| k != "pdh.todos/todos"),
+            "not a side tab: {tabs:?}"
+        );
+        let mains = h.root.read_with(cx, |r, _| {
+            r.main_views().into_iter().map(|v| v.2).collect::<Vec<_>>()
+        });
+        assert_eq!(mains, ["Todos"], "a centre tab beside Chat");
         let strip = cx.debug_bounds("todo-strip").expect("the strip");
         cx.simulate_click(strip.center(), Modifiers::none());
         paint(cx);
-        h.root.read_with(cx, |r, _| {
-            assert!(r.side_shown());
-            assert_eq!(r.side_chosen().as_deref(), Some("pdh.todos/todos"));
-        });
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r.main_chosen()),
+            Some(("pdh.todos".into(), "todos".into()))
+        );
+        assert!(
+            cx.debug_bounds("main-view").is_some(),
+            "in the chat's place"
+        );
+        h.root.update(cx, |root, _| root.choose_main_tab(0));
         // The page hides it with the prompt; all done hides it too.
         // (Bounds of cached views outlive a frame here: check the state.)
         let line = |r: &Root| crate::tasks_page::todo_line(&r.transcript().unwrap().todos);

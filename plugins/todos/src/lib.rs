@@ -4,7 +4,7 @@
 //! list each call, like Claude Code's TodoWrite. The list is kept in
 //! `/data/<session>/todos.json` (by default under `$PDH_HOME/data/pdh.todos`),
 //! every write logs `todo.updated {todos}`, and a "Todos d/t" view in the
-//! `right` region shows it.
+//! `main` region (a centre tab beside the chat) shows it.
 //!
 //! The plugin provides `ui@1` itself (it emits `ui.view.updated`, the way a
 //! `ui-plugin`'s host adapter does), so one plugin owns the tool and the view.
@@ -167,6 +167,9 @@ pub fn title(todos: &[Todo]) -> String {
     format!("Todos {}", counts(todos))
 }
 
+/// The tab's title; the count lives in the top line of the tree.
+pub const TAB_TITLE: &str = "Todos";
+
 /// The tool's result: the checklist and a reminder.
 pub fn checklist(todos: &[Todo]) -> String {
     let mut out = format!("{}\n\n", title(todos));
@@ -197,7 +200,7 @@ pub fn changed(last: &mut String, todos: &[Todo]) -> Option<String> {
     if *last == text {
         return None;
     }
-    let payload = json!({ "plugin": ID, "view": VIEW, "tree": node, "region": "right", "title": title(todos) })
+    let payload = json!({ "plugin": ID, "view": VIEW, "tree": node, "region": "main", "title": TAB_TITLE })
         .to_string();
     *last = text;
     Some(payload)
@@ -391,12 +394,15 @@ mod tests {
         let first: Value = serde_json::from_str(&changed(&mut last, &todos).unwrap()).unwrap();
         assert_eq!(first["plugin"], "pdh.todos");
         assert_eq!(first["view"], "todos");
-        assert_eq!(first["region"], "right");
-        assert_eq!(first["title"], "Todos 0/1");
+        assert_eq!(first["region"], "main");
+        // The tab is named "Todos"; the count is the tree's first line.
+        assert_eq!(first["title"], "Todos");
+        assert_eq!(first["tree"]["children"][0]["text"], "Todos 0/1");
         assert_eq!(first["tree"]["children"][1]["text"], "☐ pending · a");
         assert!(changed(&mut last, &todos).is_none());
         let done = parse(&json!({ "todos": [item("a", "completed")] })).unwrap();
         let next: Value = serde_json::from_str(&changed(&mut last, &done).unwrap()).unwrap();
-        assert_eq!(next["title"], "Todos 1/1");
+        assert_eq!(next["title"], "Todos");
+        assert_eq!(next["tree"]["children"][0]["text"], "Todos 1/1");
     }
 }

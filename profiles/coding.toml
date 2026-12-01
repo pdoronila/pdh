@@ -261,7 +261,7 @@ slot = "plan"
 wasm = "../plugins-dist/plan"
 
 # The session's checklist: todo.write replaces the whole list, shown as a
-# "Todos d/t" view in the right panel and logged as todo.updated.
+# "Todos" tab beside the chat and logged as todo.updated.
 [[plugin]]
 slot = "todos"
 wasm = "../plugins-dist/todos"

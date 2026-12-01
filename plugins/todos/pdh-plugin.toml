@@ -7,11 +7,16 @@ world = "service-plugin"
 
 # The session's checklist: the todo.write tool replaces the whole list
 # (like Claude Code's TodoWrite), logs todo.updated and shows it as a
-# "Todos" view in the right panel (ui@1: it emits ui.view.updated itself).
-# The list is /data/<session>/todos.json (by default
-# $PDH_HOME/data/pdh.todos).
+# "Todos" view beside the chat (ui@1: it emits ui.view.updated itself), a
+# centre tab next to Chat, Trajectory and Plan. The list is
+# /data/<session>/todos.json (by default $PDH_HOME/data/pdh.todos).
 [services]
 provide = ["tool@1", "ui@1"]
+
+[ui.views.todos]
+region = "main"
+title = "Todos"
+
 
 [capabilities]
 fs = ["data:rw"]

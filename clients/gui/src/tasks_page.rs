@@ -2,7 +2,9 @@
 //! 0022/0032) — suggestions agents filed and branches waiting to be merged —
 //! drawn full-width in place of the chat, opened from the sidebar's
 //! "☑ Tasks" button. Like Settings and Archive it has no composer; Esc,
-//! Close or switching to a session leaves it.
+//! Close or switching to a session leaves it. The session's checklist
+//! (`pdh.todos`) is a centre tab beside Chat, Trajectory and Plan
+//! (ADR 0037), not a right-panel tab.
 
 use gpui::{AnyElement, Context, div, prelude::*};
 use pdh_client::Region;
@@ -111,7 +113,7 @@ impl Root {
 
     /// The session checklist's one line above the composer (ADR 0037),
     /// while something on it is unfinished: the active item and done/total.
-    /// A click opens the side panel on the Todos tab.
+    /// A click opens the centre Todos tab.
     pub(crate) fn todo_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let line = todo_line(&self.transcript()?.todos)?;
         Some(
@@ -132,16 +134,30 @@ impl Root {
                 .text_ellipsis()
                 .child(line)
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.show_side_tab(TODOS_TAB);
-                    cx.notify();
+                    this.open_todos(cx);
                 }))
                 .into_any_element(),
         )
     }
 }
 
-/// The side panel tab of the session checklist (plugins/todos).
-pub(crate) const TODOS_TAB: &str = "pdh.todos/todos";
+/// The session's checklist (plugins/todos), a centre tab beside Chat.
+const TODOS_PLUGIN: &str = "pdh.todos";
+const TODOS_VIEW: &str = "todos";
+
+impl Root {
+    /// Opens the Todos centre tab (the strip's click) in the chat's place.
+    pub(crate) fn open_todos(&mut self, cx: &mut Context<Self>) {
+        let shown = self
+            .main_views()
+            .iter()
+            .any(|(p, v, _)| p == TODOS_PLUGIN && v == TODOS_VIEW);
+        if shown {
+            self.main_tab = Some((TODOS_PLUGIN.to_owned(), TODOS_VIEW.to_owned()));
+            cx.notify();
+        }
+    }
+}
 
 /// The strip's text, or nothing when every item is done (or none exist).
 pub(crate) fn todo_line(todos: &[pdh_client::TodoItem]) -> Option<String> {

@@ -154,8 +154,9 @@ impl Root {
 
     /// The side panel's tabs: (key, title). Pipelines (the task list is
     /// a centre page, ADR 0037), then the terminal (once opened), then
-    /// `right` views, the session's Todos first. Views are keyed
-    /// `plugin/view`.
+    /// `right` views. Views are keyed `plugin/view`. The session's
+    /// checklist is not one of them: it is a centre tab beside Chat
+    /// (ADR 0037).
     pub(crate) fn side_tabs(&self) -> Vec<(String, String)> {
         let mut tabs: Vec<(String, String)> = self
             .global_views()
@@ -165,12 +166,11 @@ impl Root {
         if self.ui.terminal_open && self.current.is_some() {
             tabs.push((TERMINAL_TAB.into(), "Terminal".into()));
         }
-        let mut right: Vec<(String, String)> = self
+        let right: Vec<(String, String)> = self
             .region_views(Region::Right)
             .into_iter()
             .map(|(p, v, t)| (format!("{p}/{v}"), t))
             .collect();
-        right.sort_by_key(|(k, _)| k != crate::tasks_page::TODOS_TAB);
         tabs.extend(right);
         tabs
     }
