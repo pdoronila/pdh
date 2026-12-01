@@ -291,10 +291,18 @@ impl Root {
     }
 
     fn command_action(&mut self, a: &Value, cx: &mut Context<Self>) {
+        let text = |k: &str| a[k].as_str().map(str::to_owned);
+        // A task's session (ADR 0022), also from the Tasks page with no
+        // session open (ADR 0038).
+        if a["kind"] == "open-session" {
+            if let Some(id) = text("session") {
+                self.switch_to(&id, cx);
+            }
+            return;
+        }
         let Some(session) = self.current.clone() else {
             return;
         };
-        let text = |k: &str| a[k].as_str().map(str::to_owned);
         match a["kind"].as_str().unwrap_or_default() {
             "new" | "clear" => {
                 // Same workspace and profile as this session.
@@ -320,12 +328,6 @@ impl Root {
                 self.after_fork = Some((text("submit"), text("insert")));
                 self.send(Cmd::Fork { session, turn });
                 self.status = format!("forking at turn {turn}…");
-            }
-            // A task's session (ADR 0022).
-            "open-session" => {
-                if let Some(id) = text("session") {
-                    self.switch_to(&id, cx);
-                }
             }
             "rename" => {
                 if let Some(title) = text("title") {

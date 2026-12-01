@@ -5,9 +5,14 @@
 //! Close or switching to a session leaves it. The session's checklist
 //! (`pdh.todos`) is a centre tab beside Chat, Trajectory and Plan
 //! (ADR 0037), not a right-panel tab.
+//!
+//! The task list and the Pipelines tab are the daemon's global host's views
+//! (ADR 0038): [`GlobalHost`] keeps that hidden session's id and its own
+//! transcript, attached for the life of the connection, so both work with
+//! no session open. `global` views from ordinary sessions are ignored.
 
 use gpui::{AnyElement, Context, div, prelude::*};
-use pdh_client::Region;
+use pdh_client::{Region, Transcript};
 
 use crate::theme;
 use crate::window::{Root, button};
@@ -15,6 +20,39 @@ use crate::window::{Root, button};
 /// The global view the page shows.
 pub(crate) const TASKS_PLUGIN: &str = "pdh.tasks";
 pub(crate) const TASKS_VIEW: &str = "tasks";
+
+/// The daemon's global host (ADR 0038, `session.global`).
+#[derive(Default)]
+pub(crate) struct GlobalHost {
+    /// Its session id, once the daemon answered.
+    pub id: Option<String>,
+    /// Its events: the `global` views.
+    pub transcript: Transcript,
+    /// Attached on this connection.
+    pub attached: bool,
+}
+
+impl GlobalHost {
+    /// Whether `session` is the global host.
+    pub(crate) fn is(&self, session: &str) -> bool {
+        self.id.as_deref() == Some(session)
+    }
+
+    /// Whether the global host draws `plugin`'s `view` (in region
+    /// `global`): its buttons go there.
+    pub(crate) fn has_view(&self, plugin: &str, view: &str) -> bool {
+        let key = (plugin.to_owned(), view.to_owned());
+        self.id.is_some()
+            && self.transcript.views.contains_key(&key)
+            && self
+                .transcript
+                .view_meta
+                .get(&key)
+                .map(|m| m.region)
+                .unwrap_or_default()
+                == Region::Global
+    }
+}
 
 /// The Tasks page's state.
 #[derive(Default)]
@@ -24,6 +62,24 @@ pub(crate) struct TasksState {
 }
 
 impl Root {
+    /// The daemon named its global host (after each connect): attach it
+    /// from where its transcript left off (from the start if it changed).
+    pub(crate) fn global_found(&mut self, id: String) {
+        if !self.global.is(&id) {
+            self.global = crate::tasks_page::GlobalHost {
+                id: Some(id.clone()),
+                ..Default::default()
+            };
+        }
+        if !self.global.attached {
+            self.global.attached = true;
+            self.send(crate::bridge::Cmd::AttachGlobal {
+                session: id,
+                from_seq: self.global.transcript.next_seq(),
+            });
+        }
+    }
+
     pub(crate) fn open_tasks(&mut self, cx: &mut Context<Self>) {
         self.tasks.open = true;
         if self.prefs.open {
@@ -47,7 +103,7 @@ impl Root {
     }
 
     /// The task list's title ("Tasks 3" when something needs you), for
-    /// the sidebar button.
+    /// the sidebar button: the global host's (ADR 0038).
     pub(crate) fn tasks_title(&self) -> String {
         self.region_views(Region::Global)
             .into_iter()
@@ -74,7 +130,7 @@ impl Root {
                 .items_center()
                 .justify_center()
                 .text_color(theme::dim())
-                .child("Open a session to see tasks")
+                .child("Loading tasks…")
                 .into_any_element(),
         };
         div()

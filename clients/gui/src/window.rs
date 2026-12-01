@@ -314,6 +314,9 @@ pub struct Root {
     pub(crate) transcripts: HashMap<String, Transcript>,
     pub(crate) attached: HashSet<String>,
     pub(crate) current: Option<String>,
+    /// The daemon's global host (ADR 0038): the task list and pipelines,
+    /// in a transcript of its own. Never in the sidebar, never `current`.
+    pub(crate) global: crate::tasks_page::GlobalHost,
     pub(crate) status: String,
     pub(crate) connected: bool,
     /// What `daemon.info` last said, the last poll's round trip (ms), and
@@ -531,6 +534,7 @@ impl Root {
             transcripts: HashMap::new(),
             attached: HashSet::new(),
             current: None,
+            global: Default::default(),
             status: "connecting to the daemon…".into(),
             connected: false,
             daemon_status: None,
@@ -795,6 +799,9 @@ impl Root {
     pub(crate) fn receive(&mut self, update: Update, cx: &mut Context<Self>) {
         let current = self.current.clone();
         let chat_unchanged = match &update {
+            // The global host's views draw outside the chat (the Tasks page,
+            // the sidebar's count, the Pipelines tab): Root repaints.
+            Update::Event(session, _) if self.global.is(session) => false,
             Update::Event(session, e) => {
                 e.topic.starts_with("terminal.") || current.as_deref() != Some(session.as_str())
             }
@@ -818,6 +825,8 @@ impl Root {
             Update::Connected(version) => {
                 self.connected = true;
                 self.status = format!("connected to daemon {version}");
+                // The global views come from the daemon's host (ADR 0038).
+                self.send(Cmd::FindGlobal);
             }
             Update::DaemonBinary(daemon) => {
                 self.new_build = self
@@ -842,6 +851,7 @@ impl Root {
             Update::Disconnected(why) => {
                 self.connected = false;
                 self.attached.clear();
+                self.global.attached = false;
                 self.latency = None;
                 self.daemon_status = None;
                 self.status = why;
@@ -891,6 +901,7 @@ impl Root {
                 self.status = "main session".into();
                 self.switch_to(&id, cx);
             }
+            Update::Global(id) => self.global_found(id),
             Update::Created(id) => {
                 self.status = "session started".into();
                 self.switch_to(&id, cx);
@@ -990,6 +1001,11 @@ impl Root {
     }
 
     fn on_event(&mut self, session: String, event: &proto::Event, cx: &mut Context<Self>) {
+        // The global host's events stay in its own transcript.
+        if self.global.is(&session) {
+            self.global.transcript.apply(event);
+            return;
+        }
         let applied = self
             .transcripts
             .entry(session.clone())
@@ -1584,7 +1600,12 @@ impl Root {
     }
 
     pub(crate) fn run_action(&mut self, action: &Action) {
-        if let Some(session) = self.current.clone() {
+        // A global view's button goes to the global host (ADR 0038).
+        let session = match &self.global.id {
+            Some(id) if self.global.has_view(&action.plugin, &action.view) => Some(id.clone()),
+            _ => self.current.clone(),
+        };
+        if let Some(session) = session {
             self.status = format!("{} → {}", action.label, action.command);
             self.send(Cmd::UiCommand {
                 session,
@@ -5053,9 +5074,10 @@ mod tests {
         h.root.update(cx, |root, cx| {
             root.apply(Update::Sessions(vec![session("s")]), cx);
             root.current = Some("s".into());
+            root.apply(Update::Global("g".into()), cx);
             root.apply(
                 Update::Event(
-                    "s".into(),
+                    "g".into(),
                     event(
                         1,
                         "ui.view.updated",
@@ -5086,8 +5108,8 @@ mod tests {
         let run = cx.debug_bounds("action-0").expect("the Run button");
         cx.simulate_click(run.center(), Modifiers::none());
         assert!(h.sent().iter().any(|c| matches!(c,
-            Cmd::UiCommand { command, args, .. }
-                if command == "run" && args["pipeline"] == "fix" && args["input"] == "make b good")));
+            Cmd::UiCommand { session, command, args, .. }
+                if session == "g" && command == "run" && args["pipeline"] == "fix" && args["input"] == "make b good")));
         let cleared = h.root.read_with(cx, |r, cx| {
             r.form_inputs
                 .borrow()
@@ -5115,6 +5137,7 @@ mod tests {
         h.root.update(cx, |root, cx| {
             root.apply(Update::Sessions(vec![session("s")]), cx);
             root.current = Some("s".into());
+            root.apply(Update::Global("g".into()), cx);
             for (n, v) in [
                 view("pdh.pipeline", "pipelines", "Pipelines 1", "a run"),
                 view("pdh.tasks", "tasks", "Tasks 2", "a task"),
@@ -5123,7 +5146,7 @@ mod tests {
             .enumerate()
             {
                 root.apply(
-                    Update::Event("s".into(), event(n as u64 + 1, "ui.view.updated", v)),
+                    Update::Event("g".into(), event(n as u64 + 1, "ui.view.updated", v)),
                     cx,
                 );
             }
@@ -5185,8 +5208,9 @@ mod tests {
         h.root.update(cx, |root, cx| {
             root.apply(Update::Sessions(vec![session("s"), session("child")]), cx);
             root.current = Some("s".into());
+            root.apply(Update::Global("g".into()), cx);
             root.apply(
-                Update::Event("s".into(), event(1, "ui.view.updated", view)),
+                Update::Event("g".into(), event(1, "ui.view.updated", view)),
                 cx,
             );
             root.open_tasks(cx);
@@ -5195,7 +5219,7 @@ mod tests {
         assert!(cx.debug_bounds("tasks-page").is_some());
         assert!(cx.debug_bounds("global-panel").is_none());
         let start = h.root.read_with(cx, |root, _| {
-            let t = root.transcript().unwrap();
+            let t = &root.global.transcript;
             pdh_client::view_model::actions(&t.views)
                 .into_iter()
                 .position(|a| a.label == "Start")
@@ -5207,8 +5231,8 @@ mod tests {
             .expect("Start is drawn");
         cx.simulate_click(button.center(), Modifiers::none());
         assert!(h.sent().iter().any(|c| matches!(c,
-            Cmd::UiCommand { plugin, command, args, .. }
-                if plugin == "pdh.tasks" && command == "start" && args["id"] == "todo-here")));
+            Cmd::UiCommand { session, plugin, command, args, .. }
+                if session == "g" && plugin == "pdh.tasks" && command == "start" && args["id"] == "todo-here")));
         h.root.update(cx, |root, cx| {
             root.apply(
                 Update::CommandResult(
@@ -5229,9 +5253,10 @@ mod tests {
         let (mut h, cx) = open(cx);
         h.root.update(cx, |root, cx| {
             root.apply(Update::Sessions(vec![session("s"), session("child")]), cx);
+            root.apply(Update::Global("g".into()), cx);
             root.apply(
                 Update::Event(
-                    "s".into(),
+                    "g".into(),
                     event(
                         1,
                         "ui.view.updated",
@@ -5262,8 +5287,8 @@ mod tests {
         let merge = cx.debug_bounds("action-0").expect("the Merge button");
         cx.simulate_click(merge.center(), Modifiers::none());
         assert!(h.sent().iter().any(|c| matches!(c,
-            Cmd::UiCommand { plugin, command, args, .. }
-                if plugin == "pdh.tasks" && command == "merge" && args["id"] == "sub-1")));
+            Cmd::UiCommand { session, plugin, command, args, .. }
+                if session == "g" && plugin == "pdh.tasks" && command == "merge" && args["id"] == "sub-1")));
         // Open session: the task's (sub)session.
         h.root.update(cx, |root, cx| {
             root.apply(
@@ -5277,6 +5302,90 @@ mod tests {
         });
     }
 
+    /// ADR 0038: with no session open, the Tasks page and the sidebar's
+    /// count come from the daemon's global host (attached on connect, and
+    /// again after a reconnect), its buttons go there, it never becomes a
+    /// session of the sidebar, and a `global` view from an ordinary session
+    /// is ignored.
+    #[gpui::test]
+    fn the_tasks_page_works_without_a_session_from_the_global_host(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let tasks = |title: &str, id: &str| {
+            json!({ "plugin": "pdh.tasks", "view": "tasks", "region": "global", "title": title,
+                    "tree": { "type": "panel", "title": "Tasks", "children": [
+                        { "type": "button", "label": "Merge", "command": "merge", "args": { "id": id } } ] } })
+        };
+        h.root
+            .update(cx, |root, cx| root.apply(Update::Connected("t".into()), cx));
+        assert!(
+            h.sent().contains(&Cmd::FindGlobal),
+            "connecting finds the global host"
+        );
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Global("g".into()), cx);
+            root.open_tasks(cx);
+        });
+        assert!(h.sent().contains(&Cmd::AttachGlobal {
+            session: "g".into(),
+            from_seq: 0
+        }));
+        paint(cx);
+        assert!(
+            cx.debug_bounds("tasks-empty").is_some(),
+            "loading until its view arrives"
+        );
+        // `receive`, as the bridge delivers it: Root repaints for it.
+        h.root.update(cx, |root, cx| {
+            root.receive(
+                Update::Event("g".into(), event(1, "ui.view.updated", tasks("Tasks 2", "sub-g"))),
+                cx,
+            );
+        });
+        paint(cx);
+        h.root.read_with(cx, |root, _| {
+            assert_eq!(root.tasks_title(), "Tasks 2", "the sidebar's count");
+            assert!(root.current.is_none());
+            assert!(root.transcripts.is_empty(), "not a session of the sidebar");
+        });
+        assert!(cx.debug_bounds("tasks-page").is_some());
+        let merge = cx.debug_bounds("action-0").expect("the Merge button");
+        cx.simulate_click(merge.center(), Modifiers::none());
+        assert!(h.sent().iter().any(|c| matches!(c,
+            Cmd::UiCommand { session, plugin, command, args }
+                if session == "g" && plugin == "pdh.tasks" && command == "merge" && args["id"] == "sub-g")));
+
+        // A session's own copy of the view is not the source.
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.current = Some("s".into());
+            root.apply(
+                Update::Event("s".into(), event(1, "ui.view.updated", tasks("Tasks 9", "sub-s"))),
+                cx,
+            );
+            assert_eq!(root.tasks_title(), "Tasks 2");
+            assert!(root.global_views().is_empty());
+            assert_ne!(root.current.as_deref(), Some("g"));
+            root.open_tasks(cx);
+        });
+        paint(cx);
+        h.sent();
+        let merge = cx.debug_bounds("action-0").expect("the Merge button");
+        cx.simulate_click(merge.center(), Modifiers::none());
+        assert!(h.sent().iter().any(|c| matches!(c,
+            Cmd::UiCommand { session, args, .. } if session == "g" && args["id"] == "sub-g")));
+
+        // A reconnect attaches it again, from where it left off.
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Disconnected("gone".into()), cx);
+            root.apply(Update::Connected("t".into()), cx);
+            root.apply(Update::Global("g".into()), cx);
+        });
+        let sent = h.sent();
+        assert!(sent.iter().any(|c| matches!(c,
+            Cmd::AttachGlobal { session, from_seq } if session == "g" && *from_seq > 0)), "{sent:?}");
+        assert_eq!(h.root.read_with(cx, |r, _| r.tasks_title()), "Tasks 2");
+    }
+
     /// ADR 0037: Main, then the Archive and Tasks buttons, then Sessions
     /// and Agents; the Tasks button carries the list's count.
     #[gpui::test]
@@ -5285,9 +5394,10 @@ mod tests {
         h.root.update(cx, |root, cx| {
             root.apply(Update::Sessions(vec![session("s")]), cx);
             root.current = Some("s".into());
+            root.apply(Update::Global("g".into()), cx);
             root.apply(
                 Update::Event(
-                    "s".into(),
+                    "g".into(),
                     event(
                         1,
                         "ui.view.updated",
@@ -5346,7 +5456,7 @@ mod tests {
         cx.simulate_keystrokes("escape");
         paint(cx);
         assert!(!h.root.read_with(cx, |r, _| r.tasks.open), "Esc closes it");
-        // No session's views: the page says so.
+        // No global host's view yet (ADR 0038): the page is loading.
         h.root.update(cx, |root, cx| {
             root.current = None;
             root.open_tasks(cx);

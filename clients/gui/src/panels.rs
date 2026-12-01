@@ -13,10 +13,19 @@ use crate::theme;
 use crate::window::{Root, button};
 
 impl Root {
-    /// The views of `region`, in draw order: (plugin, view, title).
+    /// The views of `region`, in draw order: (plugin, view, title). The
+    /// `global` ones are the global host's (ADR 0038), never a session's.
     pub(crate) fn region_views(&self, region: Region) -> Vec<(String, String, String)> {
-        let Some(t) = self.transcript() else {
-            return Vec::new();
+        let t = if region == Region::Global {
+            if self.global.id.is_none() {
+                return Vec::new();
+            }
+            &self.global.transcript
+        } else {
+            match self.transcript() {
+                Some(t) => t,
+                None => return Vec::new(),
+            }
         };
         t.views
             .keys()
@@ -32,6 +41,15 @@ impl Root {
             .collect()
     }
 
+    /// The transcript `plugin`'s `view` is drawn from: the global host's
+    /// for its `global` views (ADR 0038), else the open session's.
+    pub(crate) fn view_transcript(&self, plugin: &str, view: &str) -> Option<&pdh_client::Transcript> {
+        if self.global.has_view(plugin, view) {
+            return Some(&self.global.transcript);
+        }
+        self.transcript()
+    }
+
     /// One view's tree, its buttons numbered as `view_model::actions`
     /// numbers them across every view.
     fn view_body(&self, plugin: &str, view: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -45,7 +63,7 @@ impl Root {
         wrap: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let t = self.transcript()?;
+        let t = self.view_transcript(plugin, view)?;
         let tree = t.views.get(&(plugin.to_owned(), view.to_owned()))?;
         let actions = view_model::actions(&t.views);
         let index = actions
@@ -172,7 +190,7 @@ impl Root {
     /// region with its own scroll handle (following the end while `follow`,
     /// with "↓ Latest" when not), then what comes after it.
     fn split_view(&self, plugin: &str, view: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let t = self.transcript()?;
+        let t = self.view_transcript(plugin, view)?;
         let tree = t.views.get(&(plugin.to_owned(), view.to_owned()))?;
         let split = scroll_split(tree)?;
         let actions = view_model::actions(&t.views);

@@ -73,6 +73,15 @@ pub enum Cmd {
     OpenMain {
         profile: Option<PathBuf>,
     },
+    /// Finds the daemon's global host (ADR 0038, `session.global`): it
+    /// answers [`Update::Global`].
+    FindGlobal,
+    /// Attaches the global host from `from_seq` (only that: it has no
+    /// settings or terminals).
+    AttachGlobal {
+        session: String,
+        from_seq: u64,
+    },
     /// Takes a queued message back, or (`send`) sends it now.
     Unqueue {
         session: String,
@@ -234,6 +243,8 @@ pub enum Update {
     Unarchived(String),
     /// The main session's id (`session.main`).
     Main(String),
+    /// The global host's id (`session.global`, ADR 0038).
+    Global(String),
     /// The Settings page as the daemon sees it.
     SettingsPage(Value),
     /// One check or test's answer: `("cli:claude" | "test:openrouter", …)`.
@@ -710,6 +721,27 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                     .await;
             }
             note("Open sessions now use the new settings.".into());
+        }
+        Cmd::FindGlobal => match client.call(proto::SessionGlobal {}).await {
+            Ok(global) => {
+                let _ = up.send(Update::Global(global.session_id));
+            }
+            // A daemon from before ADR 0038: the Tasks page waits.
+            Err(e) => status(format!("no global task list: {}", reason(&e))),
+        },
+        Cmd::AttachGlobal { session, from_seq } => {
+            if let Err(e) = client
+                .call(proto::SessionAttach {
+                    session_id: session,
+                    topics: Vec::new(),
+                    from_seq: Some(from_seq),
+                    compact: true,
+                    env: Default::default(),
+                })
+                .await
+            {
+                status(format!("attaching the global task list failed: {e}"));
+            }
         }
         Cmd::OpenMain { profile } => match client.call(proto::SessionMain { profile }).await {
             Ok(main) => {
