@@ -43,6 +43,7 @@ mod theme;
 mod transcript;
 #[cfg(target_os = "macos")]
 mod window;
+mod workspace_dialog;
 
 #[cfg(target_os = "macos")]
 fn main() {

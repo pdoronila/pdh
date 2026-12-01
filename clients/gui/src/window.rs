@@ -32,6 +32,7 @@ use crate::input::{InputEvent, TextInput};
 use crate::persist::{GuiState, Handoff};
 use crate::terminal;
 use crate::theme;
+use crate::workspace_dialog::NewWorkspace;
 
 actions!(
     pdh_gui,
@@ -350,6 +351,15 @@ pub struct Root {
     /// Text and images typed before a session existed, sent once it does.
     held: Option<(String, Vec<proto::Image>)>,
     pub(crate) dialog: Option<NewSession>,
+    /// The remembered workspaces (ADR 0039).
+    pub(crate) workspaces: Vec<proto::WorkspaceInfo>,
+    /// The New workspace dialog.
+    pub(crate) ws_dialog: Option<NewWorkspace>,
+    /// A workspace being renamed in the sidebar.
+    pub(crate) renaming_ws: Option<(PathBuf, Entity<TextInput>, Subscription)>,
+    /// The workspace whose X was clicked once: a second click removes it.
+    pub(crate) confirm_remove_ws: Option<PathBuf>,
+    pub(crate) hovered_ws: Option<PathBuf>,
     pub(crate) picker: Option<Picker>,
     pub(crate) renaming: Option<(String, Entity<TextInput>, Subscription)>,
     pub(crate) hovered_row: Option<String>,
@@ -560,6 +570,11 @@ impl Root {
             draft: String::new(),
             held: None,
             dialog: None,
+            workspaces: Vec::new(),
+            ws_dialog: None,
+            renaming_ws: None,
+            confirm_remove_ws: None,
+            hovered_ws: None,
             picker: None,
             renaming: None,
             hovered_row: None,
@@ -782,7 +797,9 @@ impl Root {
             && self.persist
             && self.new_build.is_some()
             && self.dialog.is_none()
+            && self.ws_dialog.is_none()
             && self.renaming.is_none()
+            && self.renaming_ws.is_none()
             && self.picker.is_none()
             && !self.prefs.open
             && idle
@@ -909,9 +926,7 @@ impl Root {
                 self.switch_to(&id, cx);
             }
             Update::Global(id) => self.global_found(id),
-            Update::GlobalAttached { session, result } => {
-                self.global_attached(session, result)
-            }
+            Update::GlobalAttached { session, result } => self.global_attached(session, result),
             Update::Created(id) => {
                 self.status = "session started".into();
                 self.switch_to(&id, cx);
@@ -940,6 +955,7 @@ impl Root {
                     self.scroll.scroll_to_bottom();
                 }
             }
+            Update::Workspaces(list) => self.workspaces = list,
             Update::Profiles(list) => {
                 if let Some(d) = self.dialog.as_mut() {
                     d.profiles_loaded(&list, &self.ui);
@@ -1143,12 +1159,19 @@ impl Root {
     }
 
     pub(crate) fn open_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_new_session_in(None, window, cx);
+    }
+
+    /// The New session dialog, on the folder when given (a workspace's +).
+    pub(crate) fn open_new_session_in(
+        &mut self,
+        folder: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.dialog.is_none() {
-            let workspace = self
-                .ui
-                .recent_workspaces
-                .first()
-                .cloned()
+            let workspace = folder
+                .or_else(|| self.ui.recent_workspaces.first().cloned())
                 .or_else(|| std::env::current_dir().ok());
             let dialog =
                 NewSession::new(workspace.as_deref(), &self.ui, &self.profiles, window, cx);
@@ -1731,6 +1754,8 @@ impl Root {
             self.close_tasks(cx);
             self.focus_composer(window, cx);
         } else if self.dialog.take().is_some()
+            || self.ws_dialog.take().is_some()
+            || self.renaming_ws.take().is_some()
             || self.picker.take().is_some()
             || self.renaming.take().is_some()
         {
@@ -1773,14 +1798,21 @@ impl Root {
         if self.prefs.open {
             return;
         }
-        if self.dialog.is_none() && self.renaming.is_none() && self.popover_keys(k, cx) {
+        if self.dialog.is_none()
+            && self.ws_dialog.is_none()
+            && self.renaming.is_none()
+            && self.renaming_ws.is_none()
+            && self.popover_keys(k, cx)
+        {
             cx.stop_propagation();
             cx.notify();
             return;
         }
         // Shift-Tab cycles the session's mode: ask → auto → plan.
         if self.dialog.is_none()
+            && self.ws_dialog.is_none()
             && self.renaming.is_none()
+            && self.renaming_ws.is_none()
             && k.key == "tab"
             && k.modifiers.shift
             && !k.modifiers.platform
@@ -1793,7 +1825,9 @@ impl Root {
             return;
         }
         if self.dialog.is_some()
+            || self.ws_dialog.is_some()
             || self.renaming.is_some()
+            || self.renaming_ws.is_some()
             || k.modifiers.platform
             || k.modifiers.control
             || k.modifiers.alt
@@ -1931,6 +1965,7 @@ impl Render for Root {
             .visible(now)
             .then(|| self.daemon_view(m.daemon.progress(now), cx));
         let dialog = self.dialog_view(m.dialog.progress(now), window, cx);
+        let ws_dialog = self.workspace_dialog_view(cx);
         div()
             .id("root")
             .key_context(ROOT)
@@ -2037,6 +2072,7 @@ impl Render for Root {
             .children(spend)
             .children(daemon)
             .children(dialog)
+            .children(ws_dialog)
     }
 }
 
@@ -5363,7 +5399,10 @@ mod tests {
         // `receive`, as the bridge delivers it: Root repaints for it.
         h.root.update(cx, |root, cx| {
             root.receive(
-                Update::Event("g".into(), event(1, "ui.view.updated", tasks("Tasks 2", "sub-g"))),
+                Update::Event(
+                    "g".into(),
+                    event(1, "ui.view.updated", tasks("Tasks 2", "sub-g")),
+                ),
                 cx,
             );
         });
@@ -5385,7 +5424,10 @@ mod tests {
             root.apply(Update::Sessions(vec![session("s")]), cx);
             root.current = Some("s".into());
             root.apply(
-                Update::Event("s".into(), event(1, "ui.view.updated", tasks("Tasks 9", "sub-s"))),
+                Update::Event(
+                    "s".into(),
+                    event(1, "ui.view.updated", tasks("Tasks 9", "sub-s")),
+                ),
                 cx,
             );
             assert_eq!(root.tasks_title(), "Tasks 2");
@@ -5407,8 +5449,11 @@ mod tests {
             root.apply(Update::Global("g".into()), cx);
         });
         let sent = h.sent();
-        assert!(sent.iter().any(|c| matches!(c,
-            Cmd::AttachGlobal { session, from_seq } if session == "g" && *from_seq > 0)), "{sent:?}");
+        assert!(
+            sent.iter().any(|c| matches!(c,
+            Cmd::AttachGlobal { session, from_seq } if session == "g" && *from_seq > 0)),
+            "{sent:?}"
+        );
         assert_eq!(h.root.read_with(cx, |r, _| r.tasks_title()), "Tasks 2");
     }
 
@@ -5441,7 +5486,10 @@ mod tests {
         });
         paint(cx);
         assert!(cx.debug_bounds("tasks-error").is_some(), "the error shows");
-        assert!(cx.debug_bounds("tasks-empty").is_none(), "not 'Loading tasks…'");
+        assert!(
+            cx.debug_bounds("tasks-empty").is_none(),
+            "not 'Loading tasks…'"
+        );
         // Retry attaches again.
         click(cx, "tasks-retry");
         assert_eq!(attaches(&h.sent()), 1, "Retry attaches again");
@@ -6949,5 +6997,159 @@ mod tests {
         cx.simulate_click(restart.center(), Modifiers::none());
         assert!(h.sent().contains(&Cmd::RestartDaemon));
         assert!(!h.root.read_with(cx, |r, _| r.daemon_open));
+    }
+
+    fn workspace(name: &str, path: &str) -> proto::WorkspaceInfo {
+        proto::WorkspaceInfo {
+            name: name.into(),
+            path: path.into(),
+            added: "2026-01-01T00:00:00Z".into(),
+            sessions: 0,
+            active: 0,
+        }
+    }
+
+    /// ADR 0039: the sidebar has a section per workspace, empty ones too,
+    /// and Other for sessions in no listed folder.
+    #[gpui::test]
+    fn workspace_sections_render_per_workspace(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let mut elsewhere = session("o");
+        elsewhere.workspace = Some("/tmp/elsewhere".into());
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s"), elsewhere]), cx);
+            root.apply(
+                Update::Workspaces(vec![
+                    workspace("sample", "/tmp/sample-repo"),
+                    workspace("empty", "/tmp/empty-ws"),
+                ]),
+                cx,
+            );
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("workspace-sample").is_some());
+        assert!(
+            cx.debug_bounds("workspace-empty").is_some(),
+            "empty ones too"
+        );
+        assert!(cx.debug_bounds("workspace-Other").is_some());
+        assert!(cx.debug_bounds("section-sessions").is_some());
+        h.sent();
+    }
+
+    /// A workspace's + opens the New session dialog on its folder.
+    #[gpui::test]
+    fn workspace_plus_opens_new_session_on_its_folder(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.apply(
+                Update::Workspaces(vec![workspace("sample", "/tmp/sample-repo")]),
+                cx,
+            );
+        });
+        paint(cx);
+        let plus = cx
+            .debug_bounds("workspace-new-sample")
+            .expect("the workspace's +");
+        cx.simulate_click(plus.center(), Modifiers::none());
+        let folder = h.root.read_with(cx, |r, cx| {
+            r.dialog
+                .as_ref()
+                .map(|d| d.workspace.read(cx).text().to_owned())
+        });
+        assert_eq!(folder.as_deref(), Some("/tmp/sample-repo"));
+        h.sent();
+    }
+
+    /// The New workspace dialog's name follows the folder's directory name
+    /// until typed in; Add needs an existing folder.
+    #[gpui::test]
+    fn workspace_dialog_names_itself_after_the_folder(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let dir = h.home.join("my-project");
+        std::fs::create_dir_all(&dir).unwrap();
+        h.root
+            .update_in(cx, |r, window, cx| r.open_new_workspace(window, cx));
+        paint(cx);
+        assert!(cx.debug_bounds("new-workspace-dialog").is_some());
+        assert!(h.sent().contains(&Cmd::ListWorkspaces));
+        let text = |h: &Harness, cx: &mut VisualTestContext| {
+            h.root.read_with(cx, |r, cx| {
+                r.ws_dialog.as_ref().map(|d| {
+                    (
+                        d.folder.read(cx).text().to_owned(),
+                        d.name.read(cx).text().to_owned(),
+                        d.add(cx),
+                    )
+                })
+            })
+        };
+        let set_folder = |h: &Harness, cx: &mut VisualTestContext, t: &str| {
+            h.root.update(cx, |r, cx| {
+                if let Some(d) = r.ws_dialog.as_ref() {
+                    d.folder.update(cx, |i, cx| i.set_text(t, cx));
+                }
+            });
+        };
+        set_folder(&h, cx, "/no/such/place");
+        let (_, name, add) = text(&h, cx).unwrap();
+        assert_eq!(name, "place");
+        assert!(add.is_none(), "Add needs an existing folder");
+        set_folder(&h, cx, &dir.display().to_string());
+        let (_, name, add) = text(&h, cx).unwrap();
+        assert_eq!(name, "my-project");
+        assert!(matches!(add, Some(Cmd::AddWorkspace { .. })));
+        // A typed name sticks.
+        h.root.update(cx, |r, cx| {
+            if let Some(d) = r.ws_dialog.as_ref() {
+                d.name.update(cx, |i, cx| i.set_text("mine", cx));
+            }
+        });
+        set_folder(&h, cx, "/no/such/other");
+        assert_eq!(text(&h, cx).unwrap().1, "mine");
+        set_folder(&h, cx, &dir.display().to_string());
+        h.root
+            .update_in(cx, |r, window, cx| r.add_workspace(window, cx));
+        let sent = h.sent();
+        assert!(sent.iter().any(|c| matches!(
+            c,
+            Cmd::AddWorkspace { name: Some(n), .. } if n == "mine"
+        )));
+        assert!(h.root.read_with(cx, |r, _| r.ws_dialog.is_none()));
+    }
+
+    /// Folding a workspace hides its rows (and remembers it).
+    #[gpui::test]
+    fn workspace_folding_hides_its_rows(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.apply(
+                Update::Workspaces(vec![
+                    workspace("sample", "/tmp/sample-repo"),
+                    workspace("later", "/tmp/later"),
+                ]),
+                cx,
+            );
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("session-s").is_some());
+        // The next workspace's header moves up by the folded rows' height.
+        let below =
+            |cx: &mut VisualTestContext| cx.debug_bounds("workspace-later").unwrap().origin.y;
+        let open_y = below(cx);
+        let head = cx.debug_bounds("workspace-sample").expect("sub-header");
+        cx.simulate_click(head.center(), Modifiers::none());
+        paint(cx);
+        assert!(h.root.read_with(cx, |r, _| {
+            r.ui.collapsed_workspaces
+                .contains(std::path::Path::new("/tmp/sample-repo"))
+        }));
+        assert!(below(cx) < open_y, "folded rows take no room");
+        cx.simulate_click(head.center(), Modifiers::none());
+        paint(cx);
+        assert_eq!(below(cx), open_y);
+        h.sent();
     }
 }

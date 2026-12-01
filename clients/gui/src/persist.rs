@@ -33,6 +33,9 @@ pub struct GuiState {
     /// The sidebar's Sessions and Agents sections are folded (ADR 0023).
     pub sessions_collapsed: bool,
     pub agents_collapsed: bool,
+    /// Workspaces folded in the sidebar (ADR 0039).
+    #[serde(default)]
+    pub collapsed_workspaces: std::collections::BTreeSet<PathBuf>,
     /// Sessions showing their subagents (the rest fold them away).
     pub open_sessions: std::collections::BTreeSet<String>,
     /// Desktop notifications when an agent finishes or waits (Settings).
@@ -59,6 +62,7 @@ impl Default for GuiState {
             terminal_open: false,
             sessions_collapsed: false,
             agents_collapsed: false,
+            collapsed_workspaces: Default::default(),
             open_sessions: Default::default(),
             notify: true,
             codemax_default: false,

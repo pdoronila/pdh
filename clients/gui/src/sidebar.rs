@@ -1,7 +1,7 @@
 //! The sidebar (ADR 0023): ◆ Main (the main session) on top, the Archive
 //! and Tasks page buttons (ADR 0036, 0037), then two sections that fold:
-//! Sessions (subagents nested under their parents, activity, unread marks,
-//! workspace and age; hover to rename and delete, ✕ asks "Delete?" first) and Agents (everything working now, with what it
+//! Workspaces (ADR 0039: a foldable group per workspace, then Other;
+//! subagents nested under their parents, activity, unread marks and age; hover to rename and delete, ✕ asks "Delete?" first) and Agents (everything working now, with what it
 //! is doing, and what finished in the last 10 minutes).
 
 use chrono::Utc;
@@ -18,11 +18,12 @@ use crate::window::Root;
 impl Root {
     pub(crate) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let main_id = self.main_id();
-        let listed: Vec<&SessionInfo> = self
+        let listed: Vec<SessionInfo> = self
             .sessions
             .iter()
             .filter(|s| Some(s.session_id.as_str()) != main_id.as_deref())
             .filter(|s| !sessions::folded_away(&self.sessions, s, &self.ui.open_sessions))
+            .cloned()
             .collect();
         let agents = pdh_client::agents::agents(&self.sessions, &self.transcripts, Utc::now());
         let working = agents
@@ -42,18 +43,39 @@ impl Root {
             .overflow_y_scroll()
             .flex_1()
             .min_h_0();
-        if listed.is_empty() {
+        let groups = sessions::by_workspace(&listed, &self.workspaces);
+        if groups.is_empty() {
             sessions_box = sessions_box.child(
                 div()
                     .px_2()
                     .pb_1()
                     .text_xs()
                     .text_color(theme::dim())
-                    .child("No sessions yet. Cmd-N starts one, or ask Main."),
+                    .child(
+                        "No workspaces yet. + adds a folder, Cmd-N starts a session, or ask Main.",
+                    ),
             );
         }
-        for s in listed {
-            sessions_box = sessions_box.child(self.row(s, cx));
+        for (i, (w, rows)) in groups.into_iter().enumerate() {
+            let key = w.as_ref().map(|w| w.path.clone()).unwrap_or_default();
+            let folded = self.ui.collapsed_workspaces.contains(&key);
+            sessions_box = sessions_box.child(self.workspace_header(i, w, rows.len(), folded, cx));
+            if folded {
+                continue;
+            }
+            if rows.is_empty() {
+                sessions_box = sessions_box.child(
+                    div()
+                        .px_2()
+                        .pb_1()
+                        .text_xs()
+                        .text_color(theme::dim())
+                        .child("No sessions yet. + starts one."),
+                );
+            }
+            for s in &rows {
+                sessions_box = sessions_box.child(self.row(s, cx));
+            }
         }
         let mut agents_box = div()
             .id("agents-list")
@@ -90,7 +112,7 @@ impl Root {
             .child(self.page_buttons(cx))
             .child(self.section_header(
                 "sessions",
-                "Sessions",
+                "Workspaces",
                 self.ui.sessions_collapsed,
                 None,
                 true,
@@ -274,6 +296,7 @@ impl Root {
                 d.child(
                     div()
                         .id("sidebar-new")
+                        .debug_selector(|| "sidebar-new".into())
                         .px_2()
                         .rounded_md()
                         .text_color(theme::dim())
@@ -281,10 +304,203 @@ impl Root {
                         .hover(|s| s.bg(theme::raised()).text_color(theme::fg()))
                         .child("+")
                         .on_click(
-                            cx.listener(|this, _, window, cx| this.open_new_session(window, cx)),
+                            cx.listener(|this, _, window, cx| this.open_new_workspace(window, cx)),
                         ),
                 )
             })
+    }
+
+    /// A workspace's sub-header: "▾ name  3" (a click folds it), and on
+    /// hover ✎ rename and ✕ remove (asks first); + starts a session in its
+    /// folder. `None` is the Other group (sessions in no listed folder).
+    fn workspace_header(
+        &self,
+        index: usize,
+        w: Option<pdh_client::pdh_protocol::WorkspaceInfo>,
+        count: usize,
+        folded: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let path = w.as_ref().map(|w| w.path.clone());
+        let key = path.clone().unwrap_or_default();
+        let name = w
+            .as_ref()
+            .map(|w| w.name.clone())
+            .unwrap_or_else(|| "Other".into());
+        let hovered = path.is_some() && self.hovered_ws.as_ref() == path.as_ref();
+        let renaming = self
+            .renaming_ws
+            .as_ref()
+            .filter(|(p, _, _)| Some(p) == path.as_ref())
+            .map(|(_, input, _)| input.clone());
+        let confirming = path.is_some() && self.confirm_remove_ws.as_ref() == path.as_ref();
+        let sel = name.clone();
+        let fold_key = key.clone();
+        let hover_path = path.clone();
+        div()
+            .id(SharedString::from(format!("workspace-row-{index}")))
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .pt_1()
+            .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                if *h {
+                    this.hovered_ws = hover_path.clone();
+                } else {
+                    if this.hovered_ws == hover_path {
+                        this.hovered_ws = None;
+                    }
+                    if this.confirm_remove_ws == hover_path {
+                        this.confirm_remove_ws = None;
+                    }
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id(SharedString::from(format!("workspace-fold-{index}")))
+                    .debug_selector(move || format!("workspace-{sel}"))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .gap_1()
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(theme::fg())
+                    .child(
+                        div()
+                            .text_color(theme::dim())
+                            .child(if folded { "▸" } else { "▾" }),
+                    )
+                    .child(match renaming {
+                        Some(input) => div().flex_1().child(input).into_any_element(),
+                        None => div().truncate().child(name.clone()).into_any_element(),
+                    })
+                    .when(count > 0, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .pt(px(1.))
+                                .text_color(theme::dim())
+                                .child(count.to_string()),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.ui.collapsed_workspaces.remove(&fold_key) {
+                            this.ui.collapsed_workspaces.insert(fold_key.clone());
+                        }
+                        this.save_ui();
+                        cx.notify();
+                    })),
+            )
+            .when_some(
+                path.clone()
+                    .filter(|_| hovered && self.renaming_ws.is_none()),
+                |d, p| {
+                    let (rename_path, remove_path) = (p.clone(), p);
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("workspace-rename-{index}")))
+                            .text_color(theme::dim())
+                            .hover(|s| s.text_color(theme::fg()))
+                            .child("✎")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_rename_workspace(&rename_path, window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("workspace-remove-{index}")))
+                            .debug_selector(move || format!("workspace-remove-{index}"))
+                            .when(confirming, |d| d.text_color(theme::red()).child("Remove?"))
+                            .when(!confirming, |d| {
+                                d.text_color(theme::dim())
+                                    .hover(|s| s.text_color(theme::red()))
+                                    .child("✕")
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_workspace_clicked(&remove_path, cx);
+                            })),
+                    )
+                },
+            )
+            .when_some(path, |d, p| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("workspace-new-{index}")))
+                        .debug_selector({
+                            let name = name.clone();
+                            move || format!("workspace-new-{name}")
+                        })
+                        .px_1()
+                        .rounded_md()
+                        .text_color(theme::dim())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::raised()).text_color(theme::fg()))
+                        .child("+")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_new_session_in(Some(p.clone()), window, cx);
+                        })),
+                )
+            })
+    }
+
+    /// ✕ asks first; clicking "Remove?" takes the folder off the list
+    /// (its sessions stay, under Other).
+    fn remove_workspace_clicked(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        if self.confirm_remove_ws.as_deref() == Some(path) {
+            self.confirm_remove_ws = None;
+            self.hovered_ws = None;
+            self.workspaces.retain(|w| w.path != path);
+            self.send(Cmd::RemoveWorkspace {
+                path: path.to_owned(),
+            });
+        } else {
+            self.confirm_remove_ws = Some(path.to_owned());
+        }
+        cx.notify();
+    }
+
+    fn start_rename_workspace(
+        &mut self,
+        path: &std::path::Path,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self
+            .workspaces
+            .iter()
+            .find(|w| w.path == path)
+            .map(|w| w.name.clone())
+            .unwrap_or_default();
+        let input = cx.new(|cx| {
+            let mut i = TextInput::new("Name", false, cx);
+            i.set_text(&name, cx);
+            i
+        });
+        let target = path.to_owned();
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            move |this, input, e: &InputEvent, window, cx| {
+                if let InputEvent::Submit = e {
+                    let name = input.read(cx).text().trim().to_owned();
+                    if !name.is_empty() {
+                        this.send(Cmd::RenameWorkspace {
+                            path: target.clone(),
+                            name,
+                        });
+                    }
+                    this.renaming_ws = None;
+                    this.focus_composer(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+        input.read(cx).focus_handle(cx).focus(window);
+        self.renaming_ws = Some((path.to_owned(), input, sub));
+        cx.notify();
     }
 
     /// One agent: its state, title, where it came from, what it is doing
@@ -359,10 +575,6 @@ impl Root {
         let hovered = self.hovered_row.as_deref() == Some(id.as_str());
         let title = s.title.clone().unwrap_or_else(|| "(new session)".into());
         let meta = [
-            s.workspace
-                .as_ref()
-                .and_then(|w| w.file_name())
-                .map(|n| n.to_string_lossy().into_owned()),
             s.updated.as_deref().and_then(ago),
             s.forked_from.as_ref().map(|_| "fork".to_owned()),
         ]
@@ -379,6 +591,10 @@ impl Root {
         let (hover_id, click_id) = (id.clone(), id.clone());
         div()
             .id(SharedString::from(format!("session-{id}")))
+            .debug_selector({
+                let id = id.clone();
+                move || format!("session-{id}")
+            })
             .flex()
             .gap_2()
             .pl(px(8. + 14. * depth as f32))

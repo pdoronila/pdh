@@ -13,6 +13,19 @@ use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
+    /// workspace.list (ADR 0039).
+    ListWorkspaces,
+    AddWorkspace {
+        path: PathBuf,
+        name: Option<String>,
+    },
+    RenameWorkspace {
+        path: PathBuf,
+        name: String,
+    },
+    RemoveWorkspace {
+        path: PathBuf,
+    },
     /// Attach from `from_seq`; `profile` grants the env a stopped session
     /// needs to resume.
     Attach {
@@ -272,6 +285,8 @@ pub enum Update {
         text: String,
     },
     Profiles(Vec<proto::ProfileInfo>),
+    /// The remembered workspaces (ADR 0039).
+    Workspaces(Vec<proto::WorkspaceInfo>),
     Agents(Vec<proto::AgentInfo>),
     /// `provider/model` ids.
     Models(Vec<String>),
@@ -390,6 +405,9 @@ async fn run(
                             let ms = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
                             let _ = up.send(Update::Latency(ms));
                             let _ = up.send(Update::Sessions(list));
+                            if let Ok(ws) = client.call(proto::WorkspaceList {}).await {
+                                let _ = up.send(Update::Workspaces(ws));
+                            }
                         }
                         Err(_) => {
                             let _ = lost_tx.send(());
@@ -468,6 +486,13 @@ async fn spend(client: &Client, up: &mpsc::UnboundedSender<Update>) {
         .await
         .map_err(|e| reason(&e));
     let _ = up.send(Update::Spend(answer));
+}
+
+/// Asks for workspace.list and hands on the answer.
+async fn refresh_workspaces(client: &Client, up: &mpsc::UnboundedSender<Update>) {
+    if let Ok(list) = client.call(proto::WorkspaceList {}).await {
+        let _ = up.send(Update::Workspaces(list));
+    }
 }
 
 async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) {
@@ -900,6 +925,26 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 Err(e) => status(format!("rename failed: {e}")),
             }
         }
+        Cmd::ListWorkspaces => refresh_workspaces(client, up).await,
+        Cmd::AddWorkspace { path, name } => {
+            match client.call(proto::WorkspaceAdd { path, name }).await {
+                Ok(w) => {
+                    status(format!("workspace {} added", w.name));
+                    refresh_workspaces(client, up).await;
+                }
+                Err(e) => note(format!("Workspace not added: {e}")),
+            }
+        }
+        Cmd::RenameWorkspace { path, name } => {
+            match client.call(proto::WorkspaceRename { path, name }).await {
+                Ok(_) => refresh_workspaces(client, up).await,
+                Err(e) => note(format!("Workspace not renamed: {e}")),
+            }
+        }
+        Cmd::RemoveWorkspace { path } => match client.call(proto::WorkspaceRemove { path }).await {
+            Ok(_) => refresh_workspaces(client, up).await,
+            Err(e) => note(format!("Workspace not removed: {e}")),
+        },
         Cmd::ListProfiles { workspace } => {
             match client.call(proto::ProfileList { workspace }).await {
                 Ok(list) => {

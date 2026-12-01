@@ -43,7 +43,11 @@ impl Root {
 
     /// The transcript `plugin`'s `view` is drawn from: the global host's
     /// for its `global` views (ADR 0038), else the open session's.
-    pub(crate) fn view_transcript(&self, plugin: &str, view: &str) -> Option<&pdh_client::Transcript> {
+    pub(crate) fn view_transcript(
+        &self,
+        plugin: &str,
+        view: &str,
+    ) -> Option<&pdh_client::Transcript> {
         if self.global.has_view(plugin, view) {
             return Some(&self.global.transcript);
         }
