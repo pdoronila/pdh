@@ -40,6 +40,8 @@ rules = [
   { tool = "task.done", action = "allow" },
   { tool = "task.update", action = "allow" },
   { tool = "task.delete", action = "allow" },
+  # Its own checklist (the todos plugin, mounted by coding).
+  { tool = "todo.write", action = "allow" },
   # Reading and looking things up.
   { tool = "fs.read", action = "allow" },
   { tool = "fs.list", action = "allow" },

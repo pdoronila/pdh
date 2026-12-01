@@ -60,9 +60,11 @@ rules = [
   { tool = "web.*", action = "allow" },
   { tool = "load_skill", action = "allow" },
   { tool = "memory.*", action = "allow" },
+  # The session checklist (plugins/todos) is free to write; it replaces
+  # task.add for the agent's own steps.
+  { tool = "todo.write", action = "allow" },
   # The task list (ADR 0022): tracking work is free; task.merge and
   # task.discard are guarded (a human always approves).
-  { tool = "task.add", action = "allow" },
   { tool = "task.done", action = "allow" },
   { tool = "task.list", action = "allow" },
   # Proposing, editing, closing, denying, reopening and deleting a todo
@@ -256,6 +258,12 @@ wasm = "../plugins-dist/memory"
 [[plugin]]
 slot = "plan"
 wasm = "../plugins-dist/plan"
+
+# The session's checklist: todo.write replaces the whole list, shown as a
+# "Todos d/t" view in the right panel and logged as todo.updated.
+[[plugin]]
+slot = "todos"
+wasm = "../plugins-dist/todos"
 
 # The session's trajectory: a timeline and one row per step, as a "Trajectory"
 # tab beside the chat (region main, docs/adr/0017).

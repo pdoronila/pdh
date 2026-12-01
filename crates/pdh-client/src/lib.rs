@@ -31,7 +31,8 @@ use tokio::sync::{mpsc, oneshot};
 
 pub use pdh_protocol;
 pub use transcript::{
-    Approval, Driver, Item, Region, ToolCall, Transcript, Turn, TurnStatus, ViewMeta,
+    Approval, Driver, Item, Region, TodoItem, TodoStatus, ToolCall, Transcript, Turn, TurnStatus,
+    ViewMeta,
 };
 
 #[derive(Debug, thiserror::Error)]

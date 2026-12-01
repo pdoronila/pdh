@@ -37,6 +37,45 @@ pub struct Transcript {
     pub routed: Option<String>,
     /// When the session started (its session.started event), if seen.
     pub started: Option<DateTime<Utc>>,
+    /// The session's checklist, as the last `todo.updated` left it.
+    pub todos: Vec<TodoItem>,
+}
+
+/// One item of the session's checklist (plugins/todos).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TodoItem {
+    pub content: String,
+    /// What the item shows while it is in progress.
+    pub active_form: String,
+    pub status: TodoStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TodoStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Completed,
+}
+
+impl TodoItem {
+    fn parse(v: &Value) -> Self {
+        let content = v["content"].as_str().unwrap_or_default().to_owned();
+        let active_form = v["active_form"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| content.clone(), str::to_owned);
+        let status = match v["status"].as_str().map(str::to_ascii_lowercase).as_deref() {
+            Some("in_progress") => TodoStatus::InProgress,
+            Some("completed") => TodoStatus::Completed,
+            _ => TodoStatus::Pending,
+        };
+        Self {
+            content,
+            active_form,
+            status,
+        }
+    }
 }
 
 /// Who drives a codemax turn: the mode's model, the plan model after a
@@ -616,6 +655,12 @@ impl Transcript {
                 }
                 self.items().push(Item::Codemax(line));
             }
+            "todo.updated" => {
+                self.todos = p["todos"]
+                    .as_array()
+                    .map(|a| a.iter().map(TodoItem::parse).collect())
+                    .unwrap_or_default();
+            }
             "ui.view.updated" => {
                 let key = (
                     str_of(&p["plugin"]).unwrap_or_default(),
@@ -708,5 +753,66 @@ impl Transcript {
             },
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use serde_json::json;
+
+    /// A `todo.updated` event at `seq`, built from the sample session's first event.
+    fn todo_event(seq: u64, todos: Value) -> Event {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/sessions/phase3-mock/session.jsonl"),
+        )
+        .unwrap();
+        let mut e: Event = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        e.seq = seq;
+        e.topic = "todo.updated".into();
+        e.payload = json!({ "todos": todos });
+        e
+    }
+
+    #[test]
+    fn todo_updated_folds_and_replaces_the_list() {
+        let mut t = Transcript::default();
+        t.apply(&todo_event(
+            1,
+            json!([
+                { "content": "Read", "active_form": "Reading", "status": "completed" },
+                { "content": "Test", "active_form": "Testing", "status": "in_progress" },
+                { "content": "Commit", "status": "pending" },
+            ]),
+        ));
+        assert_eq!(
+            t.todos,
+            [
+                TodoItem {
+                    content: "Read".into(),
+                    active_form: "Reading".into(),
+                    status: TodoStatus::Completed
+                },
+                TodoItem {
+                    content: "Test".into(),
+                    active_form: "Testing".into(),
+                    status: TodoStatus::InProgress
+                },
+                TodoItem {
+                    content: "Commit".into(),
+                    active_form: "Commit".into(),
+                    status: TodoStatus::Pending
+                },
+            ]
+        );
+        t.apply(&todo_event(
+            2,
+            json!([{ "content": "Only", "status": "completed" }]),
+        ));
+        assert_eq!(t.todos.len(), 1);
+        assert_eq!(t.todos[0].content, "Only");
+        assert_eq!(t.todos[0].status, TodoStatus::Completed);
     }
 }
