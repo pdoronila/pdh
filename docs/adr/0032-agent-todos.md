@@ -95,6 +95,16 @@ Status: accepted (2026-11-28; proposed 2026-11-27). See **As built** at the end.
 4. **Wrap-up.** Status accepted with an "As built" section, CLAUDE.md line, plugin-authoring skill (`cargo pdh gen-skill`), and an eval task where an agent meets an unrelated failing test and proposes a todo instead of fixing it.
    **Done.** The eval task `todo-propose-calc` (fixture `evals/fixtures/todo-calc`) asks the agent to fix `sum_to` and run all the tests. `mirror_test.sh` fails for an unrelated reason (no network), and the script files it with `task.propose` instead of touching it. The check: `test.sh` passes, and `mirror_test.sh` is unchanged and still fails. `profiles/test/mock-coding.toml` mounts the tasks plugin and allows `task.propose`. The eval points every run's tasks plugin at the run's folder (`config.home`), so an eval agent's todos never reach your task panel, live runs included. Re-recording goldens for the new task brought back the token fixtures' 5.6 MB goldens, so tasks can now say `golden = false` (ADR 0031's two fixtures do). CLAUDE.md has a todos line. The plugin-authoring skill covers view nodes and tool flags, not first-party tools, so it needed nothing new (`cargo pdh gen-skill --check` passes).
 
+## Agents manage todos
+Filing was not enough: an agent that finished a todo's work could not close it, and only the panel's buttons could edit, deny or delete one. Agents now have the same triage as the buttons (one code path, `Shared::resolve_todo`, `edit_todo`, `delete_todo` in `tasks.rs`, used by `Ui::command` too), with no approval since they only write the task list:
+- `task.done {id, summary?}` on a todo marks it done and records who closed it (`resolution` with action `done`, the session, the time, the summary as the reason) and logs `task.triaged`. `failed: true` is refused for a todo.
+- `task.update {id, title?, context?, prompt?, category?, status?, reason?}` (todos only) edits a todo (`task.triaged {action: "edit"}`, also for the panel's Edit) and triages it: `status: done`, `denied` (with a reason; the title is then answered "denied before") or `proposed` (reopen: action `reopen`, its session forgotten).
+- `task.delete {id}` (todos only) removes it, like the panel's Delete.
+- `task.list {todos: true}` includes started todos (accepted, with `child_session`), so the session doing one can find it; `status: "all"` adds done and denied ones.
+- A todo's session is told in its first message to mark it done with `task.done {id}` when it finishes.
+
+`profiles/coding.toml`, `main.toml` (which also gets `task.done`) and `test/mock-coding.toml` allow `task.update` and `task.delete`. Tested by `agents_manage_todos_done_edit_delete_and_reopen` and `a_reopened_todo_is_proposed_without_its_session`.
+
 ## Open questions
 - Should todos expire (e.g. proposed and untouched for 30 days)?
 - Should the main session triage automatically (e.g. merge near-duplicates with a model), or only on request?

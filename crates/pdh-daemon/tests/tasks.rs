@@ -422,6 +422,243 @@ async fn agents_propose_todos_with_limits_merging_and_denied_before() {
     assert_eq!(one.prompt.as_deref(), Some("Fix it."));
 }
 
+/// Agents manage todos, not only file them: `task.update` edits, reopens and
+/// denies one, `task.done` closes it (logged as triaged), `task.delete`
+/// removes one, `task.list {todos}` includes started todos, and tasks that
+/// are not todos are refused. (Proposed ids are random, so the todos the
+/// script manages are seeded with fixed ids.)
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_manage_todos_done_edit_delete_and_reopen() {
+    use pdh_daemon::tasks::{Kind, Status, Task};
+    let home = TempDir::new().unwrap();
+    let ws = home.path().join("repo");
+    std::fs::create_dir_all(ws.join(".pdh")).unwrap();
+    sh(
+        &ws,
+        "git init -q -b main && echo a>a && git add . && git commit -qm init",
+    );
+    let call = |name: &str, input: Value| json!({ "text": name, "tool_calls": [{ "name": name, "input": input }] });
+    let script = json!({ "responses": [
+        call("task.propose", json!({ "title": "Fresh one", "category": "idea", "context": "seen here" })),
+        call("task.update", json!({ "id": "todo-m", "title": "Managed todo", "context": "more context", "category": "follow_up" })),
+        call("task.done", json!({ "id": "todo-m", "summary": "fixed in abc123" })),
+        call("task.update", json!({ "id": "todo-m", "status": "proposed" })),
+        call("task.update", json!({ "id": "todo-m", "status": "denied", "reason": "not worth it" })),
+        call("task.propose", json!({ "title": "Managed todo", "category": "idea", "context": "again" })),
+        call("task.delete", json!({ "id": "todo-x" })),
+        call("task.list", json!({ "todos": true })),
+        call("task.update", json!({ "id": "t-mine", "title": "nope" })),
+        call("task.delete", json!({ "id": "t-mine" })),
+        { "text": "managed" },
+    ] });
+    std::fs::write(ws.join(".pdh/mock-fix.json"), script.to_string()).unwrap();
+    let base = mock_profile(home.path());
+    let patch = home.path().join("tasks.patch.toml");
+    std::fs::write(
+        &patch,
+        format!(
+            "[[plugin]]\nslot = \"tasks\"\nnative = \"tasks\"\nconfig = {{ home = {:?} }}\n\n[[plugin]]\nslot = \"policy\"\nconfig = {{ rules = [{{ tool = \"task.*\", action = \"allow\" }}] }}\n\n[[plugin]]\nslot = \"loop\"\nconfig = {{ max_steps = 30 }}\n",
+            home.path().display().to_string()
+        ),
+    )
+    .unwrap();
+    let composed = pdh_daemon::profile::compose(&base, home.path(), &[patch]).unwrap();
+    let profile = home.path().join("effective-tasks.toml");
+    std::fs::write(&profile, toml::to_string(&composed.profile).unwrap()).unwrap();
+    let store = pdh_daemon::tasks::Store::new(home.path());
+    let repo = std::fs::canonicalize(&ws).unwrap();
+    let seed = |id: &str, title: &str, kind: Kind, status: Status, child: Option<&str>| {
+        let mut t = Task {
+            id: id.into(),
+            title: title.into(),
+            kind,
+            status,
+            repo: Some(repo.clone()),
+            context: "seen in test.sh".into(),
+            child_session: child.map(str::to_owned),
+            ..Default::default()
+        };
+        store.put(&mut t).unwrap();
+    };
+    seed("todo-m", "Manage me", Kind::Todo, Status::Proposed, None);
+    seed("todo-x", "Delete me", Kind::Todo, Status::Proposed, None);
+    seed(
+        "todo-s",
+        "Started one",
+        Kind::Todo,
+        Status::Accepted,
+        Some("01child"),
+    );
+    seed("t-mine", "My own work", Kind::Agent, Status::Pending, None);
+
+    let log = home.path().join("s.jsonl");
+    let session = pdh_daemon::Session::start(pdh_daemon::SessionOptions {
+        profile,
+        workspace: ws.clone(),
+        log_path: log.clone(),
+        resume: false,
+        approvals: pdh_daemon::Approvals::Always(true),
+        transcript: None,
+        redaction_key: Some([1; 32]),
+        replay: None,
+        session_id: None,
+        env: Default::default(),
+        layers: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        session.run_turn("manage them").await.unwrap()["text"],
+        "managed"
+    );
+    session.shutdown().await.unwrap();
+
+    let events = common::events_hydrated(&log);
+    let results: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.topic == "session.tool_result")
+        .map(|e| &e.payload)
+        .collect();
+    assert_eq!(results.len(), 10, "{results:#?}");
+    let msg = |r: &Value| {
+        r["output"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    // Propose, edit, done, reopen, deny all succeed.
+    for r in &results[..5] {
+        assert_eq!(r["is_error"], false, "{r}");
+    }
+    assert_eq!(results[1]["output"]["title"], "Managed todo");
+    assert_eq!(results[2]["output"]["status"], "done");
+    assert_eq!(results[3]["output"]["status"], "proposed");
+    assert_eq!(results[4]["output"]["status"], "denied");
+    // Denied: the same title is not proposed again.
+    assert_eq!(results[5]["is_error"], true);
+    assert!(msg(results[5]).contains("denied before"), "{}", results[5]);
+    // Deleted.
+    assert_eq!(results[6]["is_error"], false, "{}", results[6]);
+    assert!(store.get("todo-x").is_none(), "its file is gone");
+    // The started todo is listed, with its session.
+    let rows = results[7]["output"]["todos"].as_array().unwrap();
+    let started = rows
+        .iter()
+        .find(|t| t["id"] == "todo-s")
+        .unwrap_or_else(|| panic!("{rows:?}"));
+    assert_eq!(started["child_session"], "01child");
+    assert_eq!(started["status"], "accepted");
+    assert!(
+        !rows.iter().any(|t| t["id"] == "todo-m"),
+        "denied is not open"
+    );
+    // Not todos.
+    for r in &results[8..10] {
+        assert_eq!(r["is_error"], true, "{r}");
+        assert!(msg(r).contains("not a todo"), "{r}");
+    }
+    assert_eq!(store.get("t-mine").unwrap().title, "My own work");
+
+    let m = store.get("todo-m").unwrap();
+    assert_eq!(m.title, "Managed todo");
+    assert_eq!(m.context, "more context");
+    assert_eq!(m.category, Some(pdh_daemon::tasks::Category::FollowUp));
+    assert_eq!(m.status, Status::Denied);
+    let res = m.resolution.unwrap();
+    assert_eq!(
+        (res.action.as_str(), res.reason.as_deref()),
+        ("deny", Some("not worth it"))
+    );
+    assert!(!res.by.is_empty(), "records who");
+    let triaged: Vec<String> = events
+        .iter()
+        .filter(|e| e.topic == "task.triaged")
+        .map(|e| {
+            format!(
+                "{} {}",
+                e.payload["action"].as_str().unwrap(),
+                e.payload["id"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(
+        triaged,
+        [
+            "edit todo-m",
+            "done todo-m",
+            "reopen todo-m",
+            "deny todo-m",
+            "delete todo-x"
+        ]
+    );
+}
+
+/// A todo reopened by `task.update` is proposed again, its session
+/// forgotten; the resolution says "reopen".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopened_todo_is_proposed_without_its_session() {
+    use pdh_daemon::tasks::{Kind, Status, Task};
+    let home = TempDir::new().unwrap();
+    let ws = home.path().join("repo");
+    std::fs::create_dir_all(ws.join(".pdh")).unwrap();
+    sh(
+        &ws,
+        "git init -q -b main && echo a>a && git add . && git commit -qm init",
+    );
+    let script = json!({ "responses": [
+        { "text": "reopen", "tool_calls": [{ "name": "task.update", "input": { "id": "todo-r", "status": "proposed" } }] },
+        { "text": "reopened" },
+    ] });
+    std::fs::write(ws.join(".pdh/mock-fix.json"), script.to_string()).unwrap();
+    let base = mock_profile(home.path());
+    let patch = home.path().join("tasks.patch.toml");
+    std::fs::write(
+        &patch,
+        format!(
+            "[[plugin]]\nslot = \"tasks\"\nnative = \"tasks\"\nconfig = {{ home = {:?} }}\n\n[[plugin]]\nslot = \"policy\"\nconfig = {{ rules = [{{ tool = \"task.*\", action = \"allow\" }}] }}\n",
+            home.path().display().to_string()
+        ),
+    )
+    .unwrap();
+    let composed = pdh_daemon::profile::compose(&base, home.path(), &[patch]).unwrap();
+    let profile = home.path().join("effective-tasks.toml");
+    std::fs::write(&profile, toml::to_string(&composed.profile).unwrap()).unwrap();
+    let store = pdh_daemon::tasks::Store::new(home.path());
+    let mut t = Task {
+        id: "todo-r".into(),
+        title: "Started then dropped".into(),
+        kind: Kind::Todo,
+        status: Status::Accepted,
+        child_session: Some("01child".into()),
+        ..Default::default()
+    };
+    store.put(&mut t).unwrap();
+    let session = pdh_daemon::Session::start(pdh_daemon::SessionOptions {
+        profile,
+        workspace: ws.clone(),
+        log_path: home.path().join("s.jsonl"),
+        resume: false,
+        approvals: pdh_daemon::Approvals::Always(true),
+        transcript: None,
+        redaction_key: Some([1; 32]),
+        replay: None,
+        session_id: None,
+        env: Default::default(),
+        layers: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        session.run_turn("reopen it").await.unwrap()["text"],
+        "reopened"
+    );
+    session.shutdown().await.unwrap();
+    let r = store.get("todo-r").unwrap();
+    assert_eq!(r.status, Status::Proposed);
+    assert_eq!(r.child_session, None);
+    assert_eq!(r.resolution.unwrap().action, "reopen");
+}
+
 /// The first `session.user` text and the mode in session `id`'s files,
 /// waiting for its first turn.
 async fn first_turn(home: &Path, id: &str) -> (String, String) {
@@ -703,5 +940,8 @@ async fn todo_buttons_edit_deny_delete_and_done() {
             )
         })
         .collect();
-    assert_eq!(triaged, ["deny todo-d", "delete todo-x", "done todo-f"]);
+    assert_eq!(
+        triaged,
+        ["edit todo-e", "deny todo-d", "delete todo-x", "done todo-f"]
+    );
 }

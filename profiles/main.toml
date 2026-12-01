@@ -33,8 +33,13 @@ rules = [
   { tool = "pipeline.list", action = "allow" },
   { tool = "pipeline.status", action = "allow" },
   { tool = "pipeline.run", action = "allow" },
+  # Todos (ADR 0032): filing, finishing, editing and deleting them only
+  # write the task list.
   { tool = "task.list", action = "allow" },
   { tool = "task.propose", action = "allow" },
+  { tool = "task.done", action = "allow" },
+  { tool = "task.update", action = "allow" },
+  { tool = "task.delete", action = "allow" },
   # Reading and looking things up.
   { tool = "fs.read", action = "allow" },
   { tool = "fs.list", action = "allow" },

@@ -65,8 +65,11 @@ rules = [
   { tool = "task.add", action = "allow" },
   { tool = "task.done", action = "allow" },
   { tool = "task.list", action = "allow" },
-  # Proposing a todo only writes the task list (ADR 0032).
+  # Proposing, editing, closing, denying, reopening and deleting a todo
+  # only write the task list (ADR 0032).
   { tool = "task.propose", action = "allow" },
+  { tool = "task.update", action = "allow" },
+  { tool = "task.delete", action = "allow" },
   # Looking at the terminal tabs is free; typing into them asks (below).
   { tool = "terminal.list", action = "allow" },
   { tool = "terminal.read", action = "allow" },

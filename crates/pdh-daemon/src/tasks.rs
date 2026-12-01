@@ -1020,11 +1020,12 @@ pub fn todo_task(todo: &Task, plan: bool) -> String {
         _ => format!("{}\n\n{}", todo.title, todo.context),
     };
     let body = format!(
-        "{body}\n\n(From the todo `{}`{}.)",
+        "{body}\n\n(From the todo `{}`{}.) When you finish this todo, mark it done with `task.done {{id: {}}}`.",
         todo.id,
         todo.category
             .map(|c| format!(", a {}", c.label()))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        todo.id
     );
     if plan {
         format!("Research this before anything is built.\n\n{body}")
@@ -1033,13 +1034,18 @@ pub fn todo_task(todo: &Task, plan: bool) -> String {
     }
 }
 
-/// `task.list {todos: true}`: the open todos (proposed, researching) for
-/// `repo`, newest first.
-fn todo_list(tasks: Vec<Task>, repo: Option<&Path>) -> Value {
+/// `task.list {todos: true}`: the open todos (proposed, researching,
+/// accepted) for `repo`, newest first; with `all`, done and denied too.
+fn todo_list(tasks: Vec<Task>, repo: Option<&Path>, all: bool) -> Value {
     let mut open: Vec<&Task> = tasks
         .iter()
         .filter(|t| t.kind == Kind::Todo)
-        .filter(|t| matches!(t.status, Status::Proposed | Status::Researching))
+        .filter(|t| {
+            all || matches!(
+                t.status,
+                Status::Proposed | Status::Researching | Status::Accepted
+            )
+        })
         .filter(|t| repo.is_none() || t.repo.as_deref() == repo)
         .collect();
     open.sort_by_key(|t| std::cmp::Reverse(t.created));
@@ -1048,7 +1054,7 @@ fn todo_list(tasks: Vec<Task>, repo: Option<&Path>) -> Value {
         .map(|t| {
             json!({ "id": t.id, "title": t.title, "status": t.status, "category": t.category,
                     "occurrences": t.occurrences, "session": t.session, "prompt": t.prompt,
-                    "context": t.context })
+                    "context": t.context, "child_session": t.child_session })
         })
         .collect();
     json!({ "todos": rows })
@@ -1412,6 +1418,83 @@ impl Shared {
             "task.triaged",
             json!({ "id": todo.id, "action": action, "reason": reason }),
         );
+    }
+
+    /// Triages a todo (a button or an agent): `done`, `deny` or `reopen`
+    /// (back to proposed, its session forgotten). Records who and why, and
+    /// logs `task.triaged`.
+    fn resolve_todo(
+        &self,
+        todo: &mut Task,
+        action: &str,
+        reason: Option<&str>,
+    ) -> Result<(), String> {
+        if todo.kind != Kind::Todo {
+            return Err(format!("`{}` is not a todo", todo.id));
+        }
+        match action {
+            "done" => todo.status = Status::Done,
+            "deny" => todo.status = Status::Denied,
+            "reopen" => {
+                todo.status = Status::Proposed;
+                todo.child_session = None;
+            }
+            other => return Err(format!("unknown todo action {other}")),
+        }
+        let reason = reason.map(str::trim).filter(|r| !r.is_empty());
+        todo.resolution = Some(Resolution {
+            action: action.to_owned(),
+            by: self.session.clone(),
+            at: Some(Utc::now()),
+            reason: reason.map(str::to_owned),
+        });
+        self.put(todo)?;
+        self.triaged(todo, action, reason);
+        Ok(())
+    }
+
+    /// Edits a todo's `title`, `prompt`, `context` and `category`, those
+    /// present in `fields`.
+    fn edit_todo(&self, todo: &mut Task, fields: &Value) -> Result<(), String> {
+        if todo.kind != Kind::Todo {
+            return Err(format!("`{}` is not a todo", todo.id));
+        }
+        if let Some(t) = fields["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            todo.title = t.chars().take(120).collect();
+        }
+        if let Some(p) = fields["prompt"].as_str() {
+            todo.prompt = Some(p.trim().to_owned()).filter(|p| !p.is_empty());
+        }
+        if let Some(c) = fields["context"]
+            .as_str()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            todo.context = capped(c);
+        }
+        if let Some(c) = fields["category"].as_str() {
+            todo.category = Some(Category::parse(c).ok_or_else(|| {
+                format!("category is regression, finding, follow_up or idea, not `{c}`")
+            })?);
+        }
+        self.put(todo)?;
+        self.triaged(todo, "edit", None);
+        Ok(())
+    }
+
+    /// Deletes a todo's file.
+    fn delete_todo(&self, todo: &Task) -> Result<(), String> {
+        if todo.kind != Kind::Todo {
+            return Err(format!("`{}` is not a todo", todo.id));
+        }
+        self.store.remove(&todo.id)?;
+        self.triaged(todo, "delete", None);
+        self.publish();
+        Ok(())
     }
 
     /// The git root of this session's workspace, or the workspace.
@@ -2000,12 +2083,25 @@ fn specs() -> Value {
               "category": { "enum": ["regression", "finding", "follow_up", "idea"] },
               "repo": { "type": "string", "description": "The repo it is for (default: this session's workspace's)." } },
             "required": ["title", "context", "category"] } },
-        { "name": "task.done", "description": "Mark a task you added as done (or failed), with a one-line summary.",
+        { "name": "task.done", "description": "Mark a task you added, or a todo you finished, as done (or failed): records who closed it. For a todo, `failed: true` is refused — use `task.update` instead.",
           "input_schema": { "type": "object", "properties": { "id": { "type": "string" }, "summary": { "type": "string" }, "failed": { "type": "boolean" } }, "required": ["id"] } },
-        { "name": "task.list", "description": "Your task list: the tasks this session added and its subagents' work, with status, branch and files. Done subagent branches wait for a merge. `all: true` adds other sessions' tasks, marked with their session: those are not yours to continue unless the user asks. `todos: true` lists the open todos (proposed or being researched) for this workspace's repo instead.",
+        { "name": "task.update", "description": "Change a todo (todos only, not tasks; no approval needed): edit its title, context, prompt or category, or triage it with `status`: `done` (finished; `reason` is the summary), `denied` (not worth doing; `reason` says why, and the same title is not proposed again) or `proposed` (reopen it, e.g. when a done todo turns out unfinished). Use it to keep a todo accurate as you learn more, or to close one you or the user decided on.",
+          "input_schema": { "type": "object", "properties": {
+              "id": { "type": "string" },
+              "title": { "type": "string" },
+              "context": { "type": "string", "description": "Markdown, up to 4 KB (replaces the old context)." },
+              "prompt": { "type": "string", "description": "The prompt a new session would start from (empty clears it)." },
+              "category": { "enum": ["regression", "finding", "follow_up", "idea"] },
+              "status": { "enum": ["done", "denied", "proposed"] },
+              "reason": { "type": "string", "description": "Why (for done: the summary)." } },
+            "required": ["id"] } },
+        { "name": "task.delete", "description": "Delete a todo outright (todos only, not tasks; no approval needed): for a duplicate or one filed by mistake. To turn a todo down so it is not proposed again, use task.update with status `denied` instead.",
+          "input_schema": id },
+        { "name": "task.list", "description": "Your task list: the tasks this session added and its subagents' work, with status, branch and files. Done subagent branches wait for a merge. `all: true` adds other sessions' tasks, marked with their session: those are not yours to continue unless the user asks. `todos: true` lists the open todos for this workspace's repo instead: proposed, being researched, and started (accepted, with the `child_session` working on it); add `status: \"all\"` to include done and denied todos too.",
           "input_schema": { "type": "object", "properties": {
               "all": { "type": "boolean", "description": "Also list other sessions' tasks (default false)." },
-              "todos": { "type": "boolean", "description": "List open todos for this repo (default false)." } } } },
+              "todos": { "type": "boolean", "description": "List open todos for this repo (default false)." },
+              "status": { "enum": ["open", "all"], "description": "With `todos`: `all` also lists done and denied todos (default open)." } } } },
         { "name": "task.merge", "description": "Merge a done task's branch into the main checkout's branch (fast-forward, or a merge commit when there are no conflicts), then remove its worktree and branch. In a repo with an eval gate the gate runs first. A human must approve.",
           "input_schema": id, "requires_approval": true },
         { "name": "task.discard", "description": "Delete a task's worktree and branch, dropping work that was not merged. A human must approve.",
@@ -2036,6 +2132,16 @@ impl Tools {
             }
             "task.done" => {
                 let mut task = s.task(input)?;
+                if task.kind == Kind::Todo {
+                    if input["failed"] == true {
+                        return Err(format!(
+                            "`{}` is a todo: `failed` does not apply; use task.update (status `denied` or `proposed`)",
+                            task.id
+                        ));
+                    }
+                    s.resolve_todo(&mut task, "done", input["summary"].as_str())?;
+                    return Ok(json!({ "id": task.id, "status": task.status }));
+                }
                 task.status = if input["failed"] == true {
                     Status::Failed
                 } else {
@@ -2047,11 +2153,55 @@ impl Tools {
                 s.put(&mut task)?;
                 Ok(json!({ "id": task.id, "status": task.status }))
             }
-            "task.list" if input["todos"] == true => {
-                Ok(todo_list(s.store.all(), s.repo().as_deref()))
-            }
+            "task.list" if input["todos"] == true => Ok(todo_list(
+                s.store.all(),
+                s.repo().as_deref(),
+                input["status"] == "all",
+            )),
             "task.list" => Ok(list(s.store.all(), &s.session, input["all"] == true)),
             "task.propose" => s.propose(input),
+            "task.update" => {
+                let mut task = s.task(input)?;
+                if task.kind != Kind::Todo {
+                    return Err(format!(
+                        "`{}` is not a todo (task.update is for todos)",
+                        task.id
+                    ));
+                }
+                let edits = ["title", "context", "prompt", "category"]
+                    .iter()
+                    .any(|k| input.get(*k).is_some_and(|v| !v.is_null()));
+                let action = match input["status"].as_str() {
+                    None => None,
+                    Some("done") => Some("done"),
+                    Some("denied") => Some("deny"),
+                    Some("proposed") => Some("reopen"),
+                    Some(other) => {
+                        return Err(format!("status is done, denied or proposed, not `{other}`"));
+                    }
+                };
+                if !edits && action.is_none() {
+                    return Err("nothing to change: give a field or `status`".into());
+                }
+                if edits {
+                    s.edit_todo(&mut task, input)?;
+                }
+                if let Some(action) = action {
+                    s.resolve_todo(&mut task, action, input["reason"].as_str())?;
+                }
+                Ok(json!({ "id": task.id, "title": task.title, "status": task.status }))
+            }
+            "task.delete" => {
+                let task = s.task(input)?;
+                if task.kind != Kind::Todo {
+                    return Err(format!(
+                        "`{}` is not a todo (task.delete is for todos)",
+                        task.id
+                    ));
+                }
+                s.delete_todo(&task)?;
+                Ok(json!({ "id": task.id, "deleted": true }))
+            }
             "task.merge" => {
                 let id = input["id"].as_str().ok_or("needs `id`")?;
                 s.merge(id)
@@ -2126,17 +2276,8 @@ impl Ui {
         let mut task = s.task(args)?;
         match name {
             "edit" if args.get("title").is_some() || args.get("prompt").is_some() => {
-                if let Some(t) = args["title"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                {
-                    task.title = t.chars().take(120).collect();
-                }
-                if let Some(p) = args["prompt"].as_str() {
-                    task.prompt = Some(p.trim().to_owned()).filter(|p| !p.is_empty());
-                }
-                s.put(&mut task)?;
+                let fields = json!({ "title": args["title"], "prompt": args["prompt"] });
+                s.edit_todo(&mut task, &fields)?;
                 s.form(&task.id, None);
                 Ok(json!({ "note": format!("Saved `{}`.", task.id) }))
             }
@@ -2145,20 +2286,8 @@ impl Ui {
                 Ok(Value::Null)
             }
             "deny" if args.get("reason").is_some() => {
-                let reason = args["reason"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|r| !r.is_empty());
-                task.status = Status::Denied;
-                task.resolution = Some(Resolution {
-                    action: "deny".into(),
-                    by: s.session.clone(),
-                    at: Some(Utc::now()),
-                    reason: reason.map(str::to_owned),
-                });
-                s.put(&mut task)?;
+                s.resolve_todo(&mut task, "deny", args["reason"].as_str())?;
                 s.form(&task.id, None);
-                s.triaged(&task, "deny", reason);
                 Ok(Value::Null)
             }
             "deny" => {
@@ -2170,9 +2299,7 @@ impl Ui {
                 Ok(Value::Null)
             }
             "delete" if task.kind == Kind::Todo && task.confirm_discard => {
-                s.store.remove(&task.id)?;
-                s.triaged(&task, "delete", None);
-                s.publish();
+                s.delete_todo(&task)?;
                 Ok(Value::Null)
             }
             "delete" if task.kind == Kind::Todo => {
@@ -2181,15 +2308,7 @@ impl Ui {
                 Ok(Value::Null)
             }
             "done" if task.kind == Kind::Todo => {
-                task.status = Status::Done;
-                task.resolution = Some(Resolution {
-                    action: "done".into(),
-                    by: s.session.clone(),
-                    at: Some(Utc::now()),
-                    reason: None,
-                });
-                s.put(&mut task)?;
-                s.triaged(&task, "done", None);
+                s.resolve_todo(&mut task, "done", None)?;
                 Ok(Value::Null)
             }
             // A todo's session (ADR 0032 decision 5): the daemon starts it,
@@ -2461,15 +2580,38 @@ mod tests {
         let d = todo("D", "/r", Status::Denied);
         let mut e = todo("E", "/r", Status::Proposed);
         e.kind = Kind::Agent;
-        let v = todo_list(vec![a, b, c, d, e], Some(Path::new("/r")));
-        let titles: Vec<&str> = v["todos"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["title"].as_str())
-            .collect();
-        assert_eq!(titles, ["B", "A"]);
+        let mut f = todo("F", "/r", Status::Accepted);
+        f.created = Some(Utc::now() - chrono::Duration::minutes(10));
+        f.child_session = Some("s-child".into());
+        let all = vec![a, b, c, d, e, f];
+        let titles = |v: &Value| -> Vec<String> {
+            v["todos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["title"].as_str().map(str::to_owned))
+                .collect()
+        };
+        let v = todo_list(all.clone(), Some(Path::new("/r")), false);
+        assert_eq!(titles(&v), ["B", "A", "F"]);
         assert_eq!(v["todos"][0]["status"], "researching");
+        assert_eq!(v["todos"][2]["child_session"], "s-child");
+        // `status: "all"` adds the denied one.
+        let v = todo_list(all, Some(Path::new("/r")), true);
+        assert!(titles(&v).contains(&"D".to_owned()));
+    }
+
+    #[test]
+    fn a_todos_session_is_told_to_mark_it_done() {
+        let mut t = todo("Fix it", "/r", Status::Proposed);
+        t.id = "todo-42".into();
+        for plan in [false, true] {
+            let text = todo_task(&t, plan);
+            assert!(
+                text.contains("mark it done with `task.done {id: todo-42}`"),
+                "{text}"
+            );
+        }
     }
 
     /// The Todos section (ADR 0032 phase 3), against
