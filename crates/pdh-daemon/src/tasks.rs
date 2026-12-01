@@ -2252,7 +2252,7 @@ impl Tools {
                 let text = |k: &str| input[k].as_str().is_some_and(|v| !v.trim().is_empty());
                 let edits = text("title")
                     || text("context")
-                    || input.get("prompt").is_some_and(|v| !v.is_null())
+                    || input.get("prompt").and_then(|v| v.as_str()).is_some()
                     || input["category"]
                         .as_str()
                         .is_some_and(|c| Category::parse(c).is_some());

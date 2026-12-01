@@ -457,6 +457,7 @@ async fn agents_manage_todos_done_edit_delete_and_reopen() {
         call("task.update", json!({ "id": "todo-d", "status": "denied", "reason": "meh" })),
         call("task.update", json!({ "id": "todo-p", "title": "  ", "status": "" })),
         call("task.update", json!({ "id": "todo-p", "prompt": "" })),
+        call("task.update", json!({ "id": "todo-p", "prompt": 12 })),
         { "text": "managed" },
     ] });
     std::fs::write(ws.join(".pdh/mock-fix.json"), script.to_string()).unwrap();
@@ -532,7 +533,7 @@ async fn agents_manage_todos_done_edit_delete_and_reopen() {
         .filter(|e| e.topic == "session.tool_result")
         .map(|e| &e.payload)
         .collect();
-    assert_eq!(results.len(), 17, "{results:#?}");
+    assert_eq!(results.len(), 18, "{results:#?}");
     let msg = |r: &Value| {
         r["output"]["message"]
             .as_str()
@@ -594,6 +595,9 @@ async fn agents_manage_todos_done_edit_delete_and_reopen() {
     assert_eq!(results[16]["is_error"], false, "{}", results[16]);
     assert_eq!(store.get("todo-p").unwrap().prompt, None);
     assert_eq!(store.get("todo-p").unwrap().title, "Still open");
+    // A non-string prompt is not an edit either: nothing to change.
+    assert_eq!(results[17]["is_error"], true, "{}", results[17]);
+    assert!(msg(results[17]).contains("nothing to change"), "{}", results[17]);
     assert_eq!(store.get("todo-d").unwrap().status, Status::Done);
 
     let m = store.get("todo-m").unwrap();
