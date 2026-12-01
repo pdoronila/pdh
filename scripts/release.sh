@@ -38,6 +38,13 @@ packages=(
 # The process plugins whose binaries live inside plugins-dist/.
 proc_plugins=(model-claude-sdk mcp-bridge agent-cli)
 
+# Signing and notarization (docs/releasing.md): only with APPLE_SIGNING_IDENTITY
+# set; without it the release is unsigned, as before. PDH_NOTARIZE=0 signs but
+# skips notarization (and the identity `-`, ad-hoc, never notarizes).
+identity=${APPLE_SIGNING_IDENTITY:-}
+notarize=${PDH_NOTARIZE:-1}
+[ "$identity" != - ] || notarize=0
+
 say() { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -119,10 +126,54 @@ skills/) into \$PDH_HOME (default ~/.pdh), where later starts find them:
   cp -R plugins-dist ~/.pdh/
 
 Provider keys live in the OS keychain: ./bin/pdh auth add <provider>.
-
-This tarball is not codesigned or notarized yet, so macOS may quarantine it;
-"xattr -dr com.apple.quarantine ." clears that.
 EOF
+  if [ -n "$identity" ] && [ "$notarize" != 0 ]; then
+    cat >>"$out/INSTALL.txt" <<EOF
+
+The binaries are signed with a Developer ID and notarized by Apple. The .dmg
+of the same release carries a stapled ticket; a tarball can't, so Gatekeeper
+checks the binaries' tickets online the first time they run.
+EOF
+  else
+    cat >>"$out/INSTALL.txt" <<EOF
+
+This build is not signed and notarized, so macOS may quarantine it;
+"xattr -dr com.apple.quarantine ." in the unpacked directory clears that.
+EOF
+  fi
+}
+
+# Signs the staged <dist>/<name>/ and, with notarization on, puts it in
+# <name>.dmg, signs, notarizes and staples that. Apple's notary service checks
+# every binary inside the .dmg, so the tarball packed next from the same signed
+# files holds notarized binaries too. Nothing without APPLE_SIGNING_IDENTITY.
+sign_and_notarize() {
+  local name=$1 dmg="$dist/$1.dmg" try
+  [ -n "$identity" ] || return 0
+  say "-- signing dist/$name"
+  APPLE_SIGNING_IDENTITY="$identity" bash "$root/scripts/sign.sh" "$dist/$name"
+  if [ "$notarize" = 0 ]; then
+    say "notarization skipped (PDH_NOTARIZE=0 or an ad-hoc identity)"
+    return 0
+  fi
+  say "-- dist/$name.dmg"
+  rm -f "$dmg" "$dmg.sha256"
+  # hdiutil puts a single -srcfolder's contents at the volume root; wrap it so
+  # the volume holds the one folder to drag out (cp -c clones on APFS).
+  local wrap="$dist/.dmg-$name"
+  rm -rf "$wrap" && mkdir -p "$wrap"
+  cp -Rc "$dist/$name" "$wrap/" 2>/dev/null || cp -R "$dist/$name" "$wrap/"
+  # hdiutil sometimes fails with "Resource busy" right after a build; retry.
+  for try in 1 2 3; do
+    if hdiutil create -quiet -volname "PDH $version" -srcfolder "$wrap" -format UDZO -ov "$dmg"; then break; fi
+    [ "$try" -lt 3 ] || { rm -rf "$wrap"; die "hdiutil create failed for $dmg"; }
+    sleep 5
+  done
+  rm -rf "$wrap"
+  APPLE_SIGNING_IDENTITY="$identity" bash "$root/scripts/sign.sh" "$dmg"
+  PDH_NOTARIZE_REQUIRED=1 bash "$root/scripts/notarize.sh" "$dmg"
+  (cd "$dist" && shasum -a 256 "$name.dmg" >"$name.dmg.sha256")
+  say "packed  dist/$name.dmg  ($(ls -lh "$dmg" | awk '{print $5}'))"
 }
 
 # tar + sha256, both with paths relative to dist/ so `shasum -c` works there.
@@ -154,6 +205,7 @@ release_macos() {
   say "-- staging dist/pdh-$version-macos-$arch"
   rm -rf "${dist:?}/pdh-$version-macos-"* 2>/dev/null || true
   stage "$host_stage" "$arch"
+  sign_and_notarize "pdh-$version-macos-$arch"
   pack "pdh-$version-macos-$arch"
 
   if [ "$universal" = "0" ]; then
@@ -193,6 +245,8 @@ release_macos() {
     lipo -create "target/release/$plugin" "target/$other/release/$plugin" -output "$uni_stage/plugins-dist/$plugin/$plugin" \
       || { warn "lipo failed on proc plugin $plugin; skipping universal"; rm -rf "$uni_stage"; return 0; }
   done
+  # Signed after lipo: a signature covers the whole universal file.
+  sign_and_notarize "pdh-$version-macos-universal"
   pack "pdh-$version-macos-universal"
   say "lipo -info on the staged universal binaries:"
   for entry in "${packages[@]}"; do
@@ -235,9 +289,9 @@ publish() {
   say "    dist/pdh-$version-macos-universal.tar.gz.sha256 \\"
   say "    --title \"PDH $version\" --draft"
   say ""
-  say "CI publishes for real: GitHub Actions → Release (.github/workflows/release.yml)."
-  say "Still missing (docs/releasing.md): codesigning and notarization, a .app"
-  say "bundle for the GUI."
+  say "CI publishes for real: GitHub Actions → Release (.github/workflows/release.yml),"
+  say "signed and notarized when the Apple secrets are set (docs/releasing.md)."
+  say "Still missing: a .app bundle for the GUI."
   exit 1
 }
 
@@ -262,10 +316,16 @@ pending=$(find .changes -maxdepth 1 -name '*.md' ! -name README.md 2>/dev/null |
 resolve_version "${1:-}"
 mkdir -p "$dist"
 
+if [ -n "$identity" ]; then
+  say "signing with APPLE_SIGNING_IDENTITY$([ "$notarize" = 0 ] && echo ", no notarization" || echo ", then notarizing")"
+else
+  say "unsigned build (set APPLE_SIGNING_IDENTITY to sign; docs/releasing.md)"
+fi
+
 release_macos
 
 say ""
 say "== dist/"
 ls -lh "$dist" | grep -v '^total'
 say ""
-say "verify with:  cd dist && shasum -c pdh-$version-macos-*.tar.gz.sha256"
+say "verify with:  cd dist && shasum -c pdh-$version-macos-*.sha256"

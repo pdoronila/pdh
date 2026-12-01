@@ -39,6 +39,7 @@ Read docs/design.md before changing architecture. Decisions live in docs/adr/.
 - just plugins   # build all wasm plugins into ./plugins-dist
 - just init      # check (and install what it can) every tool developing PDH needs; macOS, idempotent
 - just release [version]   # macOS release tarballs + sha256 into dist/ (docs/releasing.md)
+- just sign [paths] | notarize <path>   # Developer ID signing (hardened runtime; pdh gets scripts/macos/pdh.entitlements) and notarytool; `just release` runs both, plus a stapled .dmg, when APPLE_SIGNING_IDENTITY is set (docs/releasing.md, secrets there)
 - GitHub Actions → Release (.github/workflows/release.yml, on main): applies changesets, commits and tags v<version>, builds on macOS, publishes a (draft) GitHub release
 - just changes | changes-check | version | bump <level> [target]   # changesets and versions (.changes/README.md)
 - just dev       # run daemon with the dev profile

@@ -38,6 +38,15 @@ changes-check base="main":
 version:
     python3 scripts/version.py apply
 
+# Signing and notarization (docs/releasing.md); `just release` runs both when APPLE_SIGNING_IDENTITY is set.
+[doc("Sign the release binaries with APPLE_SIGNING_IDENTITY (default: every dist/pdh-*-macos-*/; `-` = ad-hoc)")]
+sign *paths:
+    bash scripts/sign.sh {{paths}}
+
+[doc("Notarize a signed .dmg, .zip, directory or binary with notarytool, stapling a .dmg")]
+notarize path:
+    bash scripts/notarize.sh {{path}}
+
 # Documented stub: prints the `gh release create` it would run (CI should own this).
 [doc("Show the `gh release create` command; publishes nothing")]
 release-publish version="":

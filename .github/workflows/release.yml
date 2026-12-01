@@ -4,9 +4,12 @@
 #   1. prepare: applies the pending changesets (`just version`), commits
 #      "Release <version>" to main, tags v<version> and pushes both;
 #   2. build:   `just release` on a macOS (arm64) runner: the arm64 and
-#      universal tarballs with their .sha256;
-#   3. publish: a GitHub release v<version> with the tarballs, its notes the
-#      newest CHANGELOG.md section. A draft unless you untick "draft".
+#      universal tarballs with their .sha256; with the Apple secrets set
+#      (docs/releasing.md) the binaries are signed and notarized and a
+#      stapled .dmg of each is added;
+#   3. publish: a GitHub release v<version> with the artifacts, its notes the
+#      newest CHANGELOG.md section. A draft unless you untick "draft"; an
+#      unsigned or unnotarized build is always a draft.
 #
 # Pushing a v* tag yourself runs build and publish for that tag (a draft).
 # Tags pushed by step 1 use GITHUB_TOKEN, which does not start this workflow
@@ -85,6 +88,9 @@ jobs:
   build:
     needs: prepare
     runs-on: macos-latest
+    outputs:
+      signed: ${{ steps.signing.outputs.signed }}
+      notarized: ${{ steps.signing.outputs.notarized }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -100,13 +106,104 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: just
-      - run: just release
+      # Everything is compiled here, with no secret in reach: build scripts of
+      # dependencies run now, never while the certificate and key exist. The
+      # signing step's `just release` finds the build fresh and only re-stages,
+      # signs, notarizes and packs.
+      - name: Build (unsigned)
+        run: just release
+      # Repository secrets (docs/releasing.md, "Signing and notarization"):
+      #   APPLE_CERTIFICATE_P12_BASE64  the Developer ID Application .p12, base64
+      #   APPLE_CERTIFICATE_PASSWORD    its export password
+      #   APPLE_API_KEY_P8              the App Store Connect API key (.p8 contents, or base64)
+      #   APPLE_API_KEY_ID              its key ID
+      #   APPLE_API_ISSUER_ID           its issuer ID
+      #   APPLE_SIGNING_IDENTITY        optional: the identity name; default the
+      #                                 certificate's "Developer ID Application: …"
+      # Without the certificate the release is unsigned (and a draft); without
+      # the API key it is signed but not notarized (and a draft).
+      - name: Import the signing certificate and the notary key
+        id: signing
+        env:
+          P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$P12_BASE64" ] || [ -z "$P12_PASSWORD" ]; then
+            echo "::warning title=Unsigned release::APPLE_CERTIFICATE_P12_BASE64 or APPLE_CERTIFICATE_PASSWORD is not set: the artifacts are NOT signed or notarized and the release stays a draft (docs/releasing.md)."
+            echo "signed=false" >>"$GITHUB_OUTPUT"
+            echo "notarized=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          kc="$RUNNER_TEMP/pdh-signing.keychain-db"
+          kc_password=$(openssl rand -hex 24)
+          echo "::add-mask::$kc_password"
+          p12="$RUNNER_TEMP/pdh-signing.p12"
+          printf '%s' "$P12_BASE64" | base64 --decode >"$p12"
+          security create-keychain -p "$kc_password" "$kc"
+          echo "PDH_SIGNING_KEYCHAIN=$kc" >>"$GITHUB_ENV"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kc_password" "$kc"
+          security import "$p12" -k "$kc" -P "$P12_PASSWORD" -f pkcs12 -T /usr/bin/codesign >/dev/null
+          rm -f "$p12"
+          # codesign embeds the chain up to Apple's root; a runner without the
+          # Developer ID G2 intermediate can't build it, so bring it along.
+          if curl -fsSL https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$RUNNER_TEMP/DeveloperIDG2CA.cer"; then
+            security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$kc" >/dev/null 2>&1 || true
+          else
+            echo "::warning::could not download Apple's Developer ID G2 intermediate; relying on the runner's"
+          fi
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_password" "$kc" >/dev/null
+          # Searched first, after it the runner's own keychains.
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          if [ -z "$IDENTITY" ]; then
+            # Without -v: an identity whose chain the runner can't verify yet is
+            # still listed; codesign says so if it really can't sign.
+            IDENTITY=$(security find-identity -p codesigning "$kc" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)
+          fi
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::the imported certificate has no \"Developer ID Application\" identity (security find-identity -p codesigning)"
+            exit 1
+          fi
+          echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >>"$GITHUB_ENV"
+          echo "signed=true" >>"$GITHUB_OUTPUT"
+          if [ -z "$API_KEY_P8" ] || [ -z "$API_KEY_ID" ] || [ -z "$API_ISSUER_ID" ]; then
+            echo "::warning title=Not notarized::APPLE_API_KEY_P8, APPLE_API_KEY_ID or APPLE_API_ISSUER_ID is not set: the artifacts are signed but NOT notarized and the release stays a draft (docs/releasing.md)."
+            echo "PDH_NOTARIZE=0" >>"$GITHUB_ENV"
+            echo "notarized=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          key="$RUNNER_TEMP/pdh-notary-AuthKey.p8"
+          ( umask 077
+            case "$API_KEY_P8" in
+              *"BEGIN PRIVATE KEY"*) printf '%s\n' "$API_KEY_P8" >"$key" ;;
+              *) printf '%s' "$API_KEY_P8" | base64 --decode >"$key" ;;
+            esac )
+          echo "APPLE_API_KEY_PATH=$key" >>"$GITHUB_ENV"
+          echo "notarized=true" >>"$GITHUB_OUTPUT"
+      - name: Sign, notarize and staple
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: just release
+      - name: Delete the signing keychain and the notary key
+        if: always()
+        run: |
+          if [ -n "${PDH_SIGNING_KEYCHAIN:-}" ]; then security delete-keychain "$PDH_SIGNING_KEYCHAIN" || true; fi
+          rm -f "$RUNNER_TEMP/pdh-notary-AuthKey.p8" "$RUNNER_TEMP/pdh-signing.p12"
       - uses: actions/upload-artifact@v4
         with:
           name: dist
           path: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
+            dist/*.dmg
+            dist/*.dmg.sha256
           if-no-files-found: error
 
   publish:
@@ -126,6 +223,7 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
           DRAFT: ${{ inputs.draft }}
+          NOTARIZED: ${{ needs.build.outputs.notarized }}
         run: |
           set -euo pipefail
           # The newest CHANGELOG.md section, without its date heading.
@@ -133,14 +231,28 @@ jobs:
             awk '/^## /{n++} n==1' CHANGELOG.md | tail -n +2 >notes.md
           fi
           [ -s notes.md ] || echo "PDH $VERSION" >notes.md
-          cat >>notes.md <<'EOF'
+          if [ "$NOTARIZED" = true ]; then
+            cat >>notes.md <<'EOF'
 
-          The tarballs are not codesigned or notarized yet; after unpacking,
-          `xattr -dr com.apple.quarantine .` clears macOS's quarantine.
-          Verify with `shasum -c <tarball>.sha256`.
+          Signed with a Developer ID and notarized by Apple. The .dmg has the
+          ticket stapled: open it and drag the folder out. A tarball can't
+          carry a ticket, so Gatekeeper checks its binaries online on first run.
+          Verify with `shasum -c <file>.sha256`.
           EOF
-          # A tag push has no inputs: draft. A manual run: draft unless unticked.
+          else
+            echo "::warning title=Unsigned release::the artifacts are not signed and notarized; publishing as a draft"
+            cat >>notes.md <<'EOF'
+
+          These builds are NOT signed or notarized; after unpacking,
+          `xattr -dr com.apple.quarantine .` clears macOS's quarantine.
+          Verify with `shasum -c <file>.sha256`.
+          EOF
+          fi
+          # A tag push has no inputs: draft. A manual run: draft unless
+          # unticked. Unsigned builds are always a draft.
           draft=--draft
-          [ "$DRAFT" != false ] || draft=
-          gh release create "$TAG" dist/*.tar.gz dist/*.tar.gz.sha256 \
+          if [ "$DRAFT" = false ] && [ "$NOTARIZED" = true ]; then draft=; fi
+          shopt -s nullglob
+          files=(dist/*.tar.gz dist/*.dmg dist/*.sha256)
+          gh release create "$TAG" "${files[@]}" \
             --title "PDH $VERSION" --notes-file notes.md --verify-tag $draft

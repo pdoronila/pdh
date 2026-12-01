@@ -7,6 +7,7 @@ in CI but nothing packages it yet, and there is no Windows work.
 just release                 # the version in Cargo.toml, host arch plus universal
 just release 0.2.0           # the same build, named 0.2.0
 PDH_RELEASE_UNIVERSAL=0 just release     # skip the universal build (no cross build)
+APPLE_SIGNING_IDENTITY="Developer ID Application: …" just release   # signed + notarized (below)
 ```
 
 `scripts/release.sh` is what the recipe runs; it does everything below in one
@@ -56,6 +57,10 @@ bumps one target by hand (with its lock file).
    the same way. The WASM plugins are architecture-independent and are copied unchanged.
    If the cross build fails, that is a warning, not an error: the host tarball stands and the log
    stays in `dist/.<triple>.log`.
+6. Only with `APPLE_SIGNING_IDENTITY` set, before each tarball is packed (so after `lipo`): signs
+   every Mach-O file in the staged directory, wraps that directory in `pdh-<version>-macos-<arch>.dmg`,
+   signs, notarizes and staples the `.dmg` and writes its `.sha256` (see "Signing and
+   notarization"). Without it nothing here runs and the build is unsigned, as before.
 
 The version comes from `[workspace.package] version` in the root `Cargo.toml`. An argument only
 renames the artifacts; if it differs from `Cargo.toml` the script warns, because the binaries keep
@@ -64,6 +69,102 @@ changeset in `.changes/` (`CLAUDE.md`, Rules → Versions; the format is in `.ch
 `just version` turns them into the version bumps before a release (see "Versions and changesets").
 
 The arch name is `arm64` or `x86_64` (from `uname -m`).
+
+## Signing and notarization
+
+A signed release has every native binary (`bin/pdh`, `bin/pdh-gui`, `bin/pdh-tui`, and the process
+plugins `model-claude-sdk`, `mcp-bridge`, `agent-cli` in both `bin/` and `plugins-dist/`) signed
+with a Developer ID and the hardened runtime:
+
+```sh
+codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" <file>
+```
+
+`bin/pdh` also gets `scripts/macos/pdh.entitlements`:
+`com.apple.security.cs.allow-unsigned-executable-memory`. Wasmtime maps compiled plugin code
+writable and then makes it executable without `MAP_JIT`; under the hardened runtime the kernel kills
+`pdh` for that (`CODE SIGNING: rejecting invalid page … wpmapped:1` in `log show`) the first time a
+WASM plugin runs. Nothing else links wasmtime and nothing loads third-party dylibs, so the others
+need no entitlements.
+
+Each architecture's staged directory then goes into a `.dmg` (the volume holds the one
+`pdh-<version>-macos-<arch>/` folder), which is signed, sent to Apple's notary service and
+stapled. The service checks every binary inside, so the tarball packed next from the same files
+holds notarized binaries too; only the `.dmg` can carry the stapled ticket, though: for a tarball,
+Gatekeeper looks the ticket up online on first run.
+
+| Script | Recipe | What it does |
+| --- | --- | --- |
+| `scripts/sign.sh [paths]` | `just sign [paths]` | signs every Mach-O file in the paths (default: every `dist/pdh-*-macos-*/`), or a `.dmg`; identity `-` signs ad-hoc for testing; no `APPLE_SIGNING_IDENTITY`: does nothing |
+| `scripts/notarize.sh <path>` | `just notarize <path>` | `xcrun notarytool submit --wait` (a directory or a binary is zipped first); prints `notarytool log` and fails on anything but Accepted; staples and validates a `.dmg`/`.pkg`/`.app` |
+| `scripts/macos-sign-test.sh` | (nextest: `macos_sign_script`) | tests both offline: ad-hoc signing of real binaries, notarytool through a fake `xcrun` |
+
+### One-time setup
+
+1. **Developer ID Application certificate.** In Xcode → Settings → Accounts → your team → Manage
+   Certificates → + → *Developer ID Application* (only the Account Holder can create one), or at
+   developer.apple.com → Certificates → + → Developer ID Application, with a CSR from Keychain
+   Access (Certificate Assistant → Request a Certificate from a Certificate Authority). It lands in
+   your login keychain; `security find-identity -v -p codesigning` shows its name,
+   `Developer ID Application: Your Name (TEAMID)`.
+2. **Export the .p12.** Keychain Access → My Certificates → right-click the certificate (with its
+   private key under it) → Export → `.p12`, with a strong password.
+3. **App Store Connect API key** for notarization: appstoreconnect.apple.com → Users and Access →
+   Integrations → App Store Connect API → Team Keys → + with the *Developer* role. Download
+   `AuthKey_<KEYID>.p8` (only once); note the Key ID and the Issuer ID shown above the list.
+
+### GitHub secrets
+
+Repository → Settings → Secrets and variables → Actions → New repository secret:
+
+| Secret | Value |
+| --- | --- |
+| `APPLE_CERTIFICATE_P12_BASE64` | `base64 -i developer-id.p12 \| pbcopy` |
+| `APPLE_CERTIFICATE_PASSWORD` | the .p12's export password |
+| `APPLE_API_KEY_P8` | the contents of `AuthKey_<KEYID>.p8` (or its base64) |
+| `APPLE_API_KEY_ID` | the Key ID |
+| `APPLE_API_ISSUER_ID` | the Issuer ID |
+| `APPLE_SIGNING_IDENTITY` | optional: the identity name; default the certificate's `Developer ID Application: …` |
+
+Or with the CLI: `gh secret set APPLE_CERTIFICATE_P12_BASE64 < <(base64 -i developer-id.p12)`,
+`gh secret set APPLE_API_KEY_P8 < AuthKey_KEYID.p8`, `gh secret set APPLE_API_KEY_ID` (prompts).
+
+The build job compiles everything first with no secret in reach (dependencies' build scripts run
+then), then imports the `.p12` into a temporary keychain with a random password (plus Apple's
+Developer ID G2 intermediate), writes the API key to `$RUNNER_TEMP` (mode 600), runs `just release`
+again, which finds the build fresh and only signs, notarizes and packs, and deletes the keychain and
+the key in an `always()` step. Without the certificate secrets the artifacts are unsigned; without the
+API key secrets they are signed but not notarized. Either way the job warns and the release is
+always a draft.
+
+### Locally
+
+```sh
+# the certificate in your login keychain; the API key file somewhere outside the repo
+export APPLE_SIGNING_IDENTITY="Developer ID Application: Your Name (TEAMID)"
+export APPLE_API_KEY_PATH=~/.private_keys/AuthKey_KEYID.p8 APPLE_API_KEY_ID=KEYID APPLE_API_ISSUER_ID=<issuer uuid>
+just release                       # build, sign, .dmg, notarize, staple, pack
+
+PDH_NOTARIZE=0 just release        # sign only
+just sign                          # (re)sign the staged dist/pdh-*-macos-*/ (doesn't repack the tarballs)
+APPLE_SIGNING_IDENTITY=- just sign dist/pdh-0.2.0-macos-arm64   # ad-hoc: try the hardened runtime, no account needed
+just notarize dist/pdh-0.2.0-macos-universal.dmg
+```
+
+Instead of the API key, `APPLE_ID`, `APPLE_APP_PASSWORD` (an app-specific password from
+account.apple.com) and `APPLE_TEAM_ID` work too; notarytool takes that password on its command
+line, where other local users can see it in `ps`, so prefer the key. Never commit the `.p12`, the
+`.p8` or a password; `dist/` holds no secrets.
+
+### Verifying a signed release
+
+```sh
+codesign --verify --deep --strict --verbose=2 dist/pdh-0.2.0-macos-universal/bin/pdh
+codesign -d --entitlements - dist/pdh-0.2.0-macos-universal/bin/pdh     # allow-unsigned-executable-memory
+spctl -a -vv -t execute dist/pdh-0.2.0-macos-universal/bin/pdh           # source=Notarized Developer ID
+spctl -a -vv -t open --context context:primary-signature dist/pdh-0.2.0-macos-universal.dmg
+xcrun stapler validate dist/pdh-0.2.0-macos-universal.dmg               # The validate action worked!
+```
 
 ## Verifying a release
 
@@ -96,9 +197,11 @@ workflow, on `main`; or `gh workflow run release.yml -f draft=true`):
    exists, i.e. nothing bumped `workspace` since the last release. It pushes to `main` with the
    workflow's `GITHUB_TOKEN`, so a protected `main` must let GitHub Actions push.
 2. **build** (macOS arm64 runner): `just release` at the tag: the arm64 and universal tarballs
-   and their `.sha256`.
-3. **publish**: `gh release create v<version>` with the tarballs; the notes are the newest
-   `CHANGELOG.md` section. A draft unless you untick `draft`.
+   and their `.sha256`; with the Apple secrets set, signed and notarized, plus a stapled `.dmg` of
+   each (see "Signing and notarization").
+3. **publish**: `gh release create v<version>` with the tarballs and `.dmg`s; the notes are the
+   newest `CHANGELOG.md` section. A draft unless you untick `draft`; a build that isn't signed and
+   notarized is always a draft.
 
 Pushing a `v<version>` tag yourself (after `just version` and a commit) runs build and publish
 for it, as a draft; the tag must match `Cargo.toml`. Tags the workflow pushes don't start it again.
@@ -108,12 +211,13 @@ for it, as a draft; the tag must match `Cargo.toml`. Tags the workflow pushes do
 
 What is still missing:
 
-- codesigning and notarization (`codesign --options runtime`, `notarytool submit`, `stapler`), so
-  Gatekeeper does not quarantine the tarballs. Today macOS may do that; the note in `INSTALL.txt`
-  says `xattr -dr com.apple.quarantine .`;
-- a `.app` bundle for the GUI: there is no `Info.plist` or `package.metadata.bundle` yet, so
-  `bin/pdh-gui` is a plain executable. Shipping an app means bundle metadata, an icon and
-  `pdh gui` finding the bundle;
+- a `.app` bundle for the GUI: there is no `Info.plist`, icon or `package.metadata.bundle` yet, so
+  `bin/pdh-gui` is a plain executable (signed, but not an app). The bundle itself is easy; what
+  blocks it is that the daemon finds its data (`profiles/`, `plugins-dist/`, `agents/`, …) only in
+  `$PDH_HOME`, the workspace or the working directory, and an app opened from Finder starts in `/`.
+  It needs a lookup in `PDH.app/Contents/Resources` (or a first-run install into `$PDH_HOME`) first;
+  then `PDH.app` (with `pdh` next to `pdh-gui` in `Contents/MacOS`, hardened runtime, the same
+  entitlements on `pdh`) goes into the `.dmg` and is stapled with it;
 - Linux and Windows: `scripts/release.sh` has `release_linux`/`release_windows` stubs that exit 1.
   Linux would reuse the same steps with the GNU targets and `sha256sum`, once the data layout and
   the GUI question (pdh-vt falls back to vt100, gpui is macOS-only) are settled;
