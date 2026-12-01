@@ -15,7 +15,7 @@ The `pdh.tasks` global view (ADR 0022/0032) held two things — subagent branche
   - the tool call in the chat.
 - `coding` and `main` mount `pdh.todos`, allow `todo.write` and no longer allow `task.add`. The `task.add` code stays so old tasks still render. `profiles/test/mock-coding.toml` is unchanged.
 
-## Why a side tab and not a centre tab for todos
+## Why todos are a centre tab, apart from Tasks
 Tasks are global and todos belong to one session, so they don't share UI: the checklist sits with the session's other views (Chat, Trajectory, Plan) as a centre tab, and the strip above the composer keeps its progress in sight while the chat shows. The Tasks, Archive and Settings pages also take the centre but are not session tabs.
 
 ## As built

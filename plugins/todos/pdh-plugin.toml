@@ -17,7 +17,6 @@ provide = ["tool@1", "ui@1"]
 region = "main"
 title = "Todos"
 
-
 [capabilities]
 fs = ["data:rw"]
 
