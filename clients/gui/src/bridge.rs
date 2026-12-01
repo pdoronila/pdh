@@ -245,6 +245,12 @@ pub enum Update {
     Main(String),
     /// The global host's id (`session.global`, ADR 0038).
     Global(String),
+    /// `AttachGlobal` answered: `Ok` attached, `Err` why it failed (the
+    /// window retries and shows the reason meanwhile).
+    GlobalAttached {
+        session: String,
+        result: Result<(), String>,
+    },
     /// The Settings page as the daemon sees it.
     SettingsPage(Value),
     /// One check or test's answer: `("cli:claude" | "test:openrouter", …)`.
@@ -730,18 +736,21 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
             Err(e) => status(format!("no global task list: {}", reason(&e))),
         },
         Cmd::AttachGlobal { session, from_seq } => {
-            if let Err(e) = client
+            let result = client
                 .call(proto::SessionAttach {
-                    session_id: session,
+                    session_id: session.clone(),
                     topics: Vec::new(),
                     from_seq: Some(from_seq),
                     compact: true,
                     env: Default::default(),
                 })
                 .await
-            {
+                .map(|_| ())
+                .map_err(|e| reason(&e));
+            if let Err(e) = &result {
                 status(format!("attaching the global task list failed: {e}"));
             }
+            let _ = up.send(Update::GlobalAttached { session, result });
         }
         Cmd::OpenMain { profile } => match client.call(proto::SessionMain { profile }).await {
             Ok(main) => {

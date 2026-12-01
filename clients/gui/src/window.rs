@@ -852,6 +852,7 @@ impl Root {
                 self.connected = false;
                 self.attached.clear();
                 self.global.attached = false;
+                self.global.attaching = false;
                 self.latency = None;
                 self.daemon_status = None;
                 self.status = why;
@@ -902,6 +903,9 @@ impl Root {
                 self.switch_to(&id, cx);
             }
             Update::Global(id) => self.global_found(id),
+            Update::GlobalAttached { session, result } => {
+                self.global_attached(session, result)
+            }
             Update::Created(id) => {
                 self.status = "session started".into();
                 self.switch_to(&id, cx);
@@ -5384,6 +5388,69 @@ mod tests {
         assert!(sent.iter().any(|c| matches!(c,
             Cmd::AttachGlobal { session, from_seq } if session == "g" && *from_seq > 0)), "{sent:?}");
         assert_eq!(h.root.read_with(cx, |r, _| r.tasks_title()), "Tasks 2");
+    }
+
+    /// ADR 0038: a failed global attach is not taken for attached: the
+    /// Tasks page shows why instead of loading forever, and opening the
+    /// page again (or its Retry) attaches again.
+    #[gpui::test]
+    fn a_failed_global_attach_shows_the_error_and_is_retried(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let attaches = |sent: &[Cmd]| {
+            sent.iter()
+                .filter(|c| matches!(c, Cmd::AttachGlobal { session, .. } if session == "g"))
+                .count()
+        };
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Connected("t".into()), cx);
+            root.apply(Update::Global("g".into()), cx);
+            root.open_tasks(cx);
+        });
+        assert_eq!(attaches(&h.sent()), 1, "one attach while it is on its way");
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::GlobalAttached {
+                    session: "g".into(),
+                    result: Err("no such session".into()),
+                },
+                cx,
+            );
+            assert!(!root.global.attached);
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("tasks-error").is_some(), "the error shows");
+        assert!(cx.debug_bounds("tasks-empty").is_none(), "not 'Loading tasks…'");
+        // Retry attaches again.
+        click(cx, "tasks-retry");
+        assert_eq!(attaches(&h.sent()), 1, "Retry attaches again");
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::GlobalAttached {
+                    session: "g".into(),
+                    result: Err("still down".into()),
+                },
+                cx,
+            );
+            // Opening the page again retries too.
+            root.close_tasks(cx);
+            root.open_tasks(cx);
+        });
+        assert_eq!(attaches(&h.sent()), 1, "reopening the page attaches again");
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::GlobalAttached {
+                    session: "g".into(),
+                    result: Ok(()),
+                },
+                cx,
+            );
+            assert!(root.global.attached && root.global.error.is_none());
+            root.close_tasks(cx);
+            root.open_tasks(cx);
+        });
+        paint(cx);
+        assert_eq!(attaches(&h.sent()), 0, "attached: no more attaches");
+        assert!(cx.debug_bounds("tasks-empty").is_some());
     }
 
     /// ADR 0037: Main, then the Archive and Tasks buttons, then Sessions

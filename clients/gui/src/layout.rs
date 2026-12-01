@@ -200,6 +200,8 @@ impl Root {
         self.ui.panels_open = true;
         self.ui.side_tab = Some(key.to_owned());
         self.save_ui();
+        // A failed global attach is retried (its Pipelines tab, ADR 0038).
+        self.attach_global();
     }
 
     /// The panel: its tabs and the chosen one's body.

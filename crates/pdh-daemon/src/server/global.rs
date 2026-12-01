@@ -66,19 +66,22 @@ impl Sessions {
 
     /// The global host's id, if this home has one (the oldest, if several).
     pub(super) fn find_global(&self) -> Option<String> {
-        let mut found: Vec<(std::time::SystemTime, String)> =
-            std::fs::read_dir(self.sessions_dir())
-                .ok()?
-                .flatten()
-                .filter(|e| is_global_dir(&e.path()))
-                .filter(|e| e.path().join("session.jsonl").is_file())
-                .filter_map(|e| {
-                    let made = e.metadata().and_then(|m| m.created()).ok()?;
-                    Some((made, e.file_name().to_string_lossy().into_owned()))
-                })
-                .collect();
-        found.sort();
-        found.into_iter().next().map(|(_, id)| id)
+        let found = std::fs::read_dir(self.sessions_dir())
+            .ok()?
+            .flatten()
+            .filter(|e| is_global_dir(&e.path()))
+            .filter(|e| e.path().join("session.jsonl").is_file())
+            .map(|e| {
+                // No birth time (some Linux filesystems): the modified time;
+                // neither: still a host, sorted last. Never dropped, or each
+                // `session.global` would make another one.
+                let made = e
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.created().or_else(|_| m.modified()).ok());
+                (made, e.file_name().to_string_lossy().into_owned())
+            });
+        oldest(found)
     }
 
     /// Whether `id` is the global host.
@@ -133,4 +136,42 @@ impl Sessions {
 /// A session folder whose `role` file says `global`.
 pub(super) fn is_global_dir(dir: &Path) -> bool {
     read_note(dir, "role").as_deref() == Some(crate::global::ROLE)
+}
+
+/// The oldest of `hosts` (made when, id): those whose time is unknown come
+/// after every dated one (then by id), so a host is found either way.
+fn oldest(
+    hosts: impl IntoIterator<Item = (Option<std::time::SystemTime>, String)>,
+) -> Option<String> {
+    hosts
+        .into_iter()
+        .min_by(|(a, x), (b, y)| match (a, b) {
+            (Some(a), Some(b)) => a.cmp(b).then_with(|| x.cmp(y)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => x.cmp(y),
+        })
+        .map(|(_, id)| id)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use super::oldest;
+
+    #[test]
+    fn a_global_host_without_a_creation_time_is_still_found() {
+        assert_eq!(oldest([(None, "b".to_owned())]).as_deref(), Some("b"));
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let hosts = [
+            (None, "a".to_owned()),
+            (Some(t + Duration::from_secs(5)), "c".to_owned()),
+            (Some(t), "d".to_owned()),
+        ];
+        assert_eq!(oldest(hosts).as_deref(), Some("d"), "the oldest dated one");
+        let undated = [(None, "z".to_owned()), (None, "y".to_owned())];
+        assert_eq!(oldest(undated).as_deref(), Some("y"), "then by id");
+        assert_eq!(oldest(Vec::new()), None);
+    }
 }

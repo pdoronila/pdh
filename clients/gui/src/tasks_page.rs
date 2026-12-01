@@ -28,8 +28,13 @@ pub(crate) struct GlobalHost {
     pub id: Option<String>,
     /// Its events: the `global` views.
     pub transcript: Transcript,
-    /// Attached on this connection.
+    /// Attached on this connection (the bridge said so).
     pub attached: bool,
+    /// An `AttachGlobal` is on its way.
+    pub attaching: bool,
+    /// Why the last attach failed: shown on the Tasks page until a retry
+    /// (opening the page or a side tab, or its Retry button) succeeds.
+    pub error: Option<String>,
 }
 
 impl GlobalHost {
@@ -71,17 +76,47 @@ impl Root {
                 ..Default::default()
             };
         }
-        if !self.global.attached {
-            self.global.attached = true;
-            self.send(crate::bridge::Cmd::AttachGlobal {
-                session: id,
-                from_seq: self.global.transcript.next_seq(),
-            });
+        self.attach_global();
+    }
+
+    /// Attaches the global host unless it is attached or an attach is on
+    /// its way: after it was found, and again (a retry) when the Tasks page
+    /// or a side tab opens after a failed attach.
+    pub(crate) fn attach_global(&mut self) {
+        let Some(id) = self.global.id.clone() else {
+            return;
+        };
+        if self.global.attached || self.global.attaching {
+            return;
+        }
+        self.global.attaching = true;
+        self.send(crate::bridge::Cmd::AttachGlobal {
+            session: id,
+            from_seq: self.global.transcript.next_seq(),
+        });
+    }
+
+    /// The bridge's answer to `AttachGlobal`.
+    pub(crate) fn global_attached(&mut self, session: String, result: Result<(), String>) {
+        if !self.global.is(&session) {
+            return;
+        }
+        self.global.attaching = false;
+        match result {
+            Ok(()) => {
+                self.global.attached = true;
+                self.global.error = None;
+            }
+            Err(e) => {
+                self.global.attached = false;
+                self.global.error = Some(e);
+            }
         }
     }
 
     pub(crate) fn open_tasks(&mut self, cx: &mut Context<Self>) {
         self.tasks.open = true;
+        self.attach_global();
         if self.prefs.open {
             self.close_settings(cx);
         }
@@ -112,8 +147,31 @@ impl Root {
     }
 
     pub(crate) fn tasks_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let content = match self.view_body_with(TASKS_PLUGIN, TASKS_VIEW, true, cx) {
-            Some(body) => div()
+        let body = self.view_body_with(TASKS_PLUGIN, TASKS_VIEW, true, cx);
+        let content = match (body, &self.global.error) {
+            (None, Some(error)) => div()
+                .debug_selector(|| "tasks-error".into())
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_color(theme::dim())
+                        .child(format!("The task list could not load: {error}")),
+                )
+                .child(
+                    button("tasks-retry", "Retry", theme::dim())
+                        .debug_selector(|| "tasks-retry".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.attach_global();
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+            (Some(body), _) => div()
                 .id("tasks-body")
                 .flex_1()
                 .min_h_0()
@@ -123,7 +181,7 @@ impl Root {
                 .gap_3()
                 .child(body)
                 .into_any_element(),
-            None => div()
+            (None, None) => div()
                 .debug_selector(|| "tasks-empty".into())
                 .flex_1()
                 .flex()

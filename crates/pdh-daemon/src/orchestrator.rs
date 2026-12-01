@@ -25,7 +25,8 @@
 //! `sessions@1`, for plugins: `list`, `start` (with `notify: false` the
 //! answer is not pushed back as a turn; `patches: [name]` adds patches;
 //! `idle: true` starts it without a task, for a plugin that then hands it
-//! work with `command`, e.g. a pipeline run from the global host, ADR 0038),
+//! work with `command`, e.g. a pipeline run from the global host, ADR 0038;
+//! the model's `sessions.start` tool refuses `idle` and `patches`),
 //! `send`, `read`, and `wait {id, timeout_s, turn?, paused?}` for the
 //! session's turn to end
 //! (`finished|failed|incomplete|paused|timeout|idle`). `paused`: the turn
@@ -185,8 +186,54 @@ fn specs() -> Value {
     ])
 }
 
+/// Who called a `sessions.*` method: the model (the `tool@1` tools) or a
+/// plugin (`sessions@1`), which may use the plugin-only inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Caller {
+    Model,
+    Plugin,
+}
+
+/// Inputs `sessions.start` takes from plugins (`sessions@1`) only.
+const PLUGIN_ONLY: [&str; 2] = ["idle", "patches"];
+
+/// `sessions.start`'s input as a [`Start`]. `idle` (no first turn) and
+/// `patches` are for `sessions@1`: the model's tool refuses them.
+fn start_spec(input: &Value, caller: Caller) -> Result<Start, String> {
+    if caller == Caller::Model
+        && let Some(key) = PLUGIN_ONLY.iter().find(|k| !input[**k].is_null())
+    {
+        return Err(format!(
+            "`{key}` is not an input of the sessions.start tool (sessions@1 only)"
+        ));
+    }
+    let text = |k: &str| input[k].as_str().map(str::to_owned);
+    let workspace = text("workspace").ok_or("needs `workspace`")?;
+    let task = match text("task").filter(|t| !t.trim().is_empty()) {
+        Some(t) => t,
+        None if input["idle"] == true => String::new(),
+        None => return Err("needs `task`".into()),
+    };
+    Ok(Start {
+        workspace: std::path::PathBuf::from(workspace),
+        task,
+        title: text("title"),
+        profile: text("profile"),
+        agent: text("agent"),
+        notify: input["notify"] != false,
+        child: input["child"] == true,
+        mode: text("mode"),
+        patches: input["patches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str().map(str::to_owned))
+            .collect(),
+    })
+}
+
 impl Tools {
-    async fn invoke(&self, name: &str, input: &Value) -> Result<Value, String> {
+    async fn invoke(&self, name: &str, input: &Value, caller: Caller) -> Result<Value, String> {
         let daemon = self
             .daemon
             .as_ref()
@@ -215,39 +262,12 @@ impl Tools {
                 Ok(json!(list))
             }
             "sessions.start" => {
-                let workspace = text("workspace").ok_or("needs `workspace`")?;
-                // `idle` (sessions@1 only): no first turn.
-                let task = match text("task").filter(|t| !t.trim().is_empty()) {
-                    Some(t) => t,
-                    None if input["idle"] == true => String::new(),
-                    None => return Err("needs `task`".into()),
-                };
-                let workspace = std::path::PathBuf::from(workspace);
-                if !workspace.is_dir() {
-                    return Err(format!("{} is not a folder", workspace.display()));
+                let spec = start_spec(input, caller)?;
+                if !spec.workspace.is_dir() {
+                    return Err(format!("{} is not a folder", spec.workspace.display()));
                 }
-                let title = text("title");
-                let id = daemon
-                    .start(
-                        &self.session,
-                        Start {
-                            workspace: workspace.clone(),
-                            task,
-                            title: title.clone(),
-                            profile: text("profile"),
-                            agent: text("agent"),
-                            notify: input["notify"] != false,
-                            child: input["child"] == true,
-                            mode: text("mode"),
-                            patches: input["patches"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|p| p.as_str().map(str::to_owned))
-                                .collect(),
-                        },
-                    )
-                    .await?;
+                let (workspace, title) = (spec.workspace.clone(), spec.title.clone());
+                let id = daemon.start(&self.session, spec).await?;
                 let _ = self.ctx.emit(
                     "orchestrator.delegated",
                     json!({ "id": id, "workspace": workspace, "title": title, "how": "started" }),
@@ -315,7 +335,7 @@ impl ServiceObj for Tools {
                 "invoke" => {
                     let name = args["name"].as_str().unwrap_or_default();
                     Ok(
-                        json!({ "result": match self.invoke(name, &args["input"]).await {
+                        json!({ "result": match self.invoke(name, &args["input"], Caller::Model).await {
                         Ok(output) => json!({ "status": "ok", "output": output }),
                         Err(message) => json!({ "status": "error", "message": message }),
                     } }),
@@ -393,9 +413,43 @@ impl ServiceObj for SessionsService {
                 return Err(ServiceError::UnknownMethod(method.to_owned()));
             }
             self.0
-                .invoke(&format!("sessions.{method}"), &args)
+                .invoke(&format!("sessions.{method}"), &args, Caller::Plugin)
                 .await
                 .map_err(ServiceError::Failed)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Caller, start_spec};
+
+    #[test]
+    fn the_model_tool_refuses_plugin_only_start_inputs() {
+        for extra in [json!({ "idle": true }), json!({ "patches": ["factory"] })] {
+            let mut input = json!({ "workspace": "/tmp", "task": "x" });
+            for (k, v) in extra.as_object().into_iter().flatten() {
+                input[k] = v.clone();
+            }
+            let error = start_spec(&input, Caller::Model).expect_err("refused");
+            assert!(error.contains("sessions@1"), "{error}");
+        }
+        let plain = start_spec(&json!({ "workspace": "/tmp", "task": "x" }), Caller::Model)
+            .expect("a plain start");
+        assert!(plain.patches.is_empty() && plain.task == "x");
+    }
+
+    #[test]
+    fn sessions_at_1_keeps_idle_and_patches() {
+        let spec = start_spec(
+            &json!({ "workspace": "/tmp", "idle": true, "patches": ["factory"] }),
+            Caller::Plugin,
+        )
+        .expect("a plugin's idle start");
+        assert!(spec.task.is_empty(), "idle: no first turn");
+        assert_eq!(spec.patches, ["factory"]);
+        assert!(start_spec(&json!({ "workspace": "/tmp" }), Caller::Plugin).is_err());
     }
 }
