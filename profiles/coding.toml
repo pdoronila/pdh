@@ -190,12 +190,13 @@ wasm = "../plugins-dist/loop-react"
 config = { max_steps = 60 }
 
 # Every tool but the terminal and UI ones, which cost every request their
-# specs and are rarely what a coding turn needs (ADR 0031); an agent's
-# `tools` replaces this list ("!glob" excludes).
+# specs and are rarely what a coding turn needs (ADR 0031), and task.add,
+# which todo.write replaces (ADR 0037); an agent's `tools` replaces this
+# list ("!glob" excludes).
 [[plugin]]
 slot = "registry"
 native = "tool-registry"
-config = { tools = ["*", "!terminal.*", "!ui.*"] }
+config = { tools = ["*", "!terminal.*", "!ui.*", "!task.add"] }
 
 [[plugin]]
 slot = "session"

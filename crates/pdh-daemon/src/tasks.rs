@@ -660,7 +660,7 @@ pub fn tree_full(
     let mut children = Vec::new();
     if tasks.is_empty() {
         children.push(json!({ "type": "markdown", "text":
-            "No tasks yet. Work you hand to subagents (`agent.run`) shows up here, and so does work the agent tracks with `task.add`. When a branch is done, **Merge** puts it on your branch." }));
+            "No tasks yet. Work you hand to subagents (`agent.run`) shows up here, and so do suggestions agents file with `task.propose`. When a branch is done, **Merge** puts it on your branch." }));
     }
     // Suggested work (todos, ADR 0032) comes first.
     let todos = open_todos(tasks, repo);
