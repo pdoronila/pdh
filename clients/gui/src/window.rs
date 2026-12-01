@@ -954,9 +954,11 @@ impl Root {
                 self.completion_query = Some(query);
             }
             Update::CommandResult(result) => self.command_result(result, cx),
+            Update::AttachFailed { session, reason } => self.attach_failed(&session, reason),
             u @ (Update::TerminalTabs { .. }
             | Update::TerminalOpened { .. }
-            | Update::TerminalError { .. }) => self.terminal_update(u),
+            | Update::TerminalError { .. }
+            | Update::TerminalNotRunning { .. }) => self.terminal_update(u),
             Update::Forked(id) => {
                 self.status = "forked".into();
                 self.switch_to(&id, cx);
@@ -1002,6 +1004,15 @@ impl Root {
             profile,
             from_seq,
         });
+    }
+
+    /// `session.attach` failed: forgotten, so the next click tries again,
+    /// and the reason shown where it is seen.
+    fn attach_failed(&mut self, session: &str, reason: String) {
+        self.attached.remove(session);
+        let note = format!("Couldn't open the session: {reason}");
+        self.status = note.lines().next().unwrap_or_default().to_owned();
+        self.note = Some(note);
     }
 
     fn on_event(&mut self, session: String, event: &proto::Event, cx: &mut Context<Self>) {
@@ -5667,6 +5678,51 @@ mod tests {
         cx.simulate_click(header.center(), Modifiers::none());
         assert!(h.root.read_with(cx, |r, _| r.ui.sessions_collapsed));
     }
+
+    #[gpui::test]
+    fn a_failed_attach_is_shown_and_retried(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let mut main = session("m");
+        main.role = Some("main".into());
+        main.state = proto::SessionState::Stopped;
+        h.root.update(cx, |root, cx| {
+            root.ui.terminal_open = true;
+            root.apply(Update::Sessions(vec![main.clone()]), cx);
+            root.apply(Update::Main("m".into()), cx);
+            assert!(root.attached.contains("m"));
+            // The terminal list raced ahead of the attach: not an error.
+            root.apply(
+                Update::TerminalNotRunning {
+                    session: "m".into(),
+                },
+                cx,
+            );
+            root.apply(
+                Update::AttachFailed {
+                    session: "m".into(),
+                    reason: "capability \"env JINA_API_KEY\" is not supported".into(),
+                },
+                cx,
+            );
+            assert!(!root.attached.contains("m"), "forgotten, so it retries");
+            let note = root.note.clone().unwrap_or_default();
+            assert!(note.starts_with("Couldn't open the session: "), "{note}");
+            assert!(note.contains("JINA_API_KEY"), "{note}");
+            assert!(root.status.contains("Couldn't open the session"));
+            let t = &root.terminals["m"];
+            assert!(!t.listed && t.note.is_none(), "no \"not running\" note");
+        });
+        paint(cx);
+        h.sent();
+        // The next try attaches again.
+        h.root.update(cx, |root, _| root.attach("m", None));
+        assert!(
+            h.sent()
+                .iter()
+                .any(|c| matches!(c, Cmd::Attach { session, .. } if session == "m"))
+        );
+    }
+
     #[gpui::test]
     fn agents_stay_in_view_and_subagents_fold_under_their_parent(cx: &mut TestAppContext) {
         let (mut h, cx) = open(cx);

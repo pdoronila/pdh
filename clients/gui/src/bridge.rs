@@ -304,6 +304,18 @@ pub enum Update {
         session: String,
         message: String,
     },
+    /// A `terminal.*` call reached the daemon before the session was
+    /// loaded (its attach still on the way, or failed): asked again after
+    /// the attach, nothing to show.
+    TerminalNotRunning {
+        session: String,
+    },
+    /// `session.attach` failed: the window forgets it (so a click retries)
+    /// and shows `reason`.
+    AttachFailed {
+        session: String,
+        reason: String,
+    },
 }
 
 pub fn start(endpoint: Endpoint) -> (mpsc::UnboundedSender<Cmd>, mpsc::UnboundedReceiver<Update>) {
@@ -487,7 +499,12 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 })
                 .await
             {
-                status(format!("attach failed: {e}"));
+                // The window forgets the attach (a click retries it) and
+                // shows why.
+                let _ = up.send(Update::AttachFailed {
+                    session,
+                    reason: reason(&e),
+                });
                 return;
             }
             // Its settings as they are now: a replay from a later seq would
@@ -1125,6 +1142,10 @@ fn terminal_failed(
     doing: &str,
     e: &ClientError,
 ) {
+    if matches!(e, ClientError::Rpc(r) if r.code == proto::code::NO_SUCH_SESSION) {
+        let _ = up.send(Update::TerminalNotRunning { session });
+        return;
+    }
     let _ = up.send(Update::TerminalError {
         session,
         message: terminal_message(doing, e),

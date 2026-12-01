@@ -606,6 +606,20 @@ pub fn codemax_stats(home: &Path, since: Option<&str>) -> Value {
     pdh_codemax::sum(&text, since, None)
 }
 
+/// Composes the session's profile from `settings` and writes it: what a
+/// settings change does, and what a stale stored profile is rebuilt with on
+/// resume.
+pub fn recompose(
+    settings: &Settings,
+    dir: &Path,
+    home: &Path,
+    workspace: Option<&Path>,
+) -> Result<Built, DaemonError> {
+    let built = compose(settings, dir, home, workspace)?;
+    write(dir, settings, &built)?;
+    Ok(built)
+}
+
 /// Writes `profile.toml` (and, for sessions with a source, the pre-agent
 /// `profile.base.toml`).
 pub fn write(dir: &Path, settings: &Settings, built: &Built) -> Result<(), DaemonError> {

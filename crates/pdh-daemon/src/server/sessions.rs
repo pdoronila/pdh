@@ -436,8 +436,8 @@ impl Running {
         let mut settings = crate::settings::Settings::load_or_legacy(&self.dir)?;
         let before = (settings.mode.clone(), settings.codemax);
         settings.apply(change, home)?;
-        let built = crate::settings::compose(&settings, &self.dir, home, self.session.workspace())?;
-        crate::settings::write(&self.dir, &settings, &built)?;
+        let built =
+            crate::settings::recompose(&settings, &self.dir, home, self.session.workspace())?;
         settings.save(&self.dir)?;
         // Codemax (ADR 0025): a new mode routes to its model, so a model
         // picked by hand lasts until the mode changes.
@@ -1710,10 +1710,48 @@ impl Sessions {
             .workspace
             .clone()
             .ok_or_else(|| DaemonError::Profile(format!("session {id} has no workspace")))?;
-        let running = self
-            .start(meta.session, &dir, &workspace, true, env, None)
-            .await?;
-        Ok((running, true))
+        let home = &self.config.home;
+        // The main session lives for months: it resumes on the current main
+        // profile and plugins, not the one composed when it was made.
+        let main = read_note(&dir, "role").as_deref() == Some("main");
+        if main && let Err(error) = recompose(&dir, home, &workspace) {
+            tracing::warn!(%error, session = id, "main session: recomposing its profile");
+        }
+        let started = self
+            .start(meta.session, &dir, &workspace, true, env.clone(), None)
+            .await;
+        match started {
+            Ok(running) => Ok((running, true)),
+            // A plugin grant or path the stored profile still names may be
+            // gone from the plugins it now loads: rebuild it from the
+            // session's settings once.
+            Err(error) if !main && is_plugin_load(&error) => {
+                match recompose(&dir, home, &workspace) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(error),
+                    Err(again) => {
+                        tracing::warn!(%error, %again, session = id, "resume: recomposing failed");
+                        return Err(error);
+                    }
+                }
+                tracing::warn!(
+                    %error,
+                    session = id,
+                    "resume: the stored profile did not load; recomposed it from its settings"
+                );
+                match self
+                    .start(meta.session, &dir, &workspace, true, env, None)
+                    .await
+                {
+                    Ok(running) => Ok((running, true)),
+                    Err(again) => {
+                        tracing::warn!(%again, session = id, "resume: the recomposed profile did not load either");
+                        Err(error)
+                    }
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) async fn start(
@@ -2457,6 +2495,27 @@ fn read_meta_from(log: &Path, offset: u64, mut meta: Option<Meta>) -> Option<(u6
     Some((read, meta))
 }
 
+/// Rebuilds a stopped session's `profile.toml` from its `settings.json`
+/// (source profile, patches, agent, mode), as a settings change does for a
+/// running one. `false` when it has no settings with a source to build from.
+fn recompose(dir: &Path, home: &Path, workspace: &Path) -> Result<bool, DaemonError> {
+    let Some(settings) = crate::settings::Settings::load(dir).filter(|s| s.source.is_some()) else {
+        return Ok(false);
+    };
+    crate::settings::recompose(&settings, dir, home, Some(workspace))?;
+    Ok(true)
+}
+
+/// Whether a session failed to start because a plugin did not load (a
+/// capability its manifest no longer grants, a plugin that moved).
+fn is_plugin_load(error: &DaemonError) -> bool {
+    match error {
+        DaemonError::Load(_) => true,
+        DaemonError::Profile(message) => message.contains("plugin"),
+        _ => false,
+    }
+}
+
 /// A one-line file in a session's folder (`role`, `delegated_by`).
 pub(super) fn read_note(dir: &Path, name: &str) -> Option<String> {
     std::fs::read_to_string(dir.join(name))
@@ -3095,5 +3154,113 @@ mod meta_tests {
         // Replaced by a shorter log: read again from the start.
         std::fs::write(&log, format!("{}\n", lines[..2].join("\n"))).unwrap();
         assert_eq!(read_meta(&log).unwrap().head, Some(1));
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    #![allow(clippy::unwrap_used)]
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use super::{DaemonConfig, Sessions};
+    use crate::DaemonError;
+    use pdh_protocol as proto;
+
+    /// A profile of native plugins only (no built guest plugins needed).
+    const SOURCE: &str = "[[plugin]]\nslot = \"loop\"\nnative = \"global-host\"\n";
+
+    fn sessions(home: &Path) -> Arc<Sessions> {
+        Sessions::shared(DaemonConfig {
+            home: home.to_owned(),
+            token: "t".into(),
+            redaction_key: Some([9; 32]),
+            safe: false,
+            credentials: None,
+        })
+    }
+
+    fn source(home: &Path) -> std::path::PathBuf {
+        let path = home.join("source.toml");
+        std::fs::write(&path, SOURCE).unwrap();
+        path
+    }
+
+    /// What an old session's stored profile still names: a plugin (and its
+    /// env grant) the plugins it loads now don't have.
+    fn make_stale(dir: &Path, home: &Path) {
+        let path = dir.join("profile.toml");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(&format!(
+            "\n[[plugin]]\nslot = \"web-fetch\"\nwasm = {:?}\nenv = [\"JINA_API_KEY\"]\n",
+            home.join("gone/web-fetch").display().to_string()
+        ));
+        std::fs::write(&path, text).unwrap();
+    }
+
+    async fn plain(s: &Arc<Sessions>, home: &Path) -> String {
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        s.create(proto::SessionCreate {
+            profile: source(home),
+            workspace,
+            env: Default::default(),
+            title: None,
+            patches: Vec::new(),
+            safe: false,
+            agent: None,
+            codemax: None,
+            code_mode: None,
+        })
+        .await
+        .unwrap()
+        .session_id
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_main_session_with_a_stale_plugin_grant_resumes_on_its_current_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let s = sessions(home.path());
+        let id = s.main(Some(source(home.path()))).await.unwrap().session_id;
+        s.close(&id).await.unwrap();
+        let dir = s.sessions_dir().join(&id);
+        make_stale(&dir, home.path());
+
+        let (running, resumed) = s.resume(&id, Default::default()).await.unwrap();
+        assert!(resumed);
+        let profile = std::fs::read_to_string(dir.join("profile.toml")).unwrap();
+        assert!(!profile.contains("web-fetch"), "recomposed: {profile}");
+        s.close(&running.id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_whose_stored_profile_fails_to_load_is_recomposed_once() {
+        let home = tempfile::tempdir().unwrap();
+        let s = sessions(home.path());
+        let id = plain(&s, home.path()).await;
+        s.close(&id).await.unwrap();
+        let dir = s.sessions_dir().join(&id);
+        make_stale(&dir, home.path());
+
+        let (running, resumed) = s.resume(&id, Default::default()).await.unwrap();
+        assert!(resumed);
+        let profile = std::fs::read_to_string(dir.join("profile.toml")).unwrap();
+        assert!(!profile.contains("web-fetch"), "recomposed: {profile}");
+        s.close(&running.id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_settings_to_rebuild_from_the_load_error_is_returned() {
+        let home = tempfile::tempdir().unwrap();
+        let s = sessions(home.path());
+        let id = plain(&s, home.path()).await;
+        s.close(&id).await.unwrap();
+        let dir = s.sessions_dir().join(&id);
+        make_stale(&dir, home.path());
+        std::fs::remove_file(dir.join(crate::settings::FILE)).unwrap();
+
+        let error = s.resume(&id, Default::default()).await.err().unwrap();
+        assert!(matches!(error, DaemonError::Load(_)), "{error}");
+        assert!(s.get(&id).await.is_none());
     }
 }

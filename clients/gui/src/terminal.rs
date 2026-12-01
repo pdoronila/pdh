@@ -532,6 +532,13 @@ impl Root {
                 t.listed = true;
                 t.note = Some(message);
             }
+            Update::TerminalNotRunning { session } => {
+                // Asked before the session was loaded: the attach lists
+                // its terminals when it succeeds.
+                let t = self.terminals.entry(session).or_default();
+                t.listing = false;
+                t.listed = false;
+            }
             _ => {}
         }
     }

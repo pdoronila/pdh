@@ -33,6 +33,7 @@ The sidebar was one flat list of sessions, but work now runs where you never ope
 
 ## Consequences
 - **No kernel or WIT change.** The protocol gains `session.main` and optional `SessionInfo` fields (`PROTOCOL_VERSION` stays 1).
+- **The main session recomposes its profile on resume.** It lives for months, so `session.resume` rebuilds its `profile.toml` from its `settings.json` (the current `main` profile and plugins) before starting it, instead of the one composed when it was made. Any other session whose stored profile fails to load a plugin (e.g. a capability its manifest no longer grants) is recomposed from its settings once and retried.
 - **A watch lasts while the daemon runs.** After a restart, sessions delegated earlier no longer report back until the main session sends them work again.
 - **Not done:**
   - a cost and budget view per delegation;
