@@ -128,15 +128,12 @@ def lock_dirs(root, bumped):
     dirs = []
     if bumped & {"workspace", "pdh-codemax", "pdh-review"}:
         dirs.append(".")
-    plugins_lock = os.path.join(root, "plugins", "Cargo.lock")
-    if "plugins-workspace" in bumped:
+    # Plugins depend on root crates by path (pdh-catalog, pdh-otel inherit the
+    # workspace version; codemax-guard uses pdh-codemax, pdh-review), so the
+    # plugins' lock records them too. `cargo update --workspace` there only
+    # touches what changed.
+    if bumped & {"plugins-workspace", "workspace", "pdh-codemax", "pdh-review"}:
         dirs.append("plugins")
-    elif os.path.isfile(plugins_lock):
-        # codemax-guard depends on pdh-codemax by path: the plugins' lock records it.
-        with open(plugins_lock, encoding="utf-8") as f:
-            text = f.read()
-        if any(f'name = "{t}"' in text for t in bumped & {"pdh-codemax", "pdh-review"}):
-            dirs.append("plugins")
     return [d for d in dirs if os.path.isfile(os.path.join(root, d, "Cargo.lock"))]
 
 

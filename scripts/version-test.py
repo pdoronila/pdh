@@ -263,5 +263,27 @@ class Apply(Fixture):
         self.assertTrue(os.path.exists(os.path.join(self.root, ".changes/a.md")))
 
 
+class LockDirs(unittest.TestCase):
+    """Plugins depend on root crates by path, so a root bump refreshes both locks."""
+
+    def test_root_bumps_refresh_the_plugins_lock_too(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("version", SCRIPT)
+        version = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(version)
+        root = tempfile.mkdtemp(prefix="pdh-version-locks-")
+        try:
+            for d in ("", "plugins"):
+                os.makedirs(os.path.join(root, d), exist_ok=True)
+                open(os.path.join(root, d, "Cargo.lock"), "w").close()
+            for bumped in ({"workspace"}, {"pdh-codemax"}, {"pdh-review"}):
+                self.assertEqual(version.lock_dirs(root, bumped), [".", "plugins"], bumped)
+            self.assertEqual(version.lock_dirs(root, {"plugins-workspace"}), ["plugins"])
+            self.assertEqual(version.lock_dirs(root, {"web-fetch"}), [])
+        finally:
+            shutil.rmtree(root)
+
+
 if __name__ == "__main__":
     unittest.main()

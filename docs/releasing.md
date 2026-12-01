@@ -88,13 +88,26 @@ in the tarball says both.
 
 ## Publishing
 
-`just release-publish` is a stub: it prints the `gh release create v<version> ... --draft`
-command it would run and exits 1. Neither it nor `just release` tags, commits or pushes anything.
+CI publishes: `.github/workflows/release.yml`. Run it from GitHub (Actions → Release → Run
+workflow, on `main`; or `gh workflow run release.yml -f draft=true`):
 
-What is still missing before a real release, and belongs in CI rather than in these scripts:
+1. **prepare** (Linux): `python3 scripts/version.py apply` (what `just version` runs), commits
+   `Release <version>` to `main`, tags `v<version>` and pushes both. It fails if that tag already
+   exists, i.e. nothing bumped `workspace` since the last release. It pushes to `main` with the
+   workflow's `GITHUB_TOKEN`, so a protected `main` must let GitHub Actions push.
+2. **build** (macOS arm64 runner): `just release` at the tag: the arm64 and universal tarballs
+   and their `.sha256`.
+3. **publish**: `gh release create v<version>` with the tarballs; the notes are the newest
+   `CHANGELOG.md` section. A draft unless you untick `draft`.
 
-- a CI job on a macOS runner that runs `just release` and uploads the tarballs with
-  `gh release create`, plus the tagging policy (the tag is `v<version>`, cut from `main`);
+Pushing a `v<version>` tag yourself (after `just version` and a commit) runs build and publish
+for it, as a draft; the tag must match `Cargo.toml`. Tags the workflow pushes don't start it again.
+
+`just release-publish` stays a local stub: it prints the `gh release create` command and exits 1.
+`just release` itself tags, commits and pushes nothing.
+
+What is still missing:
+
 - codesigning and notarization (`codesign --options runtime`, `notarytool submit`, `stapler`), so
   Gatekeeper does not quarantine the tarballs. Today macOS may do that; the note in `INSTALL.txt`
   says `xattr -dr com.apple.quarantine .`;
@@ -104,5 +117,4 @@ What is still missing before a real release, and belongs in CI rather than in th
 - Linux and Windows: `scripts/release.sh` has `release_linux`/`release_windows` stubs that exit 1.
   Linux would reuse the same steps with the GNU targets and `sha256sum`, once the data layout and
   the GUI question (pdh-vt falls back to vt100, gpui is macOS-only) are settled;
-- updating the checksums and notes in the release body, and keeping `just release` from rebuilding
-  what CI already built (the artifacts are not cached between jobs).
+- caching between release runs: each one builds from scratch.

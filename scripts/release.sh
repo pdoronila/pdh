@@ -235,9 +235,9 @@ publish() {
   say "    dist/pdh-$version-macos-universal.tar.gz.sha256 \\"
   say "    --title \"PDH $version\" --draft"
   say ""
-  say "Missing before a real release (docs/releasing.md): codesigning and"
-  say "notarization, a .app bundle for the GUI, and a CI job that runs"
-  say "just release on a macOS runner and uploads the artifacts."
+  say "CI publishes for real: GitHub Actions → Release (.github/workflows/release.yml)."
+  say "Still missing (docs/releasing.md): codesigning and notarization, a .app"
+  say "bundle for the GUI."
   exit 1
 }
 
