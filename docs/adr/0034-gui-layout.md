@@ -1,6 +1,6 @@
 # 0034: GUI layout: header, side panel, session area, prompt area, footer, and motion
 
-Status: accepted (2026-11-27). See **As built** at the end. Builds on ADR 0006 (view tree), 0017 (view regions), 0018 (session settings), 0022/0027 (Tasks, Pipelines), 0024 (Settings), 0025/0030 (codemax, code mode), 0033 (scroll regions).
+Status: accepted (2026-11-27). See **As built** at the end. Builds on ADR 0006 (view tree), 0017 (view regions), 0018 (session settings), 0022/0027 (Tasks, Pipelines), 0024 (Settings), 0025/0030 (codemax, code mode), 0033 (scroll regions). Amended by ADR 0037 (Tasks is a sidebar page; session todos).
 
 ## Context
 - The native client (`clients/gui`) grew one feature at a time. Its 40px header now holds the sidebar toggle, the agent, model, mode, codemax, code-mode and patches chips, plugin `status` views, a new-build button, the daemon light, the status text, ⚙ Settings, + New, the Tasks · Pipelines button, the terminal toggle and the panels toggle.

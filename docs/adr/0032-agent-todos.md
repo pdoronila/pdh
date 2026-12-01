@@ -1,6 +1,6 @@
 # 0032: Agent todos: agents propose work, people triage it in the task panel
 
-Status: accepted (2026-11-28; proposed 2026-11-27). See **As built** at the end. Builds on ADR 0022 (task list), 0023 (main session, `sessions.start`), 0018 (session modes), 0026 (factory). Part of PDH improving itself, and the repos it works on.
+Status: accepted (2026-11-28; proposed 2026-11-27). See **As built** at the end. Builds on ADR 0022 (task list), 0023 (main session, `sessions.start`), 0018 (session modes), 0026 (factory). Part of PDH improving itself, and the repos it works on. Amended by ADR 0037 (Tasks is a sidebar page; session todos).
 
 ## Context
 - Agents notice things outside their task: a regression unrelated to the change (the Apple container test failing under load), a follow-up worth doing, a finding that needs more thought. Today that lands in a closing message and is lost, or in `memory.save`, which is for facts, not work.

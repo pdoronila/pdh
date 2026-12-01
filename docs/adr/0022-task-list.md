@@ -1,6 +1,6 @@
 # 0022: A global task list that merges subagent work
 
-Status: accepted (2026-11-22).
+Status: accepted (2026-11-22). Amended by ADR 0037 (Tasks is a sidebar page; session todos).
 
 ## Context
 `agent.run` subagents commit to `pdh/sub-*` branches in `$PDH_HOME/worktrees/<id>/<repo>`, and nothing tracked them after the call returned. Work piled up unmerged: eight worktrees at the time of writing, two of them whole GUI features (the Trajectory tab, the terminal panel) that looked missing until someone merged them by hand. `just clean-worktrees` removes only what is already merged.
