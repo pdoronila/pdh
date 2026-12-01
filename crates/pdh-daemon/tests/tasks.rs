@@ -449,6 +449,7 @@ async fn agents_manage_todos_done_edit_delete_and_reopen() {
         call("task.list", json!({ "todos": true })),
         call("task.update", json!({ "id": "t-mine", "title": "nope" })),
         call("task.delete", json!({ "id": "t-mine" })),
+        call("task.update", json!({ "id": "todo-s", "status": "denied" })),
         { "text": "managed" },
     ] });
     std::fs::write(ws.join(".pdh/mock-fix.json"), script.to_string()).unwrap();
@@ -519,7 +520,7 @@ async fn agents_manage_todos_done_edit_delete_and_reopen() {
         .filter(|e| e.topic == "session.tool_result")
         .map(|e| &e.payload)
         .collect();
-    assert_eq!(results.len(), 10, "{results:#?}");
+    assert_eq!(results.len(), 11, "{results:#?}");
     let msg = |r: &Value| {
         r["output"]["message"]
             .as_str()
@@ -558,6 +559,14 @@ async fn agents_manage_todos_done_edit_delete_and_reopen() {
         assert!(msg(r).contains("not a todo"), "{r}");
     }
     assert_eq!(store.get("t-mine").unwrap().title, "My own work");
+    // Denying needs a reason.
+    assert_eq!(results[10]["is_error"], true, "{}", results[10]);
+    assert!(
+        msg(results[10]).contains("needs a reason"),
+        "{}",
+        results[10]
+    );
+    assert_eq!(store.get("todo-s").unwrap().status, Status::Accepted);
 
     let m = store.get("todo-m").unwrap();
     assert_eq!(m.title, "Managed todo");

@@ -1034,8 +1034,37 @@ pub fn todo_task(todo: &Task, plan: bool) -> String {
     }
 }
 
+/// A repo named by a tool's `repo`: relative to `workspace`, then its git
+/// root when it is in one (else the plain path).
+fn repo_path(workspace: &Path, repo: &str) -> PathBuf {
+    let p = PathBuf::from(repo);
+    let p = if p.is_absolute() {
+        p
+    } else {
+        workspace.join(p)
+    };
+    git(&p, &["rev-parse", "--show-toplevel"]).map_or(p, PathBuf::from)
+}
+
+/// Whose todos `task.list {todos: true}` lists: the input's `repo`, else
+/// the git root of `workspace`; `None` (every repo's) when the workspace
+/// is not in a repo, like the main session's.
+fn todos_repo(workspace: &Path, input: &Value) -> Option<PathBuf> {
+    match input["repo"]
+        .as_str()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        Some(r) => Some(repo_path(workspace, r)),
+        None => git(workspace, &["rev-parse", "--show-toplevel"])
+            .ok()
+            .map(PathBuf::from),
+    }
+}
+
 /// `task.list {todos: true}`: the open todos (proposed, researching,
-/// accepted) for `repo`, newest first; with `all`, done and denied too.
+/// accepted) for `repo` (every repo's with `None`), newest first; with
+/// `all`, done and denied too.
 fn todo_list(tasks: Vec<Task>, repo: Option<&Path>, all: bool) -> Value {
     let mut open: Vec<&Task> = tasks
         .iter()
@@ -1412,7 +1441,7 @@ impl Shared {
         self.publish();
     }
 
-    /// A todo triaged by a person: `task.triaged` on this session's log.
+    /// A todo triaged (a button or an agent): `task.triaged` on this session's log.
     fn triaged(&self, todo: &Task, action: &str, reason: Option<&str>) {
         let _ = self.ctx.emit(
             "task.triaged",
@@ -1596,15 +1625,7 @@ impl Shared {
             counted.1 += 1;
         }
         let repo = match text("repo") {
-            Some(r) => {
-                let p = PathBuf::from(&r);
-                let p = if p.is_absolute() {
-                    p
-                } else {
-                    self.workspace.join(p)
-                };
-                Some(git(&p, &["rev-parse", "--show-toplevel"]).map_or(p, PathBuf::from))
-            }
+            Some(r) => Some(repo_path(&self.workspace, &r)),
             None => self.repo(),
         };
         let todo = Task {
@@ -2085,7 +2106,7 @@ fn specs() -> Value {
             "required": ["title", "context", "category"] } },
         { "name": "task.done", "description": "Mark a task you added, or a todo you finished, as done (or failed): records who closed it. For a todo, `failed: true` is refused — use `task.update` instead.",
           "input_schema": { "type": "object", "properties": { "id": { "type": "string" }, "summary": { "type": "string" }, "failed": { "type": "boolean" } }, "required": ["id"] } },
-        { "name": "task.update", "description": "Change a todo (todos only, not tasks; no approval needed): edit its title, context, prompt or category, or triage it with `status`: `done` (finished; `reason` is the summary), `denied` (not worth doing; `reason` says why, and the same title is not proposed again) or `proposed` (reopen it, e.g. when a done todo turns out unfinished). Use it to keep a todo accurate as you learn more, or to close one you or the user decided on.",
+        { "name": "task.update", "description": "Change a todo (todos only, not tasks; no approval needed): edit its title, context, prompt or category, or triage it with `status`: `done` (finished; `reason` is the summary), `denied` (not worth doing; `reason` is required and says why, and the same title is not proposed again) or `proposed` (reopen it, e.g. when a done todo turns out unfinished). Use it to keep a todo accurate as you learn more, or to close one you or the user decided on.",
           "input_schema": { "type": "object", "properties": {
               "id": { "type": "string" },
               "title": { "type": "string" },
@@ -2097,10 +2118,11 @@ fn specs() -> Value {
             "required": ["id"] } },
         { "name": "task.delete", "description": "Delete a todo outright (todos only, not tasks; no approval needed): for a duplicate or one filed by mistake. To turn a todo down so it is not proposed again, use task.update with status `denied` instead.",
           "input_schema": id },
-        { "name": "task.list", "description": "Your task list: the tasks this session added and its subagents' work, with status, branch and files. Done subagent branches wait for a merge. `all: true` adds other sessions' tasks, marked with their session: those are not yours to continue unless the user asks. `todos: true` lists the open todos for this workspace's repo instead: proposed, being researched, and started (accepted, with the `child_session` working on it); add `status: \"all\"` to include done and denied todos too.",
+        { "name": "task.list", "description": "Your task list: the tasks this session added and its subagents' work, with status, branch and files. Done subagent branches wait for a merge. `all: true` adds other sessions' tasks, marked with their session: those are not yours to continue unless the user asks. `todos: true` lists the open todos instead, for `repo` if given, else this workspace's repo, or every repo's when the workspace is not in a git repo (e.g. the main session): proposed, being researched, and started (accepted, with the `child_session` working on it); add `status: \"all\"` to include done and denied todos too.",
           "input_schema": { "type": "object", "properties": {
               "all": { "type": "boolean", "description": "Also list other sessions' tasks (default false)." },
               "todos": { "type": "boolean", "description": "List open todos for this repo (default false)." },
+              "repo": { "type": "string", "description": "With `todos`: the repo whose todos to list (default: this workspace's repo, or every repo when it is not in one)." },
               "status": { "enum": ["open", "all"], "description": "With `todos`: `all` also lists done and denied todos (default open)." } } } },
         { "name": "task.merge", "description": "Merge a done task's branch into the main checkout's branch (fast-forward, or a merge commit when there are no conflicts), then remove its worktree and branch. In a repo with an eval gate the gate runs first. A human must approve.",
           "input_schema": id, "requires_approval": true },
@@ -2155,7 +2177,7 @@ impl Tools {
             }
             "task.list" if input["todos"] == true => Ok(todo_list(
                 s.store.all(),
-                s.repo().as_deref(),
+                todos_repo(&s.workspace, input).as_deref(),
                 input["status"] == "all",
             )),
             "task.list" => Ok(list(s.store.all(), &s.session, input["all"] == true)),
@@ -2182,6 +2204,14 @@ impl Tools {
                 };
                 if !edits && action.is_none() {
                     return Err("nothing to change: give a field or `status`".into());
+                }
+                if action == Some("deny")
+                    && input["reason"].as_str().is_none_or(|r| r.trim().is_empty())
+                {
+                    return Err(
+                        "status `denied` needs a reason: what was seen and why it is not worth doing"
+                            .into(),
+                    );
                 }
                 if edits {
                     s.edit_todo(&mut task, input)?;
@@ -2599,6 +2629,39 @@ mod tests {
         // `status: "all"` adds the denied one.
         let v = todo_list(all, Some(Path::new("/r")), true);
         assert!(titles(&v).contains(&"D".to_owned()));
+    }
+
+    /// A workspace outside any git repo (the main session's) lists every
+    /// repo's todos; a `repo` given lists that one's.
+    #[test]
+    fn todos_outside_a_repo_list_every_repo() {
+        let ws = tempfile::TempDir::new().unwrap();
+        assert_eq!(todos_repo(ws.path(), &json!({ "todos": true })), None);
+        let other = ws.path().join("other");
+        assert_eq!(
+            todos_repo(ws.path(), &json!({ "todos": true, "repo": "other" })),
+            Some(other.clone())
+        );
+        let all = vec![
+            todo("Elsewhere", "/some/other/repo", Status::Proposed),
+            todo("There", &other.display().to_string(), Status::Proposed),
+        ];
+        let titles = |v: &Value| -> Vec<String> {
+            v["todos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["title"].as_str().map(str::to_owned))
+                .collect()
+        };
+        let v = todo_list(
+            all.clone(),
+            todos_repo(ws.path(), &json!({})).as_deref(),
+            false,
+        );
+        assert_eq!(titles(&v).len(), 2, "{v}");
+        let mine = todos_repo(ws.path(), &json!({ "repo": "other" }));
+        assert_eq!(titles(&todo_list(all, mine.as_deref(), false)), ["There"]);
     }
 
     #[test]
