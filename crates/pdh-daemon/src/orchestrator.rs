@@ -275,7 +275,12 @@ impl Tools {
                         json!({ "id": s.session_id, "title": s.title, "workspace": s.workspace,
                                 "state": s.state, "doing": s.doing, "turns": s.turns,
                                 "workspace_name": workspaces.iter()
-                                    .find(|w| Some(w.path.as_path()) == s.workspace.as_deref())
+                                    .find(|w| {
+                                        s.workspace.as_deref().is_some_and(|p| {
+                                            pdh_protocol::clean_path(p)
+                                                == pdh_protocol::clean_path(&w.path)
+                                        })
+                                    })
                                     .map(|w| w.name.clone()),
                                 "updated": s.updated, "subagent_of": s.parent })
                     })

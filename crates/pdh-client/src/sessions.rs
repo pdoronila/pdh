@@ -167,7 +167,7 @@ pub fn by_workspace(
     sessions: &[SessionInfo],
     workspaces: &[WorkspaceInfo],
 ) -> Vec<(Option<WorkspaceInfo>, Vec<SessionInfo>)> {
-    let normal = |p: &std::path::Path| p.components().collect::<std::path::PathBuf>();
+    let normal = |p: &std::path::Path| pdh_protocol::clean_path(p);
     let paths: Vec<std::path::PathBuf> = workspaces.iter().map(|w| normal(&w.path)).collect();
     let root = |s: &SessionInfo| -> SessionInfo {
         let mut at = s;
@@ -413,6 +413,18 @@ mod tests {
         assert!(groups[1].1.is_empty());
         assert!(groups[2].0.is_none());
         assert_eq!(ids(&groups[2].1), ["x", "x1"]);
+    }
+
+    #[test]
+    fn by_workspace_matches_trailing_slash_dot_and_dotdot_paths() {
+        let sessions = vec![
+            session("a", "/p/app/", None),
+            session("b", "/p/./app", None),
+            session("c", "/p/x/../app", None),
+        ];
+        let groups = by_workspace(&sessions, &[workspace("app", "/p/app//")]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(ids(&groups[0].1), ["a", "b", "c"]);
     }
 
     #[test]

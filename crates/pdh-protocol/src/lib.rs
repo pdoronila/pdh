@@ -1077,6 +1077,28 @@ pub struct SessionRename {
 }
 method!(SessionRename, SessionRename, "session.rename", bool);
 
+/// A path without trailing slashes, `.` parts or resolvable `..` parts (a
+/// lexical clean: nothing is read from disk). Workspace paths and sessions'
+/// folders are compared in this form (ADR 0039).
+pub fn clean_path(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(".."),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// A named project folder PDH remembers; sessions live inside one
 /// (docs/adr/0039).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

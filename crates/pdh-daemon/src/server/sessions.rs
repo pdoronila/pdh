@@ -1591,8 +1591,14 @@ impl Sessions {
     /// seeded from the sessions when the file does not exist yet.
     pub async fn workspaces(&self) -> Result<Vec<proto::WorkspaceInfo>, DaemonError> {
         let sessions = self.list().await;
-        let list = crate::workspaces::edit(&self.config.home, &sessions, |l| Ok(l.clone()))?;
-        Ok(crate::workspaces::info(&list, &sessions))
+        let home = self.config.home.clone();
+        // File I/O under a lock: off the async threads.
+        tokio::task::spawn_blocking(move || {
+            let list = crate::workspaces::edit(&home, &sessions, |l| Ok(l.clone()))?;
+            Ok(crate::workspaces::info(&list, &sessions))
+        })
+        .await
+        .map_err(|e| DaemonError::Profile(format!("workspaces: {e}")))?
     }
 
     /// Changes the workspace list; what `change` returns, as clients see it.
@@ -1620,11 +1626,31 @@ impl Sessions {
     /// Adds a new top-level session's folder to the list (auto-register,
     /// ADR 0039). Never fails the session: a problem is only logged.
     pub async fn register_workspace(&self, path: &Path) {
+        // A relative folder is taken from the daemon's directory (the
+        // request carries no cwd; `pdh run` sends an absolute path).
+        let path = match std::path::absolute(path) {
+            Ok(p) => p,
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "workspace not remembered: no absolute path");
+                return;
+            }
+        };
         let sessions = self.list().await;
-        if let Err(error) = crate::workspaces::edit(&self.config.home, &sessions, |l| {
-            Ok(crate::workspaces::ensure(l, path))
-        }) {
-            tracing::warn!(%error, "could not remember the workspace");
+        let home = self.config.home.clone();
+        let done = tokio::task::spawn_blocking(move || {
+            crate::workspaces::edit(&home, &sessions, |l| {
+                let changed = crate::workspaces::ensure(l, &path);
+                if !changed {
+                    tracing::debug!(path = %path.display(), "workspace not added (listed already, or not a folder)");
+                }
+                Ok(changed)
+            })
+        })
+        .await;
+        match done {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "could not remember the workspace"),
+            Err(error) => tracing::warn!(%error, "could not remember the workspace"),
         }
     }
 

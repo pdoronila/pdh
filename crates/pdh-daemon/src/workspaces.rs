@@ -49,9 +49,9 @@ pub fn save(home: &Path, list: &[Workspace]) -> Result<(), DaemonError> {
     std::fs::rename(&tmp, file(home)).map_err(err)
 }
 
-/// A path without trailing slashes or `.` parts: its components, rejoined.
-fn normal(path: &Path) -> PathBuf {
-    path.components().collect()
+/// A path without trailing slashes, `.` parts or resolvable `..` parts.
+pub fn normal(path: &Path) -> PathBuf {
+    pdh_protocol::clean_path(path)
 }
 
 /// The workspaces the top-level sessions in `sessions` imply (no parent,
@@ -259,6 +259,32 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert!(add(&mut list, &tmp.path().join("nope"), None).is_err());
         assert!(add(&mut list, Path::new("rel"), None).is_err());
+    }
+
+    #[test]
+    fn workspace_paths_are_cleaned() {
+        assert_eq!(normal(Path::new("/a/b/")), Path::new("/a/b"));
+        assert_eq!(normal(Path::new("/a/./b//c")), Path::new("/a/b/c"));
+        assert_eq!(normal(Path::new("/a/x/../b")), Path::new("/a/b"));
+        assert_eq!(normal(Path::new("/../a")), Path::new("/a"));
+        assert_eq!(normal(Path::new("./rel/./p/")), Path::new("rel/p"));
+        assert_eq!(normal(Path::new("../up")), Path::new("../up"));
+    }
+
+    #[test]
+    fn workspace_ensure_cleans_and_skips_relative_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut list = Vec::new();
+        let messy = tmp.path().join("./app/");
+        assert!(ensure(&mut list, &messy));
+        assert_eq!(list[0].path, dir);
+        // The same folder, spelled differently, is not added twice.
+        assert!(!ensure(&mut list, &tmp.path().join("x/../app")));
+        // A relative path is skipped (the caller makes it absolute first).
+        assert!(!ensure(&mut list, Path::new("app")));
+        assert_eq!(list.len(), 1);
     }
 
     #[test]

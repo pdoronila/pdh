@@ -390,6 +390,13 @@ async fn run(
                 let mut tick = tokio::time::interval(Duration::from_millis(1500));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let mut n: u64 = 0;
+                // Workspaces change rarely: fetched on the first poll, then
+                // every WORKSPACES_EVERY polls, or when a session sits in a
+                // folder no known workspace covers (a new one). Adding,
+                // renaming, removing and creating refresh them on their own.
+                let mut ws_polls = WORKSPACES_EVERY;
+                let mut known: Vec<PathBuf> = Vec::new();
+                let mut seen_unmatched = std::collections::BTreeSet::new();
                 loop {
                     tick.tick().await;
                     // Spend every 30 s, on its own: the first read of a
@@ -404,8 +411,15 @@ async fn run(
                         Ok(list) => {
                             let ms = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
                             let _ = up.send(Update::Latency(ms));
-                            let _ = up.send(Update::Sessions(list));
-                            if let Ok(ws) = client.call(proto::WorkspaceList {}).await {
+                            ws_polls += 1;
+                            let unmatched = unmatched_folders(&list, &known);
+                            let _ = up.send(Update::Sessions(list.clone()));
+                            let due = ws_polls >= WORKSPACES_EVERY
+                                || !unmatched.is_subset(&seen_unmatched);
+                            if due && let Ok(ws) = client.call(proto::WorkspaceList {}).await {
+                                ws_polls = 0;
+                                known = ws.iter().map(|w| w.path.clone()).collect();
+                                seen_unmatched = unmatched_folders(&list, &known);
                                 let _ = up.send(Update::Workspaces(ws));
                             }
                         }
@@ -478,6 +492,26 @@ async fn run(
 
 /// Session-list polls (1.5 s each) between spend polls.
 const SPEND_EVERY: u64 = 20;
+
+/// Session-list polls between workspace.list calls (30 s).
+const WORKSPACES_EVERY: u64 = 20;
+
+/// The folders of top-level sessions that no workspace in `known` covers.
+/// A new one means the workspace list changed behind our back.
+fn unmatched_folders(
+    sessions: &[proto::SessionInfo],
+    known: &[PathBuf],
+) -> std::collections::BTreeSet<PathBuf> {
+    let known: Vec<PathBuf> = known.iter().map(|p| proto::clean_path(p)).collect();
+    sessions
+        .iter()
+        .filter(|s| s.parent.is_none())
+        .filter(|s| !matches!(s.role.as_deref(), Some("main" | "global")))
+        .filter_map(|s| s.workspace.as_deref())
+        .map(proto::clean_path)
+        .filter(|p| p.is_absolute() && !known.contains(p))
+        .collect()
+}
 
 /// Asks for `spend.summary` and hands on the answer or why it failed.
 async fn spend(client: &Client, up: &mpsc::UnboundedSender<Update>) {
@@ -830,6 +864,8 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                         let _ = up.send(Update::Sessions(list));
                     }
                     let _ = up.send(Update::Created(c.session_id));
+                    // The daemon may have added its folder as a workspace.
+                    refresh_workspaces(client, up).await;
                 }
                 Err(e) => status(format!("could not start the session: {e}")),
             }
@@ -1305,6 +1341,29 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn listed(id: &str, ws: &str, parent: Option<&str>, role: Option<&str>) -> proto::SessionInfo {
+        serde_json::from_value(json!({
+            "session_id": id, "workspace": ws, "state": "stopped", "turns": 0,
+            "parent": parent, "role": role,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn workspace_unmatched_folders_only_counts_new_top_level_folders() {
+        let known = [PathBuf::from("/p/app")];
+        let sessions = [
+            listed("a", "/p/app/", None, None),
+            listed("b", "/p/other/", None, None),
+            listed("c", "/wt/sub", Some("a"), None),
+            listed("d", "/home/main", None, Some("main")),
+        ];
+        let un = unmatched_folders(&sessions, &known);
+        assert_eq!(un.len(), 1);
+        assert!(un.contains(&PathBuf::from("/p/other")));
+        assert!(unmatched_folders(&sessions[..1], &known).is_empty());
+    }
 
     #[test]
     fn empty_answers_ask_for_nothing() {

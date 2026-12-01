@@ -1,7 +1,14 @@
 # ADR 0039: Workspaces
 
 ## Status
-Accepted (daemon, protocol and client; the GUI sidebar follows).
+Accepted (daemon, protocol, client and the GUI sidebar, all done). The GUI
+fetches `workspace.list` on connect, after it adds, renames or removes a
+workspace or creates a session, every 30 s (20 session polls), and when a
+top-level session sits in a folder no known workspace covers; not on every
+1.5 s session poll. The sidebar's per-workspace counts come from the session
+list it already has. Paths are compared lexically cleaned (`pdh_protocol::clean_path`:
+no trailing slash, `.` or resolvable `..`); a relative folder at
+auto-register is made absolute against the daemon's directory.
 
 ## Context
 Sessions each carry a folder, but PDH had no notion of the projects a user
