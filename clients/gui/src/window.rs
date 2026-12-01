@@ -313,6 +313,10 @@ pub struct Root {
     pub(crate) sessions: Vec<proto::SessionInfo>,
     pub(crate) transcripts: HashMap<String, Transcript>,
     pub(crate) attached: HashSet<String>,
+    /// Sessions whose `session.attach` failed: the session-list poll leaves
+    /// them alone (no retry every 1.5 s); a click on one, or a reconnect,
+    /// tries again.
+    pub(crate) attach_failures: HashSet<String>,
     pub(crate) current: Option<String>,
     /// The daemon's global host (ADR 0038): the task list and pipelines,
     /// in a transcript of its own. Never in the sidebar, never `current`.
@@ -533,6 +537,7 @@ impl Root {
             sessions: Vec::new(),
             transcripts: HashMap::new(),
             attached: HashSet::new(),
+            attach_failures: HashSet::new(),
             current: None,
             global: Default::default(),
             status: "connecting to the daemon…".into(),
@@ -851,6 +856,7 @@ impl Root {
             Update::Disconnected(why) => {
                 self.connected = false;
                 self.attached.clear();
+                self.attach_failures.clear();
                 self.global.attached = false;
                 self.global.attaching = false;
                 self.latency = None;
@@ -983,6 +989,7 @@ impl Root {
                 s.state != proto::SessionState::Stopped
                     || self.current.as_deref() == Some(&s.session_id)
             })
+            .filter(|s| !self.attach_failures.contains(&s.session_id))
             .map(|s| (s.session_id.clone(), s.profile.clone()))
             .collect();
         for (id, profile) in wanted {
@@ -1006,10 +1013,12 @@ impl Root {
         });
     }
 
-    /// `session.attach` failed: forgotten, so the next click tries again,
-    /// and the reason shown where it is seen.
+    /// `session.attach` failed: forgotten and set aside, so the poll doesn't
+    /// retry it but the next click (or a reconnect) does, and the reason
+    /// shown where it is seen.
     fn attach_failed(&mut self, session: &str, reason: String) {
         self.attached.remove(session);
+        self.attach_failures.insert(session.to_owned());
         let note = format!("Couldn't open the session: {reason}");
         self.status = note.lines().next().unwrap_or_default().to_owned();
         self.note = Some(note);
@@ -1096,6 +1105,8 @@ impl Root {
         self.scroll.scroll_to_bottom();
         self.picker = None;
         let profile = self.info(id).and_then(|s| s.profile.clone());
+        // An explicit switch retries a failed attach.
+        self.attach_failures.remove(id);
         self.attach(id, profile);
         self.ensure_terminal();
         cx.notify();
@@ -5714,13 +5725,40 @@ mod tests {
         });
         paint(cx);
         h.sent();
-        // The next try attaches again.
-        h.root.update(cx, |root, _| root.attach("m", None));
-        assert!(
-            h.sent()
-                .iter()
-                .any(|c| matches!(c, Cmd::Attach { session, .. } if session == "m"))
-        );
+        let attaches = |sent: &[Cmd]| {
+            sent.iter()
+                .filter(|c| matches!(c, Cmd::Attach { session, .. } if session == "m"))
+                .count()
+        };
+        // The session-list poll doesn't retry it.
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![main.clone()]), cx);
+            root.apply(Update::Sessions(vec![main.clone()]), cx);
+            assert!(!root.attached.contains("m"), "still not attached");
+            assert!(root.attach_failures.contains("m"));
+        });
+        assert_eq!(attaches(&h.sent()), 0, "no attach from the poll");
+        // A click on it tries again.
+        h.root.update(cx, |root, cx| root.switch_to("m", cx));
+        assert_eq!(attaches(&h.sent()), 1, "switch_to retries");
+        h.root.update(cx, |root, _| {
+            assert!(root.attached.contains("m"));
+            assert!(!root.attach_failures.contains("m"));
+        });
+        // A reconnect clears it too.
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::AttachFailed {
+                    session: "m".into(),
+                    reason: "again".into(),
+                },
+                cx,
+            );
+            root.apply(Update::Disconnected("gone".into()), cx);
+            assert!(root.attach_failures.is_empty());
+            root.apply(Update::Sessions(vec![main.clone()]), cx);
+        });
+        assert_eq!(attaches(&h.sent()), 1, "the poll after a reconnect retries");
     }
 
     #[gpui::test]

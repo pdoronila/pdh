@@ -1714,8 +1714,32 @@ impl Sessions {
         // The main session lives for months: it resumes on the current main
         // profile and plugins, not the one composed when it was made.
         let main = read_note(&dir, "role").as_deref() == Some("main");
-        if main && let Err(error) = recompose(&dir, home, &workspace) {
-            tracing::warn!(%error, session = id, "main session: recomposing its profile");
+        // What was stored, put back if the rebuilt profile doesn't start.
+        let stored = StoredProfile::read(&dir);
+        if main {
+            match recompose(&dir, home, &workspace) {
+                Ok(true) => {
+                    let started = self
+                        .start(meta.session, &dir, &workspace, true, env.clone(), None)
+                        .await;
+                    match started {
+                        Ok(running) => return Ok((running, true)),
+                        Err(error) => {
+                            tracing::warn!(%error, session = id, "main session: the recomposed profile did not start; trying the stored one");
+                            stored.restore(&dir)?;
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%error, session = id, "main session: recomposing its profile");
+                    stored.restore(&dir)?;
+                }
+            }
+            return self
+                .start(meta.session, &dir, &workspace, true, env, None)
+                .await
+                .map(|running| (running, true));
         }
         let started = self
             .start(meta.session, &dir, &workspace, true, env.clone(), None)
@@ -1725,12 +1749,13 @@ impl Sessions {
             // A plugin grant or path the stored profile still names may be
             // gone from the plugins it now loads: rebuild it from the
             // session's settings once.
-            Err(error) if !main && is_plugin_load(&error) => {
+            Err(error) if is_plugin_load(&error) => {
                 match recompose(&dir, home, &workspace) {
                     Ok(true) => {}
                     Ok(false) => return Err(error),
                     Err(again) => {
                         tracing::warn!(%error, %again, session = id, "resume: recomposing failed");
+                        stored.restore(&dir)?;
                         return Err(error);
                     }
                 }
@@ -1746,6 +1771,7 @@ impl Sessions {
                     Ok(running) => Ok((running, true)),
                     Err(again) => {
                         tracing::warn!(%again, session = id, "resume: the recomposed profile did not load either");
+                        stored.restore(&dir)?;
                         Err(error)
                     }
                 }
@@ -2506,13 +2532,53 @@ fn recompose(dir: &Path, home: &Path, workspace: &Path) -> Result<bool, DaemonEr
     Ok(true)
 }
 
-/// Whether a session failed to start because a plugin did not load (a
-/// capability its manifest no longer grants, a plugin that moved).
+/// Whether a session failed to start because a plugin the stored profile
+/// names did not load the way it says, which a rebuilt profile can fix: a
+/// capability or config its manifest no longer grants or accepts, a plugin
+/// that moved (its files are gone) or whose manifest changed. Not a plugin
+/// that fails to compile or to satisfy its world: rebuilding wouldn't help.
 fn is_plugin_load(error: &DaemonError) -> bool {
-    match error {
-        DaemonError::Load(_) => true,
-        DaemonError::Profile(message) => message.contains("plugin"),
-        _ => false,
+    use pdh_wasm_host::LoadError as L;
+    matches!(
+        error,
+        DaemonError::Load(
+            L::Capability(_) | L::Io { .. } | L::Manifest { .. } | L::Config(_) | L::Schema { .. }
+        )
+    )
+}
+
+/// A session's stored `profile.toml` and `profile.base.toml`, kept before a
+/// rebuild so a rebuilt profile that doesn't start can be put back.
+struct StoredProfile {
+    profile: Option<Vec<u8>>,
+    base: Option<Vec<u8>>,
+}
+
+impl StoredProfile {
+    const PROFILE: &str = "profile.toml";
+    const BASE: &str = "profile.base.toml";
+
+    fn read(dir: &Path) -> Self {
+        Self {
+            profile: std::fs::read(dir.join(Self::PROFILE)).ok(),
+            base: std::fs::read(dir.join(Self::BASE)).ok(),
+        }
+    }
+
+    /// Writes back what was stored (and removes a file that wasn't there).
+    fn restore(&self, dir: &Path) -> Result<(), DaemonError> {
+        for (name, text) in [(Self::PROFILE, &self.profile), (Self::BASE, &self.base)] {
+            let path = dir.join(name);
+            let done = match text {
+                Some(text) => std::fs::write(&path, text),
+                None => match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                },
+            };
+            done.map_err(|e| DaemonError::Profile(format!("restoring {name}: {e}")))?;
+        }
+        Ok(())
     }
 }
 
@@ -3259,8 +3325,60 @@ mod resume_tests {
         make_stale(&dir, home.path());
         std::fs::remove_file(dir.join(crate::settings::FILE)).unwrap();
 
+        let stored = std::fs::read(dir.join("profile.toml")).unwrap();
+
         let error = s.resume(&id, Default::default()).await.err().unwrap();
         assert!(matches!(error, DaemonError::Load(_)), "{error}");
         assert!(s.get(&id).await.is_none());
+        assert_eq!(std::fs::read(dir.join("profile.toml")).unwrap(), stored);
+    }
+
+    /// The source the session was made from now names the stale plugin too,
+    /// so the rebuilt profile fails like the stored one.
+    fn make_source_stale(home: &Path) {
+        let path = home.join("source.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "{SOURCE}\n[[plugin]]\nslot = \"web-fetch\"\nwasm = {:?}\nenv = [\"JINA_API_KEY\"]\n",
+                home.join("gone/web-fetch").display().to_string()
+            ),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rebuilt_profile_that_fails_too_leaves_the_stored_one() {
+        let home = tempfile::tempdir().unwrap();
+        let s = sessions(home.path());
+        let id = plain(&s, home.path()).await;
+        s.close(&id).await.unwrap();
+        let dir = s.sessions_dir().join(&id);
+        make_stale(&dir, home.path());
+        make_source_stale(home.path());
+        let stored = std::fs::read(dir.join("profile.toml")).unwrap();
+        let base = std::fs::read(dir.join("profile.base.toml")).ok();
+
+        let error = s.resume(&id, Default::default()).await.err().unwrap();
+        assert!(matches!(error, DaemonError::Load(_)), "{error}");
+        assert!(s.get(&id).await.is_none());
+        assert_eq!(std::fs::read(dir.join("profile.toml")).unwrap(), stored);
+        assert_eq!(std::fs::read(dir.join("profile.base.toml")).ok(), base);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_main_session_whose_rebuilt_profile_fails_starts_on_the_stored_one() {
+        let home = tempfile::tempdir().unwrap();
+        let s = sessions(home.path());
+        let id = s.main(Some(source(home.path()))).await.unwrap().session_id;
+        s.close(&id).await.unwrap();
+        let dir = s.sessions_dir().join(&id);
+        make_source_stale(home.path());
+        let stored = std::fs::read(dir.join("profile.toml")).unwrap();
+
+        let (running, resumed) = s.resume(&id, Default::default()).await.unwrap();
+        assert!(resumed);
+        assert_eq!(std::fs::read(dir.join("profile.toml")).unwrap(), stored);
+        s.close(&running.id).await.unwrap();
     }
 }
