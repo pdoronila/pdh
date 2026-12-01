@@ -418,15 +418,20 @@ async fn run(
                             let _ = up.send(Update::Latency(ms));
                             ws_polls += 1;
                             let unmatched = unmatched_folders(&list, &known);
-                            let _ = up.send(Update::Sessions(list.clone()));
                             let due = ws_polls >= WORKSPACES_EVERY
                                 || !unmatched.is_subset(&seen_unmatched);
-                            if due && let Ok(ws) = client.call(proto::WorkspaceList {}).await {
+                            if due {
+                                // Also on failure: retry at the normal cadence.
                                 ws_polls = 0;
-                                known = ws.iter().map(|w| w.path.clone()).collect();
-                                seen_unmatched = unmatched_folders(&list, &known);
-                                let _ = up.send(Update::Workspaces(ws));
+                                if let Ok(ws) = client.call(proto::WorkspaceList {}).await {
+                                    known = ws.iter().map(|w| w.path.clone()).collect();
+                                    seen_unmatched = unmatched_folders(&list, &known);
+                                    let _ = up.send(Update::Workspaces(ws));
+                                } else {
+                                    seen_unmatched = unmatched;
+                                }
                             }
+                            let _ = up.send(Update::Sessions(list));
                         }
                         Err(_) => {
                             let _ = lost_tx.send(());

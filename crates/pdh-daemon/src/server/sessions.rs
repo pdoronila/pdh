@@ -1655,7 +1655,7 @@ impl Sessions {
         // A relative folder is taken from the daemon's directory (the
         // request carries no cwd; `pdh run` sends an absolute path).
         let path = match std::path::absolute(path) {
-            Ok(p) => p,
+            Ok(p) => proto::clean_path(&p),
             Err(error) => {
                 tracing::warn!(%error, path = %path.display(), "workspace not remembered: no absolute path");
                 return;
@@ -1685,10 +1685,16 @@ impl Sessions {
     /// loop continue timeout (`Settings::unattended`).
     pub async fn create_child(
         &self,
-        req: proto::SessionCreate,
+        mut req: proto::SessionCreate,
         parent: Option<Value>,
         unattended: bool,
     ) -> Result<proto::Created, DaemonError> {
+        // Absolute and lexically clean, so the session's folder and its
+        // workspace entry agree (a relative folder is the daemon's).
+        req.workspace = proto::clean_path(
+            &std::path::absolute(&req.workspace)
+                .map_err(|e| DaemonError::Profile(format!("{}: {e}", req.workspace.display())))?,
+        );
         let id = SessionId::new();
         let dir = self.sessions_dir().join(id.0.to_string());
         std::fs::create_dir_all(&dir)

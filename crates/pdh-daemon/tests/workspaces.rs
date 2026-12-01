@@ -134,6 +134,23 @@ async fn workspaces_are_seeded_added_renamed_and_removed() {
     daemon.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_relative_folder_is_made_absolute_for_the_session() {
+    let home = TempDir::new().unwrap();
+    let profile = mock_profile(home.path());
+    let (daemon, client, _notices) = serve(home.path()).await;
+    // Tests run in the crate's folder, which has a `tests` folder.
+    let id = create(&client, &profile, Path::new("tests/../tests")).await;
+    let want = std::path::absolute("tests").unwrap();
+    let sessions = client.call(proto::SessionList {}).await.unwrap();
+    let s = sessions.iter().find(|s| s.session_id == id).unwrap();
+    assert_eq!(s.workspace.as_deref(), Some(want.as_path()));
+    let list = client.call(proto::WorkspaceList {}).await.unwrap();
+    assert_eq!(paths(&list), [want]);
+    assert_eq!(list[0].sessions, 1);
+    daemon.shutdown().await;
+}
+
 async fn until(notices: &mut Notices, stop: impl Fn(&Event) -> bool) -> Vec<Event> {
     let mut out = Vec::new();
     loop {
