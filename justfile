@@ -140,7 +140,16 @@ alias stop := daemon-stop
 # sessions end and resume on the next attach; the next client starts the new
 # build. Takes what `just build` takes.
 [doc("Stop the daemon, then `just build` (all, or one of: gui, tui, daemon, plugins)")]
-restart what="all": daemon-stop
+restart what="all":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ -x ./target/debug/pdh ] || cargo build -q -p pdh-daemon --bin pdh
+    # No daemon running is fine; any other failure to stop is not.
+    if ! out=$(./target/debug/pdh daemon stop 2>&1); then
+      case "$out" in *"no daemon is running"*) echo "no daemon running" ;; *) echo "$out" >&2; exit 1 ;; esac
+    else
+      [ -z "$out" ] || echo "$out"
+    fi
     just build {{what}}
 
 # `just build` builds everything: wasm and process plugins, the daemon, the GUI
