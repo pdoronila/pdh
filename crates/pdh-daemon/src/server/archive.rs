@@ -95,6 +95,7 @@ impl Sessions {
                 "the main session is not archived",
             ));
         }
+        self.refuse_global(id, "archived")?;
         let mut ids = vec![id.to_owned()];
         ids.extend(self.descendants(id));
         for one in &ids {

@@ -183,6 +183,10 @@ fn every_method_round_trips() {
             json!({"method":"session.main","params":{}}),
         ),
         (
+            SessionGlobal {}.into(),
+            json!({"method":"session.global","params":{}}),
+        ),
+        (
             TurnCancel { session_id: s() }.into(),
             json!({"method":"turn.cancel","params":{"session_id":"0190-abc"}}),
         ),

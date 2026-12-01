@@ -207,6 +207,8 @@ pub enum Call {
     SessionList(SessionList),
     #[serde(rename = "session.main")]
     SessionMain(SessionMain),
+    #[serde(rename = "session.global")]
+    SessionGlobal(SessionGlobal),
     #[serde(rename = "settings.get")]
     SettingsGet(SettingsGet),
     #[serde(rename = "settings.credential")]
@@ -318,6 +320,7 @@ impl Call {
             Call::SessionCreate(_) => SessionCreate::NAME,
             Call::SessionList(_) => SessionList::NAME,
             Call::SessionMain(_) => SessionMain::NAME,
+            Call::SessionGlobal(_) => SessionGlobal::NAME,
             Call::SettingsGet(_) => SettingsGet::NAME,
             Call::SettingsCredential(_) => SettingsCredential::NAME,
             Call::SettingsPlugin(_) => SettingsPlugin::NAME,
@@ -520,6 +523,22 @@ pub struct MainSession {
     pub created: bool,
 }
 method!(SessionMain, SessionMain, "session.main", MainSession);
+
+/// The global host (ADR 0038): one hidden session per daemon home that
+/// draws the `global`-region views (the task list, pipelines) without any
+/// session of yours open. Created or resumed on the call; attach to it with
+/// `session.attach` and send its buttons with `ui.command`. It is not in
+/// `session.list`, takes no turns, and can't be closed, archived or deleted.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionGlobal {}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GlobalSession {
+    pub session_id: SessionRef,
+    /// True when this call created it.
+    pub created: bool,
+}
+method!(SessionGlobal, SessionGlobal, "session.global", GlobalSession);
 
 // ---- the Settings page (ADR 0024) -----------------------------------------
 // Each changing method rewrites `$PDH_HOME/settings.toml` (or the keychain)

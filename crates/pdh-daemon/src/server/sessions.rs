@@ -1013,7 +1013,10 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
                 .await
                 .map_err(|e| e.to_string())?;
             let id = created.session_id;
-            let _ = std::fs::write(s.sessions_dir().join(&id).join("delegated_by"), &from);
+            // A session the global host started (a todo's Start) is yours.
+            if !s.is_global(&from) {
+                let _ = std::fs::write(s.sessions_dir().join(&id).join("delegated_by"), &from);
+            }
             let running = s.running(&id).await.map_err(|e| e.message)?;
             if inherit {
                 running
@@ -1701,7 +1704,7 @@ impl Sessions {
         Ok((running, true))
     }
 
-    async fn start(
+    pub(super) async fn start(
         &self,
         id: SessionId,
         dir: &Path,
@@ -1980,7 +1983,8 @@ impl Sessions {
         };
         for entry in entries.flatten() {
             let dir = entry.path();
-            if super::archive::is_archived(&dir) {
+            // The global host (ADR 0038) is the daemon's, not a session of yours.
+            if super::archive::is_archived(&dir) || super::global::is_global_dir(&dir) {
                 continue;
             }
             let id = entry.file_name().to_string_lossy().into_owned();
@@ -2056,7 +2060,7 @@ impl Sessions {
         };
         for entry in entries.flatten() {
             let log = entry.path().join("session.jsonl");
-            if !log.is_file() {
+            if !log.is_file() || super::global::is_global_dir(&entry.path()) {
                 continue;
             }
             let id = entry.file_name().to_string_lossy().into_owned();
@@ -2194,7 +2198,7 @@ fn forkable(topic: &str) -> bool {
         )
 }
 
-fn uuid_of(id: &str) -> Result<uuid::Uuid, proto::RpcError> {
+pub(super) fn uuid_of(id: &str) -> Result<uuid::Uuid, proto::RpcError> {
     uuid::Uuid::parse_str(id).map_err(|_| {
         proto::RpcError::new(
             proto::code::NO_SUCH_SESSION,
@@ -2442,7 +2446,7 @@ fn read_meta_from(log: &Path, offset: u64, mut meta: Option<Meta>) -> Option<(u6
 }
 
 /// A one-line file in a session's folder (`role`, `delegated_by`).
-fn read_note(dir: &Path, name: &str) -> Option<String> {
+pub(super) fn read_note(dir: &Path, name: &str) -> Option<String> {
     std::fs::read_to_string(dir.join(name))
         .ok()
         .map(|t| t.trim().to_owned())

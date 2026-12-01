@@ -24,12 +24,20 @@
 //!   - **Discard** asks once, then force-removes both.
 //! - **Store:** tasks are global, one file each in `$PDH_HOME/tasks/`.
 //!   - **Writes:** every write also logs `task.changed {id, status, title}`
-//!     in the session that made it.
-//!   - **Each session's instance:** draws the list as a `ui@1` view in
-//!     region `global` (the GUI's Tasks button) and redraws when the folder
-//!     changes, so work finished in one session shows in all of them.
+//!     in the session that made it (a button on the Tasks page: the global
+//!     host's log).
+//!   - **The view:** every instance draws the list as a `ui@1` view in
+//!     region `global` and redraws when the folder changes. The GUI's Tasks
+//!     page reads the **global host**'s (ADR 0038: the daemon's hidden
+//!     session, `config = { global = true }`), so it works with no session
+//!     open; per-session instances keep their tools (`task.*`) and events.
+//!   - **The global host's buttons** act on the task's own records, not on
+//!     a session's workspace: a todo starts in its repo, and Ask agent to
+//!     rebase goes to the session that made the task (or a new one in its
+//!     repo), not into the page.
 //!   - **On mount:** `pdh/sub-*` worktrees under `$PDH_HOME/worktrees` that
-//!     no task knows about are imported, so old work shows up too.
+//!     no task knows about are imported, so old work shows up too: the
+//!     session's repo's, or (the global host) every repo's.
 //!
 //! ```toml
 //! [[plugin]]
@@ -512,6 +520,31 @@ pub fn import(dir: &Path, home: &Path, store: &Store, session: &str) -> Vec<Task
         };
         if store.put(&mut task).is_ok() {
             out.push(task);
+        }
+    }
+    out
+}
+
+/// [`import`] for every repo with `pdh/sub-*` worktrees under
+/// `$PDH_HOME/worktrees` (`<id>/<repo>` or `<id>`): the global host's, which
+/// has no repo of its own (ADR 0038).
+pub fn import_all(home: &Path, store: &Store, session: &str) -> Vec<Task> {
+    let Ok(ids) = std::fs::read_dir(home.join("worktrees")) else {
+        return Vec::new();
+    };
+    let mut repos = BTreeSet::new();
+    let mut out = Vec::new();
+    for id in ids.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+        let mut candidates = vec![id.clone()];
+        if let Ok(kids) = std::fs::read_dir(&id) {
+            candidates.extend(kids.flatten().map(|e| e.path()));
+        }
+        for dir in candidates.into_iter().filter(|d| d.join(".git").is_file()) {
+            if let Some((repo, _)) = checkout_of(&dir)
+                && repos.insert(repo)
+            {
+                out.extend(import(&dir, home, store, session));
+            }
         }
     }
     out
@@ -1127,6 +1160,8 @@ pub struct TasksPlugin {
     workspace: PathBuf,
     home: PathBuf,
     factory: bool,
+    /// The global host's instance (ADR 0038): no repo of its own.
+    global: bool,
     /// The daemon, to start a todo's session (ADR 0032 decision 5).
     orchestrator: Option<Arc<dyn crate::orchestrator::Orchestrator>>,
 }
@@ -1143,8 +1178,16 @@ impl TasksPlugin {
             workspace,
             home,
             factory: false,
+            global: false,
             orchestrator: None,
         }
+    }
+
+    /// The global host's instance (ADR 0038): imports every repo's
+    /// worktrees, and its buttons act on each task's own repo and session.
+    pub fn global(mut self, on: bool) -> Self {
+        self.global = on;
+        self
     }
 
     /// With the software factory's gate (ADR 0026).
@@ -1171,6 +1214,8 @@ struct Shared {
     home: PathBuf,
     /// The factory's gate is on (ADR 0026).
     factory: bool,
+    /// The global host's instance (ADR 0038).
+    global: bool,
     /// The last tree emitted, so an unchanged view is not logged again.
     last: Mutex<String>,
     orchestrator: Option<Arc<dyn crate::orchestrator::Orchestrator>>,
@@ -1195,6 +1240,7 @@ impl Plugin for TasksPlugin {
             workspace: self.workspace.clone(),
             home: self.home.clone(),
             factory: self.factory,
+            global: self.global,
             last: Mutex::new(String::new()),
             orchestrator: self.orchestrator.clone(),
             forms: Mutex::new(Forms::new()),
@@ -1247,7 +1293,12 @@ impl Plugin for TasksPlugin {
         ctx.spawn(async move {
             let first = Arc::clone(&s);
             let _ = tokio::task::spawn_blocking(move || {
-                for task in import(&first.workspace, &first.home, &first.store, &first.session) {
+                let imported = if first.global {
+                    import_all(&first.home, &first.store, &first.session)
+                } else {
+                    import(&first.workspace, &first.home, &first.store, &first.session)
+                };
+                for task in imported {
                     first.changed(&task);
                 }
                 first.publish();
@@ -1421,10 +1472,12 @@ impl Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        // The global host has no repo to put first.
+        let repo = if self.global { None } else { self.repo() };
         tree_full(
             tasks,
             self.factory,
-            self.repo().as_deref(),
+            repo.as_deref(),
             &forms,
             Utc::now(),
         )
@@ -1584,11 +1637,21 @@ impl Shared {
             .orchestrator
             .as_ref()
             .ok_or("starting a session needs the daemon (this session runs without one)")?;
-        let workspace = todo
-            .repo
-            .clone()
-            .filter(|r| r.is_dir())
-            .unwrap_or_else(|| self.workspace.clone());
+        let repo = todo.repo.clone().filter(|r| r.is_dir());
+        let workspace = match repo {
+            Some(r) => r,
+            // The global host's own folder is no place to work in.
+            None if self.global => {
+                return Err(format!(
+                    "`{}`'s repo ({}) is not there: edit or delete the todo",
+                    todo.id,
+                    todo.repo
+                        .as_deref()
+                        .map_or_else(|| "none".to_owned(), |r| r.display().to_string())
+                ));
+            }
+            None => self.workspace.clone(),
+        };
         let task = todo_task(todo, plan);
         let id = daemon
             .start(
@@ -1732,7 +1795,9 @@ impl Shared {
     /// it started first).
     async fn check_task(self: &Arc<Self>, mut task: Task, which: Which) -> Result<String, String> {
         // Say why nothing would run, rather than "passed".
-        let why = if !self.factory {
+        let why = if !self.factory && self.global {
+            Some("the factory is off: switch on the factory patch in Settings → Plugins".to_owned())
+        } else if !self.factory {
             Some("the factory is off in this session: turn it on with /patch factory".to_owned())
         } else if !task
             .repo
@@ -2109,6 +2174,54 @@ impl Shared {
         self.put(task)
     }
 
+    /// Ask agent to rebase from the global host (ADR 0038), which has no
+    /// composer to put the request in: it goes to the session that made the
+    /// task (queued if it is busy), else to a new session in the task's
+    /// repo; the client opens that session.
+    async fn rebase_elsewhere(&self, task: &Task) -> Result<Value, String> {
+        let daemon = self
+            .orchestrator
+            .as_ref()
+            .ok_or("asking an agent to rebase needs the daemon")?;
+        let text = Self::rebase_message(task);
+        let owner = Some(task.session.clone()).filter(|s| !s.is_empty() && *s != self.session);
+        if let Some(owner) = owner {
+            match daemon
+                .send(&self.session, &owner, text.clone(), false, false)
+                .await
+            {
+                Ok((how, _)) => {
+                    return Ok(json!([
+                        { "note": format!("Asked the session that made `{}` to rebase it ({how}).", task.id) },
+                        { "action": { "kind": "open-session", "session": owner } },
+                    ]));
+                }
+                Err(error) => {
+                    tracing::info!(%error, id = task.id, "tasks: its session can't rebase; starting one");
+                }
+            }
+        }
+        let workspace = task
+            .repo
+            .clone()
+            .filter(|r| r.is_dir())
+            .ok_or_else(|| format!("`{}` has no repo to rebase in", task.id))?;
+        let id = daemon
+            .start(
+                &self.session,
+                crate::orchestrator::Start {
+                    workspace,
+                    task: text,
+                    title: Some(format!("Rebase: {}", task.title)),
+                    notify: false,
+                    child: false,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(json!({ "action": { "kind": "open-session", "session": id } }))
+    }
+
     /// What Ask agent to rebase sends.
     fn rebase_message(task: &Task) -> String {
         format!(
@@ -2473,6 +2586,7 @@ impl Ui {
                 s.put(&mut task)?;
                 Ok(Value::Null)
             }
+            "rebase" if s.global => s.rebase_elsewhere(&task).await,
             "rebase" => Ok(json!({ "submit": Shared::rebase_message(&task) })),
             other => Err(format!("unknown command {other}")),
         }

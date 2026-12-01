@@ -43,8 +43,13 @@ fn parts(host: &NativeHost) -> Result<Arc<SessionParts>, String> {
         .ok_or_else(|| "this plugin needs a daemon session".to_owned())
 }
 
-fn factories() -> [Factory; 8] {
+fn factories() -> [Factory; 9] {
     [
+        // The global host's loop (ADR 0038): takes no turns.
+        Factory {
+            name: "global-host",
+            build: |_, _, _| Ok(Arc::new(crate::global::NoTurns::default())),
+        },
         Factory {
             name: "pipeline",
             build: |host, _, config| {
@@ -88,6 +93,7 @@ fn factories() -> [Factory; 8] {
                         host.home_for(config),
                     )
                     .factory(config["factory"] == true)
+                    .global(config["global"] == true)
                     .orchestrator(orchestrator),
                 ))
             },
@@ -185,6 +191,7 @@ mod tests {
             "orchestrator",
             "sessions",
             "pipeline",
+            "global-host",
         ] {
             assert_eq!(names.iter().filter(|n| **n == name).count(), 1, "{name}");
         }

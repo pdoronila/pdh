@@ -8,6 +8,7 @@
 mod archive;
 mod backfill;
 mod conn;
+mod global;
 pub(crate) mod later;
 pub mod leftovers;
 pub(crate) mod queue;
@@ -99,6 +100,16 @@ impl Daemon {
             Arc::clone(&sessions),
             stop.clone(),
         ))];
+        // The global host (ADR 0038) resumes, if this home has one, so its
+        // pipeline runs go on and its views are ready for the first client.
+        if sessions.find_global().is_some() {
+            let s = Arc::clone(&sessions);
+            tasks.push(tokio::spawn(async move {
+                if let Err(error) = s.global().await {
+                    tracing::warn!(%error, "the global host did not resume");
+                }
+            }));
+        }
         // Expired sessions archive themselves (ADR 0036), now and hourly.
         tasks.push(tokio::spawn(Arc::clone(&sessions).sweep(stop.clone())));
         // Containers a crashed daemon of this home left behind.

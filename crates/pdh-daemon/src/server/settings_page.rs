@@ -161,6 +161,8 @@ impl Sessions {
         let mut s = self.user_settings()?;
         s.set_patch(name, on);
         s.save(&self.config.home)?;
+        // The global host's task list follows the factory patch (ADR 0038).
+        self.refresh_global().await;
         self.settings_get().await
     }
 
@@ -292,12 +294,16 @@ impl Sessions {
         // (ADR 0029 decision 7).
         if codemax_changed {
             for running in self.loaded().await {
-                running.refresh_codemax(&self.config.home).await;
+                if !self.is_global(&running.id) {
+                    running.refresh_codemax(&self.config.home).await;
+                }
             }
         }
         if let Some(mode) = apply_mode {
             for running in self.loaded().await {
-                running.set_mode(&self.config.home, &mode).await;
+                if !self.is_global(&running.id) {
+                    running.set_mode(&self.config.home, &mode).await;
+                }
             }
             // Only the mode (the header's Shift-Tab): a short answer, not
             // the whole page (which probes every CLI).

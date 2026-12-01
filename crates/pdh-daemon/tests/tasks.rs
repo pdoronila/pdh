@@ -1093,3 +1093,135 @@ async fn todo_buttons_edit_deny_delete_and_done() {
         ["edit todo-e", "deny todo-d", "delete todo-x", "done todo-f"]
     );
 }
+
+/// ADR 0038: with no session of yours, the daemon's global host draws the
+/// task list (an old worktree imported from any repo), its Merge button
+/// works, and it stays out of the session list and refuses turns, archive
+/// and delete. `session.global` answers the same host every time, also
+/// after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_global_host_shows_and_merges_tasks_without_a_session() {
+    let home = TempDir::new().unwrap();
+    let repo: PathBuf = home.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && echo a>a && git add . && git commit -qm init",
+    );
+    let wt = home.path().join("worktrees/ef56ab78/repo");
+    sh(
+        &repo,
+        &format!(
+            "git worktree add -q -b pdh/sub-ef56ab78 {} && cd {} && echo g>g && git add g && git commit -qm 'pdh subagent: add g'",
+            wt.display(),
+            wt.display()
+        ),
+    );
+    let serve = |socket: PathBuf| {
+        Daemon::serve(ServeOptions {
+            config: DaemonConfig {
+                home: home.path().to_owned(),
+                token: TOKEN.to_owned(),
+                redaction_key: Some([9; 32]),
+                safe: false,
+                credentials: None,
+            },
+            socket: Some(socket),
+            websocket: false,
+            write_runtime_info: false,
+        })
+    };
+    let socket = home.path().join("d.sock");
+    let daemon = serve(socket.clone()).await.unwrap();
+    let (client, mut notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
+
+    let global = client.call(proto::SessionGlobal {}).await.unwrap();
+    assert!(global.created);
+    let again = client.call(proto::SessionGlobal {}).await.unwrap();
+    assert_eq!(again.session_id, global.session_id, "one per home");
+    assert!(!again.created);
+    let id = global.session_id;
+    client
+        .call(proto::SessionAttach {
+            session_id: id.clone(),
+            topics: Vec::new(),
+            from_seq: Some(0),
+            compact: true,
+            env: Default::default(),
+        })
+        .await
+        .unwrap();
+
+    // Imported from $PDH_HOME/worktrees though the host has no repo.
+    let events = until(&mut notices, view_with("Ready to merge · 1")).await;
+    let view = events.last().unwrap();
+    assert_eq!(view.payload["plugin"], "pdh.tasks");
+    assert_eq!(view.payload["title"], "Tasks 1");
+    assert!(view.payload["tree"].to_string().contains("add g"));
+
+    // Not a session of yours: not listed, no turns, not archived or deleted.
+    assert!(client.call(proto::SessionList {}).await.unwrap().is_empty());
+    let refused = client
+        .call(proto::TurnSubmit {
+            session_id: id.clone(),
+            text: "hi".into(),
+            images: Vec::new(),
+            when: None,
+        })
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(
+        client
+            .call(proto::SessionArchive {
+                session_id: id.clone()
+            })
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .call(proto::SessionDelete {
+                session_id: id.clone()
+            })
+            .await
+            .is_err()
+    );
+
+    // The Tasks page's Merge, sent to the global host.
+    let out = client
+        .call(proto::UiCommand {
+            session_id: id.clone(),
+            plugin: "pdh.tasks".into(),
+            command: "merge".into(),
+            args: json!({ "id": "sub-ef56ab78" }),
+        })
+        .await
+        .unwrap();
+    assert!(
+        out["note"]
+            .as_str()
+            .unwrap()
+            .starts_with("Checking and merging `sub-ef56ab78`"),
+        "{out}"
+    );
+    let events = until(&mut notices, view_with("Merged · 1")).await;
+    let merged = events
+        .iter()
+        .find(|e| e.topic == "task.merged")
+        .expect("task.merged is logged");
+    assert_eq!(merged.payload["into"], "main");
+    assert_eq!(std::fs::read_to_string(repo.join("g")).unwrap(), "g\n");
+    assert!(!wt.exists(), "the worktree is gone");
+    drop(client);
+    daemon.shutdown().await;
+
+    // After a restart it is the same host, and it resumes.
+    let socket = home.path().join("d2.sock");
+    let daemon = serve(socket.clone()).await.unwrap();
+    let (client, _notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
+    let after = client.call(proto::SessionGlobal {}).await.unwrap();
+    assert_eq!(after.session_id, id);
+    assert!(!after.created);
+    assert!(client.call(proto::SessionList {}).await.unwrap().is_empty());
+    daemon.shutdown().await;
+}

@@ -10,8 +10,15 @@
 //!   Tasks buttons), `tool-registry@1.ask` (a human gate: the approval
 //!   bar).
 //! - **Started by** `pipeline.run` (a tool), `/pipeline <name> <input>`, or
-//!   the Pipelines tab's form (beside Tasks in the header's panel); `pipeline.status`, `pipeline.cancel`,
-//!   `pipeline.list`.
+//!   the Pipelines tab's form (the side panel); `pipeline.status`,
+//!   `pipeline.cancel`, `pipeline.list`.
+//! - **The view** (region `global`) lists this session's runs, then other
+//!   sessions' from their summaries in `$PDH_HOME/pipeline-runs`. The GUI's
+//!   Pipelines tab reads the **global host**'s instance (ADR 0038,
+//!   `config = { global = true }`), so it works with no session open: it
+//!   lists every session's runs, and its Retry and Cancel go to the session
+//!   hosting the run (`sessions@1`). A run started from its form is hosted
+//!   by the global host itself.
 //!
 //! ```toml
 //! [[plugin]]
@@ -51,6 +58,8 @@ pub struct PipelinePlugin {
     home: PathBuf,
     log: PathBuf,
     allowed: Vec<String>,
+    /// The global host's instance (ADR 0038).
+    global: bool,
 }
 
 impl PipelinePlugin {
@@ -80,6 +89,7 @@ impl PipelinePlugin {
             home,
             log,
             allowed,
+            global: config["global"] == true,
         }
     }
 }
@@ -328,6 +338,9 @@ pub struct Engine {
     workspace: PathBuf,
     home: PathBuf,
     allowed: Vec<String>,
+    /// The global host's instance (ADR 0038): no repo of its own, and it
+    /// lists every session's runs.
+    global: bool,
     runs: Mutex<Runs>,
     cancels: Mutex<HashMap<String, CancellationToken>>,
     /// The last view emitted, so an unchanged one is not logged again.
@@ -346,6 +359,7 @@ impl Plugin for PipelinePlugin {
             workspace: self.workspace.clone(),
             home: self.home.clone(),
             allowed: self.allowed.clone(),
+            global: self.global,
             runs: Mutex::new(Runs::default()),
             cancels: Mutex::new(HashMap::new()),
             last: Mutex::new(String::new()),
@@ -456,8 +470,14 @@ impl Engine {
             })
             .collect();
         out.sort_by(|a, b| b["updated"].as_str().cmp(&a["updated"].as_str()));
-        out.truncate(5);
+        out.truncate(if self.global { 10 } else { 5 });
         out
+    }
+
+    /// Where pipelines are looked up besides `$PDH_HOME/pipelines`: this
+    /// session's repo (the global host has none).
+    fn repo_dir(&self) -> Option<&Path> {
+        (!self.global).then_some(self.workspace.as_path())
     }
 
     pub fn view(&self, run: &str) -> Option<RunView> {
@@ -513,7 +533,11 @@ impl Engine {
         input: &str,
         repo: Option<&str>,
     ) -> Result<String, String> {
-        let dir = repo.map_or_else(|| self.workspace.clone(), PathBuf::from);
+        let dir = match repo {
+            Some(r) => PathBuf::from(r),
+            None if self.global => return Err("give the repo folder to run it in".into()),
+            None => self.workspace.clone(),
+        };
         let (repo, base) = checkout(&dir)?;
         let (name, def) = self.definition(name, inline, &repo)?;
         let id = self.begin(&name, &def, input, &repo, &base, 0, None)?;
@@ -609,16 +633,20 @@ impl Engine {
     /// The view: a Run form, then the runs, newest first.
     fn tree(&self) -> Value {
         let runs = self.lock();
-        let names: Vec<String> = def::list(&self.home, Some(&self.workspace))
+        let names: Vec<String> = def::list(&self.home, self.repo_dir())
             .iter()
             .filter_map(|p| p["name"].as_str().map(str::to_owned))
             .collect();
+        let repo = self
+            .repo_dir()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default();
         let mut children = vec![json!({
             "type": "form", "submit": "run", "submit_label": "Run pipeline",
             "fields": [
                 { "name": "pipeline", "label": format!("Pipeline ({})", names.join(", ")),
                   "value": names.first().cloned().unwrap_or_default() },
-                { "name": "repo", "label": "Repo folder", "value": self.workspace.display().to_string() },
+                { "name": "repo", "label": "Repo folder", "value": repo },
                 { "name": "input", "label": "Input (the issue, the change to make…)", "value": "" },
             ] })];
         if runs.0.is_empty() {
@@ -630,7 +658,12 @@ impl Engine {
         }
         let others = self.others(&runs.0);
         if !others.is_empty() {
-            children.push(json!({ "type": "markdown", "text": "**Runs in other sessions**" }));
+            let heading = if self.global {
+                "**Runs**"
+            } else {
+                "**Runs in other sessions**"
+            };
+            children.push(json!({ "type": "markdown", "text": heading }));
         }
         for o in others {
             children.push(json!({ "type": "panel",
@@ -640,13 +673,18 @@ impl Engine {
                     { "type": "badges", "items": o["badges"] },
                     { "type": "button", "label": "Open the session running it", "command": "open", "args": { "session": o["session"] } },
                 ] }));
-            if matches!(o["status"].as_str(), Some("failed" | "cancelled"))
+            let button = match o["status"].as_str() {
+                Some("failed" | "cancelled") => Some("Retry"),
+                Some("running") => Some("Cancel"),
+                _ => None,
+            };
+            if let Some(label) = button
                 && let Some(kids) = children
                     .last_mut()
                     .and_then(|p| p["children"].as_array_mut())
             {
                 kids.push(
-                    json!({ "type": "button", "label": "Retry", "command": "retry",
+                    json!({ "type": "button", "label": label, "command": label.to_lowercase(),
                     "args": { "run": o["run"], "session": o["session"] } }),
                 );
             }
@@ -810,7 +848,7 @@ impl Tools {
     fn invoke(&self, name: &str, input: &Value) -> Result<Value, String> {
         let e = &self.0;
         match name {
-            "pipeline.list" => Ok(json!(def::list(&e.home, Some(&e.workspace)))),
+            "pipeline.list" => Ok(json!(def::list(&e.home, e.repo_dir()))),
             "pipeline.run" => {
                 let id = e.start(
                     input["name"].as_str(),
@@ -876,13 +914,19 @@ impl ServiceObj for Tools {
 struct Ui(Arc<Engine>);
 
 impl Ui {
-    /// Retry, here or in the session that hosts the run.
-    async fn retry(&self, args: &Value) -> Result<Value, String> {
+    /// Retry or Cancel, here or in the session that hosts the run (the
+    /// global host's view lists every session's runs, ADR 0038).
+    async fn elsewhere(&self, command: &str, args: &Value) -> Result<Value, String> {
         let e = &self.0;
         let run = args["run"].as_str().ok_or("needs `run`")?;
         if e.view(run).is_some() {
-            e.retry(run)?;
-            return Ok(json!({ "note": format!("retrying `{run}`") }));
+            return if command == "retry" {
+                e.retry(run)?;
+                Ok(json!({ "note": format!("retrying `{run}`") }))
+            } else {
+                e.cancel(run)?;
+                Ok(Value::Null)
+            };
         }
         let host = args["session"]
             .as_str()
@@ -891,7 +935,7 @@ impl Ui {
         let answer = sessions
             .call(
                 "command",
-                json!({ "id": host, "plugin": ID, "command": "retry", "args": { "run": run } }),
+                json!({ "id": host, "plugin": ID, "command": command, "args": { "run": run } }),
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -905,10 +949,6 @@ impl Ui {
             "open" => {
                 let session = args["session"].as_str().ok_or("needs `session`")?;
                 Ok(json!({ "action": { "kind": "open-session", "session": session } }))
-            }
-            "cancel" => {
-                e.cancel(args["run"].as_str().ok_or("needs `run`")?)?;
-                Ok(Value::Null)
             }
             "run" => {
                 let input = args["input"].as_str().unwrap_or_default();
@@ -941,8 +981,8 @@ impl ServiceObj for Ui {
                         return Ok(Value::Null);
                     }
                     let name = args["name"].as_str().unwrap_or_default();
-                    let result = if name == "retry" {
-                        self.retry(&args["args"]).await
+                    let result = if name == "retry" || name == "cancel" {
+                        self.elsewhere(name, &args["args"]).await
                     } else {
                         self.command(name, &args["args"])
                     };

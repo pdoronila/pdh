@@ -12,6 +12,7 @@ pub mod credentials;
 pub mod eval;
 pub mod export;
 pub mod git;
+pub mod global;
 pub mod keys;
 mod log_tail;
 pub mod logcli;

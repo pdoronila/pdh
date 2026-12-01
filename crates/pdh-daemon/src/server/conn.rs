@@ -173,6 +173,7 @@ impl Connection {
             Call::DaemonUpgrade(req) => to_value(s.upgrade(req).await.map_err(failed)?),
             Call::SessionCreate(_)
             | Call::SessionMain(_)
+            | Call::SessionGlobal(_)
             | Call::SessionFork(_)
             | Call::TurnSubmit(_)
             | Call::TurnUnqueue(_)
@@ -187,6 +188,7 @@ impl Connection {
             Call::SessionCreate(req) => to_value(s.create(req).await.map_err(failed)?),
             Call::SessionList(_) => to_value(s.list().await),
             Call::SessionMain(req) => to_value(s.main(req.profile).await.map_err(failed)?),
+            Call::SessionGlobal(_) => to_value(s.global().await.map_err(failed)?),
             Call::SettingsGet(_) => s.settings_get().await.map_err(failed)?,
             Call::SettingsCredential(req) => s
                 .settings_credential(&req.name, req.value)
@@ -222,11 +224,18 @@ impl Connection {
                 }
                 Value::Bool(task.is_some())
             }
-            Call::SessionClose(req) => Value::Bool(s.close(&req.session_id).await.map_err(failed)?),
+            Call::SessionClose(req) => {
+                s.refuse_global(&req.session_id, "closed")?;
+                Value::Bool(s.close(&req.session_id).await.map_err(failed)?)
+            }
             Call::SessionDelete(req) => {
+                s.refuse_global(&req.session_id, "deleted")?;
                 Value::Bool(s.delete(&req.session_id).await.map_err(failed)?)
             }
-            Call::SessionFork(req) => to_value(s.fork(req).await.map_err(failed)?),
+            Call::SessionFork(req) => {
+                s.refuse_global(&req.session_id, "forked")?;
+                to_value(s.fork(req).await.map_err(failed)?)
+            }
             Call::SessionArchive(req) => {
                 let change = s.archive(&req.session_id, "user").await?;
                 // Its attach forwarders end with it.
@@ -263,6 +272,7 @@ impl Connection {
                 to_value(hits)
             }
             Call::TurnSubmit(req) => {
+                s.refuse_global(&req.session_id, "sent a turn")?;
                 let running = s.running(&req.session_id).await?;
                 s.user_wrote(&req.session_id);
                 to_value(running.submit(req.text, req.images, req.when)?)
@@ -374,6 +384,7 @@ impl Connection {
                     .json()
             }
             Call::SessionConfigure(req) => {
+                s.refuse_global(&req.session_id, "configured")?;
                 let running = s.running(&req.session_id).await?;
                 running
                     .configure(
@@ -392,6 +403,7 @@ impl Connection {
                     .json()
             }
             Call::SessionModeSubmit(req) => {
+                s.refuse_global(&req.session_id, "sent a turn")?;
                 let running = s.running(&req.session_id).await?;
                 if running.turn_running() {
                     return Err(RpcError::new(
