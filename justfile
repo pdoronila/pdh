@@ -20,6 +20,24 @@ init:
 release version="":
     bash scripts/release.sh {{version}}
 
+# Changesets (.changes/README.md): branches add them, a release applies them.
+# The script's test is scripts/version-test.py (run by cargo nextest via crates/pdh-daemon/tests/version_script.rs).
+[doc("Bump a version by hand: `just bump patch|minor|major [target]` (refreshes lock files)")]
+bump level target="workspace":
+    python3 scripts/version.py bump {{level}} {{target}}
+
+[doc("List pending changesets, the level each target gets, and invalid ones")]
+changes:
+    python3 scripts/version.py status
+
+[doc("Fail when shipped code changed since `base` without a changeset")]
+changes-check base="main":
+    python3 scripts/version.py check --base {{base}}
+
+[doc("Apply the changesets: bump versions, refresh lock files, write CHANGELOG.md")]
+version:
+    python3 scripts/version.py apply
+
 # Documented stub: prints the `gh release create` it would run (CI should own this).
 [doc("Show the `gh release create` command; publishes nothing")]
 release-publish version="":

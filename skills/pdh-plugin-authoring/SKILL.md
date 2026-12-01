@@ -24,7 +24,7 @@ emits and every service call it makes is logged.
 ```toml
 [plugin]
 id = "pdh.tool.example"      # unique; dotted
-version = "0.1.0"            # bump on every change: patch for fixes, minor for features
+version = "0.1.0"            # bumped at release from a .changes/ changeset (CLAUDE.md, Versions)
 kind = "wasm"                # or "process" (then `command = [...]` instead of artifact/world)
 artifact = "example.wasm"    # the built component, next to the manifest
 world = "tool-plugin"        # one of the worlds below

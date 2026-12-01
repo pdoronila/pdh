@@ -12,7 +12,12 @@ test  = [
   ["cargo", "test", "-p", "pdh-daemon", "-p", "pdh-client", "-p", "pdh-protocol", "--lib"],
   ["cargo", "test", "-p", "pdh-gui", "-p", "pdh-tui", "--bins"],
 ]
-lint  = [["cargo", "clippy", "-p", "pdh-daemon", "-p", "pdh-gui", "-p", "pdh-tui", "-p", "pdh-client", "-p", "pdh-protocol", "--all-targets", "--", "-D", "warnings"]]
+# The changeset check diffs the task's commits since it left main (empty, so
+# passing, on main itself): shipped code needs a .changes/ changeset.
+lint  = [
+  ["cargo", "clippy", "-p", "pdh-daemon", "-p", "pdh-gui", "-p", "pdh-tui", "-p", "pdh-client", "-p", "pdh-protocol", "--all-targets", "--", "-D", "warnings"],
+  ["python3", "scripts/version.py", "check", "--base", "main"],
+]
 timeout_s = 1800          # per command
 
 [review]

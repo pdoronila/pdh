@@ -19,17 +19,18 @@ Read docs/design.md before changing architecture. Decisions live in docs/adr/.
 - Async runtime: tokio. Logging: tracing. Serialization: serde_json.
 - Tests: cargo nextest. Property tests (proptest) for scope disposal and remount ordering.
 - First-party plugins target WASI 0.3 (wasip3 bindings, component-model async).
-- Versions: a change to shipped code bumps a version, once per branch (skip it if the branch
-  already bumped it against main). Patch for fixes, minor for features or behaviour changes.
-  - crates/, clients/, proc-plugins/ (daemon, CLI, GUI, TUI, core crates, process plugins):
-    `[workspace.package] version` in the root Cargo.toml (what `pdh --version` and the daemon
-    report), plus `version` in pdh-codemax's or pdh-review's own Cargo.toml when they change;
-    commit the updated Cargo.lock.
-  - plugins/<name>/: `version` in its pdh-plugin.toml; plugins/pdh-guest or plugins/Cargo.toml:
-    `[workspace.package] version` in plugins/Cargo.toml.
-  - No bump for docs, ADRs, comments, tests only, evals/, CI, skills/, agents/, profiles/,
-    pipelines/ or catalog/. `PROTOCOL_VERSION` and the WIT package (`pdh:core@…`) change only for
-    an incompatible change, with an ADR.
+- Versions: branches never edit versions. A change to shipped code adds a changeset,
+  `.changes/<name>.md`: front matter with one `<target>: patch|minor|major` per line, then a
+  line for the changelog. Targets: `workspace` (crates/, clients/, proc-plugins/: the root
+  `[workspace.package] version`, what `pdh --version` reports), a plugin by its folder name
+  (plugins/, proc-plugins/, plugins-proc/: its pdh-plugin.toml), `plugins-workspace`
+  (plugins/pdh-guest, plugins/Cargo.toml), `pdh-codemax`, `pdh-review`. Patch for fixes, minor
+  for features or behaviour changes. None for docs, ADRs, tests only, evals/, CI, skills/,
+  agents/, profiles/, pipelines/ or catalog/. `just changes` lists them, `just changes-check`
+  fails a branch missing one; a release applies them with `just version` (bumps, lock files,
+  CHANGELOG.md), then `just release`. `just bump <level> [target]` bumps by hand.
+  `PROTOCOL_VERSION` and the WIT package (`pdh:core@…`) change only for an incompatible change,
+  with an ADR.
 
 ## Commands
 - cargo check --workspace
@@ -38,6 +39,7 @@ Read docs/design.md before changing architecture. Decisions live in docs/adr/.
 - just plugins   # build all wasm plugins into ./plugins-dist
 - just init      # check (and install what it can) every tool developing PDH needs; macOS, idempotent
 - just release [version]   # macOS release tarballs + sha256 into dist/ (docs/releasing.md)
+- just changes | changes-check | version | bump <level> [target]   # changesets and versions (.changes/README.md)
 - just dev       # run daemon with the dev profile
 - pdh daemon [stop|status]   # clients start it on demand; state in $PDH_HOME/run
 - pdh tui                    # the TUI (cargo build -p pdh-tui first)

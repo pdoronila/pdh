@@ -45,9 +45,9 @@ never `cargo nextest run --workspace` or the heavy pdh-daemon suites
 Never set CARGO_TARGET_DIR (each worktree has its own target/). Don't chain
 long commands behind `;` and `| tail` or `| grep`.
 
-Bump the version once per branch when the change touches shipped code: the
-root Cargo.toml `[workspace.package] version` (and Cargo.lock) for crates/,
-clients/, proc-plugins/; a plugin's pdh-plugin.toml `version` for
-plugins/<name>/. Patch for fixes, minor for features or behaviour changes;
-none for docs, tests only, prompts, skills, agents or profiles. Details:
-CLAUDE.md, Rules → Versions. Give subagents in agent.run tasks the same rules."""
+Don't edit versions. When the change touches shipped code (crates/, clients/,
+proc-plugins/, plugins/, plugins-proc/), add a changeset `.changes/<name>.md`
+naming each target and its level (`workspace: minor`, `<plugin>: patch`;
+patch for fixes, minor for features or behaviour changes) plus a changelog
+line; `just changes-check` verifies it. Details: CLAUDE.md, Rules → Versions.
+Give subagents in agent.run tasks the same rules."""

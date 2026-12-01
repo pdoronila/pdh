@@ -17,6 +17,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The changeset check diffs against the base branch's history.
+          fetch-depth: 0
+      - name: Shipped changes have a changeset (.changes/README.md)
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/version.py check --base origin/${{ github.base_ref }}
       # Reads rust-toolchain.toml; caching is on by default.
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:

@@ -3,7 +3,9 @@
 //! one crate (the root manifest, the lock file, `.config/`, any file
 //! outside a workspace member, or any file inside one that is neither
 //! Rust source nor its own `Cargo.toml`: other crates may read it with
-//! `include_str!`, which no dependency edge records).
+//! `include_str!`, which no dependency edge records). Changesets
+//! (`.changes/`) count for nothing: no build or test reads them, so a commit
+//! of only changesets has an empty crates scope and runs no tests.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -30,7 +32,8 @@ pub struct Graph {
 pub enum Scope {
     /// Everything, and why.
     Workspace { reason: String },
-    /// These crates; for each, `changed` or `depends on <crate>`.
+    /// These crates; for each, `changed` or `depends on <crate>`. Empty
+    /// when nothing a test reads changed (only changesets): no commands run.
     Crates {
         crates: Vec<String>,
         why: BTreeMap<String, String>,
@@ -41,6 +44,10 @@ impl Scope {
     pub fn to_json(&self) -> Value {
         match self {
             Self::Workspace { reason } => json!({ "kind": "workspace", "reason": reason }),
+            Self::Crates { crates, why } if crates.is_empty() => {
+                json!({ "kind": "crates", "crates": crates, "why": why,
+                        "note": "nothing a test reads changed (only changesets): no tests run" })
+            }
             Self::Crates { crates, why } => {
                 json!({ "kind": "crates", "crates": crates, "why": why })
             }
@@ -187,6 +194,11 @@ pub fn workspace_wide(changed: &[String]) -> Option<String> {
     })
 }
 
+/// A changeset (`.changes/*`): read only by `scripts/version.py` at release.
+fn is_changeset(file: &str) -> bool {
+    file.starts_with(".changes/")
+}
+
 /// What a change to `changed` (paths relative to the workspace root) needs
 /// tested.
 pub fn scope_for(changed: &[String], graph: &Graph) -> Scope {
@@ -197,6 +209,9 @@ pub fn scope_for(changed: &[String], graph: &Graph) -> Scope {
     let mut why = BTreeMap::new();
     let mut queue = VecDeque::new();
     for file in changed {
+        if is_changeset(file) {
+            continue;
+        }
         let Some(member) = owner(file, graph) else {
             return workspace(format!("{file} is outside every workspace crate"));
         };
@@ -231,11 +246,16 @@ pub fn scope_for(changed: &[String], graph: &Graph) -> Scope {
 
 /// The test commands for `scope`: with crates, each `--workspace` becomes
 /// `-p a -p b …`; other commands (and those with `--exclude`, which needs
-/// `--workspace`), and the workspace scope, stay as they are.
+/// `--workspace`), and the workspace scope, stay as they are. An empty crates
+/// scope runs nothing: dropping `--workspace` from a command would test the
+/// whole workspace instead (cargo's default members).
 pub fn apply_scope(commands: &[Vec<String>], scope: &Scope) -> Vec<Vec<String>> {
     let Scope::Crates { crates, .. } = scope else {
         return commands.to_vec();
     };
+    if crates.is_empty() {
+        return Vec::new();
+    }
     commands
         .iter()
         .map(|command| {
@@ -386,6 +406,41 @@ mod tests {
             reason: "asked".into(),
         };
         assert_eq!(apply_scope(&commands, &all), commands);
+    }
+
+    #[test]
+    fn changesets_scope_nothing() {
+        // Beside a crate change, a changeset adds nothing.
+        let changed = files(&[".changes/x.md", "clients/gui/src/main.rs"]);
+        let Scope::Crates { crates, .. } = scope_for(&changed, &graph()) else {
+            panic!("not scoped")
+        };
+        assert_eq!(crates, ["pdh-gui"]);
+        // Only changesets: an empty scope, and no command runs (not a
+        // `cargo nextest run` without `--workspace`, which tests everything).
+        let only = scope_for(&files(&[".changes/x.md", ".changes/README.md"]), &graph());
+        assert_eq!(
+            only,
+            Scope::Crates {
+                crates: vec![],
+                why: BTreeMap::new()
+            }
+        );
+        let commands = vec![
+            files(&["cargo", "nextest", "run", "--workspace"]),
+            files(&["cargo", "test", "--workspace", "--exclude", "y"]),
+        ];
+        assert!(apply_scope(&commands, &only).is_empty());
+        // Other files beside changesets still reach the workspace.
+        assert!(matches!(
+            scope_for(&files(&[".changes/x.md", "docs/x.md"]), &graph()),
+            Scope::Workspace { .. }
+        ));
+        // Only a `.changes/` prefix counts.
+        assert!(matches!(
+            scope_for(&files(&["crates/pdh-daemon/.changes/x.md"]), &graph()),
+            Scope::Workspace { .. }
+        ));
     }
 
     #[test]

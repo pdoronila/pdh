@@ -12,6 +12,23 @@ PDH_RELEASE_UNIVERSAL=0 just release     # skip the universal build (no cross bu
 `scripts/release.sh` is what the recipe runs; it does everything below in one
 go and is safe to re-run (it cleans its own staging directories first).
 
+## Versions and changesets
+
+Branches don't bump versions; they add changesets (`.changes/<name>.md`, one
+`<target>: patch|minor|major` per line of front matter, then a changelog line).
+CI (`just changes-check`, i.e. `python3 scripts/version.py check`) fails a pull
+request that changes shipped code without one. A release then goes:
+
+```sh
+just changes                 # what is pending and the level each target gets
+just version                 # bump every target, refresh Cargo.lock files, prepend CHANGELOG.md, delete the changesets
+git commit -am "Release 0.2.0"   # `just version` prints the exact command
+just release
+```
+
+`just release` refuses while `.changes/` still holds changesets. `just bump <level> [target]`
+bumps one target by hand (with its lock file).
+
 ## What it does
 
 1. Builds the plugins with `just plugins`, so `./plugins-dist` is fresh: the WASM components and the
@@ -42,9 +59,9 @@ go and is safe to re-run (it cleans its own staging directories first).
 
 The version comes from `[workspace.package] version` in the root `Cargo.toml`. An argument only
 renames the artifacts; if it differs from `Cargo.toml` the script warns, because the binaries keep
-reporting the `Cargo.toml` version. Bump `Cargo.toml` for a real release. Changes to shipped code
-bump it as they land too (patch for fixes, minor for features); `CLAUDE.md`, Rules → Versions, says
-which version each kind of change bumps.
+reporting the `Cargo.toml` version. Branches never edit versions: each change to shipped code adds a
+changeset in `.changes/` (`CLAUDE.md`, Rules → Versions; the format is in `.changes/README.md`), and
+`just version` turns them into the version bumps before a release (see "Versions and changesets").
 
 The arch name is `arm64` or `x86_64` (from `uname -m`).
 

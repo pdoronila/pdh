@@ -255,6 +255,10 @@ if [ "${1:-}" = "--print-publish" ]; then
   publish
 fi
 
+# Changesets are applied before a release (`just version`), never left over.
+pending=$(find .changes -maxdepth 1 -name '*.md' ! -name README.md 2>/dev/null | sort)
+[ -z "$pending" ] || die "pending changesets: run \`just version\`, commit, then release ($(echo $pending))"
+
 resolve_version "${1:-}"
 mkdir -p "$dist"
 
