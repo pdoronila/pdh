@@ -43,5 +43,11 @@ Before self.check, run only targeted checks for what you changed
 never `cargo nextest run --workspace` or the heavy pdh-daemon suites
 (self_hosting, creator, eval, pipeline): self.check runs them once per commit.
 Never set CARGO_TARGET_DIR (each worktree has its own target/). Don't chain
-long commands behind `;` and `| tail` or `| grep`. Give subagents in agent.run
-tasks the same rules."""
+long commands behind `;` and `| tail` or `| grep`.
+
+Bump the version once per branch when the change touches shipped code: the
+root Cargo.toml `[workspace.package] version` (and Cargo.lock) for crates/,
+clients/, proc-plugins/; a plugin's pdh-plugin.toml `version` for
+plugins/<name>/. Patch for fixes, minor for features or behaviour changes;
+none for docs, tests only, prompts, skills, agents or profiles. Details:
+CLAUDE.md, Rules → Versions. Give subagents in agent.run tasks the same rules."""

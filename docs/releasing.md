@@ -42,7 +42,9 @@ go and is safe to re-run (it cleans its own staging directories first).
 
 The version comes from `[workspace.package] version` in the root `Cargo.toml`. An argument only
 renames the artifacts; if it differs from `Cargo.toml` the script warns, because the binaries keep
-reporting the `Cargo.toml` version. Bump `Cargo.toml` for a real release.
+reporting the `Cargo.toml` version. Bump `Cargo.toml` for a real release. Changes to shipped code
+bump it as they land too (patch for fixes, minor for features); `CLAUDE.md`, Rules → Versions, says
+which version each kind of change bumps.
 
 The arch name is `arm64` or `x86_64` (from `uname -m`).
 

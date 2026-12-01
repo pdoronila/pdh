@@ -19,6 +19,17 @@ Read docs/design.md before changing architecture. Decisions live in docs/adr/.
 - Async runtime: tokio. Logging: tracing. Serialization: serde_json.
 - Tests: cargo nextest. Property tests (proptest) for scope disposal and remount ordering.
 - First-party plugins target WASI 0.3 (wasip3 bindings, component-model async).
+- Versions: a change to shipped code bumps a version, once per branch (skip it if the branch
+  already bumped it against main). Patch for fixes, minor for features or behaviour changes.
+  - crates/, clients/, proc-plugins/ (daemon, CLI, GUI, TUI, core crates, process plugins):
+    `[workspace.package] version` in the root Cargo.toml (what `pdh --version` and the daemon
+    report), plus `version` in pdh-codemax's or pdh-review's own Cargo.toml when they change;
+    commit the updated Cargo.lock.
+  - plugins/<name>/: `version` in its pdh-plugin.toml; plugins/pdh-guest or plugins/Cargo.toml:
+    `[workspace.package] version` in plugins/Cargo.toml.
+  - No bump for docs, ADRs, comments, tests only, evals/, CI, skills/, agents/, profiles/,
+    pipelines/ or catalog/. `PROTOCOL_VERSION` and the WIT package (`pdh:core@…`) change only for
+    an incompatible change, with an ADR.
 
 ## Commands
 - cargo check --workspace
