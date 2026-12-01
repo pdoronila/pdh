@@ -1482,6 +1482,41 @@ impl Shared {
         Ok(())
     }
 
+    /// The live session a started todo (accepted or researching) is locked
+    /// by: its `child_session`, while the daemon lists it and it is not
+    /// stopped. `None` when nothing holds it (no orchestrator here, or the
+    /// session is gone: a stale lock).
+    async fn locked_by(&self, todo: &Task) -> Option<String> {
+        if !matches!(todo.status, Status::Accepted | Status::Researching) {
+            return None;
+        }
+        let child = todo.child_session.as_deref()?;
+        let orchestrator = self.orchestrator.as_ref()?;
+        orchestrator
+            .list()
+            .await
+            .into_iter()
+            .find(|info| {
+                info.session_id == child && info.state != pdh_protocol::SessionState::Stopped
+            })
+            .map(|info| info.session_id)
+    }
+
+    /// Refuses an agent's change to a todo a live session is working on,
+    /// unless the input says `force: true`.
+    async fn check_lock(&self, todo: &Task, input: &Value) -> Result<(), String> {
+        if input["force"] == true {
+            return Ok(());
+        }
+        match self.locked_by(todo).await {
+            Some(session) => Err(format!(
+                "`{}` is locked by session {session} (still working on it). Pass `force: true` to override.",
+                todo.id
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Edits a todo's `title`, `prompt`, `context` and `category`, those
     /// present in `fields`.
     fn edit_todo(&self, todo: &mut Task, fields: &Value) -> Result<(), String> {
@@ -2091,6 +2126,28 @@ impl Shared {
 
 struct Tools(Arc<Shared>);
 
+/// Whether an agent's `task.update`/`task.done` may move a todo this way
+/// (the panel's buttons are not limited). A started todo's reopen or deny
+/// is left to the lock (`Shared::check_lock`).
+fn transition(todo: &Task, action: &str) -> Result<(), String> {
+    let id = &todo.id;
+    match (action, todo.status) {
+        ("done", Status::Denied) => Err(format!(
+            "`{id}` is denied already (use task.update with status `proposed` to reopen it)"
+        )),
+        ("deny", Status::Done) => Err(format!(
+            "`{id}` is already done (use task.update with status `proposed` to reopen)"
+        )),
+        ("deny", Status::Denied) => Err(format!("`{id}` is already denied")),
+        ("reopen", Status::Proposed) => Err(format!("`{id}` is already open")),
+        (
+            "done" | "deny" | "reopen",
+            Status::Proposed | Status::Accepted | Status::Researching | Status::Done | Status::Denied,
+        ) => Ok(()),
+        (_, status) => Err(format!("`{id}` is {status:?}: not a todo state for `{action}`")),
+    }
+}
+
 fn specs() -> Value {
     let id = json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] });
     json!([
@@ -2106,7 +2163,7 @@ fn specs() -> Value {
             "required": ["title", "context", "category"] } },
         { "name": "task.done", "description": "Mark a task you added, or a todo you finished, as done (or failed): records who closed it. For a todo, `failed: true` is refused — use `task.update` instead.",
           "input_schema": { "type": "object", "properties": { "id": { "type": "string" }, "summary": { "type": "string" }, "failed": { "type": "boolean" } }, "required": ["id"] } },
-        { "name": "task.update", "description": "Change a todo (todos only, not tasks; no approval needed): edit its title, context, prompt or category, or triage it with `status`: `done` (finished; `reason` is the summary), `denied` (not worth doing; `reason` is required and says why, and the same title is not proposed again) or `proposed` (reopen it, e.g. when a done todo turns out unfinished). Use it to keep a todo accurate as you learn more, or to close one you or the user decided on.",
+        { "name": "task.update", "description": "Change a todo (todos only, not tasks; no approval needed): edit its title, context, prompt or category, or triage it with `status`: `done` (finished; `reason` is the summary), `denied` (not worth doing; `reason` is required and says why, and the same title is not proposed again) or `proposed` (reopen it, e.g. when a done todo turns out unfinished). Use it to keep a todo accurate as you learn more, or to close one you or the user decided on. Done can't close a denied todo, a done or denied one can't be denied, and only a done or denied one can be reopened. A started todo (accepted or researching) whose session is still alive is locked: denying or reopening it is refused unless you pass `force: true` (only when the user asks); edits and done are allowed.",
           "input_schema": { "type": "object", "properties": {
               "id": { "type": "string" },
               "title": { "type": "string" },
@@ -2114,10 +2171,11 @@ fn specs() -> Value {
               "prompt": { "type": "string", "description": "The prompt a new session would start from (empty clears it)." },
               "category": { "enum": ["regression", "finding", "follow_up", "idea"] },
               "status": { "enum": ["done", "denied", "proposed"] },
-              "reason": { "type": "string", "description": "Why (for done: the summary)." } },
+              "reason": { "type": "string", "description": "Why (for done: the summary)." },
+              "force": { "type": "boolean", "description": "Override the lock on a todo a live session is working on (only when the user asks)." } },
             "required": ["id"] } },
-        { "name": "task.delete", "description": "Delete a todo outright (todos only, not tasks; no approval needed): for a duplicate or one filed by mistake. To turn a todo down so it is not proposed again, use task.update with status `denied` instead.",
-          "input_schema": id },
+        { "name": "task.delete", "description": "Delete a todo outright (todos only, not tasks; no approval needed): for a duplicate or one filed by mistake. To turn a todo down so it is not proposed again, use task.update with status `denied` instead. A started todo whose session is still alive is locked: refused unless you pass `force: true` (only when the user asks).",
+          "input_schema": { "type": "object", "properties": { "id": { "type": "string" }, "force": { "type": "boolean" } }, "required": ["id"] } },
         { "name": "task.list", "description": "Your task list: the tasks this session added and its subagents' work, with status, branch and files. Done subagent branches wait for a merge. `all: true` adds other sessions' tasks, marked with their session: those are not yours to continue unless the user asks. `todos: true` lists the open todos instead, for `repo` if given, else this workspace's repo, or every repo's when the workspace is not in a git repo (e.g. the main session): proposed, being researched, and started (accepted, with the `child_session` working on it); add `status: \"all\"` to include done and denied todos too.",
           "input_schema": { "type": "object", "properties": {
               "all": { "type": "boolean", "description": "Also list other sessions' tasks (default false)." },
@@ -2161,6 +2219,7 @@ impl Tools {
                             task.id
                         ));
                     }
+                    transition(&task, "done")?;
                     s.resolve_todo(&mut task, "done", input["summary"].as_str())?;
                     return Ok(json!({ "id": task.id, "status": task.status }));
                 }
@@ -2190,11 +2249,15 @@ impl Tools {
                         task.id
                     ));
                 }
-                let edits = ["title", "context", "prompt", "category"]
-                    .iter()
-                    .any(|k| input.get(*k).is_some_and(|v| !v.is_null()));
-                let action = match input["status"].as_str() {
-                    None => None,
+                let text = |k: &str| input[k].as_str().is_some_and(|v| !v.trim().is_empty());
+                let edits = text("title")
+                    || text("context")
+                    || text("prompt")
+                    || input["category"]
+                        .as_str()
+                        .is_some_and(|c| Category::parse(c).is_some());
+                let action = match input["status"].as_str().map(str::trim) {
+                    None | Some("") => None,
                     Some("done") => Some("done"),
                     Some("denied") => Some("deny"),
                     Some("proposed") => Some("reopen"),
@@ -2213,6 +2276,12 @@ impl Tools {
                             .into(),
                     );
                 }
+                if let Some(action) = action {
+                    transition(&task, action)?;
+                    if action != "done" {
+                        s.check_lock(&task, input).await?;
+                    }
+                }
                 if edits {
                     s.edit_todo(&mut task, input)?;
                 }
@@ -2229,6 +2298,7 @@ impl Tools {
                         task.id
                     ));
                 }
+                s.check_lock(&task, input).await?;
                 s.delete_todo(&task)?;
                 Ok(json!({ "id": task.id, "deleted": true }))
             }

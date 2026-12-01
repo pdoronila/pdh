@@ -450,6 +450,12 @@ async fn agents_manage_todos_done_edit_delete_and_reopen() {
         call("task.update", json!({ "id": "t-mine", "title": "nope" })),
         call("task.delete", json!({ "id": "t-mine" })),
         call("task.update", json!({ "id": "todo-s", "status": "denied" })),
+        // Transitions an agent may not make, and a blank edit.
+        call("task.update", json!({ "id": "todo-m", "status": "denied", "reason": "again" })),
+        call("task.done", json!({ "id": "todo-m" })),
+        call("task.update", json!({ "id": "todo-p", "status": "proposed" })),
+        call("task.update", json!({ "id": "todo-d", "status": "denied", "reason": "meh" })),
+        call("task.update", json!({ "id": "todo-p", "title": "  ", "status": "" })),
         { "text": "managed" },
     ] });
     std::fs::write(ws.join(".pdh/mock-fix.json"), script.to_string()).unwrap();
@@ -491,6 +497,8 @@ async fn agents_manage_todos_done_edit_delete_and_reopen() {
         Some("01child"),
     );
     seed("t-mine", "My own work", Kind::Agent, Status::Pending, None);
+    seed("todo-p", "Still open", Kind::Todo, Status::Proposed, None);
+    seed("todo-d", "Finished", Kind::Todo, Status::Done, None);
 
     let log = home.path().join("s.jsonl");
     let session = pdh_daemon::Session::start(pdh_daemon::SessionOptions {
@@ -520,7 +528,7 @@ async fn agents_manage_todos_done_edit_delete_and_reopen() {
         .filter(|e| e.topic == "session.tool_result")
         .map(|e| &e.payload)
         .collect();
-    assert_eq!(results.len(), 11, "{results:#?}");
+    assert_eq!(results.len(), 16, "{results:#?}");
     let msg = |r: &Value| {
         r["output"]["message"]
             .as_str()
@@ -567,6 +575,19 @@ async fn agents_manage_todos_done_edit_delete_and_reopen() {
         results[10]
     );
     assert_eq!(store.get("todo-s").unwrap().status, Status::Accepted);
+    // Refused transitions and the blank edit.
+    for (r, said) in results[11..].iter().zip([
+        "is already denied",
+        "is denied already",
+        "is already open",
+        "is already done",
+        "nothing to change",
+    ]) {
+        assert_eq!(r["is_error"], true, "{r}");
+        assert!(msg(r).contains(said), "{said}: {r}");
+    }
+    assert_eq!(store.get("todo-p").unwrap().title, "Still open");
+    assert_eq!(store.get("todo-d").unwrap().status, Status::Done);
 
     let m = store.get("todo-m").unwrap();
     assert_eq!(m.title, "Managed todo");
@@ -666,6 +687,112 @@ async fn a_reopened_todo_is_proposed_without_its_session() {
     assert_eq!(r.status, Status::Proposed);
     assert_eq!(r.child_session, None);
     assert_eq!(r.resolution.unwrap().action, "reopen");
+}
+
+/// A started todo whose session is alive is locked: an agent's reopen,
+/// deny or delete is refused, naming the session, unless it passes
+/// `force: true`. (The session working on it is, here, the caller itself.)
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_todo_is_locked_while_its_session_is_alive() {
+    use pdh_daemon::tasks::{Kind, Status, Task};
+    let home = TempDir::new().unwrap();
+    let repo: PathBuf = home.path().join("repo");
+    std::fs::create_dir_all(repo.join(".pdh")).unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && echo a>a && git add . && git commit -qm init",
+    );
+    let call = |name: &str, input: Value| json!({ "text": name, "tool_calls": [{ "name": name, "input": input }] });
+    let script = json!({ "responses": [
+        call("task.update", json!({ "id": "todo-l", "status": "proposed" })),
+        call("task.update", json!({ "id": "todo-l", "status": "denied", "reason": "no" })),
+        call("task.delete", json!({ "id": "todo-l" })),
+        call("task.update", json!({ "id": "todo-l", "title": "Locked, still editable" })),
+        call("task.update", json!({ "id": "todo-l", "status": "proposed", "force": true })),
+        { "text": "tried" },
+    ] });
+    std::fs::write(repo.join(".pdh/mock-fix.json"), script.to_string()).unwrap();
+    let base = mock_profile(home.path());
+    let patch = home.path().join("tasks.patch.toml");
+    std::fs::write(
+        &patch,
+        format!(
+            "[[plugin]]\nslot = \"tasks\"\nnative = \"tasks\"\nconfig = {{ home = {:?} }}\n\n[[plugin]]\nslot = \"policy\"\nconfig = {{ rules = [{{ tool = \"task.*\", action = \"allow\" }}] }}\n",
+            home.path().display().to_string()
+        ),
+    )
+    .unwrap();
+    let composed = pdh_daemon::profile::compose(&base, home.path(), &[patch]).unwrap();
+    let profile = home.path().join("effective-tasks.toml");
+    std::fs::write(&profile, toml::to_string(&composed.profile).unwrap()).unwrap();
+
+    let socket = home.path().join("d.sock");
+    let daemon = Daemon::serve(ServeOptions {
+        config: DaemonConfig {
+            home: home.path().to_owned(),
+            token: TOKEN.to_owned(),
+            redaction_key: Some([9; 32]),
+            safe: false,
+            credentials: None,
+        },
+        socket: Some(socket.clone()),
+        websocket: false,
+        write_runtime_info: false,
+    })
+    .await
+    .unwrap();
+    let (client, mut notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
+    let id = session(&client, &profile, &repo).await;
+    let store = pdh_daemon::tasks::Store::new(home.path());
+    store
+        .put(&mut Task {
+            id: "todo-l".into(),
+            title: "Being worked on".into(),
+            kind: Kind::Todo,
+            status: Status::Accepted,
+            repo: Some(std::fs::canonicalize(&repo).unwrap()),
+            context: "seen in test.sh".into(),
+            child_session: Some(id.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    client
+        .call(proto::TurnSubmit {
+            session_id: id.clone(),
+            text: "leave it alone?".into(),
+            images: Vec::new(),
+            when: None,
+        })
+        .await
+        .unwrap();
+    let seen = std::cell::Cell::new(0);
+    let events = until(&mut notices, |e| {
+        if e.topic == "session.tool_result" {
+            seen.set(seen.get() + 1);
+        }
+        seen.get() == 5
+    })
+    .await;
+    let results: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.topic == "session.tool_result")
+        .map(|e| &e.payload)
+        .collect();
+    let msg = |r: &Value| r["output"]["message"].as_str().unwrap_or_default().to_owned();
+    for r in &results[..3] {
+        assert_eq!(r["is_error"], true, "{r}");
+        assert!(msg(r).contains(&format!("locked by session {id}")), "{r}");
+        assert!(msg(r).contains("force: true"), "{r}");
+    }
+    // Edits are not locked; `force` overrides.
+    assert_eq!(results[3]["is_error"], false, "{}", results[3]);
+    assert_eq!(results[4]["is_error"], false, "{}", results[4]);
+    let l = store.get("todo-l").unwrap();
+    assert_eq!(l.title, "Locked, still editable");
+    assert_eq!(l.status, Status::Proposed);
+    assert_eq!(l.child_session, None);
+    daemon.shutdown().await;
 }
 
 /// The first `session.user` text and the mode in session `id`'s files,
