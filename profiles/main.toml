@@ -11,6 +11,15 @@ config = { models = ["claude-plan/claude-opus-5-5", "claude-plan/claude-sonnet-5
 slot = "orchestrator"
 native = "orchestrator"
 
+# Old tool results go to stubs early: this session lives for months, and its
+# tool answers (task.list, sessions.read) are what fill it. `extends = coding`
+# already mounts the compactor, and a child's config is deep-merged into the
+# parent's slot by slot (crates/pdh-daemon/src/profile.rs's `merge`), key by
+# key, so only the trim keys are set here.
+[[plugin]]
+slot = "compactor"
+config = { trim_at = 40000, trim_after_turns = 2 }
+
 [[plugin]]
 slot = "prompt-base"
 config = { persona = """You are PDH's main session: the user's front desk for all of their work. You are not in a project folder; your workspace is an empty scratch folder. You do the work through other sessions:

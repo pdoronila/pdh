@@ -187,6 +187,42 @@ fn the_shipped_patches_compose_onto_the_shipped_profiles() {
     );
 }
 
+/// The main profile (ADR 0023) trims old tool results earlier than coding:
+/// it lives for months, and its tool answers are what fills its context.
+#[test]
+fn the_main_profile_trims_old_tool_results_earlier() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let home = TempDir::new().unwrap();
+    let main = compose(&root.join("profiles/main.toml"), home.path(), &[]).unwrap();
+    let compactor = main.profile.entry("compactor").unwrap();
+    assert_eq!(compactor.config["trim_at"], 40000);
+    assert_eq!(compactor.config["trim_after_turns"], 2);
+    // coding's settings of the same slot stay (a child's config merges key
+    // by key into the parent's).
+    assert_eq!(compactor.config["strategy"], "summarize");
+    assert_eq!(compactor.config["keep_turns"], 2);
+    assert!(
+        compactor
+            .wasm
+            .as_ref()
+            .is_some_and(|w| w.ends_with("plugins-dist/compactor"))
+    );
+    // Other sessions keep the later default.
+    let coding = compose(&root.join("profiles/coding.toml"), home.path(), &[]).unwrap();
+    assert!(
+        coding
+            .profile
+            .entry("compactor")
+            .unwrap()
+            .config
+            .get("trim_at")
+            .is_none()
+    );
+}
+
 /// A profile may extend another: the parent composes first and the child
 /// is a layer over it. Codemax (ADR 0025) on coding: Opus in plan mode,
 /// Sonnet otherwise, coding's own models after as fallbacks.

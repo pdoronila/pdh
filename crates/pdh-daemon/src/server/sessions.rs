@@ -1393,7 +1393,9 @@ impl Sessions {
     }
 
     /// Creates a main session (the caller holds [`MAIN_LOCK`]): workspace
-    /// `$PDH_HOME/main`, title "Main", role `main`. Returns its id.
+    /// `$PDH_HOME/main`, title "Main", role `main`, codemax off (the plan
+    /// copies and model swaps fill its context; the header chip turns it
+    /// back on). Returns its id.
     pub(super) async fn create_main(
         &self,
         profile: Option<PathBuf>,
@@ -1415,7 +1417,10 @@ impl Sessions {
                 patches: Vec::new(),
                 safe: false,
                 agent: None,
-                codemax: None,
+                // Settings' default is the user's, for their own sessions;
+                // the main session starts with codemax off (ADR 0023:
+                // keeping it small) — the header chip still turns it on.
+                codemax: Some(false),
                 code_mode: None,
             })
             .await?;

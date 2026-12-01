@@ -692,6 +692,13 @@ async fn a_fresh_main_session_takes_over_with_a_handoff() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fresh_main_session_without_one_creates_it() {
     let home = TempDir::new().unwrap();
+    // The user's own sessions start with codemax on; the main session does
+    // not (its plan copies and model swaps fill the context).
+    std::fs::write(
+        home.path().join("settings.toml"),
+        "[codemax]\non_by_default = true\n",
+    )
+    .unwrap();
     let profile = main_profile(home.path());
     let (daemon, client, _notices) = serve(home.path()).await;
     let rotated = client
@@ -702,6 +709,21 @@ async fn a_fresh_main_session_without_one_creates_it() {
         .unwrap();
     assert_eq!(rotated.previous, None);
     assert!(rotated.handoff.is_empty());
+    // Codemax is off, whatever Settings' default says.
+    let stored: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            home.path()
+                .join("sessions")
+                .join(&rotated.session_id)
+                .join("settings.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        stored.get("codemax").is_none_or(|v| v == &json!(false)),
+        "{stored}"
+    );
     let main = client
         .call(proto::SessionMain { profile: None })
         .await

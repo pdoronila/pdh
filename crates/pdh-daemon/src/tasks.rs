@@ -929,35 +929,72 @@ fn task_card(t: &Task, factory: bool) -> Value {
 /// `task.list` for `session`. Every session shares the task folder, but
 /// only its own tasks (added there, or a subagent it started or is) are its
 /// work. Other sessions' tasks are listed only with `all`, marked with their
-/// session, so a model doesn't take up a task that belongs to another one.
+/// session, so a model doesn't take up a task that belongs to another one:
+/// those are the open ones only ([`open`]), newest first, at most
+/// [`MAX_OTHER_ROWS`], as compact rows (no branch, worktree, files or note).
 fn list(tasks: Vec<Task>, session: &str, all: bool) -> Value {
     let (mine, others): (Vec<Task>, Vec<Task>) = tasks
         .into_iter()
         .partition(|t| t.session == session || t.child_session.as_deref() == Some(session));
     let row = |t: &Task| {
-        json!({ "id": t.id, "title": t.title, "status": t.status, "kind": t.kind, "branch": t.branch,
-                "worktree": t.worktree, "files": t.files.len(), "ready_to_merge": t.mergeable(), "note": t.note })
+        json!({ "id": t.id, "title": cut_title(&t.title, MINE_TITLE_MAX), "status": t.status, "kind": t.kind,
+                "branch": t.branch, "worktree": t.worktree, "files": t.files.len(),
+                "ready_to_merge": t.mergeable(), "note": t.note })
     };
     let mut out = json!({ "tasks": mine.iter().map(row).collect::<Vec<_>>() });
     if all {
-        let rows: Vec<Value> = others
+        let open: Vec<&Task> = others.iter().filter(|t| open(t)).collect();
+        let mut newest = open.clone();
+        newest.sort_by(|a, b| b.updated.cmp(&a.updated).then(b.id.cmp(&a.id)));
+        let rows: Vec<Value> = newest
             .iter()
+            .take(MAX_OTHER_ROWS)
             .map(|t| {
-                let mut r = row(t);
-                r["session"] = json!(t.session);
-                r
+                json!({ "id": t.id, "title": cut_title(&t.title, OTHER_TITLE_MAX), "status": t.status,
+                        "session": t.session, "ready_to_merge": t.mergeable() })
             })
             .collect();
-        out["other_sessions"] = json!(rows);
-        out["note"] = json!(
-            "other_sessions are other sessions' work: not yours to continue unless the user asks."
+        let more = open.len().saturating_sub(rows.len());
+        let closed = others.len() - open.len();
+        let mut note = String::from(
+            "other_sessions are other sessions' work: not yours to continue unless the user asks.",
         );
+        if more > 0 || closed > 0 {
+            note.push_str(&format!("\n{more} more open, {closed} closed not shown."));
+        }
+        out["other_sessions"] = json!(rows);
+        out["note"] = json!(note);
     } else if !others.is_empty() {
         out["note"] = json!(format!(
             "{} task(s) of other sessions are not shown (all: true lists them).",
             others.len()
         ));
     }
+    out
+}
+
+/// Other sessions' open tasks `task.list {all: true}` shows at most; the
+/// caller's own keep every one.
+const MAX_OTHER_ROWS: usize = 30;
+/// A title's cap: the caller's own rows, and other sessions' compact ones.
+const MINE_TITLE_MAX: usize = 120;
+const OTHER_TITLE_MAX: usize = 80;
+
+/// A task is still open while it can be worked on or merged: pending, done
+/// (its branch waits for a merge) or merging. Merged, discarded and failed
+/// tasks are closed, and so are todos (they have their own listing:
+/// `task.list {todos: true}`).
+fn open(t: &Task) -> bool {
+    matches!(t.status, Status::Pending | Status::Done | Status::Merging)
+}
+
+/// `title` cut to `max` chars with an ellipsis.
+fn cut_title(title: &str, max: usize) -> String {
+    if title.chars().count() <= max {
+        return title.to_owned();
+    }
+    let mut out: String = title.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
     out
 }
 
@@ -2291,7 +2328,7 @@ fn specs() -> Value {
             "required": ["id"] } },
         { "name": "task.delete", "description": "Delete a todo outright (todos only, not tasks; no approval needed): for a duplicate or one filed by mistake. To turn a todo down so it is not proposed again, use task.update with status `denied` instead. A started todo whose session is still alive is locked: refused unless you pass `force: true` (only when the user asks).",
           "input_schema": { "type": "object", "properties": { "id": { "type": "string" }, "force": { "type": "boolean" } }, "required": ["id"] } },
-        { "name": "task.list", "description": "Your task list: the tasks this session added and its subagents' work, with status, branch and files. Done subagent branches wait for a merge. `all: true` adds other sessions' tasks, marked with their session: those are not yours to continue unless the user asks. `todos: true` lists the open todos instead, for `repo` if given, else this workspace's repo, or every repo's when the workspace is not in a git repo (e.g. the main session): proposed, being researched, and started (accepted, with the `child_session` working on it); add `status: \"all\"` to include done and denied todos too.",
+        { "name": "task.list", "description": "Your task list: the tasks this session added and its subagents' work, with status, branch and files. Done subagent branches wait for a merge. `all: true` adds other sessions' open tasks (pending, waiting to merge or merging; 30 at most, newest first, compact rows with a note counting the rest), marked with their session: those are not yours to continue unless the user asks. `todos: true` lists the open todos instead, for `repo` if given, else this workspace's repo, or every repo's when the workspace is not in a git repo (e.g. the main session): proposed, being researched, and started (accepted, with the `child_session` working on it); add `status: \"all\"` to include done and denied todos too.",
           "input_schema": { "type": "object", "properties": {
               "all": { "type": "boolean", "description": "Also list other sessions' tasks (default false)." },
               "todos": { "type": "boolean", "description": "List open todos for this repo (default false)." },
@@ -3215,6 +3252,108 @@ mod tests {
             list(vec![task("a", "s1", None)], "s1", false)
                 .get("note")
                 .is_none()
+        );
+    }
+
+    /// `task.list {all: true}` stays small: other sessions' rows are the open
+    /// ones only, newest first, at most 30, compact, with a note counting
+    /// what was left out; the caller's own rows keep everything, its title
+    /// cut at 120.
+    #[test]
+    fn other_sessions_rows_are_open_ones_only_capped_and_compact() {
+        let task = |id: &str, session: &str, status: Status, day: i64| {
+            let mut t = Task {
+                id: id.into(),
+                title: id.into(),
+                session: session.into(),
+                status,
+                ..Task::default()
+            };
+            t.updated = Some(chrono::DateTime::from_timestamp(day * 86_400, 0).unwrap());
+            t
+        };
+        let mut tasks = vec![
+            task("t-mine", "s1", Status::Done, 1),
+            task("t-open-new", "s2", Status::Pending, 50),
+            task("t-open-old", "s2", Status::Done, 2),
+            task("t-merged", "s2", Status::Merged, 60),
+            task("t-discarded", "s3", Status::Discarded, 61),
+            task("t-failed", "s3", Status::Failed, 62),
+            task("t-todo-denied", "s3", Status::Denied, 63),
+            task("t-todo-open", "s3", Status::Proposed, 40),
+        ];
+        // 34 more open ones of another session, newer than most.
+        tasks.extend(
+            (0..34).map(|i| task(&format!("t-bulk-{i:02}"), "s4", Status::Merging, 100 + i)),
+        );
+        let mine = tasks.iter().find(|t| t.id == "t-mine").unwrap();
+        assert_eq!(mine.session, "s1");
+        let out = list(tasks, "s1", true);
+        let rows = out["other_sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), MAX_OTHER_ROWS);
+        // Newest first.
+        assert_eq!(rows[0]["id"], "t-bulk-33");
+        assert_eq!(rows[MAX_OTHER_ROWS - 1]["id"], "t-bulk-04");
+        // Compact: no worktree, branch, files or note.
+        for key in ["worktree", "branch", "files", "note", "kind"] {
+            assert!(rows[0].get(key).is_none(), "{key}: {}", rows[0]);
+        }
+        assert_eq!(rows[0]["session"], "s4");
+        assert_eq!(rows[0]["ready_to_merge"], false);
+        // The closed ones are left out; the 34 bulk rows fill the cap, and
+        // the 6 open ones left over are counted in the note, as are the 5
+        // closed ones (merged, discarded, failed and the two todos, which
+        // have their own listing).
+        let note = out["note"].as_str().unwrap();
+        assert!(note.contains("6 more open, 5 closed not shown"), "{note}");
+        assert!(
+            !out["other_sessions"].to_string().contains("t-todo-open"),
+            "todos are not tasks for `all`"
+        );
+        // A done task with a branch is open: its merge waits.
+        let mut mergeable = task("t-branch", "s5", Status::Done, 200);
+        mergeable.branch = Some("b".into());
+        mergeable.files = vec!["a".into()];
+        let out = list(vec![mergeable], "s1", true);
+        assert_eq!(out["other_sessions"][0]["id"], "t-branch");
+        assert_eq!(out["other_sessions"][0]["ready_to_merge"], true);
+        // Titles: other sessions' at 80 chars with …; the caller's at 120.
+        let long = "x".repeat(200);
+        let out = list(
+            vec![
+                Task {
+                    id: "t-long".into(),
+                    title: long.clone(),
+                    session: "s2".into(),
+                    ..Task::default()
+                },
+                Task {
+                    id: "t-long-mine".into(),
+                    title: long,
+                    session: "s1".into(),
+                    ..Task::default()
+                },
+            ],
+            "s1",
+            true,
+        );
+        assert_eq!(
+            out["other_sessions"][0]["title"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            OTHER_TITLE_MAX
+        );
+        assert!(
+            out["other_sessions"][0]["title"]
+                .as_str()
+                .unwrap()
+                .ends_with('…')
+        );
+        assert_eq!(
+            out["tasks"][0]["title"].as_str().unwrap().chars().count(),
+            MINE_TITLE_MAX
         );
     }
 

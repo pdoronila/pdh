@@ -1,8 +1,9 @@
 //! `pdh.orchestrator` (native, ADR 0023): the main session's tools for
 //! handing work to other sessions.
 //!
-//! - `sessions.list {active_only?}`: every session with its workspace,
-//!   state, what it is doing and when it last moved.
+//! - `sessions.list {active_only?, subagents?}`: every session with its
+//!   state, what it is doing and when it last moved, newest first (at most
+//!   40, then a `{note}` row).
 //! - `sessions.workspaces`: the remembered workspaces (ADR 0039).
 //! - `sessions.start {workspace, task, title?, profile?, agent?}`: a new
 //!   top-level session in `workspace` (a workspace name or an absolute
@@ -10,8 +11,8 @@
 //! - `sessions.send {id, text, when?}`: work for an existing session
 //!   (resumed if stopped). A busy session gets it queued, or with
 //!   `when: "steer"` mid-turn.
-//! - `sessions.read {id, turns?}`: what a session was asked and answered in
-//!   its last turns.
+//! - `sessions.read {id, turns?, full?}`: what a session was asked and
+//!   answered in its last turns (long texts cut unless `full`).
 //!
 //! Sessions it started or sent work to are watched by the daemon: when one
 //! ends a turn, its answer comes back to this session as a new (queued)
@@ -174,8 +175,10 @@ struct Tools {
 
 fn specs() -> Value {
     json!([
-        { "name": "sessions.list", "description": "The user's sessions: id, title, workspace, state (idle/running/waiting/stopped), what each is doing now and when it last moved. Use it to find a session already working in a repo before starting a new one.",
-          "input_schema": { "type": "object", "properties": { "active_only": { "type": "boolean", "description": "only sessions loaded in the daemon or active in the last day" } } } },
+        { "name": "sessions.list", "description": "The user's sessions: id, title, workspace, state (idle/running/waiting/stopped), what each is doing now and when it last moved. Newest first, at most 40 (a final {note} row says how many more). Subagent runs are left out unless subagents: true. Use it to find a session already working in a repo before starting a new one.",
+          "input_schema": { "type": "object", "properties": {
+              "active_only": { "type": "boolean", "description": "only sessions loaded in the daemon or active in the last day" },
+              "subagents": { "type": "boolean", "description": "also list subagent runs (agent.run children)" } } } },
         { "name": "sessions.workspaces", "description": "The user's workspaces: named project folders PDH remembers, with their path, how many sessions each has and how many are active. Pick the folder for a piece of work from here; ask the user when it is unclear which one.",
           "input_schema": { "type": "object", "properties": {} } },
         { "name": "sessions.start", "description": "Start a new session in a project folder and give it a task. It works on its own; when it ends a turn, its answer comes back to you as a new message. Returns its id.",
@@ -189,8 +192,9 @@ fn specs() -> Value {
           "input_schema": { "type": "object", "properties": {
               "id": { "type": "string" }, "text": { "type": "string" },
               "when": { "type": "string", "enum": ["queue", "steer"] } }, "required": ["id", "text"] } },
-        { "name": "sessions.read", "description": "What a session was asked and answered in its last turns.",
-          "input_schema": { "type": "object", "properties": { "id": { "type": "string" }, "turns": { "type": "integer", "minimum": 1, "maximum": 10 } }, "required": ["id"] } },
+        { "name": "sessions.read", "description": "What a session was asked and answered in its last turns. `asked` is cut at 600 chars and `answered` at 2,500, with a marker; `full: true` returns them whole.",
+          "input_schema": { "type": "object", "properties": { "id": { "type": "string" }, "turns": { "type": "integer", "minimum": 1, "maximum": 10 },
+              "full": { "type": "boolean", "description": "the turns' texts uncut" } }, "required": ["id"] } },
     ])
 }
 
@@ -240,6 +244,118 @@ fn start_spec(input: &Value, caller: Caller) -> Result<Start, String> {
     })
 }
 
+/// Rows `sessions.list` shows at most; more are noted.
+const MAX_ROWS: usize = 40;
+/// A `sessions.read` turn's `asked` / `answered` stops at this many chars
+/// unless `full: true`.
+const ASKED_MAX: usize = 600;
+const ANSWERED_MAX: usize = 2500;
+
+/// `sessions.read`'s turns with long texts cut, unless `full`.
+fn cut_read(value: Value, full: bool) -> Value {
+    if full {
+        return value;
+    }
+    let Some(turns) = value.as_array() else {
+        return value;
+    };
+    let cut = |v: &Value, max: usize| match v.as_str() {
+        Some(text) => json!(cut_chars(text, max)),
+        None => v.clone(),
+    };
+    Value::Array(
+        turns
+            .iter()
+            .map(|t| {
+                let mut turn = t.clone();
+                turn["asked"] = cut(&t["asked"], ASKED_MAX);
+                turn["answered"] = cut(&t["answered"], ANSWERED_MAX);
+                turn
+            })
+            .collect(),
+    )
+}
+
+/// `text` cut after `max` chars (on a char boundary) with a marker saying
+/// how much is left and how to get it.
+fn cut_chars(text: &str, max: usize) -> String {
+    let len = text.chars().count();
+    if len <= max {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(max).collect();
+    format!(
+        "{head} … [cut: {} more chars; sessions.read {{full: true}} for all]",
+        len - max
+    )
+}
+
+/// The `sessions.list` rows: `sessions` less this one and the other main
+/// sessions, subagents too unless `subagents`, absent fields left out (and
+/// the absolute `workspace` when the row names its workspace), newest
+/// `updated` first, at most [`MAX_ROWS`]; a final `{note}` element says how
+/// many were left out (and nothing is added when none were).
+fn list_rows(
+    sessions: Vec<pdh_protocol::SessionInfo>,
+    workspaces: &[pdh_protocol::WorkspaceInfo],
+    me: &str,
+    active_only: bool,
+    subagents: bool,
+    day_ago: &str,
+) -> Value {
+    let name_of = |s: &pdh_protocol::SessionInfo| {
+        workspaces
+            .iter()
+            .find(|w| {
+                s.workspace.as_deref().is_some_and(|p| {
+                    pdh_protocol::clean_path(p) == pdh_protocol::clean_path(&w.path)
+                })
+            })
+            .map(|w| w.name.clone())
+    };
+    let mut rows: Vec<(Option<String>, Value)> = sessions
+        .into_iter()
+        .filter(|s| s.session_id != me && s.role.as_deref() != Some("main"))
+        .filter(|s| subagents || s.parent.is_none())
+        .filter(|s| {
+            !active_only
+                || s.state != pdh_protocol::SessionState::Stopped
+                || s.updated.as_deref().is_some_and(|u| u > day_ago)
+        })
+        .map(|s| {
+            let name = name_of(&s);
+            let mut row = json!({ "id": s.session_id, "state": s.state, "turns": s.turns });
+            let mut put = |key: &str, value: Value| {
+                if !value.is_null() {
+                    row[key] = value;
+                }
+            };
+            put("updated", json!(s.updated));
+            put("title", json!(s.title));
+            put("workspace_name", json!(name));
+            // The name stands for the folder; the absolute path is only for
+            // a folder no workspace remembers.
+            if name.is_none() {
+                put("workspace", json!(s.workspace));
+            }
+            put("doing", json!(s.doing));
+            put("subagent_of", json!(s.parent));
+            (s.updated, row)
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    let left = rows.len().saturating_sub(MAX_ROWS);
+    let mut out: Vec<Value> = rows
+        .into_iter()
+        .take(MAX_ROWS)
+        .map(|(_, row)| row)
+        .collect();
+    if left > 0 {
+        out.push(json!({ "note": format!("{left} more session(s) not shown") }));
+    }
+    Value::Array(out)
+}
+
 impl Tools {
     async fn invoke(&self, name: &str, input: &Value, caller: Caller) -> Result<Value, String> {
         let daemon = self
@@ -259,33 +375,15 @@ impl Tools {
             }
             "sessions.list" => {
                 let workspaces = daemon.workspaces().await;
-                let active = input["active_only"] == true;
                 let day_ago = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
-                let list: Vec<Value> = daemon
-                    .list()
-                    .await
-                    .into_iter()
-                    .filter(|s| s.session_id != self.session && s.role.as_deref() != Some("main"))
-                    .filter(|s| {
-                        !active
-                            || s.state != pdh_protocol::SessionState::Stopped
-                            || s.updated.as_deref().is_some_and(|u| u > day_ago.as_str())
-                    })
-                    .map(|s| {
-                        json!({ "id": s.session_id, "title": s.title, "workspace": s.workspace,
-                                "state": s.state, "doing": s.doing, "turns": s.turns,
-                                "workspace_name": workspaces.iter()
-                                    .find(|w| {
-                                        s.workspace.as_deref().is_some_and(|p| {
-                                            pdh_protocol::clean_path(p)
-                                                == pdh_protocol::clean_path(&w.path)
-                                        })
-                                    })
-                                    .map(|w| w.name.clone()),
-                                "updated": s.updated, "subagent_of": s.parent })
-                    })
-                    .collect();
-                Ok(json!(list))
+                Ok(list_rows(
+                    daemon.list().await,
+                    &workspaces,
+                    &self.session,
+                    input["active_only"] == true,
+                    input["subagents"] == true,
+                    &day_ago,
+                ))
             }
             "sessions.start" => {
                 let mut spec = start_spec(input, caller)?;
@@ -336,7 +434,8 @@ impl Tools {
             "sessions.read" => {
                 let id = text("id").ok_or("needs `id`")?;
                 let turns = input["turns"].as_u64().unwrap_or(1).clamp(1, 10) as usize;
-                daemon.read(&id, turns)
+                let full = input["full"] == true;
+                daemon.read(&id, turns).map(|value| cut_read(value, full))
             }
             "sessions.wait" => {
                 let id = text("id").ok_or("needs `id`")?;
@@ -463,7 +562,7 @@ impl ServiceObj for SessionsService {
 mod tests {
     use serde_json::json;
 
-    use super::{Caller, start_spec};
+    use super::{ASKED_MAX, Caller, MAX_ROWS, cut_read, list_rows, start_spec};
 
     #[test]
     fn the_model_tool_refuses_plugin_only_start_inputs() {
@@ -490,5 +589,202 @@ mod tests {
         assert!(spec.task.is_empty(), "idle: no first turn");
         assert_eq!(spec.patches, ["factory"]);
         assert!(start_spec(&json!({ "workspace": "/tmp" }), Caller::Plugin).is_err());
+    }
+
+    fn info(
+        id: &str,
+        updated: Option<&str>,
+        parent: Option<&str>,
+        role: Option<&str>,
+        workspace: Option<&str>,
+        state: pdh_protocol::SessionState,
+    ) -> pdh_protocol::SessionInfo {
+        pdh_protocol::SessionInfo {
+            session_id: id.into(),
+            title: Some(format!("t-{id}")),
+            profile: Some("/p.toml".into()),
+            workspace: workspace.map(Into::into),
+            state,
+            head: Some(3),
+            updated: updated.map(str::to_owned),
+            turns: 2,
+            forked_from: None,
+            parent: parent.map(Into::into),
+            doing: None,
+            ended: None,
+            outcome: None,
+            role: role.map(str::to_owned),
+            delegated_by: None,
+        }
+    }
+
+    fn workspace(name: &str, path: &str) -> pdh_protocol::WorkspaceInfo {
+        pdh_protocol::WorkspaceInfo {
+            name: name.into(),
+            path: path.into(),
+            added: "2026-01-01T00:00:00Z".into(),
+            sessions: 1,
+            active: 0,
+        }
+    }
+
+    fn session(i: usize) -> pdh_protocol::SessionInfo {
+        info(
+            &format!("s{i:02}"),
+            Some(&format!("2026-02-{:02}T00:00:00Z", i % 28 + 1)),
+            None,
+            None,
+            None,
+            pdh_protocol::SessionState::Idle,
+        )
+    }
+
+    #[test]
+    fn sessions_list_leaves_absent_fields_out_and_names_the_workspace() {
+        let workspaces = [workspace("repo", "/w/repo")];
+        let out = list_rows(
+            vec![
+                info(
+                    "a",
+                    Some("2026-01-02T00:00:00Z"),
+                    None,
+                    None,
+                    Some("/w/repo/"),
+                    pdh_protocol::SessionState::Idle,
+                ),
+                info(
+                    "b",
+                    None,
+                    None,
+                    None,
+                    Some("/elsewhere"),
+                    pdh_protocol::SessionState::Stopped,
+                ),
+            ],
+            &workspaces,
+            "me",
+            false,
+            false,
+            "2026-01-01T00:00:00Z",
+        );
+        let rows = out.as_array().expect("an array");
+        assert_eq!(rows.len(), 2);
+        let a = rows.iter().find(|r| r["id"] == "a").expect("a");
+        assert_eq!(a["workspace_name"], "repo");
+        assert!(
+            a.get("workspace").is_none(),
+            "the name stands for the folder"
+        );
+        assert!(a.get("doing").is_none() && a.get("subagent_of").is_none());
+        let b = rows.iter().find(|r| r["id"] == "b").expect("b");
+        assert_eq!(b["workspace"], "/elsewhere");
+        assert!(b.get("workspace_name").is_none());
+        assert!(b.get("updated").is_none());
+        // Nothing left out: no note row.
+        assert!(rows.iter().all(|r| r.get("note").is_none()));
+    }
+
+    #[test]
+    fn sessions_list_leaves_out_subagents_and_itself_and_caps_at_forty() {
+        let mut sessions = vec![
+            info(
+                "me",
+                Some("2026-01-09T00:00:00Z"),
+                None,
+                None,
+                None,
+                pdh_protocol::SessionState::Idle,
+            ),
+            info(
+                "main-other",
+                Some("2026-01-09T00:00:00Z"),
+                None,
+                Some("main"),
+                None,
+                pdh_protocol::SessionState::Idle,
+            ),
+            info(
+                "sub",
+                Some("2026-12-09T00:00:00Z"),
+                Some("me"),
+                None,
+                None,
+                pdh_protocol::SessionState::Idle,
+            ),
+        ];
+        sessions.extend((0..45).map(session));
+        let out = list_rows(sessions.clone(), &[], "me", false, false, "");
+        let rows = out.as_array().expect("an array");
+        assert_eq!(rows.len(), MAX_ROWS + 1, "40 rows and a note");
+        assert!(
+            rows.iter()
+                .all(|r| r["id"] != "me" && r["id"] != "sub" && r["id"] != "main-other")
+        );
+        assert_eq!(rows[MAX_ROWS]["note"], "5 more session(s) not shown");
+        assert_eq!(rows[0]["id"], "s27", "newest first");
+        // Subagents on: the subagent is back.
+        let with_subagents = list_rows(sessions, &[], "me", false, true, "");
+        assert!(
+            with_subagents
+                .as_array()
+                .expect("an array")
+                .iter()
+                .any(|r| r["id"] == "sub")
+        );
+        // Exactly 40 rows: no note element.
+        let exactly = list_rows(
+            with_subagents
+                .as_array()
+                .expect("an array")
+                .iter()
+                .take(MAX_ROWS)
+                .map(|r| {
+                    info(
+                        r["id"].as_str().unwrap_or_default(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        pdh_protocol::SessionState::Idle,
+                    )
+                })
+                .collect(),
+            &[],
+            "me",
+            false,
+            false,
+            "",
+        );
+        assert_eq!(exactly.as_array().expect("an array").len(), MAX_ROWS);
+        assert!(!exactly.to_string().contains("more session"));
+    }
+
+    #[test]
+    fn sessions_read_cuts_long_turns_unless_full() {
+        let long_asked = "q".repeat(ASKED_MAX + 10);
+        let long_answered = "a".repeat(5000);
+        let turns =
+            json!([{ "asked": long_asked, "answered": long_answered, "ended": "finished" }]);
+        let cut = cut_read(turns.clone(), false);
+        let asked = cut[0]["asked"].as_str().unwrap_or_default();
+        let answered = cut[0]["answered"].as_str().unwrap_or_default();
+        assert!(asked.starts_with(&"q".repeat(ASKED_MAX)), "{asked}");
+        assert!(asked.contains("cut: 10 more chars"), "{asked}");
+        assert!(asked.contains("full: true"), "{asked}");
+        assert!(answered.contains("cut: 2500 more chars"), "{answered}");
+        assert_eq!(cut[0]["ended"], "finished");
+        // Short ones come back as they were; full never cuts.
+        let short = json!([{ "asked": "hi", "answered": "there", "ended": "finished" }]);
+        assert_eq!(cut_read(short.clone(), false), short);
+        assert_eq!(cut_read(turns.clone(), true), turns);
+        // Cut on a char boundary.
+        let wide = json!([{ "asked": "é".repeat(700) }]);
+        let cut = cut_read(wide, false);
+        assert!(
+            cut[0]["asked"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with('é')
+        );
     }
 }
