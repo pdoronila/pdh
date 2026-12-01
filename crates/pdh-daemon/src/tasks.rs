@@ -1665,6 +1665,7 @@ impl Shared {
                     notify: false,
                     child: false,
                     mode: plan.then(|| "plan".to_owned()),
+                    patches: Vec::new(),
                 },
             )
             .await?;

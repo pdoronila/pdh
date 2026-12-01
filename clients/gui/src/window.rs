@@ -6660,13 +6660,16 @@ mod tests {
                 Update::Event("s".into(), view(1, "x.cost", "right", "Cost")),
                 cx,
             );
+            root.current = Some("s".into());
+            // Global views come from the daemon's global host (ADR 0038).
+            root.apply(Update::Global("g".into()), cx);
             root.apply(
-                Update::Event("s".into(), view(2, "pdh.pipeline", "global", "Pipelines")),
+                Update::Event("g".into(), view(1, "pdh.pipeline", "global", "Pipelines")),
                 cx,
             );
             // The task list is a page (ADR 0037), never a tab.
             root.apply(
-                Update::Event("s".into(), view(3, "pdh.tasks", "global", "Tasks")),
+                Update::Event("g".into(), view(2, "pdh.tasks", "global", "Tasks")),
                 cx,
             );
         });

@@ -18,7 +18,8 @@
 //!   `config = { global = true }`), so it works with no session open: it
 //!   lists every session's runs, and its Retry and Cancel go to the session
 //!   hosting the run (`sessions@1`). A run started from its form is hosted
-//!   by the global host itself.
+//!   by a new ordinary session in the run's repo (`Ui::host_run`), so its
+//!   gates ask in that session's approval bar.
 //!
 //! ```toml
 //! [[plugin]]
@@ -914,6 +915,68 @@ impl ServiceObj for Tools {
 struct Ui(Arc<Engine>);
 
 impl Ui {
+    /// The global host's Run form (ADR 0038): the host has no approval bar
+    /// (`tool-registry@1`), so the run goes to a new, ordinary session in
+    /// the repo ("Pipeline: <name>", profile `coding` with the `factory`
+    /// patch, started idle) that hosts it as its own form would: its gates
+    /// ask there, and the host's view lists it under Runs with "Open the
+    /// session running it". `profile` in the args replaces `coding` (and
+    /// then no patch is added: that profile brings its own pipeline).
+    async fn host_run(&self, args: &Value) -> Result<Value, String> {
+        let e = &self.0;
+        let input = args["input"].as_str().unwrap_or_default();
+        if input.trim().is_empty() {
+            return Err("give the pipeline an input".into());
+        }
+        let text = |k: &str| args[k].as_str().map(str::trim).filter(|t| !t.is_empty());
+        let repo = text("repo").ok_or("give the repo folder to run it in")?;
+        let (repo, _) = checkout(Path::new(repo))?;
+        // Checked here first, so a bad name starts no session.
+        let definition = args.get("definition").filter(|d| !d.is_null());
+        let (name, _) = e.definition(text("pipeline"), definition, &repo)?;
+        let (profile, patches) = match text("profile") {
+            Some(p) => (p.to_owned(), json!([])),
+            None => ("coding".to_owned(), json!(["factory"])),
+        };
+        let sessions = e.service("sessions@1")?;
+        let started = sessions
+            .call(
+                "start",
+                json!({ "workspace": repo, "idle": true, "title": format!("Pipeline: {name}"),
+                        "profile": profile, "patches": patches, "notify": false }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let session = started["id"]
+            .as_str()
+            .ok_or("the new session has no id")?
+            .to_owned();
+        let answer = sessions
+            .call(
+                "command",
+                json!({ "id": session, "plugin": ID, "command": "run", "args": {
+                    "pipeline": text("pipeline"), "definition": definition,
+                    "repo": repo, "input": input } }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let run = answer["run"].as_str().ok_or_else(|| {
+            format!(
+                "the session {session} did not start it: {}",
+                answer["note"].as_str().unwrap_or("no answer")
+            )
+        })?;
+        // Its summary is written by now: list it under Runs.
+        e.publish();
+        Ok(json!({
+            "note": format!(
+                "started pipeline run `{run}` in a new session, \"Pipeline: {name}\": its approvals ask there (Runs → Open the session running it)"
+            ),
+            "run": run,
+            "session": session,
+        }))
+    }
+
     /// Retry or Cancel, here or in the session that hosts the run (the
     /// global host's view lists every session's runs, ADR 0038).
     async fn elsewhere(&self, command: &str, args: &Value) -> Result<Value, String> {
@@ -958,7 +1021,7 @@ impl Ui {
                 let repo = args["repo"].as_str().filter(|r| !r.trim().is_empty());
                 let name = args["pipeline"].as_str().filter(|n| !n.trim().is_empty());
                 let id = e.start(name, args.get("definition"), input, repo)?;
-                Ok(json!({ "note": format!("started pipeline run `{id}`") }))
+                Ok(json!({ "note": format!("started pipeline run `{id}`"), "run": id }))
             }
             other => Err(format!("no command {other}")),
         }
@@ -983,6 +1046,8 @@ impl ServiceObj for Ui {
                     let name = args["name"].as_str().unwrap_or_default();
                     let result = if name == "retry" || name == "cancel" {
                         self.elsewhere(name, &args["args"]).await
+                    } else if name == "run" && self.0.global {
+                        self.host_run(&args["args"]).await
                     } else {
                         self.command(name, &args["args"])
                     };

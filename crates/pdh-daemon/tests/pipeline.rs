@@ -523,6 +523,98 @@ async fn inline_definitions_are_checked_and_a_run_can_be_cancelled() {
     daemon.shutdown().await;
 }
 
+/// The global host's Run form (ADR 0038): the run is hosted by a new,
+/// ordinary session in the repo ("Pipeline: <name>", top-level), so its
+/// gate asks in that session's approval bar and the run finishes; the
+/// host's view lists it under Runs with a link to that session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_from_the_global_form_is_hosted_by_a_new_session_whose_gate_asks() {
+    let rig = Rig::new();
+    rig.pipeline("gated", "[[stage]]\nid = \"approve\"\nkind = \"gate\"\n");
+    let daemon = rig.daemon().await;
+    let (client, mut notices) = Client::connect(&rig.socket, TOKEN, "test").await.unwrap();
+    let global = client
+        .call(proto::SessionGlobal {})
+        .await
+        .unwrap()
+        .session_id;
+    rig.attach(&client, &global).await;
+    let out = client
+        .call(proto::UiCommand {
+            session_id: global.clone(),
+            plugin: "pdh.pipeline".into(),
+            command: "run".into(),
+            // `profile`: the scripted hosting profile instead of `coding`.
+            args: json!({ "pipeline": "gated", "repo": rig.repo, "input": "ship it",
+                          "profile": rig.profile }),
+        })
+        .await
+        .unwrap();
+    let run = out["run"].as_str().unwrap_or_else(|| panic!("{out}")).to_owned();
+    let host = out["session"].as_str().unwrap().to_owned();
+    assert_ne!(host, global, "not the global host");
+    assert!(out["note"].as_str().unwrap().contains("new session"), "{out}");
+
+    // An ordinary, visible, top-level session of yours.
+    let listed = client.call(proto::SessionList {}).await.unwrap();
+    let info = listed
+        .iter()
+        .find(|s| s.session_id == host)
+        .expect("listed in the sidebar");
+    assert_eq!(info.title.as_deref(), Some("Pipeline: gated"));
+    assert!(info.parent.is_none(), "top-level");
+    assert_eq!(info.turns, 0, "no model turn: it only hosts the run");
+
+    // The host's view lists it with the way to its session.
+    let events = until(&mut notices, |e| {
+        e.session.to_string() == global
+            && e.topic == "ui.view.updated"
+            && e.payload["plugin"] == "pdh.pipeline"
+            && e.payload["tree"].to_string().contains(run.as_str())
+    })
+    .await;
+    let tree = events.last().unwrap().payload["tree"].to_string();
+    assert!(tree.contains("Open the session running it"), "{tree}");
+    assert!(tree.contains(host.as_str()), "{tree}");
+
+    // Its gate asks in that session; approving finishes the run there.
+    client
+        .call(proto::SessionAttach {
+            session_id: host.clone(),
+            topics: Vec::new(),
+            from_seq: Some(0),
+            compact: false,
+            env: Default::default(),
+        })
+        .await
+        .unwrap();
+    let events = until(&mut notices, |e| {
+        e.session.to_string() == host && approval(e)
+    })
+    .await;
+    let call_id = events.last().unwrap().payload["call_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .call(proto::ApprovalRespond {
+            session_id: host.clone(),
+            call_id,
+            approved: true,
+            stop: false,
+        })
+        .await
+        .unwrap();
+    let events = until(&mut notices, |e| {
+        finished(e) && e.payload["run"] == run.as_str()
+    })
+    .await;
+    let end = events.last().unwrap();
+    assert_eq!(end.session.to_string(), host);
+    assert_eq!(end.payload["status"], "ok", "{}", end.payload);
+    daemon.shutdown().await;
+}
+
 /// Retry: a run that failed at implement (the session's answer changed
 /// nothing) shows as failed in another session's Pipelines view, whose Retry
 /// goes to the hosting session. The implementing session is asked to carry

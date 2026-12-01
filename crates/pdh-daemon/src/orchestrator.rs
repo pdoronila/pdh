@@ -23,8 +23,11 @@
 //!
 //! `pdh.sessions` (native `sessions`, ADR 0026) is the same as a service,
 //! `sessions@1`, for plugins: `list`, `start` (with `notify: false` the
-//! answer is not pushed back as a turn), `send`, `read`, and `wait {id,
-//! timeout_s, turn?, paused?}` for the session's turn to end
+//! answer is not pushed back as a turn; `patches: [name]` adds patches;
+//! `idle: true` starts it without a task, for a plugin that then hands it
+//! work with `command`, e.g. a pipeline run from the global host, ADR 0038),
+//! `send`, `read`, and `wait {id, timeout_s, turn?, paused?}` for the
+//! session's turn to end
 //! (`finished|failed|incomplete|paused|timeout|idle`). `paused`: the turn
 //! stopped at `max_steps` with nobody to answer, and a "Continue?" is open
 //! in the session; `wait {paused: <its pause>}` waits through it.
@@ -97,6 +100,7 @@ pub trait Orchestrator: Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct Start {
     pub workspace: std::path::PathBuf,
+    /// Its first turn; empty: none (started idle).
     pub task: String,
     pub title: Option<String>,
     /// A profile name or path (default `coding`).
@@ -112,6 +116,8 @@ pub struct Start {
     /// before the task is submitted as `session.mode_submit` does; none
     /// keeps the new session's default (ADR 0032).
     pub mode: Option<String>,
+    /// Patches by name or path, on top of those Settings switch on.
+    pub patches: Vec<String>,
 }
 
 fn svc(name: &str) -> ServiceName {
@@ -210,9 +216,12 @@ impl Tools {
             }
             "sessions.start" => {
                 let workspace = text("workspace").ok_or("needs `workspace`")?;
-                let task = text("task")
-                    .filter(|t| !t.trim().is_empty())
-                    .ok_or("needs `task`")?;
+                // `idle` (sessions@1 only): no first turn.
+                let task = match text("task").filter(|t| !t.trim().is_empty()) {
+                    Some(t) => t,
+                    None if input["idle"] == true => String::new(),
+                    None => return Err("needs `task`".into()),
+                };
                 let workspace = std::path::PathBuf::from(workspace);
                 if !workspace.is_dir() {
                     return Err(format!("{} is not a folder", workspace.display()));
@@ -230,6 +239,12 @@ impl Tools {
                             notify: input["notify"] != false,
                             child: input["child"] == true,
                             mode: text("mode"),
+                            patches: input["patches"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|p| p.as_str().map(str::to_owned))
+                                .collect(),
                         },
                     )
                     .await?;

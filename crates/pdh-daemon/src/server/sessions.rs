@@ -981,6 +981,13 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
                         .ok_or(e)
                 })
                 .map_err(|e| e.to_string())?;
+            let dirs = crate::settings::patch_dirs(home, Some(&profile));
+            let patches = spec
+                .patches
+                .iter()
+                .map(|p| crate::settings::find_patch(p, &dirs))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
             let parent = spec
                 .child
                 .then(|| json!({ "session": from, "via": "sessions@1" }));
@@ -999,7 +1006,7 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
                         workspace: spec.workspace.clone(),
                         env: Default::default(),
                         title: spec.title.clone(),
-                        patches: Vec::new(),
+                        patches,
                         safe: false,
                         agent: spec.agent.clone(),
                         codemax: None,
@@ -1024,9 +1031,11 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
                     .inherit_model(&s.sessions_dir().join(&from).join("session.jsonl"))
                     .map_err(|e| e.to_string())?;
             }
-            if spec.notify {
+            // Started idle (no task): no turn to watch or submit.
+            let idle = spec.task.trim().is_empty();
+            if spec.notify && !idle {
                 s.watch(&running, &from);
-            } else {
+            } else if !idle {
                 let mut events = running
                     .session
                     .kernel()
@@ -1054,6 +1063,9 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
                     )
                     .await
                     .map_err(|e| e.to_string())?;
+            }
+            if idle {
+                return Ok(id);
             }
             running
                 .submit(spec.task, Vec::new(), None)
