@@ -456,6 +456,7 @@ async fn agents_manage_todos_done_edit_delete_and_reopen() {
         call("task.update", json!({ "id": "todo-p", "status": "proposed" })),
         call("task.update", json!({ "id": "todo-d", "status": "denied", "reason": "meh" })),
         call("task.update", json!({ "id": "todo-p", "title": "  ", "status": "" })),
+        call("task.update", json!({ "id": "todo-p", "prompt": "" })),
         { "text": "managed" },
     ] });
     std::fs::write(ws.join(".pdh/mock-fix.json"), script.to_string()).unwrap();
@@ -498,6 +499,9 @@ async fn agents_manage_todos_done_edit_delete_and_reopen() {
     );
     seed("t-mine", "My own work", Kind::Agent, Status::Pending, None);
     seed("todo-p", "Still open", Kind::Todo, Status::Proposed, None);
+    let mut tp = store.get("todo-p").unwrap();
+    tp.prompt = Some("seed-prompt".into());
+    store.put(&mut tp).unwrap();
     seed("todo-d", "Finished", Kind::Todo, Status::Done, None);
 
     let log = home.path().join("s.jsonl");
@@ -528,7 +532,7 @@ async fn agents_manage_todos_done_edit_delete_and_reopen() {
         .filter(|e| e.topic == "session.tool_result")
         .map(|e| &e.payload)
         .collect();
-    assert_eq!(results.len(), 16, "{results:#?}");
+    assert_eq!(results.len(), 17, "{results:#?}");
     let msg = |r: &Value| {
         r["output"]["message"]
             .as_str()
@@ -576,7 +580,7 @@ async fn agents_manage_todos_done_edit_delete_and_reopen() {
     );
     assert_eq!(store.get("todo-s").unwrap().status, Status::Accepted);
     // Refused transitions and the blank edit.
-    for (r, said) in results[11..].iter().zip([
+    for (r, said) in results[11..16].iter().zip([
         "is already denied",
         "is denied already",
         "is already open",
@@ -586,6 +590,9 @@ async fn agents_manage_todos_done_edit_delete_and_reopen() {
         assert_eq!(r["is_error"], true, "{r}");
         assert!(msg(r).contains(said), "{said}: {r}");
     }
+    // A present prompt counts as an edit even when empty: it clears it.
+    assert_eq!(results[16]["is_error"], false, "{}", results[16]);
+    assert_eq!(store.get("todo-p").unwrap().prompt, None);
     assert_eq!(store.get("todo-p").unwrap().title, "Still open");
     assert_eq!(store.get("todo-d").unwrap().status, Status::Done);
 
@@ -618,7 +625,8 @@ async fn agents_manage_todos_done_edit_delete_and_reopen() {
             "done todo-m",
             "reopen todo-m",
             "deny todo-m",
-            "delete todo-x"
+            "delete todo-x",
+            "edit todo-p"
         ]
     );
 }
