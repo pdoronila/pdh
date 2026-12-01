@@ -1,0 +1,24 @@
+[plugin]
+id = "pdh.todos"
+version = "0.1.0"
+kind = "wasm"
+artifact = "todos.wasm"
+world = "service-plugin"
+
+# The session's checklist: the todo.write tool replaces the whole list
+# (like Claude Code's TodoWrite), logs todo.updated and shows it as a
+# "Todos" view in the right panel (ui@1: it emits ui.view.updated itself).
+# The list is /data/<session>/todos.json (by default
+# $PDH_HOME/data/pdh.todos).
+[services]
+provide = ["tool@1", "ui@1"]
+
+[capabilities]
+fs = ["data:rw"]
+
+# Redraw the view when the plugin is reloaded or the session starts.
+[events]
+subscribe = ["session.settings.changed", "session.started"]
+
+[config]
+schema = "config.schema.json"
