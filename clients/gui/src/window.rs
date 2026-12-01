@@ -365,6 +365,8 @@ pub struct Root {
     pub(crate) hovered_row: Option<String>,
     /// The session whose ✕ was clicked once: a second click deletes it.
     pub(crate) confirm_delete: Option<String>,
+    /// ↻ on ◆ Main was clicked: "Start a fresh Main?" waits for an answer.
+    pub(crate) confirm_new_main: bool,
     pub(crate) scroll: ScrollHandle,
     /// Keep the transcript scrolled to the newest output.
     pub(crate) follow: bool,
@@ -579,6 +581,7 @@ impl Root {
             renaming: None,
             hovered_row: None,
             confirm_delete: None,
+            confirm_new_main: false,
             scroll: ScrollHandle::new(),
             follow: true,
             drag: None,
@@ -5736,6 +5739,65 @@ mod tests {
         let header = cx.debug_bounds("section-sessions").unwrap();
         cx.simulate_click(header.center(), Modifiers::none());
         assert!(h.root.read_with(cx, |r, _| r.ui.sessions_collapsed));
+    }
+
+    #[gpui::test]
+    fn a_fresh_main_session_asks_first(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        // No main session yet: no ↻.
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("main-new").is_none());
+        let mut main = session("m");
+        main.role = Some("main".into());
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![main.clone(), session("s")]), cx);
+        });
+        paint(cx);
+        h.sent();
+        // ↻ asks; it doesn't open Main or start anything.
+        let button = cx.debug_bounds("main-new").expect("the ↻ on Main");
+        cx.simulate_click(button.center(), Modifiers::none());
+        paint(cx);
+        assert!(h.sent().is_empty(), "nothing sent before the answer");
+        assert_ne!(
+            h.root.read_with(cx, |r, _| r.current.clone()).as_deref(),
+            Some("m"),
+            "the card's click did not fire"
+        );
+        assert!(cx.debug_bounds("main-new-confirm").is_some());
+        // Cancel sends nothing.
+        let cancel = cx.debug_bounds("main-new-cancel").unwrap();
+        cx.simulate_click(cancel.center(), Modifiers::none());
+        paint(cx);
+        assert!(h.sent().is_empty());
+        assert!(!h.root.read_with(cx, |r, _| r.confirm_new_main));
+        // Start fresh sends session.main.new.
+        let button = cx.debug_bounds("main-new").unwrap();
+        cx.simulate_click(button.center(), Modifiers::none());
+        paint(cx);
+        let start = cx.debug_bounds("main-new-start").unwrap();
+        cx.simulate_click(start.center(), Modifiers::none());
+        let sent = h.sent();
+        assert_eq!(
+            sent.iter()
+                .filter(|c| matches!(c, Cmd::NewMain { .. }))
+                .count(),
+            1,
+            "{sent:?}"
+        );
+        assert!(!sent.iter().any(|c| matches!(c, Cmd::OpenMain { .. })));
+        // The new one opens.
+        let mut fresh = session("m2");
+        fresh.role = Some("main".into());
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![fresh, session("s")]), cx);
+            root.apply(Update::Main("m2".into()), cx);
+            assert_eq!(root.main_id().as_deref(), Some("m2"));
+            assert_eq!(root.current.as_deref(), Some("m2"));
+        });
     }
 
     #[gpui::test]

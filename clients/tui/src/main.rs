@@ -327,6 +327,30 @@ async fn perform(
             }
             Err(e) => app.status = format!("the main session could not start: {e}"),
         },
+        Action::NewMain => match client.call(proto::SessionMainNew { profile: None }).await {
+            Ok(rotated) => {
+                let id = rotated.session_id;
+                // The archived one leaves the list, the new one joins it.
+                if let Ok(list) = client.call(proto::SessionList {}).await {
+                    app.sessions = app::nest(list);
+                }
+                if !c.attached.contains(&id)
+                    && let Err(e) = attach(c, app, &id).await
+                {
+                    app.status = format!("attach failed: {e}");
+                    return;
+                }
+                app.switch_to(&id);
+                app.status = match rotated.previous {
+                    Some(old) => format!(
+                        "fresh main session; {} is archived",
+                        pdh_client::sessions::short(&old)
+                    ),
+                    None => "main session".into(),
+                };
+            }
+            Err(e) => app.status = format!("no fresh main session: {e}"),
+        },
         Action::Attach(id) => {
             if !c.attached.contains(&id) {
                 app.status = "attaching…".into();

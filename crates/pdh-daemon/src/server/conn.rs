@@ -173,6 +173,7 @@ impl Connection {
             Call::DaemonUpgrade(req) => to_value(s.upgrade(req).await.map_err(failed)?),
             Call::SessionCreate(_)
             | Call::SessionMain(_)
+            | Call::SessionMainNew(_)
             | Call::SessionGlobal(_)
             | Call::SessionFork(_)
             | Call::TurnSubmit(_)
@@ -194,6 +195,7 @@ impl Connection {
             }
             Call::SessionList(_) => to_value(s.list().await),
             Call::SessionMain(req) => to_value(s.main(req.profile).await.map_err(failed)?),
+            Call::SessionMainNew(req) => to_value(s.main_new(req.profile).await?),
             Call::SessionGlobal(_) => to_value(s.global().await.map_err(failed)?),
             Call::SettingsGet(_) => s.settings_get().await.map_err(failed)?,
             Call::SettingsCredential(req) => s

@@ -11,6 +11,7 @@ mod conn;
 mod global;
 pub(crate) mod later;
 pub mod leftovers;
+mod main_rotate;
 pub(crate) mod queue;
 pub(crate) mod sessions;
 mod settings_page;

@@ -30,7 +30,8 @@ const USAGE: &str = "usage:
                [--task <glob>] [--json] [--out <file>] [--update-baseline] [--record-golden] [--no-gate] [--keep]
   pdh eval gate --report <report.json> [--suite <evals dir>] [--baseline <file>] [--json]
   pdh codemax stats [--since <YYYY-MM-DD>] [--implement <provider/model>] [--json]   (handbacks per implement model)
-  pdh upgrade --from <worktree> [--repo <dir>] [--skip-tests] [--yes]   (build, test, gate, hand the daemon over)";
+  pdh upgrade --from <worktree> [--repo <dir>] [--skip-tests] [--yes]   (build, test, gate, hand the daemon over)
+  pdh main new [--yes]        (a fresh main session; the current one is archived with a handoff)";
 
 const LOG_USAGE: &str = "usage (<session>, anywhere among the arguments, is a session dir, an id or unique id prefix under $PDH_HOME/sessions, or `last`, the default):
   pdh log tail   [<session>] [-f]
@@ -67,6 +68,7 @@ async fn main() -> Result<()> {
         Some("eval") => eval(&args[1..]).await,
         Some("codemax") => codemax(&args[1..]),
         Some("upgrade") => upgrade(&args[1..]).await,
+        Some("main") => main_session(&args[1..]).await,
         Some("version") => {
             let v = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
@@ -250,6 +252,53 @@ async fn run_in_process(args: RunArgs) -> Result<()> {
     session.shutdown().await?;
     eprintln!("session: {} (resume with --resume)", session_dir.display());
     outcome?;
+    Ok(())
+}
+
+/// `pdh main new [--yes]`: starts a fresh main session (ADR 0023); the
+/// current one moves to the Archive and the new one starts with a handoff.
+async fn main_session(args: &[String]) -> Result<()> {
+    use pdh_client::pdh_protocol as proto;
+    let mut yes = false;
+    match args.first().map(String::as_str) {
+        Some("new") => {}
+        _ => bail!("usage: pdh main new [--yes]"),
+    }
+    for arg in &args[1..] {
+        match arg.as_str() {
+            "--yes" | "-y" => yes = true,
+            other => bail!("unknown argument {other}; usage: pdh main new [--yes]"),
+        }
+    }
+    if !yes {
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            bail!("stdin is not a terminal: pass --yes to start a fresh main session");
+        }
+        eprint!("Start a fresh main session? The current one is archived. [y/N] ");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            eprintln!("nothing changed");
+            return Ok(());
+        }
+    }
+    let home = pdh_home();
+    let mut endpoint = pdh_client::Endpoint::new(home, "pdh-main");
+    endpoint.pdh_bin = std::env::current_exe().ok();
+    let (client, _notices) = pdh_client::connect_or_start(&endpoint).await?;
+    let rotated = client
+        .call(proto::SessionMainNew { profile: None })
+        .await
+        .context("starting a fresh main session")?;
+    println!("main session: {}", rotated.session_id);
+    match &rotated.previous {
+        Some(old) => {
+            println!("previous: {old} (archived)");
+            println!();
+            println!("{}", rotated.handoff);
+        }
+        None => println!("previous: none (this is the first main session)"),
+    }
     Ok(())
 }
 

@@ -1304,6 +1304,9 @@ pub struct Sessions {
 /// main session gets a note instead of a new turn (a loop guard).
 const MAX_REACTIONS: u32 = 20;
 
+/// Serializes finding, creating and replacing the main session.
+pub(super) static MAIN_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+
 impl Sessions {
     pub fn shared(config: DaemonConfig) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
@@ -1364,24 +1367,41 @@ impl Sessions {
     /// `$PDH_HOME/main`, profile `profile` or the one named `main`, and a
     /// `role` file saying `main`.
     pub async fn main(&self, profile: Option<PathBuf>) -> Result<proto::MainSession, DaemonError> {
-        static ONE_AT_A_TIME: AsyncMutex<()> = AsyncMutex::const_new(());
-        let _once = ONE_AT_A_TIME.lock().await;
+        let _once = MAIN_LOCK.lock().await;
         if let Some(id) = self.find_main() {
             return Ok(proto::MainSession {
                 session_id: id,
                 created: false,
             });
         }
+        Ok(proto::MainSession {
+            session_id: self.create_main(profile).await?,
+            created: true,
+        })
+    }
+
+    /// The profile named `main`.
+    pub(super) fn main_profile(&self) -> Result<PathBuf, DaemonError> {
+        let home = &self.config.home;
+        crate::profile::locate("main", home).or_else(|e| {
+            crate::profile::list(home, None)
+                .into_iter()
+                .find(|p| p.name == "main")
+                .map(|p| p.path)
+                .ok_or(e)
+        })
+    }
+
+    /// Creates a main session (the caller holds [`MAIN_LOCK`]): workspace
+    /// `$PDH_HOME/main`, title "Main", role `main`. Returns its id.
+    pub(super) async fn create_main(
+        &self,
+        profile: Option<PathBuf>,
+    ) -> Result<String, DaemonError> {
         let home = &self.config.home;
         let profile = match profile {
             Some(p) => p,
-            None => crate::profile::locate("main", home).or_else(|e| {
-                crate::profile::list(home, None)
-                    .into_iter()
-                    .find(|p| p.name == "main")
-                    .map(|p| p.path)
-                    .ok_or(e)
-            })?,
+            None => self.main_profile()?,
         };
         let workspace = home.join("main");
         std::fs::create_dir_all(&workspace)
@@ -1404,10 +1424,7 @@ impl Sessions {
             "main\n",
         )
         .map_err(|e| DaemonError::Profile(e.to_string()))?;
-        Ok(proto::MainSession {
-            session_id: created.session_id,
-            created: true,
-        })
+        Ok(created.session_id)
     }
 
     /// Watches a session the main session `main` handed work to: each turn
@@ -1489,6 +1506,10 @@ impl Sessions {
     /// A delegated session's result for the main session: a queued turn, or
     /// past [`MAX_REACTIONS`] in a row, a note that waits for the user.
     async fn react(&self, main: &str, msg: String) {
+        // The current main session: after `session.main.new` results from
+        // the old one's delegations go to its successor.
+        let current = self.find_main();
+        let main = current.as_deref().unwrap_or(main);
         let n = {
             let mut r = self
                 .reactions

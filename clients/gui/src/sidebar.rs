@@ -188,11 +188,7 @@ impl Root {
         match self.main_id() {
             Some(id) => self.switch_to(&id, cx),
             None => {
-                let profile = self
-                    .profiles
-                    .iter()
-                    .find(|p| p.name == "main")
-                    .map(|p| p.path.clone());
+                let profile = self.main_profile();
                 self.status = "starting the main session…".into();
                 self.send(Cmd::OpenMain { profile });
                 cx.notify();
@@ -200,7 +196,34 @@ impl Root {
         }
     }
 
-    /// ◆ Main: the main session, with its activity and unread mark.
+    /// The `main` profile's path, if the window knows it.
+    fn main_profile(&self) -> Option<std::path::PathBuf> {
+        self.profiles
+            .iter()
+            .find(|p| p.name == "main")
+            .map(|p| p.path.clone())
+    }
+
+    /// ↻ on ◆ Main asks first; "Start fresh" sends [`Cmd::NewMain`].
+    pub(crate) fn new_main_clicked(&mut self, cx: &mut Context<Self>) {
+        self.confirm_new_main = true;
+        cx.notify();
+    }
+
+    /// The answer to "Start a fresh Main?".
+    pub(crate) fn new_main_answered(&mut self, start: bool, cx: &mut Context<Self>) {
+        self.confirm_new_main = false;
+        if start {
+            self.status = "starting a fresh main session…".into();
+            self.send(Cmd::NewMain {
+                profile: self.main_profile(),
+            });
+        }
+        cx.notify();
+    }
+
+    /// ◆ Main: the main session, with its activity and unread mark; ↻
+    /// starts a fresh one (asking first).
     fn main_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let id = self.main_id();
         let current = id.is_some() && self.current == id;
@@ -215,7 +238,9 @@ impl Root {
                 .and_then(|s| s.doing.clone())
         });
         let unread = id.as_deref().and_then(|id| self.unread.get(id).copied());
-        div()
+        let exists = id.is_some();
+        let confirming = exists && self.confirm_new_main;
+        let card = div()
             .id("main-session")
             .debug_selector(|| "main-session".into())
             .flex()
@@ -251,6 +276,72 @@ impl Root {
                     })
                     .child("•")
             }))
+            .when(exists, |d| {
+                d.child(
+                    div()
+                        .id("main-new")
+                        .debug_selector(|| "main-new".into())
+                        .flex_none()
+                        .px_1()
+                        .rounded_md()
+                        .text_color(theme::dim())
+                        .hover(|s| s.text_color(theme::fg()).bg(theme::surface()))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| crate::dialog::Tip {
+                                text: "New main session".into(),
+                                detail: None,
+                            })
+                            .into()
+                        })
+                        .child("↻")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.new_main_clicked(cx);
+                        })),
+                )
+            });
+        let button = |key: &'static str, label: &'static str, start: bool| {
+            div()
+                .id(key)
+                .debug_selector(move || key.into())
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .bg(theme::raised())
+                .text_color(if start { theme::accent() } else { theme::dim() })
+                .hover(|s| s.text_color(theme::fg()))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.new_main_answered(start, cx);
+                }))
+        };
+        div().flex().flex_col().child(card).when(confirming, |d| {
+            d.child(
+                div()
+                    .debug_selector(|| "main-new-confirm".into())
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_2()
+                    .pb_2()
+                    .mb_2()
+                    .text_xs()
+                    .text_color(theme::fg())
+                    .child(
+                        "Start a fresh Main? The current one moves to the Archive with a short handoff.",
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(button("main-new-start", "Start fresh", true))
+                            .child(button("main-new-cancel", "Cancel", false)),
+                    ),
+            )
+        })
     }
 
     /// "▾ Sessions  +" / "▸ Agents 2": a click on the title folds it.

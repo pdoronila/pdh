@@ -60,7 +60,7 @@ pub fn seed(sessions: &[SessionInfo]) -> Vec<Workspace> {
     let mut top: Vec<&SessionInfo> = sessions
         .iter()
         .filter(|s| s.parent.is_none())
-        .filter(|s| !matches!(s.role.as_deref(), Some("main" | "global")))
+        .filter(|s| !matches!(s.role.as_deref(), Some("main" | "main-previous" | "global")))
         .collect();
     top.sort_by(|a, b| a.updated.cmp(&b.updated));
     let mut list = Vec::new();
@@ -198,7 +198,7 @@ pub fn info(list: &[Workspace], sessions: &[SessionInfo]) -> Vec<pdh_protocol::W
             let here: Vec<&SessionInfo> = sessions
                 .iter()
                 .filter(|s| s.parent.is_none())
-                .filter(|s| !matches!(s.role.as_deref(), Some("main" | "global")))
+                .filter(|s| !matches!(s.role.as_deref(), Some("main" | "main-previous" | "global")))
                 .filter(|s| s.workspace.as_deref().map(normal).as_deref() == Some(w.path.as_path()))
                 .collect();
             pdh_protocol::WorkspaceInfo {

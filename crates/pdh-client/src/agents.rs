@@ -109,10 +109,9 @@ fn row(
     let from = match (&s.parent, &s.delegated_by) {
         (Some(p), _) => Some(title_of(sessions, p)),
         (None, Some(d)) => Some(
-            if sessions
-                .iter()
-                .any(|x| x.session_id == *d && x.role.as_deref() == Some("main"))
-            {
+            if sessions.iter().any(|x| {
+                x.session_id == *d && matches!(x.role.as_deref(), Some("main" | "main-previous"))
+            }) {
                 "Main".to_owned()
             } else {
                 title_of(sessions, d)

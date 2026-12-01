@@ -711,6 +711,16 @@ fn slash_main_opens_the_main_session_and_agents_show_under_sessions() {
         app.on_key(key(KeyCode::Char(c)));
     }
     assert_eq!(app.on_key(key(KeyCode::Enter)), vec![Action::OpenMain]);
+    for c in "/main new".chars() {
+        app.on_key(key(KeyCode::Char(c)));
+    }
+    assert_eq!(app.on_key(key(KeyCode::Enter)), vec![Action::NewMain]);
+    {
+        use crate::app::{Slash, parse_slash};
+        assert_eq!(parse_slash("/main new"), Some(Slash::MainNew));
+        assert_eq!(parse_slash("/main"), Some(Slash::Main));
+        assert_eq!(parse_slash("/main old"), None);
+    }
     // A delegated session at work shows in the Agents box, from Main.
     let mut main = app.sessions[0].clone();
     main.session_id = "main-1".into();

@@ -90,6 +90,9 @@ pub enum Action {
     },
     /// Opens the main session (`session.main`), creating it on first use.
     OpenMain,
+    /// `/main new`: starts a fresh main session (`session.main.new`) and
+    /// opens it.
+    NewMain,
     /// `/settings`: shows a summary of the Settings page in the status line.
     ShowSettings,
     /// `/archive`: archives the session (ADR 0036).
@@ -193,6 +196,9 @@ pub enum Slash {
     Tasks,
     /// `/main`: the main session (ADR 0023).
     Main,
+    /// `/main new`: a fresh main session; the current one is archived
+    /// (typing it is the confirmation).
+    MainNew,
     /// `/settings`: a summary of the Settings page (ADR 0024).
     Settings,
     /// `/codemax [on|off]` (ADR 0025); no argument switches it.
@@ -235,6 +241,7 @@ pub fn parse_slash(text: &str) -> Option<Slash> {
         ("/queue", "") => Some(Slash::Queue),
         ("/tasks", "") => Some(Slash::Tasks),
         ("/main", "") => Some(Slash::Main),
+        ("/main", "new") => Some(Slash::MainNew),
         ("/settings", "") => Some(Slash::Settings),
         ("/codemax", "") => Some(Slash::Codemax(None)),
         ("/codemax", "on") => Some(Slash::Codemax(Some(true))),
@@ -894,6 +901,10 @@ impl App {
                             self.status = "opening the main session…".into();
                             return vec![Action::OpenMain];
                         }
+                        Slash::MainNew => {
+                            self.status = "starting a fresh main session…".into();
+                            return vec![Action::NewMain];
+                        }
                         Slash::Settings => {
                             self.status = "reading settings…".into();
                             return vec![Action::ShowSettings];
@@ -943,6 +954,7 @@ impl App {
                         | Slash::Unqueue(..)
                         | Slash::Tasks
                         | Slash::Main
+                        | Slash::MainNew
                         | Slash::Settings
                         | Slash::Codemax(_)
                         | Slash::CodeMode(_)

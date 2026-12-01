@@ -569,3 +569,200 @@ async fn a_paused_child_keeps_its_offer_across_a_restart_and_no_ends_it() {
     assert!(pending_in(home.path(), &child).await.is_empty());
     daemon.shutdown().await;
 }
+
+// ---- a fresh main session (session.main.new) ---------------------------------
+
+fn rpc_code(error: pdh_client::ClientError) -> i64 {
+    match error {
+        pdh_client::ClientError::Rpc(e) => e.code,
+        other => panic!("{other}"),
+    }
+}
+
+fn handoff_notes(home: &Path, id: &str) -> Vec<String> {
+    common::events(&home.join("sessions").join(id).join("session.jsonl"))
+        .into_iter()
+        .filter(|e| e.topic == "session.note" && e.payload["source"] == "handoff")
+        .map(|e| e.payload["text"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// Rotating retires the main session (role `main-previous`, archived,
+/// linked both ways) and starts a new one with a handoff note.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_main_session_takes_over_with_a_handoff() {
+    let home = TempDir::new().unwrap();
+    let profile = main_profile(home.path());
+    let project = workspace("sample-repo");
+    script(
+        project.path(),
+        json!([{ "text": "Done: the add test passes now." }]),
+    );
+    script(
+        &home.path().join("main"),
+        json!([
+            { "text": "Handing it to a session.", "tool_calls": [{ "name": "sessions.start",
+              "input": { "workspace": project.path(), "task": "Fix the failing test",
+                         "title": "fix tests", "profile": profile } }] },
+            { "text": "Started a session in sample-repo." },
+            { "text": "It is done: the add test passes." },
+        ]),
+    );
+    let (daemon, client, mut notices) = serve(home.path()).await;
+    let old = client
+        .call(proto::SessionMain {
+            profile: Some(profile.clone()),
+        })
+        .await
+        .unwrap()
+        .session_id;
+    attach(&client, &old).await;
+    client
+        .call(proto::TurnSubmit {
+            session_id: old.clone(),
+            text: "The tests in sample-repo fail; get them fixed.".into(),
+            images: Vec::new(),
+            when: None,
+        })
+        .await
+        .unwrap();
+    until(&mut notices, |e| {
+        e.topic == "session.user"
+            && e.payload["text"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("↩ [Session"))
+    })
+    .await;
+    until(&mut notices, |e| e.topic == "session.turn.finished").await;
+
+    let rotated = client
+        .call(proto::SessionMainNew { profile: None })
+        .await
+        .unwrap();
+    let new = rotated.session_id.clone();
+    assert_ne!(new, old);
+    assert_eq!(rotated.previous.as_deref(), Some(old.as_str()));
+    let handoff = &rotated.handoff;
+    assert!(
+        handoff.starts_with(&format!("Handoff from the previous main session ({old}):")),
+        "{handoff}"
+    );
+    assert!(handoff.contains("\"fix tests\""), "{handoff}");
+    assert!(
+        handoff.contains("- you: The tests in sample-repo fail; get them fixed."),
+        "{handoff}"
+    );
+    assert!(!handoff.contains('↩'), "{handoff}");
+    assert!(
+        handoff.contains("its last answer: It is done: the add test passes."),
+        "{handoff}"
+    );
+    assert!(handoff.ends_with("Its full log stays readable in the Archive."));
+
+    // The new one is main now; the old one is retired and archived.
+    let main = client
+        .call(proto::SessionMain { profile: None })
+        .await
+        .unwrap();
+    assert_eq!(main.session_id, new);
+    assert!(!main.created);
+    let dirs = home.path().join("sessions");
+    let note = |id: &str, name: &str| {
+        std::fs::read_to_string(dirs.join(id).join(name))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(note(&old, "role"), "main-previous");
+    assert_eq!(note(&new, "role"), "main");
+    assert_eq!(note(&old, "next_main"), new);
+    assert_eq!(note(&new, "previous_main"), old);
+    assert!(dirs.join(&old).join("archived").is_file());
+    let list = client.call(proto::SessionList {}).await.unwrap();
+    assert!(!list.iter().any(|s| s.session_id == old));
+    let info = list.iter().find(|s| s.session_id == new).unwrap();
+    assert_eq!(info.role.as_deref(), Some("main"));
+    assert_eq!(info.title.as_deref(), Some("Main"));
+    // The handoff is in the new session's log as a note; no turn ran.
+    assert_eq!(handoff_notes(home.path(), &new), vec![handoff.clone()]);
+    assert_eq!(info.turns, 0);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_main_session_without_one_creates_it() {
+    let home = TempDir::new().unwrap();
+    let profile = main_profile(home.path());
+    let (daemon, client, _notices) = serve(home.path()).await;
+    let rotated = client
+        .call(proto::SessionMainNew {
+            profile: Some(profile),
+        })
+        .await
+        .unwrap();
+    assert_eq!(rotated.previous, None);
+    assert!(rotated.handoff.is_empty());
+    let main = client
+        .call(proto::SessionMain { profile: None })
+        .await
+        .unwrap();
+    assert_eq!(main.session_id, rotated.session_id);
+    assert!(!main.created);
+    client.call(proto::SessionList {}).await.unwrap();
+    assert!(handoff_notes(home.path(), &rotated.session_id).is_empty());
+    daemon.shutdown().await;
+}
+
+/// A main session waiting on an approval is not replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_main_session_is_not_replaced() {
+    let home = TempDir::new().unwrap();
+    std::fs::write(home.path().join("settings.toml"), "agent_step_limit = 1\n").unwrap();
+    let profile = main_profile(home.path());
+    script(
+        &home.path().join("main"),
+        json!([
+            { "text": "Looking.", "tool_calls": [{ "name": "sessions.list", "input": {} }] },
+            { "text": "Done." },
+        ]),
+    );
+    let (daemon, client, mut notices) = serve(home.path()).await;
+    let old = client
+        .call(proto::SessionMain {
+            profile: Some(profile),
+        })
+        .await
+        .unwrap()
+        .session_id;
+    attach(&client, &old).await;
+    client
+        .call(proto::TurnSubmit {
+            session_id: old.clone(),
+            text: "What runs?".into(),
+            images: Vec::new(),
+            when: None,
+        })
+        .await
+        .unwrap();
+    until(&mut notices, |e| e.topic == "tool.call.approval.requested").await;
+    let refused = client
+        .call(proto::SessionMainNew { profile: None })
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_code(refused), proto::code::BUSY);
+    let main = client
+        .call(proto::SessionMain { profile: None })
+        .await
+        .unwrap();
+    assert_eq!(main.session_id, old);
+    let dir = home.path().join("sessions").join(&old);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("role")).unwrap().trim(),
+        "main"
+    );
+    assert!(!dir.join("archived").exists());
+    assert!(!dir.join("next_main").exists());
+    let list = client.call(proto::SessionList {}).await.unwrap();
+    assert_eq!(list.len(), 1, "no new session");
+    daemon.shutdown().await;
+}

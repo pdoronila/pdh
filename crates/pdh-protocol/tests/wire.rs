@@ -183,6 +183,17 @@ fn every_method_round_trips() {
             json!({"method":"session.main","params":{}}),
         ),
         (
+            SessionMainNew { profile: None }.into(),
+            json!({"method":"session.main.new","params":{}}),
+        ),
+        (
+            SessionMainNew {
+                profile: Some("/p/main.toml".into()),
+            }
+            .into(),
+            json!({"method":"session.main.new","params":{"profile":"/p/main.toml"}}),
+        ),
+        (
             SessionGlobal {}.into(),
             json!({"method":"session.global","params":{}}),
         ),

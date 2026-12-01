@@ -86,6 +86,11 @@ pub enum Cmd {
     OpenMain {
         profile: Option<PathBuf>,
     },
+    /// Starts a fresh main session (`session.main.new`): the current one
+    /// moves to the Archive with a handoff. Answers [`Update::Main`].
+    NewMain {
+        profile: Option<PathBuf>,
+    },
     /// Finds the daemon's global host (ADR 0038, `session.global`): it
     /// answers [`Update::Global`].
     FindGlobal,
@@ -833,6 +838,17 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 let _ = up.send(Update::Main(main.session_id));
             }
             Err(e) => note(format!("The main session could not start: {}", reason(&e))),
+        },
+        Cmd::NewMain { profile } => match client.call(proto::SessionMainNew { profile }).await {
+            Ok(rotated) => {
+                // The new one in the list (and the archived one gone) before
+                // the window switches, so ◆ Main finds it.
+                if let Ok(list) = client.call(proto::SessionList {}).await {
+                    let _ = up.send(Update::Sessions(list));
+                }
+                let _ = up.send(Update::Main(rotated.session_id));
+            }
+            Err(e) => note(format!("No fresh main session: {}", reason(&e))),
         },
         Cmd::Create {
             profile,

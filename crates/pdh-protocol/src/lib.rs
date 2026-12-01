@@ -207,6 +207,8 @@ pub enum Call {
     SessionList(SessionList),
     #[serde(rename = "session.main")]
     SessionMain(SessionMain),
+    #[serde(rename = "session.main.new")]
+    SessionMainNew(SessionMainNew),
     #[serde(rename = "session.global")]
     SessionGlobal(SessionGlobal),
     #[serde(rename = "settings.get")]
@@ -328,6 +330,7 @@ impl Call {
             Call::SessionCreate(_) => SessionCreate::NAME,
             Call::SessionList(_) => SessionList::NAME,
             Call::SessionMain(_) => SessionMain::NAME,
+            Call::SessionMainNew(_) => SessionMainNew::NAME,
             Call::SessionGlobal(_) => SessionGlobal::NAME,
             Call::SettingsGet(_) => SettingsGet::NAME,
             Call::SettingsCredential(_) => SettingsCredential::NAME,
@@ -535,6 +538,37 @@ pub struct MainSession {
     pub created: bool,
 }
 method!(SessionMain, SessionMain, "session.main", MainSession);
+
+/// Starts a fresh main session (ADR 0023, 2026-12-01): the current one gets
+/// role `main-previous` and moves to the Archive, and the new one starts
+/// with a short deterministic handoff (a `session.note`, no model call).
+/// With no main session yet, this creates one like `session.main`. Refused
+/// with `BUSY` while the current one runs a turn or waits on an approval.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionMainNew {
+    /// The new session's profile; else the old one's, else the one named
+    /// `main`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MainRotated {
+    /// The new main session.
+    pub session_id: SessionRef,
+    /// The one it replaced (now archived), if there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<SessionRef>,
+    /// The handoff noted into the new session (empty without a previous).
+    #[serde(default)]
+    pub handoff: String,
+}
+method!(
+    SessionMainNew,
+    SessionMainNew,
+    "session.main.new",
+    MainRotated
+);
 
 /// The global host (ADR 0038): one hidden session per daemon home that
 /// draws the `global`-region views (the task list, pipelines) without any
