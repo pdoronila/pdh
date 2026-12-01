@@ -1,0 +1,20 @@
+# What has to pass before a task merges into this repo (ADR 0026).
+#
+# Covers the daemon, the GUI, the TUI and what they share (client,
+# protocol). Tests are the crates' own unit tests (`--lib`, and `--bins` for
+# the GUI and TUI, whose tests live in their binaries): the daemon's
+# integration tests (crates/pdh-daemon/tests) need a built plugins-dist,
+# which a task's worktree doesn't have. PDH's eval gate still runs before a
+# merge, and builds pdh, the GUI and the TUI.
+[checks]
+build = [["cargo", "check", "-p", "pdh-daemon", "-p", "pdh-gui", "-p", "pdh-tui", "-p", "pdh-client", "-p", "pdh-protocol", "--all-targets"]]
+test  = [
+  ["cargo", "test", "-p", "pdh-daemon", "-p", "pdh-client", "-p", "pdh-protocol", "--lib"],
+  ["cargo", "test", "-p", "pdh-gui", "-p", "pdh-tui", "--bins"],
+]
+lint  = [["cargo", "clippy", "-p", "pdh-daemon", "-p", "pdh-gui", "-p", "pdh-tui", "-p", "pdh-client", "-p", "pdh-protocol", "--all-targets", "--", "-D", "warnings"]]
+timeout_s = 1800          # per command
+
+[review]
+agent = "reviewer"        # name or path; default the built-in reviewer
+block_on = "block"        # "block" (default) or "changes": which verdict stops the merge

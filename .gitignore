@@ -3,3 +3,4 @@
 .claude/settings.local.json
 /plugins/target
 /plugins/.wasi-sdk
+.claude/worktrees/

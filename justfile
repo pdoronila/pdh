@@ -136,6 +136,13 @@ daemon-stop:
 
 alias stop := daemon-stop
 
+# No handover and no gate (that is `just upgrade`): the daemon stops, so open
+# sessions end and resume on the next attach; the next client starts the new
+# build. Takes what `just build` takes.
+[doc("Stop the daemon, then `just build` (all, or one of: gui, tui, daemon, plugins)")]
+restart what="all": daemon-stop
+    just build {{what}}
+
 # `just build` builds everything: wasm and process plugins, the daemon, the GUI
 # and the TUI. `just build gui|tui|daemon|plugins` builds one of them (gui and
 # tui also build the `pdh` binary that launches them). `--bin` applies to every
