@@ -962,6 +962,18 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
         })
     }
 
+    fn workspaces(&self) -> pdh_kernel::BoxFuture<'_, Vec<proto::WorkspaceInfo>> {
+        Box::pin(async move {
+            match self.sessions() {
+                Ok(s) => s.workspaces().await.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "workspaces");
+                    Vec::new()
+                }),
+                Err(_) => Vec::new(),
+            }
+        })
+    }
+
     fn start(
         &self,
         from: &str,
@@ -1020,6 +1032,10 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
                 .await
                 .map_err(|e| e.to_string())?;
             let id = created.session_id;
+            // A top-level session's folder joins the workspaces (ADR 0039).
+            if !spec.child {
+                s.register_workspace(&spec.workspace).await;
+            }
             // A session the global host started (a todo's Start) is yours.
             if !s.is_global(&from) {
                 let _ = std::fs::write(s.sessions_dir().join(&id).join("delegated_by"), &from);
@@ -1569,6 +1585,47 @@ impl Sessions {
 
     pub async fn create(&self, req: proto::SessionCreate) -> Result<proto::Created, DaemonError> {
         self.create_child(req, None, false).await
+    }
+
+    /// The remembered workspaces (ADR 0039) with their session counts;
+    /// seeded from the sessions when the file does not exist yet.
+    pub async fn workspaces(&self) -> Result<Vec<proto::WorkspaceInfo>, DaemonError> {
+        let sessions = self.list().await;
+        let list = crate::workspaces::edit(&self.config.home, &sessions, |l| Ok(l.clone()))?;
+        Ok(crate::workspaces::info(&list, &sessions))
+    }
+
+    /// Changes the workspace list; what `change` returns, as clients see it.
+    pub async fn edit_workspaces(
+        &self,
+        change: impl FnOnce(
+            &mut Vec<crate::workspaces::Workspace>,
+        ) -> Result<crate::workspaces::Workspace, DaemonError>,
+    ) -> Result<proto::WorkspaceInfo, DaemonError> {
+        let sessions = self.list().await;
+        let w = crate::workspaces::edit(&self.config.home, &sessions, change)?;
+        crate::workspaces::info(std::slice::from_ref(&w), &sessions)
+            .pop()
+            .ok_or_else(|| DaemonError::Profile("workspaces.json: no entry".into()))
+    }
+
+    /// Takes `path` off the workspace list (its sessions stay).
+    pub async fn remove_workspace(&self, path: &Path) -> Result<bool, DaemonError> {
+        let sessions = self.list().await;
+        crate::workspaces::edit(&self.config.home, &sessions, |l| {
+            Ok(crate::workspaces::remove(l, path))
+        })
+    }
+
+    /// Adds a new top-level session's folder to the list (auto-register,
+    /// ADR 0039). Never fails the session: a problem is only logged.
+    pub async fn register_workspace(&self, path: &Path) {
+        let sessions = self.list().await;
+        if let Err(error) = crate::workspaces::edit(&self.config.home, &sessions, |l| {
+            Ok(crate::workspaces::ensure(l, path))
+        }) {
+            tracing::warn!(%error, "could not remember the workspace");
+        }
     }
 
     /// [`Self::create`], as `parent`'s child (`{session, ...}`) when given.

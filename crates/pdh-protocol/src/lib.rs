@@ -283,6 +283,14 @@ pub enum Call {
     ProfileList(ProfileList),
     #[serde(rename = "session.rename")]
     SessionRename(SessionRename),
+    #[serde(rename = "workspace.list")]
+    WorkspaceList(WorkspaceList),
+    #[serde(rename = "workspace.add")]
+    WorkspaceAdd(WorkspaceAdd),
+    #[serde(rename = "workspace.rename")]
+    WorkspaceRename(WorkspaceRename),
+    #[serde(rename = "workspace.remove")]
+    WorkspaceRemove(WorkspaceRemove),
     #[serde(rename = "command.list")]
     CommandList(CommandList),
     #[serde(rename = "command.run")]
@@ -358,6 +366,10 @@ impl Call {
             Call::DaemonUpgrade(_) => DaemonUpgrade::NAME,
             Call::ProfileList(_) => ProfileList::NAME,
             Call::SessionRename(_) => SessionRename::NAME,
+            Call::WorkspaceList(_) => WorkspaceList::NAME,
+            Call::WorkspaceAdd(_) => WorkspaceAdd::NAME,
+            Call::WorkspaceRename(_) => WorkspaceRename::NAME,
+            Call::WorkspaceRemove(_) => WorkspaceRemove::NAME,
             Call::CommandList(_) => CommandList::NAME,
             Call::CommandRun(_) => CommandRun::NAME,
             Call::CommandComplete(_) => CommandComplete::NAME,
@@ -538,7 +550,12 @@ pub struct GlobalSession {
     /// True when this call created it.
     pub created: bool,
 }
-method!(SessionGlobal, SessionGlobal, "session.global", GlobalSession);
+method!(
+    SessionGlobal,
+    SessionGlobal,
+    "session.global",
+    GlobalSession
+);
 
 // ---- the Settings page (ADR 0024) -----------------------------------------
 // Each changing method rewrites `$PDH_HOME/settings.toml` (or the keychain)
@@ -1059,6 +1076,61 @@ pub struct SessionRename {
     pub title: String,
 }
 method!(SessionRename, SessionRename, "session.rename", bool);
+
+/// A named project folder PDH remembers; sessions live inside one
+/// (docs/adr/0039).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceInfo {
+    pub name: String,
+    /// Absolute and unique.
+    pub path: PathBuf,
+    /// When it was added (RFC 3339).
+    pub added: String,
+    /// Top-level sessions in the folder (not archived).
+    #[serde(default)]
+    pub sessions: u64,
+    /// Of those, the ones running or waiting.
+    #[serde(default)]
+    pub active: u64,
+}
+
+/// The remembered workspaces, in the order they were added.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct WorkspaceList {}
+method!(
+    WorkspaceList,
+    WorkspaceList,
+    "workspace.list",
+    Vec<WorkspaceInfo>
+);
+
+/// Remembers a folder (it must exist); `name` defaults to its directory name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceAdd {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+method!(WorkspaceAdd, WorkspaceAdd, "workspace.add", WorkspaceInfo);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceRename {
+    pub path: PathBuf,
+    pub name: String,
+}
+method!(
+    WorkspaceRename,
+    WorkspaceRename,
+    "workspace.rename",
+    WorkspaceInfo
+);
+
+/// Takes a folder off the list; its sessions stay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceRemove {
+    pub path: PathBuf,
+}
+method!(WorkspaceRemove, WorkspaceRemove, "workspace.remove", bool);
 
 /// The composer commands a session's `command@1` plugins offer
 /// (docs/adr/0014).

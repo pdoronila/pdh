@@ -37,6 +37,7 @@ pub mod subagent;
 pub mod tasks;
 pub mod tokenstats;
 pub mod user_settings;
+pub mod workspaces;
 
 use std::path::PathBuf;
 

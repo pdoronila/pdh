@@ -3,8 +3,10 @@
 //!
 //! - `sessions.list {active_only?}`: every session with its workspace,
 //!   state, what it is doing and when it last moved.
+//! - `sessions.workspaces`: the remembered workspaces (ADR 0039).
 //! - `sessions.start {workspace, task, title?, profile?, agent?}`: a new
-//!   top-level session in `workspace` that starts on `task`.
+//!   top-level session in `workspace` (a workspace name or an absolute
+//!   path) that starts on `task`.
 //! - `sessions.send {id, text, when?}`: work for an existing session
 //!   (resumed if stopped). A busy session gets it queued, or with
 //!   `when: "steer"` mid-turn.
@@ -44,6 +46,10 @@ use serde_json::{Value, json};
 pub trait Orchestrator: Send + Sync {
     /// Every session, as `session.list` reports it.
     fn list(&self) -> BoxFuture<'_, Vec<pdh_protocol::SessionInfo>>;
+    /// The remembered workspaces (ADR 0039) with their session counts.
+    fn workspaces(&self) -> BoxFuture<'_, Vec<pdh_protocol::WorkspaceInfo>> {
+        Box::pin(async { Vec::new() })
+    }
     /// Starts a session in `workspace` on `task`; its id.
     fn start(&self, from: &str, spec: Start) -> BoxFuture<'_, Result<String, String>>;
     /// Hands `text` to session `id`: `"started"` (a new turn), `"queued"`
@@ -170,9 +176,11 @@ fn specs() -> Value {
     json!([
         { "name": "sessions.list", "description": "The user's sessions: id, title, workspace, state (idle/running/waiting/stopped), what each is doing now and when it last moved. Use it to find a session already working in a repo before starting a new one.",
           "input_schema": { "type": "object", "properties": { "active_only": { "type": "boolean", "description": "only sessions loaded in the daemon or active in the last day" } } } },
+        { "name": "sessions.workspaces", "description": "The user's workspaces: named project folders PDH remembers, with their path, how many sessions each has and how many are active. Pick the folder for a piece of work from here; ask the user when it is unclear which one.",
+          "input_schema": { "type": "object", "properties": {} } },
         { "name": "sessions.start", "description": "Start a new session in a project folder and give it a task. It works on its own; when it ends a turn, its answer comes back to you as a new message. Returns its id.",
           "input_schema": { "type": "object", "properties": {
-              "workspace": { "type": "string", "description": "absolute path of the project folder (must exist)" },
+              "workspace": { "type": "string", "description": "a workspace name (see sessions.workspaces) or the absolute path of the project folder (must exist)" },
               "task": { "type": "string", "description": "the work, written for an agent that knows nothing of this conversation" },
               "title": { "type": "string" },
               "profile": { "type": "string", "description": "profile name or path (default coding)" },
@@ -240,7 +248,17 @@ impl Tools {
             .ok_or("sessions.* need the daemon (this session runs in-process)")?;
         let text = |k: &str| input[k].as_str().map(str::to_owned);
         match name {
+            "sessions.workspaces" => {
+                let list: Vec<Value> = daemon
+                    .workspaces()
+                    .await
+                    .into_iter()
+                    .map(|w| json!({ "name": w.name, "path": w.path, "sessions": w.sessions, "active": w.active }))
+                    .collect();
+                Ok(json!(list))
+            }
             "sessions.list" => {
+                let workspaces = daemon.workspaces().await;
                 let active = input["active_only"] == true;
                 let day_ago = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
                 let list: Vec<Value> = daemon
@@ -256,13 +274,26 @@ impl Tools {
                     .map(|s| {
                         json!({ "id": s.session_id, "title": s.title, "workspace": s.workspace,
                                 "state": s.state, "doing": s.doing, "turns": s.turns,
+                                "workspace_name": workspaces.iter()
+                                    .find(|w| Some(w.path.as_path()) == s.workspace.as_deref())
+                                    .map(|w| w.name.clone()),
                                 "updated": s.updated, "subagent_of": s.parent })
                     })
                     .collect();
                 Ok(json!(list))
             }
             "sessions.start" => {
-                let spec = start_spec(input, caller)?;
+                let mut spec = start_spec(input, caller)?;
+                // A workspace's name stands for its folder.
+                if !spec.workspace.is_absolute()
+                    && let Some(w) = daemon
+                        .workspaces()
+                        .await
+                        .into_iter()
+                        .find(|w| spec.workspace.as_os_str() == w.name.as_str())
+                {
+                    spec.workspace = w.path;
+                }
                 if !spec.workspace.is_dir() {
                     return Err(format!("{} is not a folder", spec.workspace.display()));
                 }
@@ -409,7 +440,10 @@ impl ServiceObj for SessionsService {
                     .await
                     .map_err(ServiceError::Failed);
             }
-            if !matches!(method, "list" | "start" | "send" | "read" | "wait") {
+            if !matches!(
+                method,
+                "workspaces" | "list" | "start" | "send" | "read" | "wait"
+            ) {
                 return Err(ServiceError::UnknownMethod(method.to_owned()));
             }
             self.0

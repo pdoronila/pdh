@@ -185,7 +185,13 @@ impl Connection {
                     "the daemon is upgrading; retry in a moment",
                 ));
             }
-            Call::SessionCreate(req) => to_value(s.create(req).await.map_err(failed)?),
+            Call::SessionCreate(req) => {
+                let workspace = req.workspace.clone();
+                let created = s.create(req).await.map_err(failed)?;
+                // A top-level session's folder joins the workspaces (ADR 0039).
+                s.register_workspace(&workspace).await;
+                to_value(created)
+            }
             Call::SessionList(_) => to_value(s.list().await),
             Call::SessionMain(req) => to_value(s.main(req.profile).await.map_err(failed)?),
             Call::SessionGlobal(_) => to_value(s.global().await.map_err(failed)?),
@@ -346,6 +352,20 @@ impl Connection {
             ),
             Call::SessionRename(req) => {
                 Value::Bool(s.rename(&req.session_id, &req.title).map_err(failed)?)
+            }
+            Call::WorkspaceList(_) => to_value(s.workspaces().await.map_err(failed)?),
+            Call::WorkspaceAdd(req) => to_value(
+                s.edit_workspaces(|l| crate::workspaces::add(l, &req.path, req.name.as_deref()))
+                    .await
+                    .map_err(failed)?,
+            ),
+            Call::WorkspaceRename(req) => to_value(
+                s.edit_workspaces(|l| crate::workspaces::rename(l, &req.path, &req.name))
+                    .await
+                    .map_err(failed)?,
+            ),
+            Call::WorkspaceRemove(req) => {
+                Value::Bool(s.remove_workspace(&req.path).await.map_err(failed)?)
             }
             Call::AgentList(req) => {
                 let workspace = match &req.session_id {

@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use pdh_protocol::{Event, SessionInfo, SessionState};
+use pdh_protocol::{Event, SessionInfo, SessionState, WorkspaceInfo};
 
 use crate::{Approval, Transcript, TurnStatus};
 
@@ -158,7 +158,50 @@ pub fn nest(list: Vec<SessionInfo>) -> Vec<SessionInfo> {
     out
 }
 
-/// How deep a session is nested under parents present in `list`.
+/// The sidebar's groups (ADR 0039): each workspace with its sessions, in
+/// the workspaces' order (listed even when empty), then a `None` group
+/// ("Other") for sessions in no workspace, left out when empty. Sessions
+/// keep their order in `sessions` (pass it nested); a subagent session
+/// goes where its top-level ancestor goes.
+pub fn by_workspace(
+    sessions: &[SessionInfo],
+    workspaces: &[WorkspaceInfo],
+) -> Vec<(Option<WorkspaceInfo>, Vec<SessionInfo>)> {
+    let normal = |p: &std::path::Path| p.components().collect::<std::path::PathBuf>();
+    let paths: Vec<std::path::PathBuf> = workspaces.iter().map(|w| normal(&w.path)).collect();
+    let root = |s: &SessionInfo| -> SessionInfo {
+        let mut at = s;
+        for _ in 0..8 {
+            match at
+                .parent
+                .as_deref()
+                .and_then(|p| sessions.iter().find(|x| x.session_id == p))
+            {
+                Some(parent) => at = parent,
+                None => break,
+            }
+        }
+        at.clone()
+    };
+    let mut groups: Vec<Vec<SessionInfo>> = vec![Vec::new(); workspaces.len()];
+    let mut other = Vec::new();
+    for s in sessions {
+        let at = root(s)
+            .workspace
+            .and_then(|w| paths.iter().position(|p| *p == normal(&w)));
+        match at {
+            Some(i) => groups[i].push(s.clone()),
+            None => other.push(s.clone()),
+        }
+    }
+    let mut out: Vec<(Option<WorkspaceInfo>, Vec<SessionInfo>)> =
+        workspaces.iter().cloned().map(Some).zip(groups).collect();
+    if !other.is_empty() {
+        out.push((None, other));
+    }
+    out
+}
+
 /// How many subagent sessions (any depth) `id` has.
 pub fn descendants(list: &[SessionInfo], id: &str) -> usize {
     list.iter()
@@ -308,5 +351,75 @@ pub fn notification(event: &Event, title: &str, watching: bool) -> Option<String
         "session.turn.incomplete" => Some(format!("{title}: turn stopped without a final answer")),
         "session.turn.failed" => Some(format!("{title}: turn failed")),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, ws: &str, parent: Option<&str>) -> SessionInfo {
+        serde_json::from_value(serde_json::json!({
+            "session_id": id,
+            "workspace": ws,
+            "state": "stopped",
+            "turns": 0,
+            "parent": parent,
+        }))
+        .unwrap()
+    }
+
+    fn workspace(name: &str, path: &str) -> WorkspaceInfo {
+        WorkspaceInfo {
+            name: name.into(),
+            path: path.into(),
+            added: String::new(),
+            sessions: 0,
+            active: 0,
+        }
+    }
+
+    fn ids(group: &[SessionInfo]) -> Vec<&str> {
+        group.iter().map(|s| s.session_id.as_str()).collect()
+    }
+
+    #[test]
+    fn by_workspace_groups_in_workspace_order_and_keeps_nesting() {
+        let sessions = nest(vec![
+            session("a", "/p/app", None),
+            session("b", "/p/lib/", None),
+            // A subagent in its own worktree stays with its parent.
+            session("a1", "/wt/sub", Some("a")),
+            session("c", "/p/app", None),
+        ]);
+        let ws = [workspace("lib", "/p/lib"), workspace("app", "/p/app")];
+        let groups = by_workspace(&sessions, &ws);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].0.as_ref().map(|w| w.name.as_str()), Some("lib"));
+        assert_eq!(ids(&groups[0].1), ["b"]);
+        assert_eq!(ids(&groups[1].1), ["a", "a1", "c"]);
+    }
+
+    #[test]
+    fn by_workspace_lists_empty_workspaces_and_trailing_other() {
+        let sessions = vec![
+            session("x", "/elsewhere", None),
+            session("x1", "/p/app", Some("x")),
+        ];
+        let ws = [workspace("app", "/p/app"), workspace("empty", "/p/empty")];
+        let groups = by_workspace(&sessions, &ws);
+        assert_eq!(groups.len(), 3);
+        assert!(groups[0].1.is_empty());
+        assert!(groups[1].1.is_empty());
+        assert!(groups[2].0.is_none());
+        assert_eq!(ids(&groups[2].1), ["x", "x1"]);
+    }
+
+    #[test]
+    fn by_workspace_omits_other_when_empty() {
+        let sessions = vec![session("a", "/p/app", None)];
+        let groups = by_workspace(&sessions, &[workspace("app", "/p/app")]);
+        assert_eq!(groups.len(), 1);
+        assert!(by_workspace(&[], &[]).is_empty());
     }
 }
