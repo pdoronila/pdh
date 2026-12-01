@@ -1013,7 +1013,7 @@ async fn todo_buttons_edit_deny_delete_and_done() {
     .unwrap();
     let (client, mut notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
     let id = session(&client, &profile, &repo).await;
-    until(&mut notices, view_with("Todos · 4")).await;
+    until(&mut notices, view_with("Suggested · 4")).await;
     let press = |command: String, args: Value| {
         let client = &client;
         let id = id.clone();
@@ -1071,7 +1071,7 @@ async fn todo_buttons_edit_deny_delete_and_done() {
     // Done.
     press("done".into(), json!({ "id": "todo-f" })).await;
     assert_eq!(get("todo-f").status, pdh_daemon::tasks::Status::Done);
-    let events = until(&mut notices, view_with("Todos · 1")).await;
+    let events = until(&mut notices, view_with("Suggested · 1")).await;
     let _ = events;
     daemon.shutdown().await;
 

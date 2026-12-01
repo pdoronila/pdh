@@ -320,7 +320,7 @@ fn the_panels_tab_lists_todos() {
     app.focus = Focus::Main;
     let s = screen(&app, 120, 60);
     for want in [
-        "Todos · 2",
+        "Suggested · 2",
         "Sandbox test fails under load",
         "[regression]",
         "Start",

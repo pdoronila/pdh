@@ -5141,7 +5141,7 @@ mod tests {
         assert!(sent.contains(&Cmd::DefaultMode("auto".into())), "{sent:?}");
     }
 
-    /// ADR 0032: the Todos section (the golden tree) in the Tasks panel:
+    /// ADR 0032: the Suggested section (the golden tree) in the Tasks panel:
     /// Start sends `start` for its todo, and the daemon's answer opens the
     /// new session.
     #[gpui::test]

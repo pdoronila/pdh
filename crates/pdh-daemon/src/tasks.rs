@@ -662,6 +662,12 @@ pub fn tree_full(
         children.push(json!({ "type": "markdown", "text":
             "No tasks yet. Work you hand to subagents (`agent.run`) shows up here, and so does work the agent tracks with `task.add`. When a branch is done, **Merge** puts it on your branch." }));
     }
+    // Suggested work (todos, ADR 0032) comes first.
+    let todos = open_todos(tasks, repo);
+    if !todos.is_empty() {
+        let items: Vec<Value> = todos.iter().map(|t| todo_card(t, forms, now)).collect();
+        children.push(json!({ "type": "panel", "title": format!("Suggested · {}", todos.len()), "children": items }));
+    }
     let running: Vec<&Task> = by(Status::Pending).chain(by(Status::Merging)).collect();
     if !running.is_empty() {
         let items: Vec<Value> = running
@@ -686,11 +692,6 @@ pub fn tree_full(
     if !failed.is_empty() {
         let items: Vec<Value> = failed.iter().map(|t| task_card(t, factory)).collect();
         children.push(json!({ "type": "panel", "title": format!("Failed · {}", failed.len()), "children": items }));
-    }
-    let todos = open_todos(tasks, repo);
-    if !todos.is_empty() {
-        let items: Vec<Value> = todos.iter().map(|t| todo_card(t, forms, now)).collect();
-        children.push(json!({ "type": "panel", "title": format!("Todos · {}", todos.len()), "children": items }));
     }
     let done: Vec<&Task> = by(Status::Done).filter(|t| !t.mergeable()).collect();
     if !done.is_empty() {
@@ -2747,11 +2748,11 @@ mod tests {
         }
     }
 
-    /// The Todos section (ADR 0032 phase 3), against
+    /// The Suggested section (todos, ADR 0032 phase 3), against
     /// `fixtures/views/todos.json` (also read by the GUI and TUI tests;
     /// `PDH_UPDATE_FIXTURES=1` rewrites it).
     #[test]
-    fn todos_render_as_cards_above_done() {
+    fn todos_render_as_suggested_cards_on_top() {
         let now = DateTime::parse_from_rfc3339("2026-11-28T12:00:00Z")
             .unwrap()
             .to_utc();
@@ -2789,7 +2790,7 @@ mod tests {
             "update fixtures/views/todos.json (PDH_UPDATE_FIXTURES=1)"
         );
         let section = &tree["children"][0];
-        assert_eq!(section["title"], "Todos · 2");
+        assert_eq!(section["title"], "Suggested · 2");
         // This repo's todo first, though older.
         assert_eq!(
             section["children"][0]["title"],
@@ -2843,6 +2844,33 @@ mod tests {
         assert!(
             denying.contains("\"submit\":\"deny:todo-here\"") && !denying.contains("\"Start\"")
         );
+        // Suggested comes before running and done work.
+        let running = Task {
+            id: "t-run".into(),
+            title: "Running work".into(),
+            status: Status::Pending,
+            ..Task::default()
+        };
+        let finished = Task {
+            id: "t-done".into(),
+            title: "Finished work".into(),
+            status: Status::Done,
+            ..Task::default()
+        };
+        let mixed = tree_full(
+            &[running, finished, here.clone()],
+            false,
+            Some(Path::new("/work/pdh")),
+            &Forms::new(),
+            now,
+        );
+        let order: Vec<&str> = mixed["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["title"].as_str()?.split(" · ").next())
+            .collect();
+        assert_eq!(order, ["Suggested", "Running", "Done"], "{mixed}");
         let mut confirm = here;
         confirm.confirm_discard = true;
         let asking = tree_full(&[confirm], false, None, &Forms::new(), now).to_string();
