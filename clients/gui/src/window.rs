@@ -420,9 +420,10 @@ pub struct Root {
     pub(crate) prefs: crate::settings::SettingsState,
     /// The Archive page and the archived session being read (ADR 0036).
     pub(crate) archive: crate::archive::ArchiveState,
+    pub(crate) tasks: crate::tasks_page::TasksState,
     /// Codemax's plan and implement models, short (from Settings).
     pub(crate) codemax_models: (String, String),
-    focus: FocusHandle,
+    pub(crate) focus: FocusHandle,
     /// The chat, drawn as a cached view (see `chat.rs`).
     pub(crate) chat: Entity<ChatPane>,
     /// Repaints for terminal output, which leave the chat alone.
@@ -593,6 +594,7 @@ impl Root {
             motions,
             prefs: Default::default(),
             archive: Default::default(),
+            tasks: Default::default(),
             codemax_models: ("Opus 5.5".into(), "Sonnet 5.5".into()),
             focus,
             _subscriptions: subscriptions,
@@ -1054,6 +1056,7 @@ impl Root {
             }
         }
         self.archive.open = false;
+        self.tasks.open = false;
         self.current = Some(id.to_owned());
         self.unread.remove(id);
         self.ui.last_session = Some(id.to_owned());
@@ -1677,6 +1680,9 @@ impl Root {
         } else if self.archive.open {
             self.close_archive(cx);
             self.focus_composer(window, cx);
+        } else if self.tasks.open {
+            self.close_tasks(cx);
+            self.focus_composer(window, cx);
         } else if self.dialog.take().is_some()
             || self.picker.take().is_some()
             || self.renaming.take().is_some()
@@ -1955,6 +1961,7 @@ impl Render for Root {
                                 Some((p, v)) => self.main_view(&p, &v, cx),
                                 None if self.archive.open => self.archive_view(cx),
                                 None if self.prefs.open => self.settings_view(cx),
+                                None if self.tasks.open => self.tasks_view(cx),
                                 None => ChatPane::element(&self.chat).into_any_element(),
                             })
                             .children(self.bottom_view(cx))
@@ -1962,13 +1969,13 @@ impl Render for Root {
                             .children(self.queue_view(cx))
                             .children(self.note_view(cx))
                             .children(self.popover_view(cx))
-                            // The Settings and Archive pages are not a
-                            // session's, nor is an archived one: no prompt.
-                            .when(!self.archive.open && !self.prefs.open, |d| {
-                                match self.archived_bar(cx) {
-                                    Some(bar) => d.child(bar),
-                                    None => d.child(self.composer_view(cx)),
-                                }
+                            // The Settings, Archive and Tasks pages are not
+                            // a session's, nor is an archived one: no prompt.
+                            .when(self.pages_closed(), |d| match self.archived_bar(cx) {
+                                Some(bar) => d.child(bar),
+                                None => d
+                                    .children(self.todo_strip(cx))
+                                    .child(self.composer_view(cx)),
                             }),
                     )
                     .when_some(side_row, |d, s| {
@@ -5060,9 +5067,10 @@ mod tests {
                 ),
                 cx,
             );
-            root.show_side_tab("pdh.tasks/tasks");
+            root.open_tasks(cx);
         });
         paint(cx);
+        assert!(cx.debug_bounds("tasks-page").is_some());
         let typed = h.root.read_with(cx, |r, _| r.form_inputs.borrow().len());
         assert_eq!(typed, 2, "a text field per form field");
         h.root.update(cx, |root, cx| {
@@ -5096,7 +5104,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn tasks_and_pipelines_share_one_panel_and_shift_tab_sets_every_sessions_mode(
+    fn pipelines_stay_a_side_tab_beside_the_tasks_page_and_shift_tab_sets_every_sessions_mode(
         cx: &mut TestAppContext,
     ) {
         let (mut h, cx) = open(cx);
@@ -5127,13 +5135,32 @@ mod tests {
                 .into_iter()
                 .map(|v| v.2)
                 .collect::<Vec<_>>()),
-            ["Tasks 2", "Pipelines 1"],
-            "one button and panel, Tasks first"
+            ["Pipelines 1"],
+            "Pipelines is a side tab; the task list is a page"
         );
-        let toggle = cx.debug_bounds("toggle-global").expect("the one button");
-        cx.simulate_click(toggle.center(), Modifiers::none());
+        assert!(
+            cx.debug_bounds("toggle-global").is_none(),
+            "no header button"
+        );
+        let tabs = h.root.read_with(cx, |r, _| r.side_tabs());
+        assert!(tabs.iter().any(|(k, _)| k == "pdh.pipeline/pipelines"));
+        assert!(
+            !tabs.iter().any(|(k, _)| k == "pdh.tasks/tasks"),
+            "{tabs:?}"
+        );
+        h.root
+            .update(cx, |root, _| root.show_side_tab("pdh.pipeline/pipelines"));
         paint(cx);
         assert!(cx.debug_bounds("global-panel").is_some());
+        let button = cx.debug_bounds("open-tasks").expect("the sidebar's Tasks");
+        cx.simulate_click(button.center(), Modifiers::none());
+        paint(cx);
+        assert!(cx.debug_bounds("tasks-page").is_some());
+        assert!(
+            !h.root.read_with(cx, |r, _| r.pages_closed()),
+            "no prompt on the page"
+        );
+        assert!(cx.debug_bounds("global-panel").is_some(), "the panel stays");
         // Shift-Tab to auto: for every session.
         h.sent();
         h.root.update(cx, |root, _| root.cycle_mode());
@@ -5141,7 +5168,7 @@ mod tests {
         assert!(sent.contains(&Cmd::DefaultMode("auto".into())), "{sent:?}");
     }
 
-    /// ADR 0032: the Suggested section (the golden tree) in the Tasks panel:
+    /// ADR 0032: the Suggested section (the golden tree) on the Tasks page:
     /// Start sends `start` for its todo, and the daemon's answer opens the
     /// new session.
     #[gpui::test]
@@ -5162,10 +5189,11 @@ mod tests {
                 Update::Event("s".into(), event(1, "ui.view.updated", view)),
                 cx,
             );
-            root.show_side_tab("pdh.tasks/tasks");
+            root.open_tasks(cx);
         });
         paint(cx);
-        assert!(cx.debug_bounds("global-panel").is_some());
+        assert!(cx.debug_bounds("tasks-page").is_some());
+        assert!(cx.debug_bounds("global-panel").is_none());
         let start = h.root.read_with(cx, |root, _| {
             let t = root.transcript().unwrap();
             pdh_client::view_model::actions(&t.views)
@@ -5197,7 +5225,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_tasks_button_opens_the_global_view_and_its_buttons_act(cx: &mut TestAppContext) {
+    fn the_tasks_button_opens_the_tasks_page_and_its_buttons_act(cx: &mut TestAppContext) {
         let (mut h, cx) = open(cx);
         h.root.update(cx, |root, cx| {
             root.apply(Update::Sessions(vec![session("s"), session("child")]), cx);
@@ -5217,15 +5245,19 @@ mod tests {
             );
         });
         paint(cx);
-        assert!(cx.debug_bounds("global-panel").is_none(), "closed at first");
+        assert!(cx.debug_bounds("tasks-page").is_none(), "closed at first");
         assert!(
             cx.debug_bounds("panels").is_none(),
             "not a right-panel view"
         );
-        let toggle = cx.debug_bounds("toggle-global").expect("the Tasks button");
-        cx.simulate_click(toggle.center(), Modifiers::none());
+        let button = cx.debug_bounds("open-tasks").expect("the Tasks button");
+        cx.simulate_click(button.center(), Modifiers::none());
         paint(cx);
-        assert!(cx.debug_bounds("global-panel").is_some());
+        assert!(cx.debug_bounds("tasks-page").is_some());
+        assert!(
+            cx.debug_bounds("global-panel").is_none(),
+            "a page, not a tab"
+        );
         h.sent();
         let merge = cx.debug_bounds("action-0").expect("the Merge button");
         cx.simulate_click(merge.center(), Modifiers::none());
@@ -5241,8 +5273,158 @@ mod tests {
                 cx,
             );
             assert_eq!(root.current.as_deref(), Some("child"));
+            assert!(!root.tasks.open, "switching to a session leaves the page");
         });
     }
+
+    /// ADR 0037: Main, then the Archive and Tasks buttons, then Sessions
+    /// and Agents; the Tasks button carries the list's count.
+    #[gpui::test]
+    fn the_sidebar_order_is_main_page_buttons_sessions_agents(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.current = Some("s".into());
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    event(
+                        1,
+                        "ui.view.updated",
+                        json!({ "plugin": "pdh.tasks", "view": "tasks", "region": "global", "title": "Tasks 3",
+                                "tree": { "type": "text", "text": "x" } }),
+                    ),
+                ),
+                cx,
+            );
+            assert_eq!(root.tasks_title(), "Tasks 3");
+        });
+        paint(cx);
+        let y = |cx: &mut gpui::VisualTestContext, s: &'static str| {
+            cx.debug_bounds(s)
+                .unwrap_or_else(|| panic!("{s} is drawn"))
+                .top()
+        };
+        let main = y(cx, "main-session");
+        let archive = y(cx, "open-archive");
+        let tasks = y(cx, "open-tasks");
+        let sessions = y(cx, "sessions-list");
+        let agents = y(cx, "agents-list");
+        assert!(main < archive, "Main first");
+        assert_eq!(archive, tasks, "one row of two buttons");
+        assert!(tasks < sessions && sessions < agents);
+        let list = cx.debug_bounds("sessions-list").unwrap();
+        let archive = cx.debug_bounds("open-archive").unwrap();
+        assert!(
+            !list.contains(&archive.center()),
+            "no Archive link in the list"
+        );
+    }
+
+    /// ADR 0037: the Tasks, Archive and Settings pages close each other,
+    /// and Esc closes the Tasks page.
+    #[gpui::test]
+    fn the_pages_close_each_other_and_esc_closes_tasks(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.open_archive(cx);
+            root.open_tasks(cx);
+            assert!(root.tasks.open && !root.archive.open);
+            root.open_settings(cx);
+            assert!(root.prefs.open && !root.tasks.open);
+            root.open_tasks(cx);
+            assert!(root.tasks.open && !root.prefs.open);
+            root.open_archive(cx);
+            assert!(root.archive.open && !root.tasks.open);
+        });
+        paint(cx);
+        click(cx, "open-tasks");
+        paint(cx);
+        assert!(cx.debug_bounds("tasks-page").is_some());
+        assert!(!h.root.read_with(cx, |r, _| r.archive.open));
+        cx.simulate_keystrokes("escape");
+        paint(cx);
+        assert!(!h.root.read_with(cx, |r, _| r.tasks.open), "Esc closes it");
+        // No session's views: the page says so.
+        h.root.update(cx, |root, cx| {
+            root.current = None;
+            root.open_tasks(cx);
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("tasks-empty").is_some());
+    }
+
+    /// ADR 0037: the session's checklist shows one line above the prompt;
+    /// a click opens the side panel on Todos, the first `right` tab.
+    #[gpui::test]
+    fn the_todo_strip_opens_the_todos_tab(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let todos = |n: u64, second: &str| {
+            event(
+                n,
+                "todo.updated",
+                json!({ "todos": [
+                    { "content": "Build", "active_form": "Building", "status": "completed" },
+                    { "content": "Test", "active_form": "Running the tests", "status": second } ] }),
+            )
+        };
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.current = Some("s".into());
+            for (n, (plugin, view, title)) in
+                [("pdh.cost", "cost", "Cost"), ("pdh.todos", "todos", "Todos 1/2")]
+                    .into_iter()
+                    .enumerate()
+            {
+                root.apply(
+                    Update::Event(
+                        "s".into(),
+                        event(
+                            n as u64 + 1,
+                            "ui.view.updated",
+                            json!({ "plugin": plugin, "view": view, "region": "right", "title": title,
+                                    "tree": { "type": "text", "text": title } }),
+                        ),
+                    ),
+                    cx,
+                );
+            }
+            root.apply(Update::Event("s".into(), todos(3, "in_progress")), cx);
+        });
+        paint(cx);
+        let tabs = h.root.read_with(cx, |r, _| r.side_tabs());
+        assert_eq!(tabs[0].0, "pdh.todos/todos", "Todos first: {tabs:?}");
+        let strip = cx.debug_bounds("todo-strip").expect("the strip");
+        cx.simulate_click(strip.center(), Modifiers::none());
+        paint(cx);
+        h.root.read_with(cx, |r, _| {
+            assert!(r.side_shown());
+            assert_eq!(r.side_chosen().as_deref(), Some("pdh.todos/todos"));
+        });
+        // The page hides it with the prompt; all done hides it too.
+        // (Bounds of cached views outlive a frame here: check the state.)
+        let line = |r: &Root| crate::tasks_page::todo_line(&r.transcript().unwrap().todos);
+        assert_eq!(
+            h.root.read_with(cx, |r, _| line(r)).as_deref(),
+            Some("◐ Running the tests · 1/2 ▸")
+        );
+        h.root.update(cx, |root, cx| root.open_tasks(cx));
+        assert!(
+            !h.root.read_with(cx, |r, _| r.pages_closed()),
+            "no prompt, no strip"
+        );
+        h.root.update(cx, |root, cx| {
+            root.close_tasks(cx);
+            root.apply(Update::Event("s".into(), todos(4, "completed")), cx);
+        });
+        assert_eq!(
+            h.root.read_with(cx, |r, _| line(r)),
+            None,
+            "all done: no strip"
+        );
+    }
+
     #[gpui::test]
     fn main_sessions_and_agents_in_the_sidebar(cx: &mut TestAppContext) {
         let (mut h, cx) = open(cx);
@@ -6338,7 +6520,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn one_side_panel_holds_tasks_the_terminal_and_right_views(cx: &mut TestAppContext) {
+    fn one_side_panel_holds_pipelines_the_terminal_and_right_views(cx: &mut TestAppContext) {
         let (h, cx) = open(cx);
         let view = |seq: u64, plugin: &str, region: &str, title: &str| {
             event(
@@ -6355,7 +6537,12 @@ mod tests {
                 cx,
             );
             root.apply(
-                Update::Event("s".into(), view(2, "pdh.tasks", "global", "Tasks")),
+                Update::Event("s".into(), view(2, "pdh.pipeline", "global", "Pipelines")),
+                cx,
+            );
+            // The task list is a page (ADR 0037), never a tab.
+            root.apply(
+                Update::Event("s".into(), view(3, "pdh.tasks", "global", "Tasks")),
                 cx,
             );
         });
@@ -6364,7 +6551,7 @@ mod tests {
             cx.debug_bounds("side-panel").is_none(),
             "closed until asked"
         );
-        // ◧ opens it on its first tab: Tasks.
+        // ◧ opens it on its first tab: Pipelines.
         click(cx, "toggle-panels");
         paint(cx);
         let side = bounds(cx, "side-panel");
@@ -6374,14 +6561,14 @@ mod tests {
             "right of the session"
         );
         assert!(cx.debug_bounds("global-panel").is_some());
-        // The terminal joins it as a tab, between Tasks and the right views.
+        // The terminal joins it as a tab, between Pipelines and the right views.
         click(cx, "toggle-terminal");
         paint(cx);
         assert!(cx.debug_bounds("terminal-panel").is_some());
         let tabs: Vec<String> = h
             .root
             .read_with(cx, |r, _| r.side_tabs().into_iter().map(|t| t.1).collect());
-        assert_eq!(tabs, ["Tasks", "Terminal", "Cost"]);
+        assert_eq!(tabs, ["Pipelines", "Terminal", "Cost"]);
         click(cx, "side-tab-2");
         paint(cx);
         assert!(cx.debug_bounds("panels").is_some(), "the Cost view");
@@ -6391,17 +6578,12 @@ mod tests {
             Some("x.cost/v"),
             "the tab is remembered"
         );
-        // The Tasks button shows Tasks, and closes the panel from there.
-        let tasks = bounds(cx, "toggle-global");
-        cx.simulate_click(tasks.center(), Modifiers::none());
+        // The sidebar's Tasks opens the centre page; the panel stays.
+        click(cx, "open-tasks");
         paint(cx);
-        assert!(cx.debug_bounds("global-panel").is_some());
-        cx.simulate_click(tasks.center(), Modifiers::none());
-        paint(cx);
-        assert!(!h.root.read_with(cx, |r, _| r.side_shown()));
-        // ✕ closes it too.
-        click(cx, "toggle-panels");
-        paint(cx);
+        assert!(cx.debug_bounds("tasks-page").is_some());
+        assert!(h.root.read_with(cx, |r, _| r.side_shown()));
+        // ✕ closes it.
         click(cx, "side-close");
         paint(cx);
         assert!(!h.root.read_with(cx, |r, _| r.ui.panels_open));

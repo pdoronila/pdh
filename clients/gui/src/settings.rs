@@ -102,6 +102,8 @@ fn provider_fields(id: &str) -> Vec<(&'static str, &'static str, bool)> {
 impl Root {
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.prefs.open = true;
+        self.archive.open = false;
+        self.tasks.open = false;
         self.send(Cmd::SettingsGet);
         cx.notify();
     }

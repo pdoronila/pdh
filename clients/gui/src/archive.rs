@@ -30,6 +30,7 @@ pub(crate) struct ArchiveState {
 impl Root {
     pub(crate) fn open_archive(&mut self, cx: &mut Context<Self>) {
         self.archive.open = true;
+        self.tasks.open = false;
         if self.prefs.open {
             self.close_settings(cx);
         }

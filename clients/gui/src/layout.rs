@@ -152,8 +152,9 @@ impl Root {
 
     // ---- side panel --------------------------------------------------------
 
-    /// The side panel's tabs: (key, title). Tasks and Pipelines, then the
-    /// terminal (once opened), then `right` views. Views are keyed
+    /// The side panel's tabs: (key, title). Pipelines (the task list is
+    /// a centre page, ADR 0037), then the terminal (once opened), then
+    /// `right` views, the session's Todos first. Views are keyed
     /// `plugin/view`.
     pub(crate) fn side_tabs(&self) -> Vec<(String, String)> {
         let mut tabs: Vec<(String, String)> = self
@@ -164,11 +165,13 @@ impl Root {
         if self.ui.terminal_open && self.current.is_some() {
             tabs.push((TERMINAL_TAB.into(), "Terminal".into()));
         }
-        tabs.extend(
-            self.region_views(Region::Right)
-                .into_iter()
-                .map(|(p, v, t)| (format!("{p}/{v}"), t)),
-        );
+        let mut right: Vec<(String, String)> = self
+            .region_views(Region::Right)
+            .into_iter()
+            .map(|(p, v, t)| (format!("{p}/{v}"), t))
+            .collect();
+        right.sort_by_key(|(k, _)| k != crate::tasks_page::TODOS_TAB);
+        tabs.extend(right);
         tabs
     }
 
@@ -197,23 +200,6 @@ impl Root {
         self.ui.panels_open = true;
         self.ui.side_tab = Some(key.to_owned());
         self.save_ui();
-    }
-
-    /// The header's Tasks · Pipelines button: the panel on the task list,
-    /// or closed if a global tab is showing.
-    pub(crate) fn toggle_global(&mut self) {
-        let globals: Vec<String> = self
-            .global_views()
-            .into_iter()
-            .map(|(p, v, _)| format!("{p}/{v}"))
-            .collect();
-        let showing = self.side_shown() && self.side_chosen().is_some_and(|c| globals.contains(&c));
-        if showing {
-            self.ui.panels_open = false;
-            self.save_ui();
-        } else if let Some(first) = globals.first() {
-            self.show_side_tab(first);
-        }
     }
 
     /// The panel: its tabs and the chosen one's body.
@@ -355,7 +341,6 @@ impl Root {
                     ),
                 )
             })
-            .children(self.global_buttons(cx))
             .when(self.current.is_some(), |d| {
                 d.child(
                     icon_button("toggle-terminal", ">_", "Terminal (Cmd-J)")

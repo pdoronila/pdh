@@ -451,34 +451,12 @@ impl Root {
         (bar.into_any_element(), chosen)
     }
 
-    /// The `global` views (the task list, ADR 0022; pipelines, ADR
-    /// 0027), the task list first.
+    /// The `global` views of the side panel (pipelines, ADR 0027). The
+    /// task list (ADR 0022) is not one: it is the Tasks page (ADR 0037).
     pub(crate) fn global_views(&self) -> Vec<(String, String, String)> {
         let mut views = self.region_views(Region::Global);
-        views.sort_by_key(|(p, _, _)| p != "pdh.tasks");
+        views.retain(|(p, _, _)| p != crate::tasks_page::TASKS_PLUGIN);
         views
-    }
-
-    /// The header button for the `global` views in the side panel: their
-    /// titles, which carry their counts ("Tasks 3 · Pipelines 1").
-    pub(crate) fn global_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let views = self.global_views();
-        if views.is_empty() {
-            return Vec::new();
-        }
-        let titles: Vec<&str> = views.iter().map(|(_, _, t)| t.as_str()).collect();
-        let label = titles.join(" · ");
-        let busy = label.chars().any(|c| c.is_ascii_digit());
-        vec![
-            button("toggle-global", &format!("☑ {label}"), theme::accent())
-                .debug_selector(|| "toggle-global".into())
-                .when(!busy, |b| b.text_color(theme::dim()))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_global();
-                    cx.notify();
-                }))
-                .into_any_element(),
-        ]
     }
 
     /// `bottom` views under the transcript, as tabs.

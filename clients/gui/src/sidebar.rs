@@ -1,7 +1,7 @@
-//! The sidebar (ADR 0023): ◆ Main (the main session) on top, then two
-//! sections that fold: Sessions (subagents nested under their parents,
-//! activity, unread marks, workspace and age; hover to rename and delete,
-//! ✕ asks "Delete?" first) and Agents (everything working now, with what it
+//! The sidebar (ADR 0023): ◆ Main (the main session) on top, the Archive
+//! and Tasks page buttons (ADR 0036, 0037), then two sections that fold:
+//! Sessions (subagents nested under their parents, activity, unread marks,
+//! workspace and age; hover to rename and delete, ✕ asks "Delete?" first) and Agents (everything working now, with what it
 //! is doing, and what finished in the last 10 minutes).
 
 use chrono::Utc;
@@ -55,21 +55,6 @@ impl Root {
         for s in listed {
             sessions_box = sessions_box.child(self.row(s, cx));
         }
-        // Archived sessions (ADR 0036) are a page away.
-        sessions_box = sessions_box.child(
-            div()
-                .id("open-archive")
-                .debug_selector(|| "open-archive".into())
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .text_xs()
-                .text_color(theme::dim())
-                .hover(|s| s.bg(theme::raised()).text_color(theme::fg()))
-                .child("⊟ Archive")
-                .on_click(cx.listener(|this, _, _, cx| this.open_archive(cx))),
-        );
         let mut agents_box = div()
             .id("agents-list")
             .debug_selector(|| "agents-list".into())
@@ -102,6 +87,7 @@ impl Root {
             .p_2()
             .bg(theme::surface())
             .child(self.main_row(cx))
+            .child(self.page_buttons(cx))
             .child(self.section_header(
                 "sessions",
                 "Sessions",
@@ -120,6 +106,50 @@ impl Root {
                 cx,
             ))
             .when(agents_open, |d| d.child(agents_box))
+    }
+
+    /// Under Main: the Archive (ADR 0036) and Tasks (ADR 0037) pages, one
+    /// small button each; Tasks carries the list's count ("Tasks 3").
+    fn page_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = self.tasks_title();
+        let busy = title.chars().any(|c| c.is_ascii_digit());
+        let small = |id: &'static str, label: String, on: bool, busy: bool| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .text_color(if busy { theme::accent() } else { theme::dim() })
+                .when(on, |d| d.bg(theme::raised()).text_color(theme::fg()))
+                .hover(|s| s.bg(theme::raised()).text_color(theme::fg()))
+                .child(label)
+        };
+        div()
+            .debug_selector(|| "page-buttons".into())
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_1()
+            .py_1()
+            .child(
+                small("open-archive", "⊟ Archive".into(), self.archive.open, false).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.open_archive(cx);
+                        this.focus_root(window);
+                    }),
+                ),
+            )
+            .child(
+                small("open-tasks", format!("☑ {title}"), self.tasks.open, busy).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.open_tasks(cx);
+                        this.focus_root(window);
+                    }),
+                ),
+            )
     }
 
     /// The main session's id, once the session list has it.
