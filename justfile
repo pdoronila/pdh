@@ -10,6 +10,21 @@ test:
     cd plugins && cargo test -q --target "$(rustc -vV | sed -n 's/host: //p')" -p tool-fs -p tool-shell -p loop-react -p prompt-project-rules -p context -p tool-edit -p tool-search -p tool-diagnostics -p tool-git -p web-fetch -p web-fetch-jina -p web-fetch-firecrawl -p web-core -p web-search -p web-search-tavily -p web-search-exa -p web-search-firecrawl -p model-bedrock -p commands-core -p compactor -p prompt-assembler -p skills -p hooks -p session-store -p router -p budget-ledger -p otel-exporter -p pdh-guest -p tool-ui -p trajectory -p memory -p plan -p todos -p codemax-guard -p code-mode
     @just sweep
 
+# One-time setup: checks every tool (and installs what it can). Idempotent.
+[doc("Check and install the tools developing PDH needs (macOS; idempotent)")]
+init:
+    bash scripts/init.sh
+
+# Release tarballs in dist/ (macOS; see docs/releasing.md).
+[doc("Build the macOS release tarballs into dist/ (`just release [version]`)")]
+release version="":
+    bash scripts/release.sh {{version}}
+
+# Documented stub: prints the `gh release create` it would run (CI should own this).
+[doc("Show the `gh release create` command; publishes nothing")]
+release-publish version="":
+    bash scripts/release.sh --print-publish {{version}}
+
 lint:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets -- -D warnings

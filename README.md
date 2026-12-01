@@ -95,21 +95,6 @@ developed through its own self-hosting loop.
   (ADR 0031).
 - Spend summary in the GUI header, and `pdh codemax stats` for codemax handbacks.
 
-## Requirements and build
-
-- macOS on Apple silicon comes first. Linux builds in CI. There is no Windows support.
-- Rust from `rust-toolchain.toml`: a pinned channel with rustfmt, clippy and the `wasm32-wasip2`
-  target. `rustup` installs it on first use.
-- [`just`](https://github.com/casey/just) for the recipes in `justfile`.
-
-```sh
-just plugins                 # build all WASM and process plugins into ./plugins-dist
-cargo build -p pdh-daemon    # the `pdh` binary
-cargo build -p pdh-tui       # the TUI
-cargo build -p pdh-gui       # the native client (macOS)
-just build                   # all of the above (or: just build gui|tui|daemon|plugins)
-```
-
 ## Quick start
 
 To try it without an API key, run the agent on the sample repo with the scripted mock model:
@@ -134,15 +119,60 @@ top of a profile, for example `--patch profiles/patches/sandbox-apple.toml`.
 `pdh --safe <command>` loads only built-in plugins. `pdh daemon [stop|status]` and
 `pdh daemon info` manage the daemon.
 
-## Development
+## For Development
+
+macOS is the supported development platform for now: Apple silicon first, Intel via the universal
+build. The workspace also compiles on Linux (CI does), but `just init` and `just release` do not
+support either Linux or Windows yet.
+
+Prerequisites:
+
+- macOS with the Xcode Command Line Tools (`xcode-select --install`). Building the GUI needs full
+  Xcode, because it compiles its shaders with `xcrun metal`; on Xcode 16+ also
+  `xcodebuild -downloadComponent MetalToolchain`. The daemon, the TUI and the CLI build without it.
+- Rust through [`rustup`](https://rustup.rs). `rust-toolchain.toml` pins the channel, its components
+  (rustfmt, clippy) and the `wasm32-wasip2` target; rustup installs them on first use.
+- [`just`](https://github.com/casey/just) and [`cargo-nextest`](https://nexte.st) for the recipes
+  and the tests.
+- Zig 0.15 for the GUI's and the TUI's terminal (pdh-vt builds libghostty-vt with it), plus
+  `python3`, `jq`, `git` and `curl`.
+- wasi-sdk 24.0, which `scripts/wasi-sdk.sh` fetches once into `$PDH_HOME/toolchains`
+  (`just plugins` and `just test` run it for you).
 
 ```sh
-cargo check --workspace
-cargo nextest run --workspace
-cargo clippy --workspace -- -D warnings
-just test                    # also runs the plugin crates' tests
-just lint                    # fmt check and clippy, for the workspace and plugins/
+just init                    # checks all of the above and installs what it can; idempotent
 ```
+
+Builds:
+
+```sh
+just plugins                 # build all WASM and process plugins into ./plugins-dist
+cargo build -p pdh-daemon    # the `pdh` binary
+cargo build -p pdh-tui       # the TUI
+cargo build -p pdh-gui       # the native client (macOS)
+just build                   # all of the above (or: just build gui|tui|daemon|plugins)
+```
+
+Running:
+
+```sh
+pdh daemon status            # clients (the GUI, the TUI, pdh run) start the daemon on demand
+just gui                     # build and start the native client
+pdh tui                      # the TUI (cargo build -p pdh-tui first)
+pdh run --profile coding --workspace <repo> "..."   # the CLI, without a client
+```
+
+Tests and checks:
+
+```sh
+just test                    # the workspace and the plugin crates (cargo nextest)
+just lint                    # fmt check and clippy, for the workspace and plugins/
+cargo nextest run -p <crate> # one crate
+cargo check --workspace
+```
+
+Releases are `just release`, which packs `dist/pdh-<version>-macos-<arch>.tar.gz` and a universal
+one; `docs/releasing.md` covers what they contain, how to verify them and what CI still has to do.
 
 - `cargo pdh new-plugin <name> --world <tool|model|policy|loop|ui|prompt|command|service>-plugin`
   creates a plugin from the templates in `crates/pdh-templates`.
@@ -173,13 +203,14 @@ just lint                    # fmt check and clippy, for the workspace and plugi
 | `skills/` | `pdh-plugin-authoring` (generated) and `pdh-self-hosting` |
 | `docs/` | The design doc and the ADRs |
 | `xtask/` | `cargo pdh` (`new-plugin`, `gen-skill`) |
-| `scripts/` | Build helpers: WASI SDK setup, target sweeping (and its test) |
+| `scripts/` | Build helpers: `just init`, `just release`, WASI SDK setup, target sweeping (and its test) |
 
 ## Docs
 
 - `docs/design.md`: the architecture (kernel, plugin model, WIT interfaces, observability, daemon
   protocol, self-extension, providers).
-- `docs/adr/`: the decisions, 0001 to 0034.
+- `docs/adr/`: the decisions, 0001 to 0039.
+- `docs/releasing.md`: how a release is built, what the tarballs contain, how to verify them.
 - `ROADMAP.md`: what comes next, the software factory.
 - `CLAUDE.md`: the project rules and commands that agents follow.
 - `skills/pdh-plugin-authoring/SKILL.md`: how to write a plugin.

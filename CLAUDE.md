@@ -25,6 +25,8 @@ Read docs/design.md before changing architecture. Decisions live in docs/adr/.
 - cargo nextest run --workspace
 - cargo clippy --workspace -- -D warnings
 - just plugins   # build all wasm plugins into ./plugins-dist
+- just init      # check (and install what it can) every tool developing PDH needs; macOS, idempotent
+- just release [version]   # macOS release tarballs + sha256 into dist/ (docs/releasing.md)
 - just dev       # run daemon with the dev profile
 - pdh daemon [stop|status]   # clients start it on demand; state in $PDH_HOME/run
 - pdh tui                    # the TUI (cargo build -p pdh-tui first)
