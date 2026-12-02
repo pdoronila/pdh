@@ -648,11 +648,17 @@ async fn stages_run_in_order_with_templates_conditions_and_a_gate() {
             "pipeline.run.finished",
         ]
     );
-    // Other sessions' views see the run.
-    let shared: Value = serde_json::from_str(
-        &std::fs::read_to_string(w.home.join("pipeline-runs").join(format!("{run}.json"))).unwrap(),
-    )
-    .unwrap();
+    // Other sessions' views see the run. The summary is rewritten just after
+    // `pipeline.run.finished` is logged, so give it a moment.
+    let path = w.home.join("pipeline-runs").join(format!("{run}.json"));
+    let mut shared = Value::Null;
+    for _ in 0..100 {
+        shared = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        if shared["status"] != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert_eq!(
         (shared["status"].as_str(), shared["session"].as_str()),
         (Some("ok"), Some("host"))
