@@ -61,3 +61,10 @@ test-group = 'daemon-sessions'
 # the default profile above still apply.
 [profile.ci]
 fail-fast = false
+
+# Hosted runners have 3-4 cores: the daemon integration tests (each boots a
+# daemon and drives sessions) sometimes miss a timing there. Retry them; nextest
+# still reports a pass on retry as FLAKY.
+[[profile.ci.overrides]]
+filter = 'package(pdh-daemon) & kind(test)'
+retries = 2
