@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "budget-ledger"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -86,7 +86,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "cap-probe"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "catalog"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pdh-catalog",
  "pdh-guest",
@@ -120,7 +120,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "code-mode"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rquickjs",
  "serde_json",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "codemax-guard"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pdh-codemax",
  "pdh-review",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "commands-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "compactor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "context"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "cost-panel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "echo-tool"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "hooks"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -715,7 +715,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "loop-react"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -774,7 +774,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "memory"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -788,7 +788,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "model-anthropic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pdh-guest",
  "serde_json",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "model-bedrock"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crc32fast",
  "hmac",
@@ -809,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "model-mock"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "model-openai-compat"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pdh-guest",
  "serde_json",
@@ -857,7 +857,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "otel-exporter"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pdh-guest",
  "pdh-otel",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-catalog"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "toml",
@@ -898,14 +898,14 @@ dependencies = [
 
 [[package]]
 name = "pdh-codemax"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "pdh-guest"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wasip3",
@@ -914,14 +914,14 @@ dependencies = [
 
 [[package]]
 name = "pdh-otel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "pdh-review"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
 ]
@@ -1046,7 +1046,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "plan"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -1054,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "policy-basic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -1096,7 +1096,7 @@ dependencies = [
 
 [[package]]
 name = "prompt-assembler"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "prompt-base"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -1112,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "prompt-project-rules"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -1196,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "router"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -1373,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "session-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -1404,7 +1404,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "skills"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -1593,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "todos"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -1640,7 +1640,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tool-diagnostics"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -1648,7 +1648,7 @@ dependencies = [
 
 [[package]]
 name = "tool-edit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pdh-guest",
  "serde_json",
@@ -1657,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "tool-fs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pdh-guest",
  "serde_json",
@@ -1666,7 +1666,7 @@ dependencies = [
 
 [[package]]
 name = "tool-git"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pdh-guest",
  "serde_json",
@@ -1675,7 +1675,7 @@ dependencies = [
 
 [[package]]
 name = "tool-search"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pdh-guest",
  "serde_json",
@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "tool-shell"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -1692,7 +1692,7 @@ dependencies = [
 
 [[package]]
 name = "tool-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -1700,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "trajectory"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wit-bindgen",
@@ -1852,7 +1852,7 @@ dependencies = [
 
 [[package]]
 name = "web-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1860,7 +1860,7 @@ dependencies = [
 
 [[package]]
 name = "web-fetch"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dom_smoothie",
  "htmd",
@@ -1874,7 +1874,7 @@ dependencies = [
 
 [[package]]
 name = "web-fetch-firecrawl"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pdh-guest",
  "serde_json",
@@ -1884,7 +1884,7 @@ dependencies = [
 
 [[package]]
 name = "web-fetch-jina"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pdh-guest",
  "serde_json",
@@ -1894,7 +1894,7 @@ dependencies = [
 
 [[package]]
 name = "web-search"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "web-core",
@@ -1903,7 +1903,7 @@ dependencies = [
 
 [[package]]
 name = "web-search-exa"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pdh-guest",
  "serde_json",
@@ -1913,7 +1913,7 @@ dependencies = [
 
 [[package]]
 name = "web-search-firecrawl"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pdh-guest",
  "serde_json",
@@ -1923,7 +1923,7 @@ dependencies = [
 
 [[package]]
 name = "web-search-tavily"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pdh-guest",
  "serde_json",

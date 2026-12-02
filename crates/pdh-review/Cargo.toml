@@ -2,7 +2,7 @@
 name = "pdh-review"
 # Plain values (no workspace inheritance): the WASM plugins, a separate
 # workspace, depend on this crate by path too.
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "A reviewer's verdict: parsing the JSON block and summing up its findings"

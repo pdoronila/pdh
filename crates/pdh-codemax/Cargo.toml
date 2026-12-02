@@ -2,7 +2,7 @@
 name = "pdh-codemax"
 # Plain values (no workspace inheritance): the codemax guard, a WASM plugin
 # in a separate workspace, depends on this crate by path too.
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Codemax's handback ledger (ADR 0029): summed per implement model, and printed"
