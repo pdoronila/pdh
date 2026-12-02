@@ -4,7 +4,7 @@ name = "pdh-review"
 # workspace, depend on this crate by path too.
 version = "0.1.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 description = "A reviewer's verdict: parsing the JSON block and summing up its findings"
 
 [dependencies]

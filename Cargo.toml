@@ -7,7 +7,7 @@ exclude = ["plugins"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97"  # wasmtime 50
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1"
