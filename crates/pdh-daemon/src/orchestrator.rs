@@ -251,6 +251,14 @@ const MAX_ROWS: usize = 40;
 const ASKED_MAX: usize = 600;
 const ANSWERED_MAX: usize = 2500;
 
+/// Whether `sessions.read` returns the turns uncut: always for plugins
+/// (`sessions@1`; the pipeline takes a stage's answer, verdict at the end,
+/// from it, and plugins have no model context to save), for the model only
+/// with `full: true`.
+fn read_full(input: &Value, caller: Caller) -> bool {
+    caller == Caller::Plugin || input["full"] == true
+}
+
 /// `sessions.read`'s turns with long texts cut, unless `full`.
 fn cut_read(value: Value, full: bool) -> Value {
     if full {
@@ -434,7 +442,7 @@ impl Tools {
             "sessions.read" => {
                 let id = text("id").ok_or("needs `id`")?;
                 let turns = input["turns"].as_u64().unwrap_or(1).clamp(1, 10) as usize;
-                let full = input["full"] == true;
+                let full = read_full(input, caller);
                 daemon.read(&id, turns).map(|value| cut_read(value, full))
             }
             "sessions.wait" => {
@@ -562,7 +570,7 @@ impl ServiceObj for SessionsService {
 mod tests {
     use serde_json::json;
 
-    use super::{ASKED_MAX, Caller, MAX_ROWS, cut_read, list_rows, start_spec};
+    use super::{ASKED_MAX, Caller, MAX_ROWS, cut_read, list_rows, read_full, start_spec};
 
     #[test]
     fn the_model_tool_refuses_plugin_only_start_inputs() {
@@ -786,5 +794,17 @@ mod tests {
                 .unwrap_or_default()
                 .starts_with('é')
         );
+    }
+
+    #[test]
+    fn sessions_read_is_cut_for_the_model_only() {
+        assert!(!read_full(&json!({ "id": "x" }), Caller::Model));
+        assert!(read_full(&json!({ "id": "x", "full": true }), Caller::Model));
+        // Plugins (the pipeline reads a stage's verdict at the end of its
+        // answer) always get the whole text.
+        assert!(read_full(&json!({ "id": "x" }), Caller::Plugin));
+        let long = json!([{ "asked": "a", "answered": format!("{}{{\"verdict\": \"approve\"}}", "x".repeat(5000)) }]);
+        let read = cut_read(long.clone(), read_full(&json!({ "id": "x" }), Caller::Plugin));
+        assert_eq!(read, long);
     }
 }
