@@ -314,7 +314,11 @@ pub fn compose(
     if let Some(u) = &user {
         context_limits(&mut effective, &u.context_limits);
         skills_allow(&mut effective, &u.skills.allow);
-        if !settings.child.as_ref().is_some_and(|c| c.no_global_step_limit) {
+        if !settings
+            .child
+            .as_ref()
+            .is_some_and(|c| c.no_global_step_limit)
+        {
             global_agent_step_limit(&mut effective, u.agent_step_limit);
         }
     }

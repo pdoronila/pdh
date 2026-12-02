@@ -1511,13 +1511,7 @@ impl Shared {
             .clone();
         // The global host has no repo to put first.
         let repo = if self.global { None } else { self.repo() };
-        tree_full(
-            tasks,
-            self.factory,
-            repo.as_deref(),
-            &forms,
-            Utc::now(),
-        )
+        tree_full(tasks, self.factory, repo.as_deref(), &forms, Utc::now())
     }
 
     /// Opens (`Some`) or closes a todo's form, and redraws.
@@ -2294,9 +2288,15 @@ fn transition(todo: &Task, action: &str) -> Result<(), String> {
         ("reopen", Status::Proposed) => Err(format!("`{id}` is already open")),
         (
             "done" | "deny" | "reopen",
-            Status::Proposed | Status::Accepted | Status::Researching | Status::Done | Status::Denied,
+            Status::Proposed
+            | Status::Accepted
+            | Status::Researching
+            | Status::Done
+            | Status::Denied,
         ) => Ok(()),
-        (_, status) => Err(format!("`{id}` is {status:?}: not a todo state for `{action}`")),
+        (_, status) => Err(format!(
+            "`{id}` is {status:?}: not a todo state for `{action}`"
+        )),
     }
 }
 

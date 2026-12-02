@@ -597,7 +597,11 @@ async fn agents_manage_todos_done_edit_delete_and_reopen() {
     assert_eq!(store.get("todo-p").unwrap().title, "Still open");
     // A non-string prompt is not an edit either: nothing to change.
     assert_eq!(results[17]["is_error"], true, "{}", results[17]);
-    assert!(msg(results[17]).contains("nothing to change"), "{}", results[17]);
+    assert!(
+        msg(results[17]).contains("nothing to change"),
+        "{}",
+        results[17]
+    );
     assert_eq!(store.get("todo-d").unwrap().status, Status::Done);
 
     let m = store.get("todo-m").unwrap();
@@ -791,7 +795,12 @@ async fn an_accepted_todo_is_locked_while_its_session_is_alive() {
         .filter(|e| e.topic == "session.tool_result")
         .map(|e| &e.payload)
         .collect();
-    let msg = |r: &Value| r["output"]["message"].as_str().unwrap_or_default().to_owned();
+    let msg = |r: &Value| {
+        r["output"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
     for r in &results[..3] {
         assert_eq!(r["is_error"], true, "{r}");
         assert!(msg(r).contains(&format!("locked by session {id}")), "{r}");

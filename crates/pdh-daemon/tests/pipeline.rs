@@ -550,10 +550,16 @@ async fn a_run_from_the_global_form_is_hosted_by_a_new_session_whose_gate_asks()
         })
         .await
         .unwrap();
-    let run = out["run"].as_str().unwrap_or_else(|| panic!("{out}")).to_owned();
+    let run = out["run"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{out}"))
+        .to_owned();
     let host = out["session"].as_str().unwrap().to_owned();
     assert_ne!(host, global, "not the global host");
-    assert!(out["note"].as_str().unwrap().contains("new session"), "{out}");
+    assert!(
+        out["note"].as_str().unwrap().contains("new session"),
+        "{out}"
+    );
 
     // An ordinary, visible, top-level session of yours.
     let listed = client.call(proto::SessionList {}).await.unwrap();

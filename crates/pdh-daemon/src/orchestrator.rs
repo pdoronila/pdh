@@ -799,12 +799,18 @@ mod tests {
     #[test]
     fn sessions_read_is_cut_for_the_model_only() {
         assert!(!read_full(&json!({ "id": "x" }), Caller::Model));
-        assert!(read_full(&json!({ "id": "x", "full": true }), Caller::Model));
+        assert!(read_full(
+            &json!({ "id": "x", "full": true }),
+            Caller::Model
+        ));
         // Plugins (the pipeline reads a stage's verdict at the end of its
         // answer) always get the whole text.
         assert!(read_full(&json!({ "id": "x" }), Caller::Plugin));
         let long = json!([{ "asked": "a", "answered": format!("{}{{\"verdict\": \"approve\"}}", "x".repeat(5000)) }]);
-        let read = cut_read(long.clone(), read_full(&json!({ "id": "x" }), Caller::Plugin));
+        let read = cut_read(
+            long.clone(),
+            read_full(&json!({ "id": "x" }), Caller::Plugin),
+        );
         assert_eq!(read, long);
     }
 }

@@ -12,8 +12,8 @@ use pdh_log::SessionId;
 use pdh_protocol as proto;
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::sessions::{read_note, uuid_of};
 use super::Sessions;
+use super::sessions::{read_note, uuid_of};
 use crate::DaemonError;
 
 impl Sessions {

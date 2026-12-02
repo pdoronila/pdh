@@ -1125,8 +1125,11 @@ mod tests {
         let child = home.join("sessions/c");
         std::fs::create_dir_all(&child).unwrap();
         write_child(&child, home, &spec).unwrap();
-        let no_subagent =
-            |p: &Profile| !p.plugins.iter().any(|e| e.native.as_deref() == Some("subagent"));
+        let no_subagent = |p: &Profile| {
+            !p.plugins
+                .iter()
+                .any(|e| e.native.as_deref() == Some("subagent"))
+        };
         let steps = |p: &Profile| p.entry("loop").unwrap().config["max_steps"].clone();
         let written = Profile::read(&child.join("profile.toml")).unwrap();
         assert!(no_subagent(&written));

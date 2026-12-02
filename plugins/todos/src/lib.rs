@@ -200,8 +200,9 @@ pub fn changed(last: &mut String, todos: &[Todo]) -> Option<String> {
     if *last == text {
         return None;
     }
-    let payload = json!({ "plugin": ID, "view": VIEW, "tree": node, "region": "main", "title": TAB_TITLE })
-        .to_string();
+    let payload =
+        json!({ "plugin": ID, "view": VIEW, "tree": node, "region": "main", "title": TAB_TITLE })
+            .to_string();
     *last = text;
     Some(payload)
 }
