@@ -114,7 +114,7 @@ async fn mcp_tools_work_through_the_bridge() {
             .spawn()
             .unwrap(),
     );
-    for _ in 0..100 {
+    for _ in 0..600 {
         if port_file.exists() {
             break;
         }

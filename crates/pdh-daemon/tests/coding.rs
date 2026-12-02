@@ -351,7 +351,7 @@ const HOOKS: &str = r#"
 slot = "hooks"
 native = "hooks"
 config = { hooks = [
-  { name = "cargo-check", on = "after_edit", paths = ["**/*.rs"], command = "cargo check --quiet --message-format short 2>&1 | grep -E '^[a-z/_.]+:[0-9]+:[0-9]+: error' ; exit 0", mode = "annotate" },
+  { name = "cargo-check", on = "after_edit", paths = ["**/*.rs"], command = "cargo check --quiet --color never --message-format short 2>&1 | grep -E '^[a-z/_.]+:[0-9]+:[0-9]+: error' ; exit 0", mode = "annotate" },
   { name = "no-status", on = "before_tool", tools = ["git.status"], command = "echo 'status is off-limits'; exit 3", mode = "block" },
   { name = "turn-summary", on = "end_of_turn", command = "echo files: $(git status --porcelain | wc -l | tr -d ' ')", mode = "annotate" },
 ] }

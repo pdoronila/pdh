@@ -5,11 +5,9 @@ on:
     branches: [main]
   pull_request:
 
-# No CARGO_TERM_COLOR=always: tests run `cargo check` through hooks and parse
-# its plain output (coding::hooks_annotate_block_and_note), which colour breaks.
 env:
-  # Run every test and report all failures, not just the first.
-  NEXTEST_NO_FAIL_FAST: "1"
+  # .config/nextest.toml [profile.ci]: no fail-fast, all failures reported.
+  NEXTEST_PROFILE: ci
 
 jobs:
   ci:

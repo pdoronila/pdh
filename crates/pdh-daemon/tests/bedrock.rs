@@ -38,7 +38,7 @@ pub fn fake_bedrock(dir: &Path, script: Value) -> (Killed, String, std::path::Pa
             .spawn()
             .unwrap(),
     );
-    for _ in 0..100 {
+    for _ in 0..600 {
         if port_file.exists() {
             break;
         }

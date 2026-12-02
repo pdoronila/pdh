@@ -56,3 +56,8 @@ max-threads = 4
 [[profile.default.overrides]]
 filter = 'package(pdh-daemon) & kind(test)'
 test-group = 'daemon-sessions'
+
+# CI (NEXTEST_PROFILE=ci): run every test and report all failures. Overrides of
+# the default profile above still apply.
+[profile.ci]
+fail-fast = false
