@@ -5,8 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+# No CARGO_TERM_COLOR=always: tests run `cargo check` through hooks and parse
+# its plain output (coding::hooks_annotate_block_and_note), which colour breaks.
 env:
-  CARGO_TERM_COLOR: always
+  # Run every test and report all failures, not just the first.
+  NEXTEST_NO_FAIL_FAST: "1"
 
 jobs:
   ci:
@@ -40,6 +43,19 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest,just
+      # Tests commit and merge in scratch repos; runners have no git identity.
+      - name: Git identity for tests
+        run: |
+          git config --global user.name "PDH CI"
+          git config --global user.email "ci@pdh.invalid"
+      # search.grep and search.files run ripgrep, which the runners lack.
+      - name: Install ripgrep
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install ripgrep
+          else
+            sudo apt-get update -q && sudo apt-get install -y -q ripgrep
+          fi
       - run: just check
       - run: just test
       - run: just lint
