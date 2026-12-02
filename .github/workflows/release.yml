@@ -88,6 +88,10 @@ jobs:
   build:
     needs: prepare
     runs-on: macos-latest
+    env:
+      # Zig 0.15.2 cannot link against the macOS 26.5 SDK of the default Xcode
+      # (26.6 on macos-26-arm64): undefined libSystem symbols. Pin Xcode 26.1.1.
+      DEVELOPER_DIR: /Applications/Xcode_26.1.1.app/Contents/Developer
     outputs:
       signed: ${{ steps.signing.outputs.signed }}
       notarized: ${{ steps.signing.outputs.notarized }}

@@ -6,6 +6,7 @@
 
 #[cfg(target_os = "macos")]
 mod activity;
+#[cfg(target_os = "macos")]
 mod archive;
 #[cfg(target_os = "macos")]
 mod bridge;
@@ -43,6 +44,7 @@ mod theme;
 mod transcript;
 #[cfg(target_os = "macos")]
 mod window;
+#[cfg(target_os = "macos")]
 mod workspace_dialog;
 
 #[cfg(target_os = "macos")]
