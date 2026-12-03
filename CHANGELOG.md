@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-03
+
+workspace 0.2.1
+
+- GUI: the Archive and New workspace dialog modules are macOS-only like the rest of the GUI, so `pdh-gui` compiles on Linux again (CI). (workspace)
+
 ## 2026-12-02
 
 workspace 0.2.0, pdh-codemax 0.1.1, pdh-review 0.1.1, plugins-workspace 0.1.1
