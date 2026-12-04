@@ -48,23 +48,30 @@ pub struct SettingsState {
     pub models_open: Option<String>,
     /// Codemax's per-signal thresholds are shown.
     pub codemax_advanced: bool,
+    /// Model rows the custom-provider editor shows.
+    pub custom_rows: usize,
+}
+
+/// The credential presets of web search and fetch (their own section).
+const WEB_PROVIDERS: [&str; 4] = ["tavily", "exa", "jina", "firecrawl"];
+
+/// `Work Router!` → `work-router`, as the daemon names a custom provider.
+fn custom_slug(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').to_owned()
 }
 
 /// The fields each provider card has: `(key, env or general key, label,
 /// secret)`.
 fn provider_fields(id: &str) -> Vec<(&'static str, &'static str, bool)> {
     match id {
-        "bedrock" => vec![
-            ("AWS_ACCESS_KEY_ID", "Access key ID", true),
-            ("AWS_SECRET_ACCESS_KEY", "Secret access key", true),
-            (
-                "AWS_SESSION_TOKEN",
-                "Session token (temporary keys only)",
-                true,
-            ),
-            ("aws.region", "Region (e.g. us-east-1)", false),
-            ("aws.profile", "or an AWS profile from ~/.aws", false),
-        ],
         "local" => vec![
             (
                 "local.base_url",
@@ -87,7 +94,28 @@ fn provider_fields(id: &str) -> Vec<(&'static str, &'static str, bool)> {
                 true,
             ),
         ],
-        "openrouter" => vec![("OPENROUTER_API_KEY", "API key", true)],
+        "local-anthropic" => vec![
+            (
+                "local_anthropic.base_url",
+                "Server address (e.g. http://127.0.0.1:8080, with or without /v1)",
+                false,
+            ),
+            (
+                "local_anthropic.model",
+                "Model id (Models lists what the server has)",
+                false,
+            ),
+            (
+                "local_anthropic.context_window",
+                "Context window in tokens (e.g. 128000)",
+                false,
+            ),
+            (
+                "ANTHROPIC_LOCAL_API_KEY",
+                "API key (if the server asks for one)",
+                true,
+            ),
+        ],
         "commandcode" => vec![("COMMAND_CODE_API_KEY", "Provider API key", true)],
         "anthropic" => vec![("ANTHROPIC_API_KEY", "Console API key", true)],
         "anthropic-oauth" => vec![(
@@ -685,66 +713,335 @@ impl Root {
             );
             col = col.child(c.children(list));
         }
-        // Every other key: search, fetch, GitHub, …
+        col = col.child(self.custom_providers_card(page, cx));
+        let web_shown = crate::WEB_ENABLED && page["web"] != "compiled-out";
+        let is_web = |k: &Value| {
+            k["provider"]
+                .as_str()
+                .is_some_and(|p| WEB_PROVIDERS.contains(&p))
+        };
+        let creds = page["credentials"].as_array().cloned().unwrap_or_default();
+        if web_shown {
+            let on = page["web"] != false;
+            let mut web = card("Web search & fetch").child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        toggle("web", on, true).on_click(cx.listener(move |this, _, _, cx| {
+                            this.send(Cmd::SettingsGeneral(json!({ "web": !on })));
+                            cx.notify();
+                        })),
+                    )
+                    .child(dim(if on {
+                        "New sessions can search and fetch the web."
+                    } else {
+                        "Off: new sessions have no web search or fetch."
+                    })),
+            );
+            for k in creds.iter().filter(|k| is_web(k)) {
+                web = web.child(self.key_row(k, cx));
+            }
+            col = col.child(web);
+        }
+        // Every other key: GitHub, …
         let mut others = card("Other keys");
-        for k in page["credentials"].as_array().cloned().unwrap_or_default() {
-            let env = k["env"].as_str().unwrap_or_default().to_owned();
-            if provider_envs.contains(&env) {
+        for k in creds.iter().filter(|k| !is_web(k)) {
+            let env = k["env"].as_str().unwrap_or_default();
+            if provider_envs.iter().any(|e| e == env) {
                 continue;
             }
-            let stored = k["stored"] == true;
-            let field = self.field(&format!("key:{env}"), &env, true, cx);
-            let (save, remove) = (env.clone(), env.clone());
-            others = others.child(
+            others = others.child(self.key_row(k, cx));
+        }
+        col.child(others).into_any_element()
+    }
+
+    /// One saved-or-not key of the credential list: its field, Save and
+    /// Remove.
+    fn key_row(&mut self, k: &Value, cx: &mut Context<Self>) -> gpui::Div {
+        let env = k["env"].as_str().unwrap_or_default().to_owned();
+        let stored = k["stored"] == true;
+        let field = self.field(&format!("key:{env}"), &env, true, cx);
+        let (save, remove) = (env.clone(), env.clone());
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(line(&format!(
+                "{} · {}{}",
+                k["provider"].as_str().unwrap_or_default(),
+                env,
+                if stored { " · ✓ saved" } else { "" }
+            )))
+            .child(dim(k["help"].as_str().unwrap_or_default()))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(div().flex_1().child(input_box(field)))
+                    .child(
+                        button(&format!("save-key-{env}"), "Save", theme::accent()).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(v) = this.take_field(&format!("key:{save}"), cx) {
+                                    this.send(Cmd::SettingsCredential(proto::SettingsCredential {
+                                        name: save.clone(),
+                                        value: Some(v),
+                                    }));
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .when(stored, |d| {
+                        d.child(
+                            button(&format!("remove-key-{env}"), "Remove", theme::red()).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.send(Cmd::SettingsCredential(proto::SettingsCredential {
+                                        name: remove.clone(),
+                                        value: None,
+                                    }));
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    }),
+            )
+    }
+
+    /// What `key`'s field holds, kept in the field.
+    fn peek_field(&self, key: &str, cx: &Context<Self>) -> String {
+        self.prefs
+            .inputs
+            .get(key)
+            .map(|i| i.read(cx).text().trim().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// The custom provider the editor describes (key not included).
+    fn custom_request(&self, cx: &Context<Self>) -> proto::SettingsCustomProvider {
+        let models = (0..self.prefs.custom_rows)
+            .map(|i| {
+                json!({ "id": self.peek_field(&format!("cp:model-id:{i}"), cx),
+                        "name": self.peek_field(&format!("cp:model-name:{i}"), cx) })
+            })
+            .filter(|m| m["id"] != "")
+            .collect();
+        proto::SettingsCustomProvider {
+            name: self.peek_field("cp:name", cx),
+            base_url: self.peek_field("cp:base_url", cx),
+            models,
+            context_window: self
+                .peek_field("cp:context", cx)
+                .replace(['_', ','], "")
+                .parse()
+                .ok(),
+            api_key: None,
+            remove: false,
+        }
+    }
+
+    /// Custom providers, Save, Test and Remove act on the one the editor
+    /// holds; the list above it loads one into the editor.
+    pub(crate) fn custom_save(&mut self, cx: &mut Context<Self>) {
+        let mut req = self.custom_request(cx);
+        if req.name.is_empty() || req.base_url.is_empty() {
+            self.note = Some("A custom provider needs a name and a base URL".into());
+            cx.notify();
+            return;
+        }
+        req.api_key = self.take_field("cp:key", cx);
+        self.send(Cmd::SettingsCustomProvider(req));
+        self.status = "saved".into();
+        cx.notify();
+    }
+
+    pub(crate) fn custom_remove(&mut self, cx: &mut Context<Self>) {
+        let mut req = self.custom_request(cx);
+        if req.name.is_empty() {
+            return;
+        }
+        req.remove = true;
+        self.send(Cmd::SettingsCustomProvider(req));
+        self.custom_load(None, cx);
+    }
+
+    pub(crate) fn custom_test(&mut self, cx: &mut Context<Self>) {
+        let slot = custom_slug(&self.peek_field("cp:name", cx));
+        if slot.is_empty() {
+            return;
+        }
+        let provider = format!("custom:{slot}");
+        self.prefs
+            .results
+            .insert(format!("test:{provider}"), json!({ "pending": true }));
+        self.send(Cmd::SettingsTest(provider));
+        cx.notify();
+    }
+
+    /// Fills the editor from a saved provider (`None`: empties it).
+    pub(crate) fn custom_load(&mut self, saved: Option<&Value>, cx: &mut Context<Self>) {
+        let models = saved
+            .and_then(|s| s["models"].as_array().cloned())
+            .unwrap_or_default();
+        self.prefs.custom_rows = models.len().max(1);
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        let set = |this: &mut Self, key: &str, value: String, cx: &mut Context<Self>| {
+            let secret = key == "cp:key";
+            let input = this.field(key, "", secret, cx);
+            input.update(cx, |i, cx| i.set_text(&value, cx));
+        };
+        let empty = Value::Null;
+        let s = saved.unwrap_or(&empty);
+        set(self, "cp:name", text(&s["name"]), cx);
+        set(self, "cp:base_url", text(&s["base_url"]), cx);
+        set(
+            self,
+            "cp:context",
+            s["context_window"].as_u64().map(|n| n.to_string()).unwrap_or_default(),
+            cx,
+        );
+        set(self, "cp:key", String::new(), cx);
+        for i in 0..self.prefs.custom_rows.max(models.len()) {
+            let m = models.get(i).unwrap_or(&empty);
+            set(self, &format!("cp:model-id:{i}"), text(&m["id"]), cx);
+            set(self, &format!("cp:model-name:{i}"), text(&m["name"]), cx);
+        }
+        cx.notify();
+    }
+
+    fn custom_providers_card(&mut self, page: &Value, cx: &mut Context<Self>) -> gpui::Div {
+        let mut c = card("Custom providers").child(dim(
+            "Any endpoint that speaks the Anthropic Messages API with a bearer key. Models you list here appear in the pickers as <name>/<model id>.",
+        ));
+        for (i, p) in page["custom_providers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+        {
+            let name = p["name"].as_str().unwrap_or_default().to_owned();
+            let models = p["models"].as_array().map_or(0, Vec::len);
+            let slot = p["slot"].as_str().unwrap_or_default().to_owned();
+            let saved = p.clone();
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().truncate().text_sm().child(format!(
+                            "{name} · {} · {models} model(s){}",
+                            p["base_url"].as_str().unwrap_or_default(),
+                            if p["stored"] == true { " · ✓ key saved" } else { "" }
+                        )))
+                        .child(
+                            button(&format!("custom-edit-{i}"), "Edit", theme::accent())
+                                .debug_selector(move || format!("custom-edit-{i}"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.custom_load(Some(&saved), cx)
+                                })),
+                        ),
+                );
+            if let Some(r) = self.prefs.results.get(&format!("test:custom:{slot}")) {
+                row = row.child(line(&test_line(r)));
+            }
+            c = c.child(row);
+        }
+        let rows = self.prefs.custom_rows.max(1);
+        c = c.child(dim("Add or edit one:"));
+        for (key, label, secret) in [
+            ("cp:name", "Name (e.g. Work router)", false),
+            ("cp:base_url", "Base URL (e.g. https://router.example.com, with or without /v1)", false),
+            ("cp:key", "API key (bearer; empty keeps the saved one)", true),
+            ("cp:context", "Context window in tokens (optional)", false),
+        ] {
+            let field = self.field(key, label, secret, cx);
+            c = c.child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .child(line(&format!(
-                        "{} · {}{}",
-                        k["provider"].as_str().unwrap_or_default(),
-                        env,
-                        if stored { " · ✓ saved" } else { "" }
-                    )))
-                    .child(dim(k["help"].as_str().unwrap_or_default()))
+                    .gap_px()
+                    .child(dim(label))
+                    .child(input_box(field)),
+            );
+        }
+        c = c.child(dim("Models (id, then the name the pickers show):"));
+        for i in 0..rows {
+            let id = self.field(&format!("cp:model-id:{i}"), "model id", false, cx);
+            let name = self.field(&format!("cp:model-name:{i}"), "display name", false, cx);
+            c = c.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(input_box(id)))
+                    .child(div().flex_1().child(input_box(name)))
                     .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(div().flex_1().child(input_box(field)))
-                            .child(
-                                button(&format!("save-key-{env}"), "Save", theme::accent())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(v) = this.take_field(&format!("key:{save}"), cx)
-                                        {
-                                            this.send(Cmd::SettingsCredential(
-                                                proto::SettingsCredential {
-                                                    name: save.clone(),
-                                                    value: Some(v),
-                                                },
-                                            ));
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .when(stored, |d| {
-                                d.child(
-                                    button(&format!("remove-key-{env}"), "Remove", theme::red())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.send(Cmd::SettingsCredential(
-                                                proto::SettingsCredential {
-                                                    name: remove.clone(),
-                                                    value: None,
-                                                },
-                                            ));
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
+                        button(&format!("custom-del-model-{i}"), "✕", theme::red())
+                            .debug_selector(move || format!("custom-del-model-{i}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.custom_drop_model(i, cx)
+                            })),
                     ),
             );
         }
-        col.child(others).into_any_element()
+        if let Some(r) = self.prefs.results.get(&format!(
+            "test:custom:{}",
+            custom_slug(&self.peek_field("cp:name", cx))
+        )) {
+            c = c.child(line(&test_line(r)));
+        }
+        c.child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    button("custom-add-model", "Add model", theme::dim())
+                        .debug_selector(|| "custom-add-model".to_owned())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.prefs.custom_rows = this.prefs.custom_rows.max(1) + 1;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    button("custom-save", "Save", theme::accent())
+                        .debug_selector(|| "custom-save".to_owned())
+                        .on_click(cx.listener(|this, _, _, cx| this.custom_save(cx))),
+                )
+                .child(
+                    button("custom-test", "Test", theme::accent())
+                        .debug_selector(|| "custom-test".to_owned())
+                        .on_click(cx.listener(|this, _, _, cx| this.custom_test(cx))),
+                )
+                .child(
+                    button("custom-remove", "Remove", theme::red())
+                        .debug_selector(|| "custom-remove".to_owned())
+                        .on_click(cx.listener(|this, _, _, cx| this.custom_remove(cx))),
+                ),
+        )
+    }
+
+    /// Drops model row `i`, moving the rows below it up.
+    pub(crate) fn custom_drop_model(&mut self, i: usize, cx: &mut Context<Self>) {
+        let rows = self.prefs.custom_rows.max(1);
+        for j in i..rows {
+            for kind in ["id", "name"] {
+                let next = if j + 1 < rows {
+                    self.peek_field(&format!("cp:model-{kind}:{}", j + 1), cx)
+                } else {
+                    String::new()
+                };
+                let input = self.field(&format!("cp:model-{kind}:{j}"), "", false, cx);
+                input.update(cx, |t, cx| t.set_text(&next, cx));
+            }
+        }
+        self.prefs.custom_rows = rows.saturating_sub(1).max(1);
+        cx.notify();
     }
 
     fn models_section(&mut self, page: &Value, cx: &mut Context<Self>) -> AnyElement {

@@ -4,6 +4,10 @@
 //! of them raise a notification. Killing it loses nothing: the daemon keeps
 //! the sessions, and a restart re-attaches from the log.
 
+/// False in a `no-web` build (mirrors `pdh_daemon::WEB_ENABLED`).
+#[allow(dead_code)]
+pub const WEB_ENABLED: bool = !cfg!(feature = "no-web");
+
 mod app;
 mod input;
 mod notify;

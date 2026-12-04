@@ -23,6 +23,11 @@ init:
 release version="":
     bash scripts/release.sh {{version}}
 
+# The no-web variant is part of `just release` already; this makes it explicit.
+[doc("Build the macOS release (the no-web variant included; PDH_RELEASE_NO_WEB=0 skips it)")]
+release-no-web version="":
+    PDH_RELEASE_NO_WEB=1 bash scripts/release.sh {{version}}
+
 # Changesets (.changes/README.md): branches add them, a release applies them.
 # The script's test is scripts/version-test.py (run by cargo nextest via crates/pdh-daemon/tests/version_script.rs).
 [doc("Bump a version by hand: `just bump patch|minor|major [target]` (refreshes lock files)")]

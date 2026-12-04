@@ -14,6 +14,8 @@ path = "src/main.rs"
 default = ["ghostty"]
 # Render shell output with libghostty-vt on macOS (needs Zig); off = vt100.
 ghostty = ["pdh-vt/ghostty"]
+# A build without web search and fetch (mirrors pdh-daemon's no-web).
+no-web = []
 
 [dependencies]
 anyhow.workspace = true

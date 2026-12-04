@@ -7,6 +7,7 @@ in CI but nothing packages it yet, and there is no Windows work.
 just release                 # the version in Cargo.toml, host arch plus universal
 just release 0.2.0           # the same build, named 0.2.0
 PDH_RELEASE_UNIVERSAL=0 just release     # skip the universal build (no cross build)
+PDH_RELEASE_NO_WEB=0 just release        # skip the no-web variant (below)
 APPLE_SIGNING_IDENTITY="Developer ID Application: …" just release   # signed + notarized (below)
 ```
 
@@ -57,6 +58,13 @@ bumps one target by hand (with its lock file).
    the same way. The WASM plugins are architecture-independent and are copied unchanged.
    If the cross build fails, that is a warning, not an error: the host tarball stands and the log
    stays in `dist/.<triple>.log`.
+5b. Unless `PDH_RELEASE_NO_WEB=0` (`just release-no-web` forces it on): the **no-web variant**. It
+   rebuilds `pdh`, `pdh-tui` and `pdh-gui` with `--features no-web` and stages
+   `dist/pdh-<version>-macos-<arch>-no-web` (and `-universal-no-web` when the universal build was
+   made), signed, notarized and packed like the others, without the `web-*` plugins in `plugins-dist/`
+   and without `profiles/patches/web.toml`. In that build no web plugin is composed, the tool registry
+   refuses `web.*`, Settings has no web section and `pdh --version` ends with `(no-web)`. The release
+   workflow's file globs (`dist/*.tar.gz`, `*.dmg`, `*.sha256`) and its notes already cover it.
 6. Only with `APPLE_SIGNING_IDENTITY` set, before each tarball is packed (so after `lipo`): signs
    every Mach-O file in the staged directory, wraps that directory in `pdh-<version>-macos-<arch>.dmg`,
    signs, notarizes and staples the `.dmg` and writes its `.sha256` (see "Signing and

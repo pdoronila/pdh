@@ -2570,9 +2570,8 @@ pub(crate) fn provider_title(provider: &str) -> &str {
     match provider {
         "claude-plan" => "Claude Code (your plan)",
         "commandcode" => "Command Code",
-        "openrouter" => "OpenRouter",
         "anthropic" => "Anthropic API",
-        "bedrock" => "AWS Bedrock",
+        "local-anthropic" => "Local model (Anthropic Messages)",
         "ollama" => "Ollama",
         "lmstudio" => "LM Studio",
         other => other,
@@ -6060,7 +6059,7 @@ mod tests {
             "keychain": true,
             "clis": [{ "name": "claude", "title": "Claude Code", "installed": true, "version": "2.1 (Claude Code)",
                        "logged_in": false, "login_cmd": "claude auth login", "used_by": "claude-plan", "install": "" }],
-            "providers": [{ "id": "openrouter", "title": "OpenRouter", "env": "OPENROUTER_API_KEY", "stored": false }],
+            "providers": [{ "id": "anthropic", "title": "Anthropic API", "env": "ANTHROPIC_API_KEY", "stored": false }],
             "credentials": [],
             "plugins": [
                 { "slot": "web-search", "source": "web-search", "enabled": true, "required": false },
@@ -6071,6 +6070,56 @@ mod tests {
             "general": { "default_profile": "coding", "profiles": ["coding", "main"], "aws": {} },
             "file": "/tmp/settings.toml"
         })
+    }
+
+    #[gpui::test]
+    fn the_settings_page_has_custom_providers_and_a_web_switch(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let mut page = settings_page();
+        page["web"] = json!(true);
+        page["custom_providers"] = json!([{ "name": "Work router", "slot": "work-router",
+            "base_url": "https://r.example.com", "env": "ANTHROPIC_CUSTOM_WORK_ROUTER_API_KEY",
+            "models": [{ "id": "m1", "name": "Model one" }], "stored": true }]);
+        page["credentials"] = json!([{ "provider": "tavily", "env": "TAVILY_API_KEY", "help": "", "stored": false }]);
+        h.root.update(cx, |root, cx| {
+            root.open_settings(cx);
+            root.apply(Update::SettingsPage(page.clone()), cx);
+            root.prefs.section = 1;
+        });
+        paint(cx);
+        h.sent();
+        // The web switch turns web off.
+        let web = cx.debug_bounds("toggle-web").expect("the web toggle");
+        cx.simulate_click(web.center(), Modifiers::none());
+        assert!(
+            h.sent()
+                .contains(&Cmd::SettingsGeneral(json!({ "web": false })))
+        );
+        // Edit loads the saved provider; Save sends it back with its models.
+        let edit = cx.debug_bounds("custom-edit-0").expect("Edit");
+        cx.simulate_click(edit.center(), Modifiers::none());
+        paint(cx);
+        let save = cx.debug_bounds("custom-save").expect("Save");
+        cx.simulate_click(save.center(), Modifiers::none());
+        let sent = h.sent();
+        assert!(
+            sent.iter().any(|c| matches!(c, Cmd::SettingsCustomProvider(r)
+                if r.name == "Work router" && r.base_url == "https://r.example.com"
+                    && r.models == vec![json!({ "id": "m1", "name": "Model one" })]
+                    && !r.remove)),
+            "{sent:?}"
+        );
+        let test = cx.debug_bounds("custom-test").expect("Test");
+        cx.simulate_click(test.center(), Modifiers::none());
+        assert!(
+            h.sent()
+                .contains(&Cmd::SettingsTest("custom:work-router".into()))
+        );
+        let remove = cx.debug_bounds("custom-remove").expect("Remove");
+        cx.simulate_click(remove.center(), Modifiers::none());
+        assert!(h.sent().iter().any(
+            |c| matches!(c, Cmd::SettingsCustomProvider(r) if r.remove && r.name == "Work router")
+        ));
     }
 
     #[gpui::test]
@@ -6117,16 +6166,16 @@ mod tests {
         let field = h
             .root
             .read_with(cx, |r, _| {
-                r.prefs.inputs.get("openrouter:OPENROUTER_API_KEY").cloned()
+                r.prefs.inputs.get("anthropic:ANTHROPIC_API_KEY").cloned()
             })
             .expect("the key field");
         field.update(cx, |i, cx| i.set_text("sk-or-secret-xyz", cx));
-        let save = cx.debug_bounds("save-openrouter").expect("Save");
+        let save = cx.debug_bounds("save-anthropic").expect("Save");
         cx.simulate_click(save.center(), Modifiers::none());
         let sent = h.sent();
         assert!(
             sent.contains(&Cmd::SettingsCredential(proto::SettingsCredential {
-                name: "OPENROUTER_API_KEY".into(),
+                name: "ANTHROPIC_API_KEY".into(),
                 value: Some("sk-or-secret-xyz".into()),
             }))
         );
@@ -6139,9 +6188,9 @@ mod tests {
             "",
             "the field is cleared"
         );
-        let test = cx.debug_bounds("test-openrouter").expect("Test");
+        let test = cx.debug_bounds("test-anthropic").expect("Test");
         cx.simulate_click(test.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::SettingsTest("openrouter".into())));
+        assert!(h.sent().contains(&Cmd::SettingsTest("anthropic".into())));
         // Plugins: a toggle sends the change; a required one does nothing.
         h.root.update(cx, |root, _| root.prefs.section = 3);
         paint(cx);
@@ -6344,25 +6393,25 @@ mod tests {
         });
         paint(cx);
         h.sent();
-        let models = cx.debug_bounds("models-openrouter").expect("Models");
+        let models = cx.debug_bounds("models-anthropic").expect("Models");
         cx.simulate_click(models.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::SettingsModels("openrouter".into())));
+        assert!(h.sent().contains(&Cmd::SettingsModels("anthropic".into())));
         h.root.update(cx, |root, cx| {
             root.apply(
                 Update::SettingsResult(
-                    "models:openrouter".into(),
-                    json!({ "ok": true, "models": [{ "id": "openrouter/a" }, { "id": "openrouter/b" }] }),
+                    "models:anthropic".into(),
+                    json!({ "ok": true, "models": [{ "id": "anthropic/a" }, { "id": "anthropic/b" }] }),
                 ),
                 cx,
             )
         });
         paint(cx);
         let tick = cx
-            .debug_bounds("toggle-pick-openrouter/a")
+            .debug_bounds("toggle-pick-anthropic/a")
             .expect("a tick per model");
         cx.simulate_click(tick.center(), Modifiers::none());
         assert!(h.sent().contains(&Cmd::SettingsPick {
-            ids: vec!["openrouter/a".into()],
+            ids: vec!["anthropic/a".into()],
             on: true
         }));
         // Models: codemax on by default, and a plan model.

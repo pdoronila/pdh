@@ -252,6 +252,11 @@ jobs:
           Verify with `shasum -c <file>.sha256`.
           EOF
           fi
+          cat >>notes.md <<'EOF'
+
+          The `-no-web` tarballs are the same build without web search and
+          fetch: no web plugin, no web tools, no web section in Settings.
+          EOF
           # A tag push has no inputs: draft. A manual run: draft unless
           # unticked. Unsigned builds are always a draft.
           draft=--draft

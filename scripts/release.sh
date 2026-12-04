@@ -52,14 +52,23 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 # `--release --locked`, plus `--target <triple>` while cross-building. `--bin`
 # applies to every -p, so each binary is built on its own.
 cargo_release() {
+  # With no_web=1 only the three host binaries are rebuilt, with the no-web
+  # feature; the process plugins are the same in both variants.
   local target=${1:-} package bin
   for entry in "${packages[@]}"; do
     package=${entry%%:*}
     bin=${entry##*:}
+    local feature=()
+    if [ "${no_web:-0}" = 1 ]; then
+      case "$package" in
+        pdh-daemon | pdh-tui | pdh-gui) feature=(--features no-web) ;;
+        *) continue ;;
+      esac
+    fi
     if [ -n "$target" ]; then
-      cargo build --release --locked --target "$target" -p "$package" --bin "$bin"
+      cargo build --release --locked --target "$target" -p "$package" --bin "$bin" ${feature[@]+"${feature[@]}"}
     else
-      cargo build --release --locked -p "$package" --bin "$bin"
+      cargo build --release --locked -p "$package" --bin "$bin" ${feature[@]+"${feature[@]}"}
     fi
   done
 }
@@ -102,6 +111,10 @@ stage() {
   # Data the daemon reads from the working directory (or $PDH_HOME): profiles
   # name their plugins as ../plugins-dist/<name>, so they travel together.
   for dir in profiles agents pipelines catalog skills; do cp -R "$dir" "$out/"; done
+  if [ "${no_web:-0}" = 1 ]; then
+    # The no-web variant has no web plugin and no web patch.
+    rm -rf "$out"/plugins-dist/web-* "$out/profiles/patches/web.toml"
+  fi
   cp README.md "$out/"
   for file in LICENSE*; do
     if [ -f "$file" ]; then cp "$file" "$out/"; fi
@@ -258,6 +271,56 @@ release_macos() {
   done
 }
 
+# The no-web variant (docs/releasing.md): the same release with pdh, pdh-tui and
+# pdh-gui built with `--features no-web`, staged as pdh-<ver>-macos-<arch>-no-web
+# (and -universal-no-web) without the web-* plugins. PDH_RELEASE_NO_WEB=0 skips it.
+release_no_web() {
+  if [ "${PDH_RELEASE_NO_WEB:-1}" = 0 ]; then
+    say "no-web variant skipped (PDH_RELEASE_NO_WEB=0)"
+    return 0
+  fi
+  local arch other other_arch
+  arch=$(arch_name)
+  case "$arch" in arm64) other_arch=x86_64 ;; x86_64) other_arch=arm64 ;; *) die "unknown arch $(uname -m)" ;; esac
+  other=$(arch_triple "$other_arch")
+  no_web=1
+  say "== PDH $version for macOS $arch, no-web variant"
+  say "-- binaries (cargo build --release --locked --features no-web)"
+  cargo_release
+  local name="pdh-$version-macos-$arch-no-web"
+  stage "$dist/$name" "$arch-no-web"
+  sign_and_notarize "$name"
+  pack "$name"
+
+  # The universal variant only when the normal universal build was made.
+  if [ ! -d "$dist/pdh-$version-macos-universal" ] || ! command -v lipo >/dev/null 2>&1; then
+    say "universal no-web skipped (no universal build)"
+    no_web=0
+    return 0
+  fi
+  if ! cargo_release "$other" >"$dist/.$other-no-web.log" 2>&1; then
+    warn "the $other_arch no-web build failed; shipping no-web $arch only (log: dist/.$other-no-web.log)"
+    no_web=0
+    return 0
+  fi
+  rm -f "$dist/.$other-no-web.log"
+  local uni="pdh-$version-macos-universal-no-web" uni_stage plugin bin
+  uni_stage="$dist/$uni"
+  stage "$uni_stage" universal-no-web
+  for entry in "${packages[@]}"; do
+    bin=${entry##*:}
+    lipo -create "target/release/$bin" "target/$other/release/$bin" -output "$uni_stage/bin/$bin" \
+      || { warn "lipo failed on $bin; skipping universal no-web"; rm -rf "$uni_stage"; no_web=0; return 0; }
+  done
+  for plugin in "${proc_plugins[@]}"; do
+    lipo -create "target/release/$plugin" "target/$other/release/$plugin" -output "$uni_stage/plugins-dist/$plugin/$plugin" \
+      || { warn "lipo failed on proc plugin $plugin; skipping universal no-web"; rm -rf "$uni_stage"; no_web=0; return 0; }
+  done
+  sign_and_notarize "$uni"
+  pack "$uni"
+  no_web=0
+}
+
 # ---- other platforms --------------------------------------------------------
 
 # TODO(linux): the same steps with the Linux targets (x86_64-unknown-linux-gnu,
@@ -323,6 +386,7 @@ else
 fi
 
 release_macos
+if [ "$(uname -s)" = Darwin ]; then release_no_web; fi
 
 say ""
 say "== dist/"
