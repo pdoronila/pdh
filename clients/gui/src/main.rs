@@ -4,11 +4,12 @@
 //! the same `pdh_client::Transcript`, approvals, a composer, and the same
 //! UI plugin panels, drawn from the same view trees. macOS only for now.
 
-#[cfg(target_os = "macos")]
 /// False in a `no-web` build (mirrors `pdh_daemon::WEB_ENABLED`): Settings
 /// draws no web section.
+#[allow(dead_code)]
 pub const WEB_ENABLED: bool = !cfg!(feature = "no-web");
 
+#[cfg(target_os = "macos")]
 mod activity;
 #[cfg(target_os = "macos")]
 mod archive;

@@ -38,7 +38,7 @@ impl Sessions {
             custom: s
                 .custom_providers
                 .iter()
-                .map(|c| (c.slot(), c.base_url.clone()))
+                .map(|c| (c.slug(), c.base_url.clone()))
                 .collect(),
             ..Default::default()
         }
@@ -105,7 +105,7 @@ impl Sessions {
             .iter()
             .map(|c| {
                 let env = c.env();
-                json!({ "name": c.name, "slot": c.slot(), "base_url": c.base_url, "env": env,
+                json!({ "name": c.name, "slot": c.slug(), "profile_slot": c.slot(), "base_url": c.base_url, "env": env,
                         "models": c.models, "context_window": c.context_window,
                         "stored": stored.contains(&env) || self.key(&env).is_some() })
             })
@@ -329,9 +329,11 @@ impl Sessions {
                     "this build of PDH has no web search or fetch".into(),
                 ));
             }
-            s.set_web(on.as_bool().ok_or_else(|| {
-                DaemonError::Profile(format!("web is true or false, not {on}"))
-            })?);
+            s.set_web(
+                on.as_bool().ok_or_else(|| {
+                    DaemonError::Profile(format!("web is true or false, not {on}"))
+                })?,
+            );
         }
         if let Some(clis) = general.get("clis").and_then(Value::as_object) {
             for (name, cmd) in clis {
@@ -418,7 +420,7 @@ impl Sessions {
         let slot = slug(&req.name);
         let env = crate::user_settings::custom_env(&slot);
         let mut list = s.custom_providers.clone();
-        let existing = list.iter().position(|c| c.slot() == slot);
+        let existing = list.iter().position(|c| c.slug() == slot);
         if req.remove {
             let Some(i) = existing else {
                 return Err(DaemonError::Profile(format!(
@@ -433,7 +435,10 @@ impl Sessions {
                 .iter()
                 .filter_map(|m| {
                     let id = m["id"].as_str()?.trim().to_owned();
-                    let name = m["name"].as_str().map(|n| n.trim().to_owned()).unwrap_or_default();
+                    let name = m["name"]
+                        .as_str()
+                        .map(|n| n.trim().to_owned())
+                        .unwrap_or_default();
                     (!id.is_empty()).then_some(CustomModel {
                         name: if name.is_empty() { id.clone() } else { name },
                         id,
@@ -454,22 +459,38 @@ impl Sessions {
         let plugin = std::path::absolute("plugins-dist/model-anthropic")
             .map_err(|e| DaemonError::Profile(e.to_string()))?;
         s.set_custom_providers(list, &plugin)?;
-        // The key last: nothing is stored for a provider that was refused.
-        if !slot.is_empty() {
-            let creds = self.config.credentials.as_ref();
-            if req.remove {
-                if let Some(c) = creds {
-                    c.delete(&env).map_err(|e| DaemonError::Profile(e.to_string()))?;
-                }
-            } else if let Some(key) = req.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
-            {
-                let c = creds.ok_or_else(|| {
-                    DaemonError::Profile("this daemon has no keychain (started with credentials off)".into())
-                })?;
-                c.set(&env, key).map_err(|e| DaemonError::Profile(e.to_string()))?;
-            }
-        }
+        // Settings first, then the key; a keychain failure puts the file back.
+        let previous = self.user_settings()?;
         s.save(&self.config.home)?;
+        let keyed = (|| -> Result<(), DaemonError> {
+            if !slot.is_empty() {
+                let creds = self.config.credentials.as_ref();
+                if req.remove {
+                    if let Some(c) = creds {
+                        c.delete(&env)
+                            .map_err(|e| DaemonError::Profile(e.to_string()))?;
+                    }
+                } else if let Some(key) = req
+                    .api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|k| !k.is_empty())
+                {
+                    let c = creds.ok_or_else(|| {
+                        DaemonError::Profile(
+                            "this daemon has no keychain (started with credentials off)".into(),
+                        )
+                    })?;
+                    c.set(&env, key)
+                        .map_err(|e| DaemonError::Profile(e.to_string()))?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = keyed {
+            previous.save(&self.config.home)?;
+            return Err(e);
+        }
         self.settings_get().await
     }
 }
@@ -478,6 +499,7 @@ impl Sessions {
 /// from the shipped catalog where it knows them.
 pub fn models_page(provider: &str, listed: Result<Vec<String>, String>, s: &UserSettings) -> Value {
     let slot = crate::keys::slot(provider);
+    let slot = slot.as_ref();
     let catalog = crate::catalog::Catalog::shipped();
     match listed {
         Ok(mut ids) => {

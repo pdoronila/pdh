@@ -119,36 +119,28 @@ pub struct CustomModel {
     pub name: String,
 }
 
-/// Slots a custom provider may not take.
-const RESERVED_SLOTS: [&str; 16] = [
-    "model",
-    "policy",
-    "loop",
-    "registry",
-    "session",
-    "exec",
-    "prompt",
-    "prompt-base",
-    "credentials",
-    "catalog",
-    "local",
-    "local-anthropic",
-    "anthropic",
-    "claude-plan",
-    "commandcode",
-    "router",
-];
-
 impl CustomProvider {
-    /// The slot (and model-id prefix): the name, lowercased, other characters as `-`.
-    pub fn slot(&self) -> String {
+    /// The name, lowercased, other characters as `-`: how Settings and the
+    /// keychain know the provider.
+    pub fn slug(&self) -> String {
         slug(&self.name)
+    }
+
+    /// The profile slot (and model-id prefix): `custom-<slug>`, so it can
+    /// never be a core slot such as `tasks` or `budgets`.
+    pub fn slot(&self) -> String {
+        custom_slot(&self.slug())
     }
 
     /// The env name its key is saved under.
     pub fn env(&self) -> String {
-        custom_env(&self.slot())
+        custom_env(&self.slug())
     }
+}
+
+/// `work-router` → `custom-work-router`, the profile slot of a custom provider.
+pub fn custom_slot(slug: &str) -> String {
+    format!("custom-{slug}")
 }
 
 /// `Work Router!` → `work-router`.
@@ -723,11 +715,8 @@ impl UserSettings {
         for p in &providers {
             let slot = p.slot();
             let bad = |m: &str| DaemonError::Profile(format!("custom provider {:?}: {m}", p.name));
-            if slot.is_empty() {
+            if p.slug().is_empty() {
                 return Err(bad("the name needs letters or digits"));
-            }
-            if RESERVED_SLOTS.contains(&slot.as_str()) || slot.starts_with("web-") {
-                return Err(bad(&format!("{slot:?} is taken by a built-in slot")));
             }
             if seen.contains(&slot) {
                 return Err(bad("two providers share this name"));
@@ -751,9 +740,14 @@ impl UserSettings {
         };
         let before = ids(&self.custom_providers);
         let after = ids(&providers);
-        let old_slots: Vec<String> = self.custom_providers.iter().map(CustomProvider::slot).collect();
+        let old_slots: Vec<String> = self
+            .custom_providers
+            .iter()
+            .map(CustomProvider::slot)
+            .collect();
         self.plugins.retain(|p| !old_slots.contains(&p.slot));
-        self.models.retain(|m| !before.contains(m) || after.contains(m));
+        self.models
+            .retain(|m| !before.contains(m) || after.contains(m));
         if !self.models.is_empty() {
             for id in after.iter().filter(|id| !before.contains(id)) {
                 self.models.push(id.clone());
@@ -766,8 +760,10 @@ impl UserSettings {
                 wasm: Some(plugin.to_path_buf()),
                 provide_as: Some("model-provider@1".into()),
                 env: Some(vec![p.env()]),
-                config: Some(serde_json::json!({ "base_url": p.base_url.trim(), "model": first,
-                                                 "auth": "bearer", "api_key_env": p.env() })),
+                config: Some(
+                    serde_json::json!({ "base_url": p.base_url.trim(), "model": first,
+                                                 "auth": "bearer", "api_key_env": p.env() }),
+                ),
                 ..PatchEntry::default()
             });
         }
@@ -806,7 +802,12 @@ impl UserSettings {
             add("local", m, None, self.local.context_window);
         }
         if let Some(m) = &self.local_anthropic.model {
-            add("local-anthropic", m, None, self.local_anthropic.context_window);
+            add(
+                "local-anthropic",
+                m,
+                None,
+                self.local_anthropic.context_window,
+            );
         }
         for p in &self.custom_providers {
             for m in &p.models {
@@ -952,6 +953,40 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_custom_provider_named_tasks_does_not_clobber_a_core_slot() {
+        let mut s = UserSettings::default();
+        s.set_plugin("tasks", false);
+        let core = s.plugins.clone();
+        let p = |name: &str| CustomProvider {
+            name: name.into(),
+            base_url: "https://x.example.com".into(),
+            models: vec![CustomModel {
+                id: "m".into(),
+                name: "m".into(),
+            }],
+            context_window: None,
+        };
+        s.set_custom_providers(vec![p("Tasks"), p("Budgets")], Path::new("/p"))
+            .unwrap();
+        assert!(s.plugins.iter().any(|e| e.slot == "custom-tasks"));
+        assert!(
+            s.plugins
+                .iter()
+                .all(|e| e.slot != "tasks" || core.iter().any(|c| c == e))
+        );
+        assert!(
+            core.iter().all(|c| s.plugins.contains(c)),
+            "core entries kept"
+        );
+        s.set_custom_providers(vec![], Path::new("/p")).unwrap();
+        assert!(
+            core.iter().all(|c| s.plugins.contains(c)),
+            "removal keeps core entries"
+        );
+        assert!(s.plugins.iter().all(|e| !e.slot.starts_with("custom-")));
+    }
 
     #[test]
     fn settings_round_trip_and_toggles_undo_themselves() {

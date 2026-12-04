@@ -55,11 +55,14 @@ pub async fn test(provider: &str, key: impl Fn(&str) -> Option<String>, at: &End
 }
 
 /// The slot (model-id prefix) a Settings provider's models route under.
-pub fn slot(provider: &str) -> &str {
+pub fn slot(provider: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
     if provider == "anthropic-oauth" {
-        "anthropic"
+        Cow::Borrowed("anthropic")
+    } else if let Some(slug) = provider.strip_prefix("custom:") {
+        Cow::Owned(crate::user_settings::custom_slot(slug))
     } else {
-        provider.strip_prefix("custom:").unwrap_or(provider)
+        Cow::Borrowed(provider)
     }
 }
 
@@ -258,15 +261,26 @@ mod tests {
         };
         let got = list("local-anthropic", |_| None, &at).await;
         assert_eq!(got.unwrap(), ["claude-local"]);
-        assert!(seen.await.unwrap().to_lowercase().contains("anthropic-version"));
+        assert!(
+            seen.await
+                .unwrap()
+                .to_lowercase()
+                .contains("anthropic-version")
+        );
         let (base, seen) = serve(models, "x-api-key: k1").await;
         let at = Endpoints {
             local_anthropic: Some(format!("{base}/v1")),
             ..Default::default()
         };
         let key = |n: &str| (n == "ANTHROPIC_LOCAL_API_KEY").then(|| "k1".to_owned());
-        assert_eq!(list("local-anthropic", key, &at).await.unwrap(), ["claude-local"]);
-        assert!(seen.await.unwrap().contains("/v1/models"), "a /v1 base isn't doubled");
+        assert_eq!(
+            list("local-anthropic", key, &at).await.unwrap(),
+            ["claude-local"]
+        );
+        assert!(
+            seen.await.unwrap().contains("/v1/models"),
+            "a /v1 base isn't doubled"
+        );
     }
 
     #[tokio::test]
@@ -275,15 +289,24 @@ mod tests {
         let (base, seen) = serve(models, "authorization: bearer work-key").await;
         let mut at = Endpoints::default();
         at.custom.insert("work-router".into(), base);
-        let key = |n: &str| (n == "ANTHROPIC_CUSTOM_WORK_ROUTER_API_KEY").then(|| "work-key".to_owned());
+        let key =
+            |n: &str| (n == "ANTHROPIC_CUSTOM_WORK_ROUTER_API_KEY").then(|| "work-key".to_owned());
         let got = test("custom:work-router", key, &at).await;
         assert_eq!(got["ok"], true, "{got}");
         let req = seen.await.unwrap().to_lowercase();
-        assert!(!req.contains("x-api-key") && !req.contains("oauth"), "{req}");
+        assert!(
+            !req.contains("x-api-key") && !req.contains("oauth"),
+            "{req}"
+        );
         let got = test("custom:work-router", |_| None, &at).await;
-        assert!(got["error"].as_str().unwrap().contains("no ANTHROPIC_CUSTOM_WORK_ROUTER_API_KEY"));
+        assert!(
+            got["error"]
+                .as_str()
+                .unwrap()
+                .contains("no ANTHROPIC_CUSTOM_WORK_ROUTER_API_KEY")
+        );
         let got = test("custom:nope", |_| None, &at).await;
         assert_eq!(got["ok"], false);
-        assert_eq!(slot("custom:work-router"), "work-router");
+        assert_eq!(slot("custom:work-router"), "custom-work-router");
     }
 }
