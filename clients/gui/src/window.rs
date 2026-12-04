@@ -6080,7 +6080,8 @@ mod tests {
         page["custom_providers"] = json!([{ "name": "Work router", "slot": "work-router",
             "base_url": "https://r.example.com", "env": "ANTHROPIC_CUSTOM_WORK_ROUTER_API_KEY",
             "models": [{ "id": "m1", "name": "Model one" }], "stored": true }]);
-        page["credentials"] = json!([{ "provider": "tavily", "env": "TAVILY_API_KEY", "help": "", "stored": false }]);
+        page["credentials"] =
+            json!([{ "provider": "tavily", "env": "TAVILY_API_KEY", "help": "", "stored": false }]);
         h.root.update(cx, |root, cx| {
             root.open_settings(cx);
             root.apply(Update::SettingsPage(page.clone()), cx);
@@ -6103,7 +6104,8 @@ mod tests {
         cx.simulate_click(save.center(), Modifiers::none());
         let sent = h.sent();
         assert!(
-            sent.iter().any(|c| matches!(c, Cmd::SettingsCustomProvider(r)
+            sent.iter()
+                .any(|c| matches!(c, Cmd::SettingsCustomProvider(r)
                 if r.name == "Work router" && r.base_url == "https://r.example.com"
                     && r.models == vec![json!({ "id": "m1", "name": "Model one" })]
                     && !r.remove)),

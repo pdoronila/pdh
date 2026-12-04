@@ -898,7 +898,10 @@ impl Root {
         set(
             self,
             "cp:context",
-            s["context_window"].as_u64().map(|n| n.to_string()).unwrap_or_default(),
+            s["context_window"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
             cx,
         );
         set(self, "cp:key", String::new(), cx);
@@ -925,28 +928,28 @@ impl Root {
             let models = p["models"].as_array().map_or(0, Vec::len);
             let slot = p["slot"].as_str().unwrap_or_default().to_owned();
             let saved = p.clone();
-            let mut row = div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().min_w_0().truncate().text_sm().child(format!(
-                            "{name} · {} · {models} model(s){}",
-                            p["base_url"].as_str().unwrap_or_default(),
-                            if p["stored"] == true { " · ✓ key saved" } else { "" }
-                        )))
-                        .child(
-                            button(&format!("custom-edit-{i}"), "Edit", theme::accent())
-                                .debug_selector(move || format!("custom-edit-{i}"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.custom_load(Some(&saved), cx)
-                                })),
-                        ),
-                );
+            let mut row = div().flex().flex_col().gap_1().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().truncate().text_sm().child(format!(
+                        "{name} · {} · {models} model(s){}",
+                        p["base_url"].as_str().unwrap_or_default(),
+                        if p["stored"] == true {
+                            " · ✓ key saved"
+                        } else {
+                            ""
+                        }
+                    )))
+                    .child(
+                        button(&format!("custom-edit-{i}"), "Edit", theme::accent())
+                            .debug_selector(move || format!("custom-edit-{i}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.custom_load(Some(&saved), cx)
+                            })),
+                    ),
+            );
             if let Some(r) = self.prefs.results.get(&format!("test:custom:{slot}")) {
                 row = row.child(line(&test_line(r)));
             }
@@ -956,8 +959,16 @@ impl Root {
         c = c.child(dim("Add or edit one:"));
         for (key, label, secret) in [
             ("cp:name", "Name (e.g. Work router)", false),
-            ("cp:base_url", "Base URL (e.g. https://router.example.com, with or without /v1)", false),
-            ("cp:key", "API key (bearer; empty keeps the saved one)", true),
+            (
+                "cp:base_url",
+                "Base URL (e.g. https://router.example.com, with or without /v1)",
+                false,
+            ),
+            (
+                "cp:key",
+                "API key (bearer; empty keeps the saved one)",
+                true,
+            ),
             ("cp:context", "Context window in tokens (optional)", false),
         ] {
             let field = self.field(key, label, secret, cx);
@@ -984,9 +995,9 @@ impl Root {
                     .child(
                         button(&format!("custom-del-model-{i}"), "✕", theme::red())
                             .debug_selector(move || format!("custom-del-model-{i}"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.custom_drop_model(i, cx)
-                            })),
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.custom_drop_model(i, cx)),
+                            ),
                     ),
             );
         }
