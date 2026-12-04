@@ -572,6 +572,10 @@ pub fn compose_with(
         });
     }
     out.migrate();
+    // The no-web build loads no web plugin, whatever a profile or patch asks.
+    if !crate::WEB_ENABLED {
+        out.plugins.retain(|e| !is_web_entry(e));
+    }
     for (slot, plugin, folder) in BUILT_IN_WASM {
         let dist = out.dist_for(plugin);
         // A built-in switched off in Settings stays off.
@@ -606,6 +610,18 @@ pub fn compose_with(
         layers,
         default_mode,
     })
+}
+
+/// Is `e` a web search or fetch plugin (slot or plugin folder `web-*`)?
+fn is_web_entry(e: &Entry) -> bool {
+    let folder = e
+        .wasm
+        .as_ref()
+        .or(e.process.as_ref())
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    e.slot.starts_with("web-") || folder.starts_with("web-")
 }
 
 /// How deep `extends` may chain.
@@ -1038,6 +1054,33 @@ config = { dirs = ["/repo/skills", "/home/me/.pdh/skills"] }
             ]
         );
         assert_eq!(c.config, serde_json::json!({}), "dirs leave the config");
+    }
+
+    /// The no-web build drops every web plugin a profile asks for; the
+    /// normal build keeps them unless Settings switched web off.
+    #[test]
+    fn web_slots_follow_the_build_and_the_settings_switch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let profiles = dir.path().join("profiles");
+        std::fs::create_dir(&profiles).unwrap();
+        let path = profiles.join("p.toml");
+        std::fs::write(
+            &path,
+            "[[plugin]]\nslot = \"loop\"\nwasm = \"../plugins-dist/loop-react\"\n\n\
+             [[plugin]]\nslot = \"web-search\"\nwasm = \"../plugins-dist/web-search\"\n\n\
+             [[plugin]]\nslot = \"web-fetch-jina\"\nwasm = \"../plugins-dist/web-fetch-jina\"\nas = \"web-fetcher@1\"\n",
+        )
+        .unwrap();
+        let has_web = |c: &Composed| c.profile.plugins.iter().any(is_web_entry);
+        let composed = compose_with(&path, dir.path(), &[], false).unwrap();
+        assert_eq!(has_web(&composed), crate::WEB_ENABLED);
+        // Settings' switch: a layer that removes the slots.
+        let mut s = crate::user_settings::UserSettings::default();
+        s.set_web(false);
+        s.save(dir.path()).unwrap();
+        let composed = compose_with(&path, dir.path(), &[], false).unwrap();
+        assert!(!has_web(&composed), "web off removes every web slot");
+        assert!(composed.profile.entry("loop").is_some());
     }
 
     #[test]

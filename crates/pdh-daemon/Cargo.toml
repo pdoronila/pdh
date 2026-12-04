@@ -10,6 +10,11 @@ description = "The pdh binary: boots the kernel, loads a profile, runs the agent
 name = "pdh"
 path = "src/main.rs"
 
+[features]
+# A build without web search and fetch (Settings has no web section; no web
+# plugin is ever loaded; docs/releasing.md).
+no-web = ["pdh-native/no-web"]
+
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true
@@ -24,9 +29,6 @@ pdh-credentials.workspace = true
 rpassword = "7"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
-# AWS SigV4 for the Settings page's Bedrock test (plugins/model-bedrock/src/sigv4.rs).
-hmac = "0.12"
-sha2 = "0.10"
 pdh-index.workspace = true
 pdh-kernel.workspace = true
 pdh-log.workspace = true

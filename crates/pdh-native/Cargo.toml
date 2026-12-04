@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Kernel-adjacent native plugins: tool-registry, session-store, host-exec"
 
+[features]
+# Build without web tools: the registry never lists or runs `web.*`.
+no-web = []
+
 [dependencies]
 blake3.workspace = true
 pdh-kernel.workspace = true

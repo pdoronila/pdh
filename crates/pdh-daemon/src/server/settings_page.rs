@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use pdh_client::pdh_protocol as proto;
+
 use super::sessions::Sessions;
 use crate::DaemonError;
 use crate::user_settings::UserSettings;
@@ -24,7 +26,24 @@ pub const REQUIRED: [&str; 9] = [
     "credentials",
 ];
 
+/// The credential presets that belong to web search and fetch.
+pub const WEB_PRESETS: [&str; 4] = ["tavily", "exa", "jina", "firecrawl"];
+
 impl Sessions {
+    /// Where each Settings provider listens, from the saved settings.
+    fn endpoints(s: &UserSettings) -> crate::keys::Endpoints {
+        crate::keys::Endpoints {
+            local: s.local.base_url.clone(),
+            local_anthropic: s.local_anthropic.base_url.clone(),
+            custom: s
+                .custom_providers
+                .iter()
+                .map(|c| (c.slot(), c.base_url.clone()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
     fn user_settings(&self) -> Result<UserSettings, DaemonError> {
         // Strict: the page writes the file back, so defaulting here would
         // overwrite a settings.toml that only failed to parse.
@@ -65,8 +84,11 @@ impl Sessions {
             .as_ref()
             .map(pdh_credentials::Credentials::names)
             .unwrap_or_default();
+        // A no-web build leaves the web providers' keys out.
+        let shown = |provider: &str| crate::WEB_ENABLED || !WEB_PRESETS.contains(&provider);
         let credentials: Vec<Value> = pdh_credentials::PRESETS
             .iter()
+            .filter(|p| shown(p.provider))
             .map(|p| {
                 json!({ "provider": p.provider, "env": p.env, "help": p.help,
                         "stored": stored.contains(p.env),
@@ -76,6 +98,17 @@ impl Sessions {
         let custom: Vec<&String> = stored
             .iter()
             .filter(|n| !pdh_credentials::PRESETS.iter().any(|p| p.env == n.as_str()))
+            .filter(|n| !s.custom_providers.iter().any(|c| c.env() == n.as_str()))
+            .collect();
+        let custom_providers: Vec<Value> = s
+            .custom_providers
+            .iter()
+            .map(|c| {
+                let env = c.env();
+                json!({ "name": c.name, "slot": c.slot(), "base_url": c.base_url, "env": env,
+                        "models": c.models, "context_window": c.context_window,
+                        "stored": stored.contains(&env) || self.key(&env).is_some() })
+            })
             .collect();
         let providers: Vec<Value> = crate::keys::PROVIDERS
             .iter()
@@ -97,6 +130,8 @@ impl Sessions {
         Ok(json!({
             "clis": crate::clis::probe_all(&s.clis).await,
             "providers": providers,
+            "custom_providers": custom_providers,
+            "web": if crate::WEB_ENABLED { json!(s.web != Some(false)) } else { json!("compiled-out") },
             "credentials": credentials,
             "custom_credentials": custom,
             "keychain": self.config.credentials.is_some(),
@@ -115,7 +150,8 @@ impl Sessions {
                          "code_mode": s.code_mode,
                          "archive_after_days": s.archive_after_days.unwrap_or(super::archive::DEFAULT_AFTER_DAYS),
                          "agent_step_limit": s.agent_step_limit,
-                         "profiles": profiles, "aws": s.aws, "clis": s.clis, "local": s.local },
+                         "profiles": profiles, "clis": s.clis, "local": s.local,
+                         "local_anthropic": s.local_anthropic },
             "file": crate::user_settings::path(home),
         }))
     }
@@ -269,6 +305,34 @@ impl Sessions {
                 .map_err(|e| DaemonError::Profile(e.to_string()))?;
             s.set_local(local, &plugin);
         }
+        if let Some(l) = general.get("local_anthropic") {
+            let mut local = s.local_anthropic.clone();
+            if let Some(v) = l.get("base_url") {
+                local.base_url = text(v);
+            }
+            if let Some(v) = l.get("model") {
+                local.model = text(v);
+            }
+            if let Some(v) = l.get("context_window") {
+                local.context_window = v.as_u64().or_else(|| {
+                    v.as_str()
+                        .and_then(|c| c.trim().replace(['_', ','], "").parse().ok())
+                });
+            }
+            let plugin = std::path::absolute("plugins-dist/model-anthropic")
+                .map_err(|e| DaemonError::Profile(e.to_string()))?;
+            s.set_local_anthropic(local, &plugin);
+        }
+        if let Some(on) = general.get("web") {
+            if !crate::WEB_ENABLED {
+                return Err(DaemonError::Profile(
+                    "this build of PDH has no web search or fetch".into(),
+                ));
+            }
+            s.set_web(on.as_bool().ok_or_else(|| {
+                DaemonError::Profile(format!("web is true or false, not {on}"))
+            })?);
+        }
         if let Some(clis) = general.get("clis").and_then(Value::as_object) {
             for (name, cmd) in clis {
                 let cmd: Vec<String> = match cmd {
@@ -326,16 +390,7 @@ impl Sessions {
     /// Every model `provider` reaches, each with whether the pickers show it.
     pub async fn settings_models(&self, provider: &str) -> Result<Value, DaemonError> {
         let s = self.user_settings()?;
-        let listed = crate::keys::list(
-            provider,
-            |name| self.key(name),
-            &s.aws,
-            &crate::keys::Endpoints {
-                local: s.local.base_url.clone(),
-                ..Default::default()
-            },
-        )
-        .await;
+        let listed = crate::keys::list(provider, |name| self.key(name), &Self::endpoints(&s)).await;
         Ok(models_page(provider, listed, &s))
     }
 
@@ -348,16 +403,74 @@ impl Sessions {
 
     pub async fn settings_test(&self, provider: &str) -> Result<Value, DaemonError> {
         let s = self.user_settings()?;
-        Ok(crate::keys::test(
-            provider,
-            |name| self.key(name),
-            &s.aws,
-            &crate::keys::Endpoints {
-                local: s.local.base_url.clone(),
-                ..Default::default()
-            },
-        )
-        .await)
+        Ok(crate::keys::test(provider, |name| self.key(name), &Self::endpoints(&s)).await)
+    }
+
+    /// `settings.custom_provider`: adds, updates or removes a custom
+    /// provider (matched by its slot, the slug of its name); its key goes
+    /// to or leaves the keychain.
+    pub async fn settings_custom_provider(
+        &self,
+        req: proto::SettingsCustomProvider,
+    ) -> Result<Value, DaemonError> {
+        use crate::user_settings::{CustomModel, CustomProvider, slug};
+        let mut s = self.user_settings()?;
+        let slot = slug(&req.name);
+        let env = crate::user_settings::custom_env(&slot);
+        let mut list = s.custom_providers.clone();
+        let existing = list.iter().position(|c| c.slot() == slot);
+        if req.remove {
+            let Some(i) = existing else {
+                return Err(DaemonError::Profile(format!(
+                    "no custom provider {:?}",
+                    req.name
+                )));
+            };
+            list.remove(i);
+        } else {
+            let models = req
+                .models
+                .iter()
+                .filter_map(|m| {
+                    let id = m["id"].as_str()?.trim().to_owned();
+                    let name = m["name"].as_str().map(|n| n.trim().to_owned()).unwrap_or_default();
+                    (!id.is_empty()).then_some(CustomModel {
+                        name: if name.is_empty() { id.clone() } else { name },
+                        id,
+                    })
+                })
+                .collect();
+            let provider = CustomProvider {
+                name: req.name.trim().to_owned(),
+                base_url: req.base_url.trim().to_owned(),
+                models,
+                context_window: req.context_window,
+            };
+            match existing {
+                Some(i) => list[i] = provider,
+                None => list.push(provider),
+            }
+        }
+        let plugin = std::path::absolute("plugins-dist/model-anthropic")
+            .map_err(|e| DaemonError::Profile(e.to_string()))?;
+        s.set_custom_providers(list, &plugin)?;
+        // The key last: nothing is stored for a provider that was refused.
+        if !slot.is_empty() {
+            let creds = self.config.credentials.as_ref();
+            if req.remove {
+                if let Some(c) = creds {
+                    c.delete(&env).map_err(|e| DaemonError::Profile(e.to_string()))?;
+                }
+            } else if let Some(key) = req.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty())
+            {
+                let c = creds.ok_or_else(|| {
+                    DaemonError::Profile("this daemon has no keychain (started with credentials off)".into())
+                })?;
+                c.set(&env, key).map_err(|e| DaemonError::Profile(e.to_string()))?;
+            }
+        }
+        s.save(&self.config.home)?;
+        self.settings_get().await
     }
 }
 

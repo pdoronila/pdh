@@ -2,9 +2,9 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
   "properties": {
-    "base_url": { "type": "string", "description": "Default https://api.anthropic.com" },
+    "base_url": { "type": "string", "description": "Default https://api.anthropic.com; with or without a trailing /v1" },
     "model": { "type": "string" },
-    "auth": { "enum": ["api_key", "oauth"], "description": "api_key: Console key (x-api-key). oauth: `claude setup-token` token (Bearer)." },
+    "auth": { "enum": ["api_key", "oauth", "bearer"], "description": "api_key: Console key (x-api-key). oauth: `claude setup-token` token (Bearer + OAuth beta header). bearer: Authorization: Bearer only (gateways)." },
     "api_key_env": { "type": "string", "description": "Default ANTHROPIC_API_KEY (api_key) or CLAUDE_CODE_OAUTH_TOKEN (oauth)" },
     "max_tokens": { "type": "integer", "minimum": 1 },
     "params": { "type": "object", "description": "Merged into every request body" }

@@ -53,6 +53,11 @@ pub struct UserSettings {
     /// Patch names (or paths) every new session starts with.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub patches: Vec<String>,
+    /// Web search and fetch (ADR 0024 addendum): `None` is on; `false`
+    /// removes every web slot from new sessions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web: Option<bool>,
+    /// Kept (old files load) but no longer shown: Bedrock's region and profile.
     #[serde(skip_serializing_if = "Aws::is_empty")]
     pub aws: Aws,
     /// A command per CLI (`claude`, `codex`, `devin`) when not on `PATH`.
@@ -74,8 +79,97 @@ pub struct UserSettings {
     /// model.
     #[serde(skip_serializing_if = "Local::is_empty")]
     pub local: Local,
+    /// A local server that speaks the Anthropic Messages API.
+    #[serde(skip_serializing_if = "Local::is_empty")]
+    pub local_anthropic: Local,
+    /// A work router or gateway speaking the Anthropic Messages API, each
+    /// a provider slot (ADR 0024 addendum).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_providers: Vec<CustomProvider>,
     #[serde(rename = "plugin", skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PatchEntry>,
+}
+
+/// The slots that make up web search and fetch.
+pub const WEB_SLOTS: [&str; 7] = [
+    "web-search",
+    "web-search-tavily",
+    "web-search-exa",
+    "web-search-firecrawl",
+    "web-fetch",
+    "web-fetch-jina",
+    "web-fetch-firecrawl",
+];
+
+/// `[[custom_providers]]`: an Anthropic-compatible endpoint with a bearer key.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CustomProvider {
+    pub name: String,
+    pub base_url: String,
+    pub models: Vec<CustomModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CustomModel {
+    pub id: String,
+    pub name: String,
+}
+
+/// Slots a custom provider may not take.
+const RESERVED_SLOTS: [&str; 16] = [
+    "model",
+    "policy",
+    "loop",
+    "registry",
+    "session",
+    "exec",
+    "prompt",
+    "prompt-base",
+    "credentials",
+    "catalog",
+    "local",
+    "local-anthropic",
+    "anthropic",
+    "claude-plan",
+    "commandcode",
+    "router",
+];
+
+impl CustomProvider {
+    /// The slot (and model-id prefix): the name, lowercased, other characters as `-`.
+    pub fn slot(&self) -> String {
+        slug(&self.name)
+    }
+
+    /// The env name its key is saved under.
+    pub fn env(&self) -> String {
+        custom_env(&self.slot())
+    }
+}
+
+/// `Work Router!` → `work-router`.
+pub fn slug(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').to_owned()
+}
+
+/// `work-router` → `ANTHROPIC_CUSTOM_WORK_ROUTER_API_KEY`.
+pub fn custom_env(slot: &str) -> String {
+    format!(
+        "ANTHROPIC_CUSTOM_{}_API_KEY",
+        slot.to_ascii_uppercase().replace('-', "_")
+    )
 }
 
 /// `[skills]`: `allow` names skills from `~/.claude/skills`,
@@ -275,6 +369,12 @@ impl Friction {
 /// The local server's address when none is set.
 pub const LOCAL_URL: &str = "http://127.0.0.1:8080/v1";
 
+/// The local Anthropic-style server's address when none is set.
+pub const LOCAL_ANTHROPIC_URL: &str = "http://127.0.0.1:8080";
+
+/// Where a local Anthropic server's key goes.
+pub const LOCAL_ANTHROPIC_ENV: &str = "ANTHROPIC_LOCAL_API_KEY";
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Local {
@@ -288,7 +388,7 @@ pub struct Local {
 }
 
 impl Local {
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
 }
@@ -551,37 +651,174 @@ impl UserSettings {
     /// model there is no provider. The model is ticked for the pickers when
     /// any are ticked.
     pub fn set_local(&mut self, local: Local, plugin: &Path) {
-        self.plugins
-            .retain(|p| p.slot != "local" && p.slot != "catalog");
+        self.plugins.retain(|p| p.slot != "local");
         let old = self.local.model.clone();
         self.local = local;
         if let Some(m) = old {
             self.models.retain(|x| *x != format!("local/{m}"));
         }
-        let (Some(model), base) = (self.local.model.clone(), self.local.base_url.clone()) else {
-            return;
-        };
-        let base = base.unwrap_or_else(|| LOCAL_URL.to_owned());
-        self.plugins.push(PatchEntry {
-            slot: "local".into(),
-            wasm: Some(plugin.to_path_buf()),
-            provide_as: Some("model-provider@1".into()),
-            env: Some(vec!["LOCAL_API_KEY".into()]),
-            config: Some(serde_json::json!({ "base_url": base, "model": model, "api_key_env": "LOCAL_API_KEY" })),
-            ..PatchEntry::default()
-        });
-        let mut entry = serde_json::json!({ "provider": "local", "model": model, "tools": true,
-                                            "input": 0.0, "output": 0.0 });
-        if let Some(c) = self.local.context_window {
-            entry["context_window"] = serde_json::json!(c);
+        if let Some(model) = self.local.model.clone() {
+            let base = self
+                .local
+                .base_url
+                .clone()
+                .unwrap_or_else(|| LOCAL_URL.to_owned());
+            self.plugins.push(PatchEntry {
+                slot: "local".into(),
+                wasm: Some(plugin.to_path_buf()),
+                provide_as: Some("model-provider@1".into()),
+                env: Some(vec!["LOCAL_API_KEY".into()]),
+                config: Some(serde_json::json!({ "base_url": base, "model": model, "api_key_env": "LOCAL_API_KEY" })),
+                ..PatchEntry::default()
+            });
+            if !self.models.is_empty() {
+                self.models.push(format!("local/{model}"));
+            }
         }
-        self.plugins.push(PatchEntry {
-            slot: "catalog".into(),
-            config: Some(serde_json::json!({ "models": [entry] })),
-            ..PatchEntry::default()
-        });
+        self.rebuild_catalog();
+    }
+
+    /// Like [`Self::set_local`] for a server that speaks the Anthropic
+    /// Messages API: slot `local-anthropic` (the Anthropic plugin at
+    /// `plugin`, key `ANTHROPIC_LOCAL_API_KEY` sent as `x-api-key`).
+    pub fn set_local_anthropic(&mut self, local: Local, plugin: &Path) {
+        self.plugins.retain(|p| p.slot != "local-anthropic");
+        let old = self.local_anthropic.model.clone();
+        self.local_anthropic = local;
+        if let Some(m) = old {
+            self.models.retain(|x| *x != format!("local-anthropic/{m}"));
+        }
+        if let Some(model) = self.local_anthropic.model.clone() {
+            let base = self
+                .local_anthropic
+                .base_url
+                .clone()
+                .unwrap_or_else(|| LOCAL_ANTHROPIC_URL.to_owned());
+            self.plugins.push(PatchEntry {
+                slot: "local-anthropic".into(),
+                wasm: Some(plugin.to_path_buf()),
+                provide_as: Some("model-provider@1".into()),
+                env: Some(vec![LOCAL_ANTHROPIC_ENV.into()]),
+                config: Some(serde_json::json!({ "base_url": base, "model": model,
+                                                 "api_key_env": LOCAL_ANTHROPIC_ENV })),
+                ..PatchEntry::default()
+            });
+            if !self.models.is_empty() {
+                self.models.push(format!("local-anthropic/{model}"));
+            }
+        }
+        self.rebuild_catalog();
+    }
+
+    /// Replaces the custom providers: one slot of the Anthropic plugin at
+    /// `plugin` per provider (bearer auth, its key in the env name
+    /// [`CustomProvider::env`]) and a catalog entry per model. Models that
+    /// are gone leave the pickers; new ones join them when any are ticked.
+    pub fn set_custom_providers(
+        &mut self,
+        providers: Vec<CustomProvider>,
+        plugin: &Path,
+    ) -> Result<(), DaemonError> {
+        let mut seen = Vec::new();
+        for p in &providers {
+            let slot = p.slot();
+            let bad = |m: &str| DaemonError::Profile(format!("custom provider {:?}: {m}", p.name));
+            if slot.is_empty() {
+                return Err(bad("the name needs letters or digits"));
+            }
+            if RESERVED_SLOTS.contains(&slot.as_str()) || slot.starts_with("web-") {
+                return Err(bad(&format!("{slot:?} is taken by a built-in slot")));
+            }
+            if seen.contains(&slot) {
+                return Err(bad("two providers share this name"));
+            }
+            let url = p.base_url.trim();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err(bad("the base URL starts with http:// or https://"));
+            }
+            if p.models.iter().any(|m| m.id.trim().is_empty()) {
+                return Err(bad("a model needs an id"));
+            }
+            seen.push(slot);
+        }
+        let ids = |list: &[CustomProvider]| -> Vec<String> {
+            list.iter()
+                .flat_map(|p| {
+                    let slot = p.slot();
+                    p.models.iter().map(move |m| format!("{slot}/{}", m.id))
+                })
+                .collect()
+        };
+        let before = ids(&self.custom_providers);
+        let after = ids(&providers);
+        let old_slots: Vec<String> = self.custom_providers.iter().map(CustomProvider::slot).collect();
+        self.plugins.retain(|p| !old_slots.contains(&p.slot));
+        self.models.retain(|m| !before.contains(m) || after.contains(m));
         if !self.models.is_empty() {
-            self.models.push(format!("local/{model}"));
+            for id in after.iter().filter(|id| !before.contains(id)) {
+                self.models.push(id.clone());
+            }
+        }
+        for p in &providers {
+            let first = p.models.first().map(|m| m.id.clone()).unwrap_or_default();
+            self.plugins.push(PatchEntry {
+                slot: p.slot(),
+                wasm: Some(plugin.to_path_buf()),
+                provide_as: Some("model-provider@1".into()),
+                env: Some(vec![p.env()]),
+                config: Some(serde_json::json!({ "base_url": p.base_url.trim(), "model": first,
+                                                 "auth": "bearer", "api_key_env": p.env() })),
+                ..PatchEntry::default()
+            });
+        }
+        self.custom_providers = providers;
+        self.rebuild_catalog();
+        Ok(())
+    }
+
+    /// Turns web search and fetch on (the default) or off: off removes
+    /// every web slot from new sessions.
+    pub fn set_web(&mut self, on: bool) {
+        self.web = (!on).then_some(false);
+        for slot in WEB_SLOTS {
+            self.set_plugin(slot, on);
+        }
+    }
+
+    /// The one `catalog` entry that carries every Settings-made model:
+    /// the local servers' and the custom providers' (price 0, tools on,
+    /// context window when known).
+    fn rebuild_catalog(&mut self) {
+        self.plugins.retain(|p| p.slot != "catalog");
+        let mut models = Vec::new();
+        let mut add = |provider: &str, model: &str, name: Option<&str>, window: Option<u64>| {
+            let mut entry = serde_json::json!({ "provider": provider, "model": model,
+                                                "tools": true, "input": 0.0, "output": 0.0 });
+            if let Some(c) = window {
+                entry["context_window"] = serde_json::json!(c);
+            }
+            if let Some(n) = name.filter(|n| !n.trim().is_empty()) {
+                entry["name"] = serde_json::json!(n.trim());
+            }
+            models.push(entry);
+        };
+        if let Some(m) = &self.local.model {
+            add("local", m, None, self.local.context_window);
+        }
+        if let Some(m) = &self.local_anthropic.model {
+            add("local-anthropic", m, None, self.local_anthropic.context_window);
+        }
+        for p in &self.custom_providers {
+            for m in &p.models {
+                add(&p.slot(), &m.id, Some(&m.name), p.context_window);
+            }
+        }
+        if !models.is_empty() {
+            self.plugins.push(PatchEntry {
+                slot: "catalog".into(),
+                config: Some(serde_json::json!({ "models": models })),
+                ..PatchEntry::default()
+            });
         }
     }
 

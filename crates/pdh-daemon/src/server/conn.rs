@@ -214,6 +214,9 @@ impl Connection {
             Call::SettingsCheck(req) => s.settings_check(&req.cli).await.map_err(failed)?,
             Call::SettingsTest(req) => s.settings_test(&req.provider).await.map_err(failed)?,
             Call::SettingsModels(req) => s.settings_models(&req.provider).await.map_err(failed)?,
+            Call::SettingsCustomProvider(req) => {
+                s.settings_custom_provider(req).await.map_err(failed)?
+            }
             Call::SettingsPick(req) => s.settings_pick(&req.ids, req.on).await.map_err(failed)?,
             Call::SessionAttach(_) => {
                 return Err(RpcError::new(

@@ -41,6 +41,11 @@ pub mod workspaces;
 
 use std::path::PathBuf;
 
+/// False in a `no-web` build: no web plugin is ever composed, Settings has
+/// no web section and the registry refuses `web.*`. The clients mirror it
+/// with their own `no-web` feature.
+pub const WEB_ENABLED: bool = !cfg!(feature = "no-web");
+
 pub use session::{Approvals, Links, Session, SessionOptions};
 
 /// Picks rustls's process-wide crypto provider. Both `ring` (wasmtime's

@@ -231,6 +231,8 @@ pub enum Call {
     SettingsModels(SettingsModels),
     #[serde(rename = "settings.pick")]
     SettingsPick(SettingsPick),
+    #[serde(rename = "settings.custom_provider")]
+    SettingsCustomProvider(SettingsCustomProvider),
     #[serde(rename = "session.attach")]
     SessionAttach(SessionAttach),
     #[serde(rename = "session.detach")]
@@ -342,6 +344,7 @@ impl Call {
             Call::SettingsTest(_) => SettingsTest::NAME,
             Call::SettingsModels(_) => SettingsModels::NAME,
             Call::SettingsPick(_) => SettingsPick::NAME,
+            Call::SettingsCustomProvider(_) => SettingsCustomProvider::NAME,
             Call::SessionAttach(_) => SessionAttach::NAME,
             Call::SessionDetach(_) => SessionDetach::NAME,
             Call::SessionClose(_) => SessionClose::NAME,
@@ -689,6 +692,43 @@ pub struct SettingsPick {
     pub on: bool,
 }
 method!(SettingsPick, SettingsPick, "settings.pick", Value);
+
+/// Adds, updates or (`remove`) removes a custom provider, an Anthropic-style
+/// endpoint with a bearer key (ADR 0024 addendum): `{name, base_url, models:
+/// [{id, name}], context_window?, api_key?, remove?}`. The provider is its
+/// `name`; `api_key` goes to the keychain, write-only. Answers the page.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettingsCustomProvider {
+    pub name: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub models: Vec<Value>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub remove: bool,
+}
+
+impl std::fmt::Debug for SettingsCustomProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SettingsCustomProvider")
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("models", &self.models)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("remove", &self.remove)
+            .finish()
+    }
+}
+method!(
+    SettingsCustomProvider,
+    SettingsCustomProvider,
+    "settings.custom_provider",
+    Value
+);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionAttach {

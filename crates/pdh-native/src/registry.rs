@@ -545,6 +545,9 @@ impl Registry {
                 Err(error) => tracing::warn!(%error, "tool provider failed to list specs"),
             }
         }
+        // The no-web build knows no web tools, whatever a plugin offers.
+        #[cfg(feature = "no-web")]
+        out.retain(|(_, s)| !s["name"].as_str().is_some_and(|n| n.starts_with("web.")));
         Ok(out)
     }
 

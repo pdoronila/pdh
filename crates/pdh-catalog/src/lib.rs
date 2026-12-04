@@ -429,9 +429,13 @@ pub fn list_request(info: &Value, key: Option<&str>) -> Result<ListRequest, Stri
         .map(|b| b.trim_end_matches('/').to_owned());
     if plugin.contains("anthropic") {
         let base = base.unwrap_or_else(|| "https://api.anthropic.com".into());
+        // A gateway's base URL may already end in /v1.
+        let base = base.strip_suffix("/v1").unwrap_or(&base).to_owned();
         let mut headers = vec![("anthropic-version".to_owned(), "2023-06-01".to_owned())];
         if let Some(k) = key {
-            if info["auth"] == "oauth" {
+            if info["auth"] == "bearer" {
+                headers.push(("authorization".into(), format!("Bearer {k}")));
+            } else if info["auth"] == "oauth" {
                 headers.push(("authorization".into(), format!("Bearer {k}")));
                 headers.push(("anthropic-beta".into(), "oauth-2025-04-20".into()));
             } else {

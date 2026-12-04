@@ -297,6 +297,11 @@ pub const PRESETS: &[Preset] = &[
         help: "your local model server's key (when it runs with api-key on)",
     },
     Preset {
+        provider: "local-anthropic",
+        env: "ANTHROPIC_LOCAL_API_KEY",
+        help: "your local Anthropic-style server's key (when it checks one)",
+    },
+    Preset {
         provider: "openai",
         env: "OPENAI_API_KEY",
         help: "platform.openai.com/api-keys",

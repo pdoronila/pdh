@@ -171,6 +171,26 @@ enum Block {
     },
 }
 
+/// The Messages endpoint for a base URL given with or without `/v1`.
+fn messages_url(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let base = base.strip_suffix("/v1").unwrap_or(base);
+    format!("{base}/v1/messages")
+}
+
+/// Credential headers: `oauth` (Bearer plus the OAuth beta header), `bearer`
+/// (Bearer alone, for gateways) or `api_key` (x-api-key, the default).
+fn auth_headers(auth: &str, secret: String) -> Vec<(String, String)> {
+    match auth {
+        "oauth" => vec![
+            ("authorization".to_owned(), format!("Bearer {secret}")),
+            ("anthropic-beta".to_owned(), OAUTH_BETA.to_owned()),
+        ],
+        "bearer" => vec![("authorization".to_owned(), format!("Bearer {secret}"))],
+        _ => vec![("x-api-key".to_owned(), secret)],
+    }
+}
+
 impl Guest for Anthropic {
     async fn complete(
         req: Request,
@@ -194,7 +214,8 @@ impl Guest for Anthropic {
         } else {
             req.model.clone()
         };
-        let oauth = config["auth"].as_str() == Some("oauth");
+        let auth = config["auth"].as_str().unwrap_or("api_key");
+        let oauth = auth == "oauth";
         let var = config["api_key_env"].as_str().unwrap_or(if oauth {
             "CLAUDE_CODE_OAUTH_TOKEN"
         } else {
@@ -226,14 +247,9 @@ impl Guest for Anthropic {
             ("accept".to_owned(), "text/event-stream".to_owned()),
             ("anthropic-version".to_owned(), API_VERSION.to_owned()),
         ];
-        if oauth {
-            headers.push(("authorization".to_owned(), format!("Bearer {secret}")));
-            headers.push(("anthropic-beta".to_owned(), OAUTH_BETA.to_owned()));
-        } else {
-            headers.push(("x-api-key".to_owned(), secret));
-        }
+        headers.extend(auth_headers(auth, secret));
 
-        let url = format!("{base}/v1/messages");
+        let url = messages_url(base);
         let mut response =
             http::post(&url, &headers, Value::Object(body).to_string().into_bytes()).await?;
         if response.status != 200 {
@@ -363,6 +379,17 @@ mod tests {
         Message {
             role: role.to_owned(),
             content: vec![ContentPart::Text(text.to_owned())],
+        }
+    }
+
+    #[test]
+    fn bearer_auth_has_no_beta_header_and_base_url_may_end_in_v1() {
+        let h = auth_headers("bearer", "k".into());
+        assert_eq!(h, vec![("authorization".to_owned(), "Bearer k".to_owned())]);
+        assert_eq!(auth_headers("api_key", "k".into())[0].0, "x-api-key");
+        assert_eq!(auth_headers("oauth", "k".into()).len(), 2);
+        for base in ["https://h", "https://h/", "https://h/v1", "https://h/v1/"] {
+            assert_eq!(messages_url(base), "https://h/v1/messages");
         }
     }
 

@@ -71,7 +71,7 @@ async fn keys_plugins_and_budgets_are_set_from_the_settings_page() {
 
     let page = client.call(proto::SettingsGet {}).await.unwrap();
     assert_eq!(page["keychain"], true);
-    assert_eq!(provider(&page, "openrouter")["stored"], false);
+    assert_eq!(provider(&page, "local-anthropic")["stored"], false);
     let clis: Vec<&str> = page["clis"]
         .as_array()
         .unwrap()
@@ -83,12 +83,12 @@ async fn keys_plugins_and_budgets_are_set_from_the_settings_page() {
     // A key: stored, and its value is nowhere on disk or in the answer.
     let page = client
         .call(proto::SettingsCredential {
-            name: "openrouter".into(),
+            name: "local-anthropic".into(),
             value: Some(SECRET.into()),
         })
         .await
         .unwrap();
-    assert_eq!(provider(&page, "openrouter")["stored"], true);
+    assert_eq!(provider(&page, "local-anthropic")["stored"], true);
     assert!(!page.to_string().contains(SECRET));
     assert!(
         files_with(home.path(), SECRET).is_empty(),
@@ -96,12 +96,12 @@ async fn keys_plugins_and_budgets_are_set_from_the_settings_page() {
     );
     let page = client
         .call(proto::SettingsCredential {
-            name: "openrouter".into(),
+            name: "local-anthropic".into(),
             value: None,
         })
         .await
         .unwrap();
-    assert_eq!(provider(&page, "openrouter")["stored"], false);
+    assert_eq!(provider(&page, "local-anthropic")["stored"], false);
 
     // Plugins: off for new sessions; the ones every session needs refuse.
     client
@@ -139,7 +139,15 @@ async fn keys_plugins_and_budgets_are_set_from_the_settings_page() {
         .unwrap();
     let page = client.call(proto::SettingsGet {}).await.unwrap();
     assert_eq!(page["budgets"]["daily_budget"]["dollars"], 3.5);
-    assert_eq!(page["general"]["aws"]["region"], "us-west-2");
+    // Bedrock left the page: an old `aws` setting is still accepted, not shown.
+    assert!(page["general"].get("aws").is_none());
+    assert!(
+        page["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["id"] != "openrouter" && p["id"] != "bedrock")
+    );
 
     // A profile composed now: no budgets slot (a built-in, kept off), the
     // budget in the router's config; --safe ignores the settings.
@@ -610,6 +618,94 @@ async fn a_local_model_server_becomes_a_provider_for_new_sessions() {
             .any(|m| m["provider"] == "local" && m["context_window"] == 128_000),
         "{models:?}"
     );
+    daemon.shutdown().await;
+}
+
+/// Custom providers (a work router): saved with a bearer key in the
+/// keychain, mounted as an Anthropic-plugin slot with catalog entries per
+/// model; updating keeps one slot, removing takes slot, models and key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_custom_provider_is_added_updated_and_removed() {
+    let home = TempDir::new().unwrap();
+    let creds = pdh_credentials::Credentials::new(
+        Arc::new(pdh_credentials::Memory::default()),
+        home.path(),
+    );
+    let socket = home.path().join("d.sock");
+    let daemon = Daemon::serve(ServeOptions {
+        config: DaemonConfig {
+            home: home.path().to_owned(),
+            token: TOKEN.into(),
+            redaction_key: Some([9; 32]),
+            safe: false,
+            credentials: Some(creds.clone()),
+        },
+        socket: Some(socket.clone()),
+        websocket: false,
+        write_runtime_info: false,
+    })
+    .await
+    .unwrap();
+    let (client, _notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
+    let save = |models: Value| proto::SettingsCustomProvider {
+        name: "Work Router".into(),
+        base_url: "https://router.example.com/v1".into(),
+        models: models.as_array().unwrap().clone(),
+        context_window: Some(200_000),
+        api_key: Some(SECRET.into()),
+        remove: false,
+    };
+    let page = client
+        .call(save(json!([{ "id": "claude-sonnet-5-5", "name": "Sonnet (work)" }])))
+        .await
+        .unwrap();
+    let card = &page["custom_providers"][0];
+    assert_eq!(card["slot"], "work-router");
+    assert_eq!(card["stored"], true);
+    assert!(!page.to_string().contains(SECRET));
+    assert!(files_with(home.path(), SECRET).is_empty(), "the key reached a file");
+    assert!(creds.names().contains("ANTHROPIC_CUSTOM_WORK_ROUTER_API_KEY"));
+
+    let page = client
+        .call(save(json!([{ "id": "claude-opus-5-5", "name": "" }])))
+        .await
+        .unwrap();
+    assert_eq!(page["custom_providers"].as_array().unwrap().len(), 1);
+    let profile = common::repo_root().join("profiles/coding.toml");
+    let composed = pdh_daemon::profile::compose(&profile, home.path(), &[]).unwrap();
+    let slot = composed.profile.entry("work-router").expect("the provider slot");
+    assert_eq!(slot.config["auth"], "bearer");
+    assert_eq!(slot.config["api_key_env"], "ANTHROPIC_CUSTOM_WORK_ROUTER_API_KEY");
+    let models = composed.profile.entry("catalog").unwrap().config["models"].clone();
+    let ids: Vec<&str> = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["provider"] == "work-router")
+        .map(|m| m["model"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["claude-opus-5-5"], "{models}");
+
+    let bad = client
+        .call(proto::SettingsCustomProvider {
+            name: "model".into(),
+            ..save(json!([]))
+        })
+        .await;
+    assert!(bad.is_err(), "a built-in slot's name is refused");
+
+    let page = client
+        .call(proto::SettingsCustomProvider {
+            remove: true,
+            api_key: None,
+            ..save(json!([]))
+        })
+        .await
+        .unwrap();
+    assert_eq!(page["custom_providers"], json!([]));
+    assert!(!creds.names().contains("ANTHROPIC_CUSTOM_WORK_ROUTER_API_KEY"));
+    let composed = pdh_daemon::profile::compose(&profile, home.path(), &[]).unwrap();
+    assert!(composed.profile.entry("work-router").is_none());
     daemon.shutdown().await;
 }
 

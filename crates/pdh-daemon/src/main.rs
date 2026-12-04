@@ -79,9 +79,10 @@ async fn main() -> Result<()> {
                 println!("{v}");
             } else {
                 println!(
-                    "pdh {} (protocol {})",
+                    "pdh {} (protocol {}){}",
                     v["version"].as_str().unwrap_or_default(),
-                    v["protocol"]
+                    v["protocol"],
+                    if pdh_daemon::WEB_ENABLED { "" } else { " (no-web)" }
                 );
             }
             Ok(())
@@ -94,7 +95,8 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("--version") | None => {
-            println!("pdh {}", env!("CARGO_PKG_VERSION"));
+            let variant = if pdh_daemon::WEB_ENABLED { "" } else { " (no-web)" };
+            println!("pdh {}{variant}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         _ => bail!(USAGE),

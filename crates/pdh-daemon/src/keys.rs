@@ -3,23 +3,25 @@
 //! daemon's env) and never leaves it; the answer is a count, a few model
 //! names, or the provider's error.
 //!
-//! - OpenRouter, Command Code: OpenAI-compatible `GET /models`;
-//! - Anthropic (API key or setup-token): `GET /v1/models`;
-//! - AWS Bedrock: `ListFoundationModels`, signed with SigV4, with the key
-//!   pair saved in Settings or else the standard AWS chain (profile, SSO).
+//! - Command Code (and OpenRouter, for `pdh auth` users): OpenAI-compatible
+//!   `GET /models`;
+//! - Anthropic (API key or setup-token), a local Anthropic-style server and
+//!   custom providers (`custom:<slot>`, bearer key): `GET /v1/models`.
+
+use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-#[path = "../../../plugins/model-bedrock/src/sigv4.rs"]
-#[allow(dead_code, clippy::unwrap_used)]
-mod sigv4;
-
-/// The providers Settings can test, with the key each needs.
-pub const PROVIDERS: [(&str, &str, &str); 6] = [
+/// The providers Settings can test, with the key each needs. Custom
+/// providers (Settings → Custom providers) are listed from settings.toml.
+pub const PROVIDERS: [(&str, &str, &str); 5] = [
     ("local", "Local model (OpenAI-compatible)", "LOCAL_API_KEY"),
-    ("openrouter", "OpenRouter", "OPENROUTER_API_KEY"),
+    (
+        "local-anthropic",
+        "Local model (Anthropic Messages)",
+        "ANTHROPIC_LOCAL_API_KEY",
+    ),
     ("commandcode", "Command Code", "COMMAND_CODE_API_KEY"),
-    ("bedrock", "AWS Bedrock", "AWS_ACCESS_KEY_ID"),
     ("anthropic", "Anthropic API", "ANTHROPIC_API_KEY"),
     (
         "anthropic-oauth",
@@ -34,21 +36,18 @@ pub struct Endpoints {
     pub openrouter: Option<String>,
     pub commandcode: Option<String>,
     pub anthropic: Option<String>,
-    /// `https://bedrock.<region>.amazonaws.com` by default.
-    pub bedrock: Option<String>,
     /// The local model server (Settings → Local model).
     pub local: Option<String>,
+    /// The local Anthropic-style server.
+    pub local_anthropic: Option<String>,
+    /// Custom providers' base URLs by slot.
+    pub custom: BTreeMap<String, String>,
 }
 
 /// Lists `provider`'s models with its stored key: `{ok, count, sample}` or
 /// `{ok: false, error}`. `key` looks a name up (keychain, then env).
-pub async fn test(
-    provider: &str,
-    key: impl Fn(&str) -> Option<String>,
-    aws: &crate::user_settings::Aws,
-    at: &Endpoints,
-) -> Value {
-    match list(provider, key, aws, at).await {
+pub async fn test(provider: &str, key: impl Fn(&str) -> Option<String>, at: &Endpoints) -> Value {
+    match list(provider, key, at).await {
         Ok(models) => json!({ "ok": true, "count": models.len(),
                               "sample": models.iter().take(5).collect::<Vec<_>>() }),
         Err(error) => json!({ "ok": false, "error": error }),
@@ -60,7 +59,7 @@ pub fn slot(provider: &str) -> &str {
     if provider == "anthropic-oauth" {
         "anthropic"
     } else {
-        provider
+        provider.strip_prefix("custom:").unwrap_or(provider)
     }
 }
 
@@ -70,10 +69,22 @@ pub fn slot(provider: &str) -> &str {
 pub async fn list(
     provider: &str,
     key: impl Fn(&str) -> Option<String>,
-    aws: &crate::user_settings::Aws,
     at: &Endpoints,
 ) -> Result<Vec<String>, String> {
     let client = reqwest::Client::new();
+    if let Some(slot) = provider.strip_prefix("custom:") {
+        let base = at
+            .custom
+            .get(slot)
+            .ok_or_else(|| format!("no custom provider {slot}"))?;
+        let env = crate::user_settings::custom_env(slot);
+        let k = key(&env).ok_or_else(|| format!("no {env} saved"))?;
+        let info = json!({ "provider": slot, "plugin": "model-anthropic",
+                           "base_url": base, "auth": "bearer" });
+        return crate::catalog::fetch(&client, &info, Some(k))
+            .await
+            .map(|m| m.into_iter().map(|m| m.model).collect());
+    }
     match provider {
         "claude-plan" => Ok(crate::catalog::Catalog::shipped()
             .list(Some("claude-plan"))
@@ -119,7 +130,6 @@ pub async fn list(
                 }
             }
         }
-        "bedrock" => bedrock(&client, &key, aws, at.bedrock.as_deref()).await,
         // A local server: its key is optional (`api-key=off`).
         "local" => {
             let base = at
@@ -131,6 +141,21 @@ pub async fn list(
             crate::catalog::fetch(&client, &info, key("LOCAL_API_KEY"))
                 .await
                 .map(|m| m.into_iter().map(|m| m.model).collect())
+        }
+        "local-anthropic" => {
+            let base = at
+                .local_anthropic
+                .as_deref()
+                .unwrap_or(crate::user_settings::LOCAL_ANTHROPIC_URL);
+            let info = json!({ "provider": "local-anthropic", "plugin": "model-anthropic",
+                               "base_url": base, "auth": "key" });
+            crate::catalog::fetch(
+                &client,
+                &info,
+                key(crate::user_settings::LOCAL_ANTHROPIC_ENV),
+            )
+            .await
+            .map(|m| m.into_iter().map(|m| m.model).collect())
         }
         other => Err(format!("no model list for {other}")),
     }
@@ -147,89 +172,6 @@ async fn openai_compat(
     crate::catalog::fetch(client, &info, Some(key))
         .await
         .map(|m| m.into_iter().map(|m| m.model).collect())
-}
-
-async fn bedrock(
-    client: &reqwest::Client,
-    key: &impl Fn(&str) -> Option<String>,
-    aws: &crate::user_settings::Aws,
-    endpoint: Option<&str>,
-) -> Result<Vec<String>, String> {
-    let (id, secret, token, chain_region) =
-        match (key("AWS_ACCESS_KEY_ID"), key("AWS_SECRET_ACCESS_KEY")) {
-            (Some(id), Some(secret)) => (id, secret, key("AWS_SESSION_TOKEN"), None),
-            _ => {
-                let c = pdh_credentials::aws(aws.profile.as_deref(), aws.region.as_deref())
-                    .await
-                    .map_err(|e| format!("no AWS keys saved, and the AWS chain has none: {e}"))?;
-                (
-                    c.access_key_id,
-                    c.secret_access_key,
-                    c.session_token,
-                    c.region,
-                )
-            }
-        };
-    let region = aws
-        .region
-        .clone()
-        .or(chain_region)
-        .unwrap_or_else(|| "us-east-1".into());
-    let base = endpoint.map_or_else(
-        || format!("https://bedrock.{region}.amazonaws.com"),
-        str::to_owned,
-    );
-    let host = base
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/')
-        .to_owned();
-    let path = "/foundation-models";
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let signed = sigv4::sign(
-        &sigv4::Request {
-            method: "GET",
-            host: &host,
-            path,
-            query: "",
-            headers: &[],
-            body: b"",
-        },
-        &sigv4::Credentials {
-            access_key_id: &id,
-            secret_access_key: &secret,
-            session_token: token.as_deref(),
-        },
-        &region,
-        "bedrock",
-        &sigv4::amz_date(now),
-    );
-    let mut get = client
-        .get(format!("{}{path}", base.trim_end_matches('/')))
-        .timeout(std::time::Duration::from_secs(20));
-    for (k, v) in &signed {
-        get = get.header(k, v);
-    }
-    let r = get.send().await.map_err(|e| e.to_string())?;
-    let status = r.status();
-    let text = r.text().await.map_err(|e| e.to_string())?;
-    if !status.is_success() {
-        return Err(format!(
-            "HTTP {} {}",
-            status.as_u16(),
-            text.chars().take(200).collect::<String>()
-        ));
-    }
-    let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    Ok(v["modelSummaries"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|m| m["modelId"].as_str().map(str::to_owned))
-        .collect())
 }
 
 #[cfg(test)]
@@ -274,13 +216,7 @@ mod tests {
             local: Some(base),
             ..Default::default()
         };
-        let got = list(
-            "local",
-            |_| None,
-            &crate::user_settings::Aws::default(),
-            &at,
-        )
-        .await;
+        let got = list("local", |_| None, &at).await;
         assert_eq!(got.unwrap(), ["inkling-2-mini"]);
     }
 
@@ -293,8 +229,7 @@ mod tests {
             openrouter: Some(base),
             ..Default::default()
         };
-        let aws = crate::user_settings::Aws::default();
-        let got = test("openrouter", |_| Some("good-key".into()), &aws, &at).await;
+        let got = test("openrouter", |_| Some("good-key".into()), &at).await;
         assert_eq!(got["ok"], true, "{got}");
         assert_eq!(got["count"], 2);
         assert!(
@@ -306,35 +241,49 @@ mod tests {
             commandcode: Some(base),
             ..Default::default()
         };
-        let got = test("commandcode", |_| Some("bad-key".into()), &aws, &at).await;
+        let got = test("commandcode", |_| Some("bad-key".into()), &at).await;
         assert_eq!(got["ok"], false);
         assert!(got["error"].as_str().unwrap().contains("401"), "{got}");
-        let got = test("openrouter", |_| None, &aws, &Endpoints::default()).await;
+        let got = test("openrouter", |_| None, &Endpoints::default()).await;
         assert!(got["error"].as_str().unwrap().contains("no key saved"));
     }
 
     #[tokio::test]
-    async fn bedrock_signs_with_the_saved_key_pair() {
-        let list = r#"{"modelSummaries":[{"modelId":"anthropic.claude-opus-5-5-v1:0"}]}"#;
-        let (base, seen) = serve(list, "Credential=AKIATEST/").await;
+    async fn a_local_anthropic_server_lists_its_models_with_an_optional_key() {
+        let models = r#"{"data":[{"id":"claude-local"}]}"#;
+        let (base, seen) = serve(models, "get /v1/models").await;
         let at = Endpoints {
-            bedrock: Some(base),
+            local_anthropic: Some(base),
             ..Default::default()
         };
-        let aws = crate::user_settings::Aws {
-            region: Some("us-west-2".into()),
-            profile: None,
+        let got = list("local-anthropic", |_| None, &at).await;
+        assert_eq!(got.unwrap(), ["claude-local"]);
+        assert!(seen.await.unwrap().to_lowercase().contains("anthropic-version"));
+        let (base, seen) = serve(models, "x-api-key: k1").await;
+        let at = Endpoints {
+            local_anthropic: Some(format!("{base}/v1")),
+            ..Default::default()
         };
-        let keys = |name: &str| match name {
-            "AWS_ACCESS_KEY_ID" => Some("AKIATEST".to_owned()),
-            "AWS_SECRET_ACCESS_KEY" => Some("secret-value".to_owned()),
-            _ => None,
-        };
-        let got = test("bedrock", keys, &aws, &at).await;
+        let key = |n: &str| (n == "ANTHROPIC_LOCAL_API_KEY").then(|| "k1".to_owned());
+        assert_eq!(list("local-anthropic", key, &at).await.unwrap(), ["claude-local"]);
+        assert!(seen.await.unwrap().contains("/v1/models"), "a /v1 base isn't doubled");
+    }
+
+    #[tokio::test]
+    async fn a_custom_provider_lists_models_with_its_bearer_key() {
+        let models = r#"{"data":[{"id":"claude-sonnet-5-5"}]}"#;
+        let (base, seen) = serve(models, "authorization: bearer work-key").await;
+        let mut at = Endpoints::default();
+        at.custom.insert("work-router".into(), base);
+        let key = |n: &str| (n == "ANTHROPIC_CUSTOM_WORK_ROUTER_API_KEY").then(|| "work-key".to_owned());
+        let got = test("custom:work-router", key, &at).await;
         assert_eq!(got["ok"], true, "{got}");
-        assert_eq!(got["sample"][0], "anthropic.claude-opus-5-5-v1:0");
-        let req = seen.await.unwrap();
-        assert!(req.contains("/us-west-2/bedrock/aws4_request"), "{req}");
-        assert!(!req.contains("secret-value"), "the secret is never sent");
+        let req = seen.await.unwrap().to_lowercase();
+        assert!(!req.contains("x-api-key") && !req.contains("oauth"), "{req}");
+        let got = test("custom:work-router", |_| None, &at).await;
+        assert!(got["error"].as_str().unwrap().contains("no ANTHROPIC_CUSTOM_WORK_ROUTER_API_KEY"));
+        let got = test("custom:nope", |_| None, &at).await;
+        assert_eq!(got["ok"], false);
+        assert_eq!(slot("custom:work-router"), "work-router");
     }
 }

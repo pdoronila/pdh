@@ -58,6 +58,7 @@ pub enum Cmd {
     SettingsCheck(String),
     /// List a provider's models with its saved key.
     SettingsTest(String),
+    SettingsCustomProvider(proto::SettingsCustomProvider),
     /// `daemon.info` again (opening the connection light's popover).
     DaemonInfo,
     /// `spend.summary` now (opening the spend popup; ADR 0034).
@@ -719,6 +720,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
         }
         Cmd::SettingsGet => settings(client, proto::SettingsGet {}, up).await,
         Cmd::SettingsCredential(req) => settings(client, req, up).await,
+        Cmd::SettingsCustomProvider(req) => settings(client, req, up).await,
         Cmd::SettingsPlugin { slot, enabled } => {
             settings(client, proto::SettingsPlugin { slot, enabled }, up).await
         }
