@@ -145,6 +145,10 @@ pub enum Cmd {
     },
     /// An archived session's events, folded, to read without resuming it.
     ReadArchived(String),
+    /// A session's compact log, folded before it is attached (or read
+    /// ahead in the background): the chat draws without waiting for the
+    /// attach's replay.
+    Peek(String),
     Rename {
         session: String,
         title: String,
@@ -257,6 +261,16 @@ pub enum Update {
     ArchivedEvents {
         session: String,
         events: Vec<Event>,
+    },
+    /// A [`Cmd::Peek`]'s answer: the session's compact log so far.
+    Peeked {
+        session: String,
+        events: Vec<Event>,
+    },
+    /// A [`Cmd::Peek`] failed (no banner: the attach that follows shows
+    /// what is wrong).
+    PeekFailed {
+        session: String,
     },
     /// `session.unarchive` succeeded: the session is listed again.
     Unarchived(String),
@@ -999,6 +1013,26 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 });
             }
             Err(e) => note(format!("Could not read the session: {e}")),
+        },
+        Cmd::Peek(session) => match client
+            .call(proto::LogRead {
+                session_id: session.clone(),
+                from_seq: 0,
+                limit: None,
+                topics: Vec::new(),
+                compact: true,
+            })
+            .await
+        {
+            Ok(page) => {
+                let _ = up.send(Update::Peeked {
+                    session,
+                    events: page.events,
+                });
+            }
+            Err(_) => {
+                let _ = up.send(Update::PeekFailed { session });
+            }
         },
         Cmd::Rename { session, title } => {
             match client
