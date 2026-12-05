@@ -1,10 +1,11 @@
 //! The global host (ADR 0038): one hidden session per daemon home that
-//! draws the `global`-region views — the task list (`pdh.tasks`) and the
-//! pipelines (`pdh.pipeline`) — so a client sees them with no session of
-//! yours open.
+//! draws the `global`-region views — the task list (`pdh.tasks`), the
+//! pipelines (`pdh.pipeline`) and the automations (`pdh.automations`, ADR
+//! 0041) — so a client sees them with no session of yours open.
 //!
 //! - **What it mounts:** [`profile`] — `tasks` and `pipeline` in their global
-//!   mode (`config.global`), `sessions` (for the factory's reviewer and
+//!   mode (`config.global`), `automations` (it fires schedules and todo
+//!   agents), `sessions` (for the factory's reviewer and
 //!   pipeline stages), and [`NoTurns`] in the `loop` slot: the session
 //!   driver needs an `agent-loop@1`, and this one never calls a model.
 //! - **Who finds it:** the daemon (`Sessions::global`, `session.global`), by
@@ -56,6 +57,7 @@ pub fn profile(home: &Path, factory: bool) -> Result<String, String> {
         entry("sessions", "sessions", None),
         entry("tasks", "tasks", Some(config(Some(factory)))),
         entry("pipeline", "pipeline", Some(config(None))),
+        entry("automations", "automations", Some(config(None))),
     ];
     let mut doc = toml::Table::new();
     doc.insert("plugin".into(), toml::Value::Array(plugins));
@@ -127,6 +129,7 @@ mod tests {
                 ("sessions", Some("sessions")),
                 ("tasks", Some("tasks")),
                 ("pipeline", Some("pipeline")),
+                ("automations", Some("automations")),
             ]
         );
         let tasks = p.entry("tasks").unwrap();

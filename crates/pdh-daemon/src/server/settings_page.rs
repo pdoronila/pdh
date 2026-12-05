@@ -148,6 +148,7 @@ impl Sessions {
             "general": { "default_profile": s.default_profile.clone().unwrap_or_else(|| "coding".into()),
                          "default_mode": s.default_mode.clone().unwrap_or_else(|| "ask".into()),
                          "code_mode": s.code_mode,
+                         "automation_auto_merge": s.automation_auto_merge,
                          "archive_after_days": s.archive_after_days.unwrap_or(super::archive::DEFAULT_AFTER_DAYS),
                          "agent_step_limit": s.agent_step_limit,
                          "profiles": profiles, "clis": s.clis, "local": s.local,
@@ -276,6 +277,11 @@ impl Sessions {
         if let Some(on) = general.get("code_mode") {
             s.code_mode = on.as_bool().ok_or_else(|| {
                 DaemonError::Profile(format!("code_mode is true or false, not {on}"))
+            })?;
+        }
+        if let Some(on) = general.get("automation_auto_merge") {
+            s.automation_auto_merge = on.as_bool().ok_or_else(|| {
+                DaemonError::Profile(format!("automation_auto_merge is true or false, not {on}"))
             })?;
         }
         let codemax_changed = match general.get("codemax") {

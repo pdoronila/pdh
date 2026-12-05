@@ -873,6 +873,82 @@ async fn continue_when_approved(
     }
 }
 
+/// `sessions/<id>/auto_merge` (ADR 0041): an automation's session; its text
+/// is the automation id.
+pub(crate) const AUTO_MERGE_FILE: &str = "auto_merge";
+/// The tools an automation's grant answers.
+pub(crate) const AUTO_MERGE_TOOLS: [&str; 2] = ["self.merge", "task.merge"];
+
+/// Whether the grant answers this approval request (merges only, not from a
+/// code.run script).
+pub(crate) fn auto_merge_approves(request: &Value) -> bool {
+    request["name"]
+        .as_str()
+        .is_some_and(|n| AUTO_MERGE_TOOLS.contains(&n))
+        && request.get("parent").is_none_or(Value::is_null)
+}
+
+/// Approves an automation session's own merges (ADR 0041) while Settings'
+/// `automation_auto_merge` is on, read at each approval; otherwise they are
+/// left for a human. Every grant is logged first as `automation.auto_approved`.
+fn watch_auto_merge(r: &Arc<Running>, home: PathBuf) {
+    let Ok(text) = std::fs::read_to_string(r.dir.join(AUTO_MERGE_FILE)) else {
+        return;
+    };
+    let automation = text.trim().to_owned();
+    let mut events = match r
+        .session
+        .kernel()
+        .subscribe("tool.call.approval.requested", 64)
+    {
+        Ok(events) => events,
+        Err(error) => {
+            tracing::warn!(%error, "watching for automation merges");
+            return;
+        }
+    };
+    let me = Arc::downgrade(r);
+    tokio::spawn(async move {
+        while let Some(e) = events.recv().await {
+            if !auto_merge_approves(&e.payload) {
+                continue;
+            }
+            let Some(running) = me.upgrade() else {
+                return;
+            };
+            let on = crate::user_settings::UserSettings::load_or_default(&home)
+                .unwrap_or_default()
+                .automation_auto_merge;
+            if !on {
+                continue;
+            }
+            let Some(call_id) = e.payload["call_id"].as_str() else {
+                continue;
+            };
+            let name = e.payload["name"].clone();
+            if let Err(error) = running.session.kernel().emit_caused(
+                "automation.auto_approved",
+                json!({ "call_id": call_id, "name": name, "automation": automation }),
+                e.seq,
+            ) {
+                tracing::warn!(%error, "logging an automation's merge approval");
+                continue;
+            }
+            // The pending approval is recorded by another subscriber: it may
+            // not be there yet.
+            let mut tries = 0;
+            while let Err(error) = running.session.respond(call_id, true) {
+                tries += 1;
+                if tries > 20 {
+                    tracing::warn!(%error, call_id, "approving an automation's merge");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    });
+}
+
 /// Records that the continuation a yes (the `tool.call.approval.resolved`
 /// at `cause`) asked for could not start: the paused turn ends incomplete
 /// with why, so the log no longer reads `continuing`.
@@ -1034,7 +1110,7 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
                         safe: false,
                         agent: spec.agent.clone(),
                         codemax: spec.codemax,
-                        code_mode: None,
+                        code_mode: spec.code_mode,
                     },
                     parent,
                     // Started in the background with nobody to answer its
@@ -1053,6 +1129,11 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
                 let _ = std::fs::write(s.sessions_dir().join(&id).join("delegated_by"), &from);
             }
             let running = s.running(&id).await.map_err(|e| e.message)?;
+            if let Some(automation) = &spec.auto_merge {
+                let _ =
+                    std::fs::write(s.sessions_dir().join(&id).join(AUTO_MERGE_FILE), automation);
+                watch_auto_merge(&running, home.clone());
+            }
             if inherit {
                 running
                     .session
@@ -2073,6 +2154,9 @@ impl Sessions {
             }
             Err(error) => tracing::warn!(%error, "watching for continue answers"),
         }
+        if resume {
+            watch_auto_merge(&r, self.config.home.clone());
+        }
         self.running.lock().await.insert(key, Arc::clone(&r));
         Ok(r)
     }
@@ -3052,6 +3136,27 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "unknown panic".to_owned())
         .trim()
         .to_owned()
+}
+
+#[cfg(test)]
+mod auto_merge_tests {
+    use serde_json::json;
+
+    #[test]
+    fn auto_merge_approves_only_merges_outside_scripts() {
+        use super::auto_merge_approves as ok;
+        assert!(ok(&json!({ "name": "self.merge" })));
+        assert!(ok(&json!({ "name": "task.merge", "parent": null })));
+        for name in [
+            "self.upgrade",
+            "plugin_promote",
+            "git.push",
+            "loop.continue",
+        ] {
+            assert!(!ok(&json!({ "name": name })), "{name}");
+        }
+        assert!(!ok(&json!({ "name": "self.merge", "parent": "c1" })));
+    }
 }
 
 #[cfg(test)]

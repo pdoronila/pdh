@@ -509,6 +509,8 @@ pub struct Root {
     /// The Archive page and the archived session being read (ADR 0036).
     pub(crate) archive: crate::archive::ArchiveState,
     pub(crate) tasks: crate::tasks_page::TasksState,
+    /// The Automations page (ADR 0041).
+    pub(crate) automations: crate::automations_page::AutomationsState,
     /// Codemax's plan and implement models, short (from Settings).
     pub(crate) codemax_models: (String, String),
     pub(crate) focus: FocusHandle,
@@ -713,6 +715,7 @@ impl Root {
             prefs: Default::default(),
             archive: Default::default(),
             tasks: Default::default(),
+            automations: Default::default(),
             codemax_models: ("Opus 5.5".into(), "Sonnet 5.5".into()),
             focus,
             _subscriptions: subscriptions,
@@ -1572,6 +1575,7 @@ impl Root {
         }
         self.archive.open = false;
         self.tasks.open = false;
+        self.automations.open = false;
         let left = self.current.replace(id.to_owned());
         if let Some(left) = left.filter(|l| l != id) {
             self.viewed(&left);
@@ -2221,6 +2225,9 @@ impl Root {
         } else if self.archive.open {
             self.close_archive(cx);
             self.focus_composer(window, cx);
+        } else if self.automations.open {
+            self.close_automations(cx);
+            self.focus_composer(window, cx);
         } else if self.tasks.open {
             self.close_tasks(cx);
             self.focus_composer(window, cx);
@@ -2518,6 +2525,7 @@ impl Render for Root {
                                 Some((p, v)) => self.main_view(&p, &v, cx),
                                 None if self.archive.open => self.archive_view(cx),
                                 None if self.prefs.open => self.settings_view(cx),
+                                None if self.automations.open => self.automations_view(cx),
                                 None if self.tasks.open => self.tasks_view(cx),
                                 None => ChatPane::element(&self.chat).into_any_element(),
                             })
@@ -6621,6 +6629,62 @@ mod tests {
         });
         paint(cx);
         assert!(cx.debug_bounds("tasks-empty").is_some());
+    }
+
+    /// ADR 0041: the Automations page draws the global host's
+    /// `pdh.automations` view, routes its buttons there, is no side-panel
+    /// tab, and closes (and is closed by) the other pages and Esc.
+    #[gpui::test]
+    fn the_automations_page_draws_the_global_hosts_view_and_closes_other_pages(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut h, cx) = open(cx);
+        h.root
+            .update(cx, |root, cx| root.apply(Update::Connected("t".into()), cx));
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Global("g".into()), cx);
+            root.open_automations(cx);
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("automations-empty").is_some());
+        h.root.update(cx, |root, cx| {
+            root.receive(
+                Update::Event(
+                    "g".into(),
+                    event(
+                        1,
+                        "ui.view.updated",
+                        json!({ "plugin": "pdh.automations", "view": "automations", "region": "global", "title": "Automations",
+                                "tree": { "type": "panel", "title": "Automations", "children": [
+                                    { "type": "button", "label": "Run now", "command": "run_now", "args": { "id": "auto-1" } } ] } }),
+                    ),
+                ),
+                cx,
+            );
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("automations-page").is_some());
+        h.sent();
+        let run = cx.debug_bounds("action-0").expect("the Run now button");
+        cx.simulate_click(run.center(), Modifiers::none());
+        assert!(h.sent().iter().any(|c| matches!(c,
+            Cmd::UiCommand { session, plugin, command, args }
+                if session == "g" && plugin == "pdh.automations" && command == "run_now" && args["id"] == "auto-1")));
+        h.root.update(cx, |root, cx| {
+            assert!(root.global_views().is_empty(), "not a side-panel tab");
+            root.open_tasks(cx);
+            assert!(root.tasks.open && !root.automations.open);
+            root.open_automations(cx);
+            assert!(root.automations.open && !root.tasks.open);
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("open-automations").is_some());
+        cx.simulate_keystrokes("escape");
+        paint(cx);
+        assert!(
+            !h.root.read_with(cx, |r, _| r.automations.open),
+            "Esc closes it"
+        );
     }
 
     /// ADR 0037: the session's checklist shows one line above the prompt;

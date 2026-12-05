@@ -165,6 +165,18 @@ impl Root {
                 ),
             )
             .child(
+                small(
+                    "open-automations",
+                    "⏱ Automations".into(),
+                    self.automations.open,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_automations(cx);
+                    this.focus_root(window);
+                })),
+            )
+            .child(
                 small("open-tasks", format!("☑ {title}"), self.tasks.open, busy).on_click(
                     cx.listener(|this, _, window, cx| {
                         this.open_tasks(cx);

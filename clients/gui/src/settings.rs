@@ -132,6 +132,7 @@ impl Root {
         self.prefs.open = true;
         self.archive.open = false;
         self.tasks.open = false;
+        self.automations.open = false;
         self.send(Cmd::SettingsGet);
         cx.notify();
     }
@@ -1436,6 +1437,23 @@ impl Root {
                 )))
                 .child(line("Code mode for new sessions")),
         );
+        // Automations (ADR 0041): may they approve their own merges?
+        let auto_merge = page["general"]["automation_auto_merge"] == true;
+        let automations = card("Automations").child(dim(
+            "When on, an automation with Auto-merge on approves its own self.merge / task.merge once checks, eval and review pass. self.upgrade, pushes, promotes and budget extensions still ask you.",
+        )).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(toggle("automation-auto-merge", auto_merge, true).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        this.send(Cmd::SettingsGeneral(json!({ "automation_auto_merge": !auto_merge })));
+                        cx.notify();
+                    },
+                )))
+                .child(line("Auto-approve merges in automations")),
+        );
         let hint = page["general"]["agent_step_limit"].as_u64().map_or_else(
             || "Use profile or agent default".to_owned(),
             |n| format!("{n} steps"),
@@ -1518,6 +1536,7 @@ impl Root {
             .gap_3()
             .child(profiles)
             .child(code)
+            .child(automations)
             .child(steps)
             .child(archive)
             .child(window)

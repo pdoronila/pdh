@@ -14,6 +14,8 @@ mod activity;
 #[cfg(target_os = "macos")]
 mod archive;
 #[cfg(target_os = "macos")]
+mod automations_page;
+#[cfg(target_os = "macos")]
 mod boot;
 #[cfg(target_os = "macos")]
 mod bridge;
@@ -43,7 +45,6 @@ mod settings;
 mod sidebar;
 #[cfg(target_os = "macos")]
 mod snapshot;
-#[cfg(target_os = "macos")]
 mod tasks_page;
 #[cfg(target_os = "macos")]
 mod terminal;

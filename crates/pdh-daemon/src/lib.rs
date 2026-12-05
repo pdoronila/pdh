@@ -6,6 +6,7 @@
 //! [`Session`] directly.
 
 pub mod agent;
+pub mod automations;
 pub mod catalog;
 pub mod clis;
 pub mod credentials;

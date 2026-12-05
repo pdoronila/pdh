@@ -474,10 +474,13 @@ impl Root {
     }
 
     /// The `global` views of the side panel (pipelines, ADR 0027). The
-    /// task list (ADR 0022) is not one: it is the Tasks page (ADR 0037).
+    /// task list (ADR 0022) is not one: it is the Tasks page (ADR 0037);
+    /// nor are the automations (the Automations page, ADR 0041).
     pub(crate) fn global_views(&self) -> Vec<(String, String, String)> {
         let mut views = self.region_views(Region::Global);
-        views.retain(|(p, _, _)| p != crate::tasks_page::TASKS_PLUGIN);
+        views.retain(|(p, _, _)| {
+            p != crate::tasks_page::TASKS_PLUGIN && p != crate::automations_page::AUTOMATIONS_PLUGIN
+        });
         views
     }
 

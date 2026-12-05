@@ -1716,6 +1716,8 @@ impl Shared {
                     mode: plan.then(|| "plan".to_owned()),
                     patches: Vec::new(),
                     codemax: codemax.then_some(true),
+                    code_mode: None,
+                    auto_merge: None,
                 },
             )
             .await?;
@@ -2591,7 +2593,9 @@ impl Ui {
             // A todo's session (ADR 0032 decision 5): the daemon starts it,
             // and the client opens it.
             "start" | "plan" | "codemax" => {
-                let id = s.start_todo(&mut task, name == "plan", name == "codemax").await?;
+                let id = s
+                    .start_todo(&mut task, name == "plan", name == "codemax")
+                    .await?;
                 Ok(json!({ "action": { "kind": "open-session", "session": id } }))
             }
             // The gates can take minutes, so they run in the background. The

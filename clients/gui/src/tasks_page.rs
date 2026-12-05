@@ -116,6 +116,7 @@ impl Root {
 
     pub(crate) fn open_tasks(&mut self, cx: &mut Context<Self>) {
         self.tasks.open = true;
+        self.automations.open = false;
         self.attach_global();
         if self.prefs.open {
             self.close_settings(cx);
@@ -224,7 +225,7 @@ impl Root {
     /// No centre page (Settings, Archive, Tasks) is showing: the session's
     /// prompt is.
     pub(crate) fn pages_closed(&self) -> bool {
-        !self.archive.open && !self.prefs.open && !self.tasks.open
+        !self.archive.open && !self.prefs.open && !self.tasks.open && !self.automations.open
     }
 
     /// The session checklist's one line above the composer (ADR 0037),

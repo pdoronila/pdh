@@ -128,6 +128,11 @@ pub struct Start {
     pub patches: Vec<String>,
     /// Codemax for the new session (ADR 0025); none: Settings' default.
     pub codemax: Option<bool>,
+    /// Code mode for the new session (ADR 0030); none: Settings' default.
+    pub code_mode: Option<bool>,
+    /// An automation's id (ADR 0041): the session may approve its own
+    /// self.merge / task.merge while Settings' automation_auto_merge is on.
+    pub auto_merge: Option<String>,
 }
 
 fn svc(name: &str) -> ServiceName {
@@ -244,6 +249,8 @@ fn start_spec(input: &Value, caller: Caller) -> Result<Start, String> {
             .filter_map(|p| p.as_str().map(str::to_owned))
             .collect(),
         codemax: None,
+        code_mode: None,
+        auto_merge: None,
     })
 }
 

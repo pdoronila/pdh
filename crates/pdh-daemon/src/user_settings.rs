@@ -10,6 +10,8 @@
 //!   command per CLI when it is not the one on `PATH`);
 //! - `models`: the `provider/model` ids model pickers show (none: all);
 //! - `code_mode`: new sessions start with code mode on (ADR 0030);
+//! - `automation_auto_merge`: automations with Auto-merge on approve their
+//!   own `self.merge` / `task.merge` (ADR 0041);
 //! - `context_limits`: tokens above which the compactor compacts, per
 //!   `provider/model` (Settings → Models; ADR 0031 decision 3);
 //! - `[codemax]`: the plan, implement and review models, whether new
@@ -50,6 +52,10 @@ pub struct UserSettings {
     /// Code mode on for new sessions (ADR 0030).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub code_mode: bool,
+    /// Automations whose Auto-merge chip is on approve their own
+    /// self.merge / task.merge (ADR 0041). Off by default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub automation_auto_merge: bool,
     /// Patch names (or paths) every new session starts with.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub patches: Vec<String>,
@@ -986,6 +992,23 @@ mod tests {
             "removal keeps core entries"
         );
         assert!(s.plugins.iter().all(|e| !e.slot.starts_with("custom-")));
+    }
+
+    #[test]
+    fn automation_auto_merge_is_written_only_when_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = UserSettings::default();
+        let text = toml::to_string(&s).unwrap();
+        assert!(!text.contains("automation_auto_merge"), "{text}");
+        s.automation_auto_merge = true;
+        s.save(dir.path()).unwrap();
+        let text = std::fs::read_to_string(path(dir.path())).unwrap();
+        assert!(text.contains("automation_auto_merge = true"), "{text}");
+        assert!(
+            UserSettings::load(dir.path())
+                .unwrap()
+                .automation_auto_merge
+        );
     }
 
     #[test]
