@@ -375,7 +375,26 @@ pub fn codemax(profile: &mut Profile, picks: &crate::user_settings::Codemax, hom
         modes.insert(mode.into(), json!(first(model)));
     }
     e.config["mode_models"] = Value::Object(modes);
+    handoff(profile, picks);
     guard(profile, picks, home);
+}
+
+/// When approval switches to a different model, the plan plugin learns
+/// which one (`handoff`): its prompt tells the planner a smaller model
+/// implements the plan without its context, and the approval tells the
+/// implementer to work from the plan instead of re-exploring (ADR 0029).
+fn handoff(profile: &mut Profile, picks: &crate::user_settings::Codemax) {
+    let implement = picks.working_model();
+    if picks.plan_model() == implement {
+        return;
+    }
+    let Some(e) = profile.plugins.iter_mut().find(|e| e.slot == "plan") else {
+        return;
+    };
+    if !e.config.is_object() {
+        e.config = json!({});
+    }
+    e.config["handoff"] = json!(implement);
 }
 
 /// The codemax guard (ADR 0029): watches the implement model, hands a
@@ -1187,6 +1206,38 @@ config = { models = ["claude-plan/claude-opus-5-5", "commandcode/x"] }
                 "commandcode/x"
             ])
         );
+    }
+
+    /// The plan plugin is told the implement model when approval switches
+    /// to it, and nothing when the plan model keeps the turn.
+    #[test]
+    fn codemax_tells_the_plan_plugin_who_implements() {
+        let base: Profile = toml::from_str(
+            "[[plugin]]\nslot = \"model\"\nnative = \"router\"\n\n\
+             [[plugin]]\nslot = \"plan\"\nwasm = \"/d/plan\"\n",
+        )
+        .unwrap();
+        let mut picks = crate::user_settings::Codemax {
+            implement: Some("openrouter/cheap".into()),
+            ..Default::default()
+        };
+        let mut p = base.clone();
+        codemax(&mut p, &picks, Path::new("/home"));
+        crate::mode::apply(&mut p, "plan").unwrap();
+        let plan = &p.entry("plan").unwrap().config;
+        assert_eq!(plan["handoff"], "openrouter/cheap");
+        assert_eq!(plan["mode"], "plan");
+
+        picks.set(&json!({ "switch_on_approval": false })).unwrap();
+        let mut p = base.clone();
+        codemax(&mut p, &picks, Path::new("/home"));
+        crate::mode::apply(&mut p, "plan").unwrap();
+        assert!(p.entry("plan").unwrap().config.get("handoff").is_none());
+
+        let mut none: Profile =
+            toml::from_str("[[plugin]]\nslot = \"model\"\nnative = \"router\"\n").unwrap();
+        codemax(&mut none, &picks, Path::new("/home"));
+        assert!(none.entry("plan").is_none());
     }
 
     /// Settings → Codemax's stages and rules reach the guard (ADR 0029

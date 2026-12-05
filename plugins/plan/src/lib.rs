@@ -19,6 +19,12 @@
 //! The plugin provides `ui@1` itself (it emits `ui.view.updated`, the way a
 //! `ui-plugin`'s host adapter does), so one plugin owns the tool, the
 //! prompt and the view.
+//!
+//! In codemax (ADR 0029) the daemon sets `config.handoff` to the implement
+//! model when approval switches to it: the prompt then tells the planner a
+//! smaller model implements the plan without its context (so the plan must
+//! be self-contained), and the approval tells the implementer to work from
+//! the plan instead of re-exploring.
 
 wit_bindgen::generate!({
     path: "../../crates/pdh-wit/wit",
@@ -46,8 +52,46 @@ Keep it concise enough to scan, specific enough to follow. After plan.submit, st
 user approves it (and you will be told to implement it), edits it, or sends it back. If they \
 send it back, revise and call plan.submit again with the whole new plan.";
 
+/// Appended to [`SECTION`] in codemax; `{model}` is the implement model.
+const HANDOFF_SECTION: &str = "Codemax: after approval a different, smaller model ({model}) \
+implements this plan. It does not see your exploration, only the plan, so make the plan \
+self-contained: for each step give the file and line range, the current code it changes and the \
+new code (or exact signatures), the existing helpers to reuse with their paths, the tests to add \
+(name, file, what they assert), the exact commands to verify, and any repo rule it must follow \
+(e.g. changesets, worktrees). If the work must be delegated (agent.run), say so and write the \
+subagent's task text in the plan. Prefer a longer, precise plan over leaving the implementer to \
+explore.";
+
+/// Prefix of the approval message.
+const APPROVED: &str =
+    "The plan is approved. Implement it now, step by step, and verify it as it says.";
+
+/// Added to the approval message in codemax.
+const HANDOFF_APPROVED: &str = "The plan was written for you and has the context you need: \
+don't re-explore the codebase. Read only what you are about to edit, the ranges the plan names, \
+several at once. If the plan says to delegate (agent.run), start that subagent right away with \
+the plan's task text instead of exploring first.";
+
+/// The plan-mode prompt section, with the codemax hand-off when a
+/// different model implements.
+pub fn section(handoff: Option<&str>) -> String {
+    match handoff {
+        Some(model) => format!("{SECTION}\n\n{}", HANDOFF_SECTION.replace("{model}", model)),
+        None => SECTION.to_owned(),
+    }
+}
+
 fn config() -> Value {
     serde_json::from_str(&host::config()).unwrap_or_default()
+}
+
+/// The implement model, in codemax when approval switches to it.
+fn handoff() -> Option<String> {
+    let c = config();
+    c["handoff"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
 }
 
 fn in_plan_mode() -> bool {
@@ -179,7 +223,13 @@ fn publish(dir: &Path) {
 }
 
 /// What a button asks the client to do.
-pub fn command(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
+/// `handoff` is the implement model in codemax (see [`section`]).
+pub fn command(
+    dir: &Path,
+    name: &str,
+    args: &Value,
+    handoff: Option<&str>,
+) -> Result<Value, String> {
     let all = plans(dir);
     let n = args["n"].as_u64();
     let (n, path) = all
@@ -195,9 +245,13 @@ pub fn command(dir: &Path, name: &str, args: &Value) -> Result<Value, String> {
                 _ => "ask",
             };
             let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let submit = match handoff {
+                Some(_) => format!("{APPROVED}\n\n{HANDOFF_APPROVED}\n\n{}", text.trim()),
+                None => format!("{APPROVED}\n\n{}", text.trim()),
+            };
             json!([
                 { "action": { "kind": "mode", "mode": mode } },
-                { "submit": format!("The plan is approved. Implement it now, step by step, and verify it as it says.\n\n{}", text.trim()) }
+                { "submit": submit }
             ])
         }
         "edit" => match host_path(&path) {
@@ -216,7 +270,7 @@ fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
             // The view follows the mode; it is cheap, so keep it current.
             publish(&dir);
             if in_plan_mode() {
-                json!([{ "plugin": ID, "id": "plan-mode", "order": 150, "priority": 95, "optional": false, "text": SECTION }])
+                json!([{ "plugin": ID, "id": "plan-mode", "order": 150, "priority": 95, "optional": false, "text": section(handoff().as_deref()) }])
             } else {
                 json!([])
             }
@@ -261,7 +315,7 @@ fn dispatch(method: &str, args: &Value) -> Result<Value, String> {
                 return Ok(Value::Null);
             }
             let name = args["name"].as_str().unwrap_or_default();
-            let out = command(&dir, name, &args["args"])?;
+            let out = command(&dir, name, &args["args"], handoff().as_deref())?;
             if name == "approve" {
                 host::emit(
                     "plan.approved",
@@ -303,7 +357,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let dir = folder(&root, "s1");
         assert!(tree(&dir, "plan").to_string().contains("Plan mode is on"));
-        assert!(command(&dir, "approve", &json!({})).is_err());
+        assert!(command(&dir, "approve", &json!({}), None).is_err());
         let (n, path) = write_plan(&dir, "Add --version", "## Steps\n1. flag").unwrap();
         assert_eq!(n, 1);
         assert_eq!(
@@ -319,7 +373,7 @@ mod tests {
         );
         // An outside edit is what gets approved.
         std::fs::write(&path2, "# Own title\nedited body\n").unwrap();
-        let approve = command(&dir, "approve", &json!({ "n": 2, "mode": "auto" })).unwrap();
+        let approve = command(&dir, "approve", &json!({ "n": 2, "mode": "auto" }), None).unwrap();
         assert_eq!(approve[0]["action"]["mode"], "auto");
         assert!(
             approve[1]["submit"]
@@ -328,11 +382,11 @@ mod tests {
                 .contains("edited body")
         );
         assert_eq!(
-            command(&dir, "approve", &json!({ "n": 1 })).unwrap()[0]["action"]["mode"],
+            command(&dir, "approve", &json!({ "n": 1 }), None).unwrap()[0]["action"]["mode"],
             "ask"
         );
         assert_eq!(
-            command(&dir, "revise", &json!({})).unwrap()["insert"],
+            command(&dir, "revise", &json!({}), None).unwrap()["insert"],
             "Revise plan 2: "
         );
         let t = tree(&dir, "plan").to_string();
@@ -359,6 +413,43 @@ mod tests {
         assert_eq!(shown["children"][4]["tone"], "quiet");
         assert_eq!(shown["children"][5]["id"], "plan");
         assert!(!tree(&dir, "ask").to_string().contains("waiting"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_section_names_the_implement_model_only_in_codemax() {
+        assert_eq!(section(None), SECTION);
+        let s = section(Some("openrouter/cheap"));
+        assert!(s.starts_with(SECTION));
+        assert!(s.contains("smaller model (openrouter/cheap) implements this plan"));
+        assert!(s.contains("self-contained"));
+        assert!(!s.contains("{model}"));
+    }
+
+    #[test]
+    fn the_approval_tells_the_implementer_not_to_re_explore_only_in_codemax() {
+        let root = std::env::temp_dir().join(format!("pdh-plan-handoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = folder(&root, "s1");
+        write_plan(&dir, "T", "body").unwrap();
+        let submit = |h: Option<&str>| {
+            command(&dir, "approve", &json!({ "n": 1 }), h).unwrap()[1]["submit"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            submit(None),
+            "The plan is approved. Implement it now, step by step, and verify it as it says.\n\n# T\n\nbody"
+        );
+        let with = submit(Some("openrouter/cheap"));
+        assert!(with.starts_with(
+            "The plan is approved. Implement it now, step by step, and verify it as it says.\n\n\
+             The plan was written for you"
+        ));
+        assert!(with.contains("don't re-explore the codebase"));
+        assert!(with.contains("agent.run"));
+        assert!(with.ends_with("\n\n# T\n\nbody"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

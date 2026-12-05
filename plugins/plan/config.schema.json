@@ -3,7 +3,8 @@
   "type": "object",
   "properties": {
     "mode": { "type": "string", "enum": ["ask", "auto", "plan"], "description": "Set by the daemon: the session's mode. plan.submit and the prompt section only exist in plan mode." },
-    "data_path": { "type": "string", "description": "Set by the daemon: where /data is on the host (so Edit can open a plan file)." }
+    "data_path": { "type": "string", "description": "Set by the daemon: where /data is on the host (so Edit can open a plan file)." },
+    "handoff": { "type": "string", "description": "Set by the daemon in codemax: the implement model that carries out an approved plan." }
   },
   "additionalProperties": false
 }

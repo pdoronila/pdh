@@ -124,3 +124,7 @@ Each phase ends with its tests passing, and lands as its own commit.
    - In-process there is no daemon queue, so the runner gives the session a `sessions@1` that only queues turns for itself, and runs them after the task's turn (at most 8).
    - Scores keep `handbacks` (the `codemax.escalated` count), so the baseline records when the guard fires; the gate doesn't threshold it yet.
 6. **Docs.** Done. This ADR to accepted, with "As built"; a codemax handback line in CLAUDE.md; the plugin-authoring skill's service-plugin section on pulling at step boundaries instead of subscribing, with the guard as the example (its code is too large for a template).
+
+## Addendum: hand-off prompts
+
+An implementer that re-explores the codebase spends its step budget before it implements, and the guard hands back at 85% of `max_steps`. So when approval switches to a different model, `settings::codemax` sets the plan entry's `handoff` to the implement model, and the plan plugin uses it twice. Its plan-mode section tells the planner that a smaller model implements the plan without its exploration, so the plan must be self-contained: files and line ranges, current and new code, helpers to reuse, tests, verify commands, repo rules, and a subagent's task text when the work is delegated. The approval message tells the implementer that the plan has the context it needs: read only what it edits, don't re-explore, and start a delegated subagent at once. Without `handoff` (codemax off, or `switch_on_approval = false`) both texts are unchanged.
