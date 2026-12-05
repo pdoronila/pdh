@@ -1085,3 +1085,149 @@ fn a_read_folds_into_the_transcript_and_the_attach_goes_on_from_it() {
         last + 1
     );
 }
+
+/// A turn with `items` tool calls (ids `c{number}-{i}`).
+fn windowed_turn(number: usize, items: usize) -> pdh_client::Turn {
+    let call = |i: usize| pdh_client::ToolCall {
+        call_id: format!("c{number}-{i}"),
+        name: "fs.read".into(),
+        input: serde_json::json!({ "path": format!("f{i}") }),
+        requested: chrono::Utc::now(),
+        policy: None,
+        approval: None,
+        started: None,
+        output: String::new(),
+        status: Some("ok".into()),
+        result: serde_json::Value::Null,
+        finished: None,
+        replayed: false,
+        hooks_ms: None,
+        parent: None,
+        children: Vec::new(),
+    };
+    pdh_client::Turn {
+        number,
+        user: format!("message {number}"),
+        images: 0,
+        items: (0..items)
+            .map(|i| pdh_client::Item::Tool(Box::new(call(i))))
+            .collect(),
+        status: pdh_client::TurnStatus::Finished,
+        started: chrono::Utc::now(),
+        finished: None,
+        seq: number as u64,
+    }
+}
+
+#[test]
+fn the_window_keeps_the_newest_steps() {
+    use crate::app::{Shown, window};
+    let turns = [
+        windowed_turn(1, 9),
+        windowed_turn(2, 4),
+        windowed_turn(3, 4),
+    ];
+    // 20 steps in all: under and exactly at the budget, everything shows.
+    assert_eq!(window(&turns, 100), Shown::default());
+    assert_eq!(window(&turns, 20), Shown::default());
+    // 12: the last two turns (10), turn 1's message and its newest item.
+    assert_eq!(
+        window(&turns, 12),
+        Shown {
+            first: 0,
+            skip: 8,
+            hidden: 8
+        }
+    );
+    // 3: the newest turn's message and its two newest items.
+    assert_eq!(
+        window(&turns, 3),
+        Shown {
+            first: 2,
+            skip: 2,
+            hidden: 17
+        }
+    );
+    // 1: the newest turn alone is over budget and still shows one item.
+    assert_eq!(
+        window(&turns, 1),
+        Shown {
+            first: 2,
+            skip: 3,
+            hidden: 18
+        }
+    );
+    // A turn with no message (number 0) and no items costs nothing; with
+    // the budget used up at a turn boundary, the next older turn still
+    // shows its message (like the GUI).
+    let mut with_empty = vec![windowed_turn(0, 0)];
+    with_empty.extend(turns.iter().cloned());
+    assert_eq!(
+        window(&with_empty, 10),
+        Shown {
+            first: 1,
+            skip: 9,
+            hidden: 9
+        }
+    );
+    assert_eq!(window(&with_empty, 20), Shown::default());
+}
+
+fn long_app(turns: usize, items: usize) -> App {
+    let mut app = app_with(&[]);
+    let t = app.transcripts.entry(ID.into()).or_default();
+    t.turns = (1..=turns).map(|n| windowed_turn(n, items)).collect();
+    app.focus = Focus::Main;
+    app
+}
+
+#[test]
+fn a_long_transcript_draws_only_the_newest_steps() {
+    use crate::app::{Pick, WINDOW};
+    // 30 turns of 6 steps = 180: the newest 80 are drawn.
+    let app = long_app(30, 5);
+    let shown = app.shown();
+    assert_eq!(shown.hidden, 100);
+    assert_eq!(shown.first, 16);
+    let picks = app.picks();
+    assert_eq!(picks[0], Pick::Earlier);
+    assert_eq!(picks.len(), 1 + WINDOW);
+    let t = app.transcript().unwrap();
+    let (lines, starts) = ui::transcript_lines(&app, t, 120);
+    assert_eq!(starts.len(), picks.len());
+    let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    assert_eq!(
+        text[starts[0]],
+        "▴ 100 earlier steps · Enter to show 80 more"
+    );
+    assert!(text.iter().any(|l| l.contains("message 30")));
+    assert!(text.iter().any(|l| l.contains("message 17")));
+    assert!(!text.iter().any(|l| l.contains("message 16")));
+    assert!(
+        text.iter()
+            .any(|l| l.contains("… 4 earlier steps of this turn are not shown")),
+        "{text:#?}"
+    );
+}
+
+#[test]
+fn enter_on_show_earlier_widens_the_window_until_all_shows() {
+    use crate::app::{Pick, WINDOW};
+    let mut app = long_app(30, 5);
+    app.on_key(key(KeyCode::Home));
+    assert_eq!(app.picks()[app.pick], Pick::Earlier);
+    app.on_key(key(KeyCode::Enter));
+    assert_eq!(app.shown_steps.get(ID), Some(&(2 * WINDOW)));
+    assert_eq!(app.pick, 0);
+    assert_eq!(app.shown().hidden, 20);
+    let (_, starts) = ui::transcript_lines(&app, app.transcript().unwrap(), 120);
+    assert_eq!(starts.len(), app.picks().len());
+    app.on_key(key(KeyCode::Enter));
+    assert_eq!(app.shown().hidden, 0);
+    assert_ne!(app.picks()[0], Pick::Earlier);
+    assert_eq!(app.picks().len(), 180);
+    // Fork ignores the row.
+    let mut app = long_app(30, 5);
+    app.on_key(key(KeyCode::Home));
+    assert!(app.on_key(key(KeyCode::Char('f'))).is_empty());
+}

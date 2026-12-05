@@ -6,11 +6,60 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use pdh_client::Transcript;
 use pdh_client::pdh_protocol::{self as proto, Event};
 use pdh_client::sessions::{self, Label};
+use pdh_client::{Transcript, Turn};
 
 use crate::input::TextInput;
+
+/// Steps a chat draws at first, and how many more each "show earlier" adds
+/// (ADR 0036): laying out every step of a long session took most of a
+/// frame, and the chat lays out again with each streamed event.
+pub const WINDOW: usize = 80;
+
+/// Which of `turns` to draw within `budget` steps (a turn's user message is
+/// one step if its number is > 0, each item one), newest first: the first
+/// turn drawn, how many of its items are not drawn, and how many steps are
+/// not drawn at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Shown {
+    /// Index into `turns` of the first drawn turn.
+    pub first: usize,
+    /// Items of that turn not drawn.
+    pub skip: usize,
+    /// Steps not drawn (earlier turns and this turn's skipped items).
+    pub hidden: usize,
+}
+
+/// The window of `turns` within `budget` steps, newest first.
+pub fn window(turns: &[Turn], budget: usize) -> Shown {
+    let cost = |t: &Turn| usize::from(t.number > 0) + t.items.len();
+    let total: usize = turns.iter().map(cost).sum();
+    if total <= budget {
+        return Shown::default();
+    }
+    let mut left = budget;
+    for (i, turn) in turns.iter().enumerate().rev() {
+        let c = cost(turn);
+        if c > left {
+            // This turn is cut: its message and its newest items (at least
+            // one, so the newest turn always shows something).
+            let msg = usize::from(turn.number > 0);
+            let items = left
+                .saturating_sub(msg)
+                .max(usize::from(i + 1 == turns.len()));
+            let skip = turn.items.len().saturating_sub(items);
+            let drawn = budget - left + msg + (turn.items.len() - skip);
+            return Shown {
+                first: i,
+                skip,
+                hidden: total.saturating_sub(drawn),
+            };
+        }
+        left -= c;
+    }
+    Shown::default()
+}
 
 /// Events kept per session for the Log tab.
 const LOG_CAP: usize = 20_000;
@@ -258,11 +307,13 @@ pub fn parse_slash(text: &str) -> Option<Slash> {
     }
 }
 
-/// Selectable rows of a transcript: a turn header or a tool call.
+/// Selectable rows of a transcript: a turn header, a tool call, or the
+/// "show earlier" row above a cut transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pick {
     Turn(usize),
     Call(String),
+    Earlier,
 }
 
 pub struct App {
@@ -279,6 +330,9 @@ pub struct App {
     pub expanded: BTreeSet<String>,
     /// Selected row in the transcript (index into [`App::picks`]).
     pub pick: usize,
+    /// How many steps the transcript shows per session, from `WINDOW`
+    /// (ADR 0036): grown by the "show earlier" row.
+    pub shown_steps: HashMap<String, usize>,
     /// Lines scrolled up from the bottom (0 follows the tail).
     pub scroll: u16,
     pub plugins: Vec<proto::PluginInfo>,
@@ -336,6 +390,7 @@ impl App {
             modal: None,
             expanded: BTreeSet::new(),
             pick: 0,
+            shown_steps: HashMap::new(),
             scroll: 0,
             plugins: Vec::new(),
             plugin_sel: 0,
@@ -739,17 +794,39 @@ impl App {
         }
     }
 
+    /// Which of the current transcript's turns to draw: `first`, `skip`,
+    /// `hidden` (ADR 0036).
+    pub fn shown(&self) -> Shown {
+        let Some(t) = self.transcript() else {
+            return Shown::default();
+        };
+        let budget = self
+            .current
+            .as_deref()
+            .and_then(|id| self.shown_steps.get(id))
+            .copied()
+            .unwrap_or(WINDOW);
+        window(t.turns.as_slice(), budget)
+    }
+
     pub fn picks(&self) -> Vec<Pick> {
         let mut out = Vec::new();
-        if let Some(t) = self.transcript() {
-            for (i, turn) in t.turns.iter().enumerate() {
-                if turn.number > 0 {
-                    out.push(Pick::Turn(i));
-                }
-                for item in &turn.items {
-                    if let pdh_client::Item::Tool(c) = item {
-                        self.call_picks(c, &mut out);
-                    }
+        let Some(t) = self.transcript() else {
+            return out;
+        };
+        let shown = self.shown();
+        if shown.hidden > 0 {
+            out.push(Pick::Earlier);
+        }
+        let skip = shown.skip;
+        for (i, turn) in t.turns.iter().enumerate().skip(shown.first) {
+            if turn.number > 0 {
+                out.push(Pick::Turn(i));
+            }
+            let start = if i == shown.first { skip } else { 0 };
+            for item in turn.items.iter().skip(start) {
+                if let pdh_client::Item::Tool(c) = item {
+                    self.call_picks(c, &mut out);
                 }
             }
         }
@@ -1175,18 +1252,27 @@ impl App {
             KeyCode::Char('g') | KeyCode::Home => self.pick = 0,
             KeyCode::PageUp => self.scroll = self.scroll.saturating_add(10),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                if let Some(Pick::Call(id)) = picks.get(self.pick)
-                    && !self.expanded.remove(id)
-                {
-                    self.expanded.insert(id.clone());
+            KeyCode::Enter | KeyCode::Char(' ') => match picks.get(self.pick) {
+                Some(Pick::Call(id)) => {
+                    if !self.expanded.remove(id) {
+                        self.expanded.insert(id.clone());
+                    }
                 }
-            }
+                // "Show earlier" (ADR 0036): draw WINDOW more steps.
+                Some(Pick::Earlier) => {
+                    if let Some(id) = self.current.clone() {
+                        let budget = self.shown_steps.get(&id).copied().unwrap_or(WINDOW);
+                        self.shown_steps.insert(id, budget.saturating_add(WINDOW));
+                        self.pick = 0;
+                    }
+                }
+                _ => {}
+            },
             KeyCode::Char('f') => {
                 let turn = match picks.get(self.pick) {
                     Some(Pick::Turn(i)) => self.transcript().map(|t| t.turns[*i].number),
                     Some(Pick::Call(id)) => self.turn_of_call(id),
-                    None => None,
+                    Some(Pick::Earlier) | None => None,
                 };
                 if let (Some(turn), Some(session)) = (turn, self.current.clone()) {
                     return vec![Action::Fork {

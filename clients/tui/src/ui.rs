@@ -10,7 +10,7 @@ use ratatui::widgets::{
     TableState, Tabs, Wrap,
 };
 
-use crate::app::{Activity, App, Focus, Modal, Pick, Tab, short};
+use crate::app::{Activity, App, Focus, Modal, Pick, Tab, WINDOW, short};
 use crate::vt;
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -249,7 +249,26 @@ pub fn transcript_lines(app: &App, t: &Transcript, width: u16) -> (Vec<Line<'sta
             DIM,
         )));
     }
-    for (ti, turn) in t.turns.iter().enumerate() {
+    // Only the newest steps are drawn (ADR 0036); `starts` follows
+    // `App::picks`, which windows the same way.
+    let shown = app.shown();
+    if shown.hidden > 0 {
+        starts.push(lines.len());
+        let mut line = Line::from(Span::styled(
+            format!(
+                "▴ {} earlier steps · Enter to show {} more",
+                shown.hidden,
+                shown.hidden.min(WINDOW)
+            ),
+            DIM,
+        ));
+        if selected == Some(&Pick::Earlier) && app.focus == Focus::Main {
+            line = line.style(Style::new().bg(Color::Rgb(40, 44, 52)));
+        }
+        lines.push(line);
+    }
+    for (ti, turn) in t.turns.iter().enumerate().skip(shown.first) {
+        let skip = if ti == shown.first { shown.skip } else { 0 };
         if turn.number > 0 {
             starts.push(lines.len());
             let sel = selected == Some(&Pick::Turn(ti));
@@ -267,7 +286,13 @@ pub fn transcript_lines(app: &App, t: &Transcript, width: u16) -> (Vec<Line<'sta
                 lines.push(Line::from(format!("  {extra}")));
             }
         }
-        for item in &turn.items {
+        if skip > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("  … {skip} earlier steps of this turn are not shown"),
+                DIM,
+            )));
+        }
+        for item in turn.items.iter().skip(skip) {
             match item {
                 Item::Text {
                     text,
@@ -914,7 +939,10 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                     "mid-turn",
                     "Enter steers · Ctrl-L queues · /queue · /send n · /unqueue n",
                 ),
-                ("transcript", "j/k select · Enter expand · f fork at turn"),
+                (
+                    "transcript",
+                    "j/k select · Enter expand · f fork at turn · g/Home then Enter: show earlier",
+                ),
                 ("sessions", "j/k · Enter attach/resume · n new · x stop"),
                 ("plugins", "r reload · u unload · e edit config · l load"),
                 ("log", "j/k · / filter by topic glob · g/G ends"),
