@@ -185,11 +185,98 @@ impl Handoff {
     }
 }
 
+/// The last lists the daemon gave, `$PDH_HOME/gui-cache.json`: a cold
+/// start draws the sidebar from them before it is connected.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BootCache {
+    pub version: u32,
+    pub sessions: Vec<pdh_client::pdh_protocol::SessionInfo>,
+    pub workspaces: Vec<pdh_client::pdh_protocol::WorkspaceInfo>,
+    pub agents: Vec<pdh_client::pdh_protocol::AgentInfo>,
+    pub profiles: Vec<pdh_client::pdh_protocol::ProfileInfo>,
+}
+
+impl BootCache {
+    /// Bumped when what is cached changes meaning; another version is
+    /// ignored.
+    pub const VERSION: u32 = 1;
+
+    pub fn new() -> Self {
+        Self {
+            version: Self::VERSION,
+            ..Self::default()
+        }
+    }
+
+    pub fn path(home: &Path) -> PathBuf {
+        home.join("gui-cache.json")
+    }
+
+    /// The cache, or `None` when missing, unreadable or of another version.
+    pub fn load(home: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(Self::path(home)).ok()?;
+        let cache: Self = serde_json::from_str(&text).ok()?;
+        (cache.version == Self::VERSION).then_some(cache)
+    }
+
+    pub fn save(&self, home: &Path) {
+        write_json(&Self::path(home), self);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    fn cache_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pdh-gui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn boot_cache_roundtrips() {
+        use pdh_client::pdh_protocol as proto;
+        let dir = cache_dir("cache-roundtrip");
+        assert_eq!(BootCache::load(&dir), None, "missing");
+        let mut cache = BootCache::new();
+        cache.sessions.push(proto::SessionInfo {
+            session_id: "s1".into(),
+            title: Some("Fix it".into()),
+            profile: None,
+            workspace: Some("/tmp/ws".into()),
+            state: proto::SessionState::Idle,
+            head: Some(3),
+            updated: None,
+            turns: 1,
+            forked_from: None,
+            parent: None,
+            doing: None,
+            ended: None,
+            outcome: None,
+            role: None,
+            delegated_by: None,
+        });
+        cache.save(&dir);
+        assert_eq!(BootCache::load(&dir), Some(cache.clone()));
+        let mut other = cache;
+        other.version = BootCache::VERSION + 1;
+        other.save(&dir);
+        assert_eq!(BootCache::load(&dir), None, "another version");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn boot_cache_corrupt_is_none() {
+        let dir = cache_dir("cache-corrupt");
+        std::fs::write(BootCache::path(&dir), "{ not json").unwrap();
+        assert_eq!(BootCache::load(&dir), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn saves_loads_and_keeps_recent_workspaces_unique() {

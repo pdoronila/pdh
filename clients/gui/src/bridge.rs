@@ -382,12 +382,18 @@ async fn run(
         };
         let client = Arc::new(client);
         let _ = up.send(Update::Connected(client.info.daemon_version.clone()));
-        if let Ok(info) = client.call(proto::DaemonInfo {}).await {
-            if let Some(binary) = info.binary.clone() {
-                let _ = up.send(Update::DaemonBinary(binary));
-            }
-            let _ = up.send(Update::DaemonStatus(info));
-        }
+        // On its own: the first session list must not wait for it.
+        let info_task = {
+            let (client, up) = (Arc::clone(&client), up.clone());
+            tokio::spawn(async move {
+                if let Ok(info) = client.call(proto::DaemonInfo {}).await {
+                    if let Some(binary) = info.binary.clone() {
+                        let _ = up.send(Update::DaemonBinary(binary));
+                    }
+                    let _ = up.send(Update::DaemonStatus(info));
+                }
+            })
+        };
         // The session list is polled in its own task: this loop carries
         // keystrokes and their echoes, which must never wait for it.
         let (lost_tx, mut lost) = tokio::sync::oneshot::channel::<()>();
@@ -415,7 +421,30 @@ async fn run(
                     }
                     n += 1;
                     let asked = std::time::Instant::now();
-                    match client.call(proto::SessionList {}).await {
+                    // The first poll asks for both lists at once: the
+                    // sidebar needs both.
+                    let first = if n == 1 {
+                        let (list, ws) = tokio::join!(
+                            client.call(proto::SessionList {}),
+                            client.call(proto::WorkspaceList {})
+                        );
+                        if let Ok(ws) = ws {
+                            if let Ok(list) = &list {
+                                known = ws.iter().map(|w| w.path.clone()).collect();
+                                seen_unmatched = unmatched_folders(list, &known);
+                                ws_polls = 0;
+                            }
+                            let _ = up.send(Update::Workspaces(ws));
+                        }
+                        Some(list)
+                    } else {
+                        None
+                    };
+                    let answer = match first {
+                        Some(list) => list,
+                        None => client.call(proto::SessionList {}).await,
+                    };
+                    match answer {
                         Ok(list) => {
                             let ms = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
                             let _ = up.send(Update::Latency(ms));
@@ -498,6 +527,7 @@ async fn run(
             }
         }
         poller.abort();
+        info_task.abort();
         let _ = up.send(Update::Disconnected("connection lost; reconnecting".into()));
         tokio::time::sleep(Duration::from_secs(1)).await;
     }

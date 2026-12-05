@@ -29,7 +29,7 @@ use crate::bridge::{self, Cmd, Update};
 use crate::commands::PopoverKey;
 use crate::dialog::NewSession;
 use crate::input::{InputEvent, TextInput};
-use crate::persist::{GuiState, Handoff};
+use crate::persist::{BootCache, GuiState, Handoff};
 use crate::terminal;
 use crate::theme;
 use crate::workspace_dialog::NewWorkspace;
@@ -150,6 +150,8 @@ pub const OLDER_THAN_DAEMON: &str = "This pdh-gui was built before the daemon it
 
 /// How often the GUI looks for a new build.
 const BUILD_POLL: Duration = Duration::from_secs(3);
+/// gui-cache.json is written at most this often.
+const CACHE_SAVE_EVERY: Duration = Duration::from_secs(2);
 /// How long the composer must sit untouched before an auto restart.
 const IDLE_BEFORE_RESTART: Duration = Duration::from_secs(2);
 
@@ -157,6 +159,25 @@ const IDLE_BEFORE_RESTART: Duration = Duration::from_secs(2);
 /// file for the real window.
 pub(crate) fn startup_handoff(home: &Path, preview: bool) -> Option<Handoff> {
     if preview { None } else { Handoff::take(home) }
+}
+
+/// A cached session list as a cold start shows it: every row stopped,
+/// since nothing is known to run until the daemon says so.
+pub(crate) fn cached_sessions(list: &[proto::SessionInfo]) -> Vec<proto::SessionInfo> {
+    list.iter()
+        .cloned()
+        .map(|mut s| {
+            s.state = proto::SessionState::Stopped;
+            s.doing = None;
+            s
+        })
+        .collect()
+}
+
+/// Whether `Cmd::FindGlobal` waits on connecting: when a session is about
+/// to open, its attach goes first.
+pub(crate) fn global_waits(current: Option<&str>, last_session: Option<&str>) -> bool {
+    current.is_some() || last_session.is_some()
 }
 
 fn bounds_of(window: &Window) -> [f32; 4] {
@@ -255,6 +276,11 @@ pub fn run() {
                     root.persist = !preview;
                     if preview {
                         root.auto_restart = false;
+                    }
+                    // The sidebar on the first frame, before the daemon
+                    // answers (read in `--preview` too, never written).
+                    if let Some(cache) = BootCache::load(&root.home) {
+                        root.apply_boot_cache(cache);
                     }
                     if let Some(h) = handoff {
                         root.restore(h, window, cx);
@@ -399,6 +425,19 @@ pub struct Root {
     notify: bool,
     /// Writes gui.json (off in `--preview`).
     persist: bool,
+    /// The lists gui-cache.json keeps for the next cold start, as the
+    /// daemon last gave them.
+    boot_cache: BootCache,
+    /// `boot_cache` changed since it was last written; written at most
+    /// every [`CACHE_SAVE_EVERY`].
+    cache_dirty: bool,
+    cache_saved: Option<Instant>,
+    /// A session list came from the daemon (not the boot cache): only
+    /// then are sessions opened and attached.
+    pub(crate) live_list: bool,
+    /// `Cmd::FindGlobal` waits for the current session's attach to answer,
+    /// so the chat is not queued behind the global host.
+    global_pending: bool,
     /// `(new pdh-gui, daemon's pdh)`: the daemon was upgraded to a build
     /// whose GUI is not this one, or this GUI was rebuilt in place.
     pub(crate) new_build: Option<(PathBuf, PathBuf)>,
@@ -498,6 +537,10 @@ impl Root {
                 this.unread.remove(&c);
             }
             cx.notify();
+        }));
+        subscriptions.push(cx.on_app_quit(|this, _| {
+            this.save_cache(true);
+            async {}
         }));
         subscriptions.push(cx.observe_window_bounds(window, |this, window, _| {
             this.ui.window_bounds = Some(bounds_of(window));
@@ -602,6 +645,11 @@ impl Root {
             focused: true,
             notify,
             persist: true,
+            boot_cache: BootCache::new(),
+            cache_dirty: false,
+            cache_saved: None,
+            live_list: false,
+            global_pending: false,
             new_build: None,
             daemon: None,
             me,
@@ -742,6 +790,7 @@ impl Root {
             self.ui.window_bounds = bounds;
         }
         self.save_ui();
+        self.save_cache(true);
         self.handoff(bounds, cx).save(&self.home);
     }
 
@@ -814,6 +863,38 @@ impl Root {
         }
     }
 
+    /// Draws the sidebar from a cold start's cache before the daemon
+    /// answers: every session shown stopped, and nothing opened or
+    /// attached until a live list arrives.
+    pub(crate) fn apply_boot_cache(&mut self, cache: BootCache) {
+        if self.live_list {
+            return;
+        }
+        self.sessions = sessions::nest(cached_sessions(&cache.sessions));
+        self.workspaces = cache.workspaces.clone();
+        self.agents = cache.agents.clone();
+        self.profiles = cache.profiles.clone();
+        self.boot_cache = cache;
+    }
+
+    /// Writes gui-cache.json if it changed, at most every
+    /// [`CACHE_SAVE_EVERY`] unless `now`; never in `--preview`.
+    fn save_cache(&mut self, now: bool) {
+        if !self.persist || !self.cache_dirty {
+            return;
+        }
+        if !now
+            && self
+                .cache_saved
+                .is_some_and(|t| t.elapsed() < CACHE_SAVE_EVERY)
+        {
+            return;
+        }
+        self.boot_cache.save(&self.home);
+        self.cache_dirty = false;
+        self.cache_saved = Some(Instant::now());
+    }
+
     // ---- daemon updates --------------------------------------------------
 
     /// Applies an update from the bridge and repaints. Only what can change
@@ -850,8 +931,14 @@ impl Root {
             Update::Connected(version) => {
                 self.connected = true;
                 self.status = format!("connected to daemon {version}");
-                // The global views come from the daemon's host (ADR 0038).
-                self.send(Cmd::FindGlobal);
+                // The global views come from the daemon's host (ADR 0038),
+                // after the chat that is about to open has attached.
+                if global_waits(self.current.as_deref(), self.ui.last_session.as_deref()) {
+                    self.global_pending = true;
+                } else {
+                    self.global_pending = false;
+                    self.send(Cmd::FindGlobal);
+                }
             }
             Update::DaemonBinary(daemon) => {
                 self.new_build = self
@@ -884,6 +971,12 @@ impl Root {
                 self.status = why;
             }
             Update::Sessions(list) => {
+                self.live_list = true;
+                if self.boot_cache.sessions != list {
+                    self.boot_cache.sessions = list.clone();
+                    self.cache_dirty = true;
+                }
+                self.save_cache(false);
                 self.sessions = sessions::nest(list);
                 if self.current.is_none() {
                     let last = self.ui.last_session.clone();
@@ -896,6 +989,16 @@ impl Root {
                     self.ensure_terminal();
                 }
                 self.attach_live();
+                // No attach of the current session to wait for (none, or
+                // archived, or failed before): the global host now.
+                if self.global_pending
+                    && !self
+                        .current
+                        .as_ref()
+                        .is_some_and(|c| self.attached.contains(c))
+                {
+                    self.send_pending_global();
+                }
             }
             Update::Event(session, event) => self.on_event(session, &event, cx),
             Update::Archived { query, list } => self.archived_listed(query, list, cx),
@@ -958,14 +1061,33 @@ impl Root {
                     self.scroll.scroll_to_bottom();
                 }
             }
-            Update::Workspaces(list) => self.workspaces = list,
+            Update::Workspaces(list) => {
+                if self.boot_cache.workspaces != list {
+                    self.boot_cache.workspaces = list.clone();
+                    self.cache_dirty = true;
+                }
+                self.save_cache(false);
+                self.workspaces = list;
+            }
             Update::Profiles(list) => {
                 if let Some(d) = self.dialog.as_mut() {
                     d.profiles_loaded(&list, &self.ui);
                 }
+                if self.boot_cache.profiles != list {
+                    self.boot_cache.profiles = list.clone();
+                    self.cache_dirty = true;
+                }
+                self.save_cache(false);
                 self.profiles = list;
             }
-            Update::Agents(list) => self.agents = list,
+            Update::Agents(list) => {
+                if self.boot_cache.agents != list {
+                    self.boot_cache.agents = list.clone();
+                    self.cache_dirty = true;
+                }
+                self.save_cache(false);
+                self.agents = list;
+            }
             Update::Models(list) => {
                 self.models = list;
                 self.models_loaded = true;
@@ -1005,6 +1127,10 @@ impl Root {
     /// Attaches the current session, its subagents, and every live session
     /// (for notifications), each from where its transcript left off.
     fn attach_live(&mut self) {
+        // Cached rows (a cold start's sidebar) are never attached.
+        if !self.live_list {
+            return;
+        }
         let wanted: Vec<(String, Option<PathBuf>)> = self
             .sessions
             .iter()
@@ -1040,6 +1166,14 @@ impl Root {
     fn attach_answered(&mut self, session: &str) {
         if self.current.as_deref() == Some(session) {
             crate::boot::mark(crate::boot::Mark::AttachReply);
+            self.send_pending_global();
+        }
+    }
+
+    /// Sends the `Cmd::FindGlobal` held back on connecting, once.
+    fn send_pending_global(&mut self) {
+        if std::mem::take(&mut self.global_pending) {
+            self.send(Cmd::FindGlobal);
         }
     }
 
@@ -2836,6 +2970,111 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
+    }
+
+    fn attaches(cmds: &[Cmd]) -> Vec<String> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                Cmd::Attach { session, .. } => Some(session.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A cold start draws the sidebar from gui-cache.json, all stopped,
+    /// and attaches nothing until the daemon's own list arrives (which
+    /// is then cached).
+    #[gpui::test]
+    fn a_boot_cache_draws_the_sidebar_without_attaching(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let mut cache = BootCache::new();
+        let mut running = session("s");
+        running.state = proto::SessionState::Running;
+        cache.sessions = vec![running];
+        h.root.update(cx, |root, cx| {
+            root.ui.last_session = Some("s".into());
+            root.apply_boot_cache(cache);
+            root.apply(Update::Connected("t".into()), cx);
+        });
+        paint(cx);
+        h.root.read_with(cx, |r, _| {
+            assert_eq!(r.sessions.len(), 1, "sidebar before any session list");
+            assert_eq!(r.sessions[0].state, proto::SessionState::Stopped);
+            assert!(r.current.is_none(), "nothing opened from the cache");
+            assert!(!r.live_list);
+        });
+        let sent = h.sent();
+        assert!(
+            attaches(&sent).is_empty(),
+            "no attach from cached rows: {sent:?}"
+        );
+        assert!(
+            BootCache::load(&h.home).is_none(),
+            "an unchanged cache isn't written"
+        );
+        let idle = session("s");
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![idle.clone()]), cx);
+        });
+        assert_eq!(attaches(&h.sent()), vec!["s".to_owned()]);
+        let saved = BootCache::load(&h.home).expect("the changed live list is cached");
+        assert_eq!(saved.sessions, vec![idle]);
+    }
+
+    /// With a session to open, the global host is found only once its
+    /// attach answered (either way), and only once.
+    #[gpui::test]
+    fn find_global_waits_for_the_current_attach(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.ui.last_session = Some("s".into());
+            root.apply(Update::Connected("t".into()), cx);
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+        });
+        let sent = h.sent();
+        assert_eq!(attaches(&sent), vec!["s".to_owned()]);
+        assert!(!sent.contains(&Cmd::FindGlobal), "waits for the attach");
+        h.root
+            .update(cx, |root, cx| root.apply(Update::Attached("s".into()), cx));
+        assert_eq!(
+            h.sent().iter().filter(|c| **c == Cmd::FindGlobal).count(),
+            1
+        );
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Attached("s".into()), cx);
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+        });
+        assert!(!h.sent().contains(&Cmd::FindGlobal), "sent once");
+        // A reconnect: the attach fails this time, which also lets it go.
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Disconnected("lost".into()), cx);
+            root.apply(Update::Connected("t".into()), cx);
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+        });
+        assert!(!h.sent().contains(&Cmd::FindGlobal));
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::AttachFailed {
+                    session: "s".into(),
+                    reason: "gone".into(),
+                },
+                cx,
+            )
+        });
+        assert!(h.sent().contains(&Cmd::FindGlobal));
+    }
+
+    #[test]
+    fn cached_rows_are_stopped_and_global_waits_only_for_a_session() {
+        let mut s = session("s");
+        s.state = proto::SessionState::Waiting;
+        s.doing = Some("thinking".into());
+        let rows = cached_sessions(&[s]);
+        assert_eq!(rows[0].state, proto::SessionState::Stopped);
+        assert_eq!(rows[0].doing, None);
+        assert!(!global_waits(None, None));
+        assert!(global_waits(Some("s"), None));
+        assert!(global_waits(None, Some("s")));
     }
 
     #[gpui::test]
