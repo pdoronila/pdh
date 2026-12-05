@@ -192,8 +192,6 @@ enum Outcome {
     Hits(Vec<proto::SearchHit>),
     Created(String),
     CommandResult(serde_json::Value),
-    /// Actions to perform: messages held while a session opened.
-    Perform(Vec<Action>),
     /// A background open read `id` (`None`: no read, or it failed). The
     /// main loop folds the events and answers with the `from_seq` to
     /// attach from, or `None` when `id` needs no attach any more.
@@ -234,28 +232,37 @@ async fn refresh(conn: &mut Option<Conn>, app: &mut App, tx: &Results) {
         let id = first.session_id.clone();
         app.switch_to(&id);
     }
-    // The session you are looking at first, so it draws without waiting
-    // for the others.
-    if let Some(id) = app.current.clone()
-        && needs_open(c, &id)
-        && attach(c, app, &id, tx).await.is_err()
+    // Every live session in the background (for notifications), the one
+    // you are looking at first, so it draws without waiting for the
+    // others. The current session opens on the same machinery as the rest:
+    // the main loop never waits for it.
+    let mut rest: Vec<(String, bool, BTreeMap<String, String>)> = Vec::new();
+    if let Some(current) = app.current.clone()
+        && needs_open(c, app, &current)
+        && !app.opening.contains(&current)
     {
-        return;
+        // The session you are looking at opens first, on the same machinery
+        // as the rest, so the main loop never waits for it.
+        let peek = !app.transcripts.contains_key(&current);
+        let env = session_env(app, &current);
+        rest.push((current, peek, env));
     }
-    // Every other live session in the background (for notifications); one
-    // already being opened is left to that batch.
-    let rest: Vec<(String, bool, BTreeMap<String, String>)> = app
+    for s in app
         .sessions
         .iter()
         .filter(|s| s.state != proto::SessionState::Stopped)
-        .map(|s| s.session_id.clone())
-        .filter(|id| needs_open(c, id) && !app.opening.contains(id))
-        .map(|id| {
-            let peek = !app.transcripts.contains_key(&id);
-            let env = session_env(app, &id);
-            (id, peek, env)
-        })
-        .collect();
+    {
+        let id = s.session_id.clone();
+        if rest.iter().any(|(r, ..)| *r == id) {
+            continue;
+        }
+        if !needs_open(c, app, &id) || app.opening.contains(&id) {
+            continue;
+        }
+        let peek = !app.transcripts.contains_key(&id);
+        let env = session_env(app, &id);
+        rest.push((id, peek, env));
+    }
     if rest.is_empty() {
         return;
     }
@@ -266,9 +273,9 @@ async fn refresh(conn: &mut Option<Conn>, app: &mut App, tx: &Results) {
 }
 
 /// Whether `id` still needs an attach on this connection: not attached,
-/// and no background attach of it in flight.
-fn needs_open(c: &Conn, id: &str) -> bool {
-    !c.attached.contains(id) && !c.attaching.contains(id)
+/// no background attach of it in flight, and no open started for it.
+fn needs_open(c: &Conn, app: &App, id: &str) -> bool {
+    !c.attached.contains(id) && !c.attaching.contains(id) && !app.opening.contains(id)
 }
 
 /// The env a session's profile is granted (sent with its attach).
@@ -365,51 +372,6 @@ fn fold_read(app: &mut App, id: &str, events: Option<Vec<proto::Event>>) -> u64 
 /// Where background results go.
 type Results = tokio::sync::mpsc::UnboundedSender<Outcome>;
 
-/// Opens `id`: a session this TUI has not seen yet is read first
-/// (`log.read`, compact; folded like live events) so it draws before the
-/// attach's resume ends, then attached from what was read. A failed read
-/// still attaches, from 0. Messages held while it opened go to the main
-/// loop as [`Outcome::Perform`].
-async fn attach(
-    c: &mut Conn,
-    app: &mut App,
-    id: &str,
-    tx: &Results,
-) -> Result<(), pdh_client::ClientError> {
-    app.attach_started(id);
-    let events = if app.transcripts.contains_key(id) {
-        None
-    } else {
-        c.client.call(peek_request(id)).await.ok().map(|p| p.events)
-    };
-    let from = fold_read(app, id, events);
-    let env = session_env(app, id);
-    let r = c
-        .client
-        .call(proto::SessionAttach {
-            session_id: id.to_owned(),
-            topics: Vec::new(),
-            from_seq: Some(from),
-            compact: true,
-            env,
-        })
-        .await;
-    match r {
-        Ok(_) => {
-            c.attached.insert(id.to_owned());
-            let held = app.attach_answered(id);
-            if !held.is_empty() {
-                let _ = tx.send(Outcome::Perform(held));
-            }
-            Ok(())
-        }
-        Err(e) => {
-            app.attach_failed(id, &e.to_string());
-            Err(e)
-        }
-    }
-}
-
 async fn perform(
     app: &mut App,
     conn: &mut Option<Conn>,
@@ -480,11 +442,11 @@ async fn perform(
         Action::OpenMain => match client.call(proto::SessionMain { profile: None }).await {
             Ok(main) => {
                 let id = main.session_id;
-                if needs_open(c, &id)
-                    && let Err(e) = attach(c, app, &id, &tx).await
-                {
-                    app.status = format!("attach failed: {e}");
-                    return;
+                if needs_open(c, app, &id) {
+                    let peek = !app.transcripts.contains_key(&id);
+                    let env = session_env(app, &id);
+                    app.attach_started(&id);
+                    spawn_open(client.clone(), vec![(id.clone(), peek, env)], tx.clone());
                 }
                 app.switch_to(&id);
                 app.status = "main session".into();
@@ -498,11 +460,11 @@ async fn perform(
                 if let Ok(list) = client.call(proto::SessionList {}).await {
                     app.sessions = app::nest(list);
                 }
-                if needs_open(c, &id)
-                    && let Err(e) = attach(c, app, &id, &tx).await
-                {
-                    app.status = format!("attach failed: {e}");
-                    return;
+                if needs_open(c, app, &id) {
+                    let peek = !app.transcripts.contains_key(&id);
+                    let env = session_env(app, &id);
+                    app.attach_started(&id);
+                    spawn_open(client.clone(), vec![(id.clone(), peek, env)], tx.clone());
                 }
                 app.switch_to(&id);
                 app.status = match rotated.previous {
@@ -516,15 +478,17 @@ async fn perform(
             Err(e) => app.status = format!("no fresh main session: {e}"),
         },
         Action::Attach(id) => {
-            if needs_open(c, &id) {
-                app.status = "attaching…".into();
-                if let Err(e) = attach(c, app, &id, &tx).await {
-                    app.status = format!("attach failed: {e}");
-                    return;
-                }
+            if needs_open(c, app, &id) {
+                // Opened off the main loop like any other session, so the
+                // draw never waits for it; the held messages go out when it
+                // answers (Outcome::Attached).
+                let peek = !app.transcripts.contains_key(&id);
+                let env = session_env(app, &id);
+                app.attach_started(&id);
+                spawn_open(client.clone(), vec![(id.clone(), peek, env)], tx.clone());
+                app.status = "opening the session…".into();
             }
             app.switch_to(&id);
-            app.status.clear();
             if app.tab == Tab::Plugins {
                 spawn_plugins(client, id, tx);
             }
@@ -935,10 +899,15 @@ async fn handle_outcome(
 ) -> Vec<Action> {
     match outcome {
         Outcome::CommandResult(result) => app.command_result(&result),
-        Outcome::Perform(actions) => actions,
         Outcome::Peeked { id, events, reply } => {
             let from = match conn.as_mut() {
-                Some(c) if needs_open(c, &id) => {
+                // The open was started by refresh/attach; the app is marked
+                // `opening` and must fold its read, then allow the attach.
+                Some(c)
+                    if !c.attached.contains(&id)
+                        && app.opening.contains(&id)
+                        && !c.attaching.contains(&id) =>
+                {
                     c.attaching.insert(id.clone());
                     Some(fold_read(app, &id, events))
                 }
@@ -959,7 +928,12 @@ async fn handle_outcome(
                 }
             }
             match result {
-                Ok(()) => app.attach_answered(&id),
+                Ok(()) => {
+                    if app.status == "opening the session…" {
+                        app.status.clear();
+                    }
+                    app.attach_answered(&id)
+                }
                 Err(e) => {
                     app.attach_failed(&id, &e);
                     Vec::new()
@@ -986,7 +960,6 @@ async fn handle_outcome(
 async fn apply_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome, tx: &Results) {
     match outcome {
         Outcome::CommandResult(_)
-        | Outcome::Perform(_)
         | Outcome::Peeked { .. }
         | Outcome::Attached { .. }
         | Outcome::Unopened { .. } => {}
@@ -1020,11 +993,12 @@ async fn apply_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome,
             refresh(conn, app, tx).await;
             app.switch_to(&id);
             if let Some(c) = conn.as_mut()
-                && needs_open(c, &id)
-                && let Err(e) = attach(c, app, &id, tx).await
+                && needs_open(c, app, &id)
             {
-                app.status = format!("attach failed: {e}");
-                return;
+                let peek = !app.transcripts.contains_key(&id);
+                let env = session_env(app, &id);
+                app.attach_started(&id);
+                spawn_open(c.client.clone(), vec![(id.clone(), peek, env)], tx.clone());
             }
             app.focus = app::Focus::Composer;
             app.status = format!("session {}", app::short(&id));
