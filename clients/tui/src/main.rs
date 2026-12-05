@@ -386,13 +386,6 @@ fn fold_read(app: &mut App, id: &str, events: Option<Vec<proto::Event>>) -> u64 
     app.transcripts.get(id).map_or(0, |t| t.next_seq())
 }
 
-/// Whether the current connection neither has `id` attached nor is
-/// attaching it (true when disconnected).
-fn idle_on(conn: &Option<Conn>, id: &str) -> bool {
-    conn.as_ref()
-        .is_none_or(|c| !c.attached.contains(id) && !c.attaching.contains(id))
-}
-
 /// Where background results go.
 type Results = tokio::sync::mpsc::UnboundedSender<Outcome>;
 
@@ -935,18 +928,16 @@ async fn handle_outcome(
                 // a stale connection, or disconnected.
                 _ => None,
             };
-            if from.is_none() && idle_on(conn, &id) {
-                app.opening.remove(&id);
-            }
+            // No attach here leaves `opening` alone: the open that is
+            // attaching (or attached) it settles it, and a new connection
+            // already cleared what older ones began.
             let _ = reply.send(from);
             Vec::new()
         }
         Outcome::Attached { client, id, result } => {
             let Some(c) = conn.as_mut().filter(|c| Arc::ptr_eq(&c.client, &client)) else {
-                // An older connection's attach: this one must attach again.
-                if idle_on(conn, &id) {
-                    app.opening.remove(&id);
-                }
+                // An older connection's attach: dropped. The new connection
+                // cleared `opening` and opens the session again.
                 return Vec::new();
             };
             {
@@ -957,7 +948,9 @@ async fn handle_outcome(
             }
             match result {
                 Ok(()) => {
-                    if app.status == "opening the session…" {
+                    if app.status == "opening the session…"
+                        || app.status == "sending when the session is ready…"
+                    {
                         app.status.clear();
                     }
                     app.attach_answered(&id)
