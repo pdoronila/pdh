@@ -179,6 +179,9 @@ fn svc(name: &str) -> ServiceName {
     ServiceName::new(name).unwrap_or_else(|e| unreachable!("{e}"))
 }
 
+/// How many of a profile's plugins [`Session::start_with`] loads at once.
+const LOAD_AT_ONCE: usize = 8;
+
 impl Session {
     pub async fn start(options: SessionOptions) -> Result<Self, DaemonError> {
         Self::start_with(options, Links::default()).await
@@ -301,9 +304,30 @@ impl Session {
         let mut started = Vec::new();
         {
             let mut slots = inner.slots.lock().await;
+            // Loading (compiling, instantiating, starting processes) runs up
+            // to 8 at a time; `buffered` hands them back in profile order, so
+            // mounts, `started` and the first error stay in that order.
+            use futures_util::StreamExt;
+            let clock = std::time::Instant::now();
+            // Owned entries and inner: futures borrowing them aren't Send
+            // for every lifetime (the daemon spawns this).
+            let mut loads = futures_util::stream::iter(profile.plugins.clone())
+                .map(|entry| {
+                    let inner = Arc::clone(&inner);
+                    async move {
+                        let clock = std::time::Instant::now();
+                        let plugin = inner.load(&entry).await;
+                        tracing::debug!(slot = %entry.slot, ms = clock.elapsed().as_millis() as u64, "session: plugin loaded");
+                        plugin
+                    }
+                })
+                .buffered(LOAD_AT_ONCE);
             for entry in &profile.plugins {
+                let Some(plugin) = loads.next().await else {
+                    break;
+                };
+                let plugin = plugin?;
                 let clock = std::time::Instant::now();
-                let plugin = inner.load(entry).await?;
                 let manifest = plugin.manifest().clone();
                 started.push(json!({
                     "slot": entry.slot,
@@ -318,6 +342,11 @@ impl Session {
                 tracing::debug!(slot = %entry.slot, ms = clock.elapsed().as_millis() as u64, "session: plugin mounted");
                 slots.insert(entry.slot.clone(), (entry.clone(), manifest.id));
             }
+            tracing::debug!(
+                plugins = profile.plugins.len(),
+                ms = clock.elapsed().as_millis() as u64,
+                "session: plugins loaded and mounted"
+            );
         }
         kernel.emit(
             "session.started",
