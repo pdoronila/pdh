@@ -30,6 +30,7 @@ use crate::commands::PopoverKey;
 use crate::dialog::NewSession;
 use crate::input::{InputEvent, TextInput};
 use crate::persist::{BootCache, GuiState, Handoff};
+use crate::snapshot;
 use crate::terminal;
 use crate::theme;
 use crate::workspace_dialog::NewWorkspace;
@@ -284,6 +285,8 @@ pub fn run() {
                     if let Some(cache) = BootCache::load(&root.home) {
                         root.apply_boot_cache(cache);
                     }
+                    // The chat it reopens, from its snapshot.
+                    root.load_snapshot();
                     if let Some(h) = handoff {
                         root.restore(h, window, cx);
                     }
@@ -360,6 +363,14 @@ pub struct Root {
     /// A message sent while its session was still opening: (session,
     /// text, images), sent once its attach answers.
     held_attach: Option<(String, String, Vec<proto::Image>)>,
+    /// Each session's events as received (peeks, snapshots, then live),
+    /// for the transcript snapshots; dropped above [`snapshot::CAP`].
+    stores: HashMap<String, snapshot::Store>,
+    /// Sessions viewed, most recent first (at most [`snapshot::KEEP`]).
+    viewed: Vec<String>,
+    /// The session a snapshot opened at boot and where it ended, checked
+    /// against the first live list.
+    boot_snapshot: Option<(String, u64)>,
     pub(crate) current: Option<String>,
     /// The daemon's global host (ADR 0038): the task list and pipelines,
     /// in a transcript of its own. Never in the sidebar, never `current`.
@@ -556,6 +567,9 @@ impl Root {
         }));
         subscriptions.push(cx.on_app_quit(|this, _| {
             this.save_cache(true);
+            if this.persist {
+                snapshot::write_all(&this.home, &this.snapshots());
+            }
             async {}
         }));
         subscriptions.push(cx.observe_window_bounds(window, |this, window, _| {
@@ -615,6 +629,9 @@ impl Root {
             prefetching: None,
             prefetch_queued: false,
             held_attach: None,
+            stores: HashMap::new(),
+            viewed: Vec::new(),
+            boot_snapshot: None,
             current: None,
             global: Default::default(),
             status: "connecting to the daemon…".into(),
@@ -917,6 +934,83 @@ impl Root {
         self.cache_saved = Some(Instant::now());
     }
 
+    /// `id` was viewed: first in [`Self::viewed`].
+    fn viewed(&mut self, id: &str) {
+        self.viewed.retain(|v| v != id);
+        self.viewed.insert(0, id.to_owned());
+        self.viewed.truncate(snapshot::KEEP);
+    }
+
+    /// The snapshots to keep: the current session and those viewed last.
+    pub(crate) fn snapshots(&self) -> Vec<snapshot::Snapshot> {
+        let mut ids: Vec<&String> = self.current.iter().collect();
+        for v in &self.viewed {
+            if !ids.contains(&v) {
+                ids.push(v);
+            }
+        }
+        ids.into_iter()
+            .filter(|id| self.archive.reading.as_deref() != Some(id.as_str()))
+            .filter_map(|id| {
+                let store = self.stores.get(id)?;
+                let next = store.events.last()?.seq + 1;
+                Some((id.clone(), next, store.events.clone()))
+            })
+            .take(snapshot::KEEP)
+            .collect()
+    }
+
+    /// Writes the snapshots off the UI thread; never in `--preview`.
+    fn save_snapshots(&self, cx: &mut Context<Self>) {
+        if !self.persist {
+            return;
+        }
+        let snaps = self.snapshots();
+        let home = self.home.clone();
+        cx.background_spawn(async move { snapshot::write_all(&home, &snaps) })
+            .detach();
+    }
+
+    /// At boot: the last session's snapshot, if any, drawn before the
+    /// daemon answers; its attach then goes on from where it ended.
+    pub(crate) fn load_snapshot(&mut self) {
+        let Some(id) = self.ui.last_session.clone() else {
+            return;
+        };
+        let Some((next_seq, events)) = snapshot::load(&self.home, &id) else {
+            return;
+        };
+        self.current = Some(id.clone());
+        self.fold(&id, &events);
+        self.viewed(&id);
+        self.boot_snapshot = Some((id, next_seq));
+    }
+
+    /// The first live list: a snapshot of a session that is gone, or
+    /// ahead of the session's log (it was rewound or recreated), is
+    /// dropped; a stale one attaches from the start.
+    fn check_boot_snapshot(&mut self, id: &str, next_seq: u64, list: &[proto::SessionInfo]) {
+        let listed = list.iter().find(|s| s.session_id == id);
+        let stale = match listed {
+            None => true,
+            Some(s) => s.head.is_some_and(|h| h + 1 < next_seq),
+        };
+        if !stale {
+            return;
+        }
+        self.transcripts.remove(id);
+        self.stores.remove(id);
+        snapshot::remove(&self.home, id);
+        if listed.is_none() {
+            if self.current.as_deref() == Some(id) {
+                self.current = None;
+            }
+        } else {
+            // Nothing to read first: attach from the start.
+            self.transcripts.insert(id.to_owned(), Transcript::new());
+        }
+    }
+
     // ---- daemon updates --------------------------------------------------
 
     /// Applies an update from the bridge and repaints. Only what can change
@@ -998,6 +1092,9 @@ impl Root {
                 self.status = why;
             }
             Update::Sessions(list) => {
+                if let Some((id, next_seq)) = self.boot_snapshot.take() {
+                    self.check_boot_snapshot(&id, next_seq, &list);
+                }
                 self.live_list = true;
                 if self.boot_cache.sessions != list {
                     self.boot_cache.sessions = list.clone();
@@ -1244,6 +1341,10 @@ impl Root {
         for e in events {
             t.apply(e);
         }
+        let store = self.stores.entry(session.to_owned()).or_default();
+        if !store.extend(events) {
+            self.stores.remove(session);
+        }
         if self.current.as_deref() == Some(session) {
             crate::boot::mark(crate::boot::Mark::ChatPopulated);
             if self.follow {
@@ -1348,6 +1449,11 @@ impl Root {
         if !applied {
             return;
         }
+        if let Some(store) = self.stores.get_mut(&session)
+            && !store.extend(std::iter::once(event))
+        {
+            self.stores.remove(&session);
+        }
         self.terminal_event(&session, event);
         match sessions::label(event) {
             Some(Label::Agent(a)) => {
@@ -1410,7 +1516,12 @@ impl Root {
         }
         self.archive.open = false;
         self.tasks.open = false;
-        self.current = Some(id.to_owned());
+        let left = self.current.replace(id.to_owned());
+        if let Some(left) = left.filter(|l| l != id) {
+            self.viewed(&left);
+            self.viewed(id);
+            self.save_snapshots(cx);
+        }
         self.unread.remove(id);
         self.ui.last_session = Some(id.to_owned());
         self.save_ui();
@@ -3418,6 +3529,76 @@ mod tests {
             profile: None,
             from_seq: 1,
         }));
+    }
+
+    /// A snapshot of the last session draws its chat before the daemon
+    /// answers, and its attach goes on from where it ended, with no read.
+    #[gpui::test]
+    fn a_snapshot_opens_the_chat_and_attaches_from_its_end(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let events = vec![
+            *event(0, "session.user", json!({ "text": "go" })),
+            *event(1, "session.turn.finished", json!({})),
+        ];
+        snapshot::write_all(&h.home, &[("s".into(), 2, events)]);
+        h.root.update(cx, |root, cx| {
+            root.ui.last_session = Some("s".into());
+            root.load_snapshot();
+            assert_eq!(root.current.as_deref(), Some("s"));
+            assert_eq!(root.transcripts["s"].turns.len(), 1, "drawn at once");
+            let mut listed = session("s");
+            listed.head = Some(1);
+            root.apply(Update::Sessions(vec![listed]), cx);
+        });
+        let sent = h.sent();
+        assert!(peeks(&sent).is_empty(), "{sent:?}");
+        assert!(sent.contains(&Cmd::Attach {
+            session: "s".into(),
+            profile: None,
+            from_seq: 2,
+        }));
+        // Live events are kept too; leaving it writes its snapshot.
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    event(2, "session.user", json!({ "text": "more" })),
+                ),
+                cx,
+            );
+            assert_eq!(root.snapshots()[0].1, 3);
+            root.switch_to("o", cx);
+        });
+        cx.run_until_parked();
+        let (next, events) = snapshot::load(&h.home, "s").expect("written on leaving");
+        assert_eq!((next, events.len()), (3, 3));
+    }
+
+    /// A snapshot ahead of the session's log is dropped: attached from 0.
+    #[gpui::test]
+    fn a_stale_snapshot_is_dropped(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let events = vec![
+            *event(0, "session.user", json!({ "text": "go" })),
+            *event(1, "session.turn.finished", json!({})),
+        ];
+        snapshot::write_all(&h.home, &[("s".into(), 2, events)]);
+        h.root.update(cx, |root, cx| {
+            root.ui.last_session = Some("s".into());
+            root.load_snapshot();
+            let mut listed = session("s");
+            listed.head = Some(0);
+            root.apply(Update::Sessions(vec![listed]), cx);
+            assert!(root.transcripts["s"].turns.is_empty(), "dropped");
+        });
+        let sent = h.sent();
+        assert!(peeks(&sent).is_empty(), "{sent:?}");
+        assert!(sent.contains(&Cmd::Attach {
+            session: "s".into(),
+            profile: None,
+            from_seq: 0,
+        }));
+        assert_eq!(snapshot::load(&h.home, "s"), None, "file removed");
     }
 
     #[test]
