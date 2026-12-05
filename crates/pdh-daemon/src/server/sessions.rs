@@ -2188,6 +2188,8 @@ impl Sessions {
             out.push(info);
         }
         out.sort_by(|a, b| b.updated.cmp(&a.updated));
+        // Off the async workers: a few small files, after each list.
+        let _ = tokio::task::spawn_blocking(save_metas).await;
         out
     }
 
@@ -2413,7 +2415,7 @@ fn write_profile(dir: &Path, profile: &Profile) -> Result<(), DaemonError> {
 }
 
 /// Facts about a session read from its log without loading it.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Meta {
     session: SessionId,
     profile: Option<PathBuf>,
@@ -2433,7 +2435,7 @@ struct Meta {
 
 /// What a session is doing, folded from its log: the model's turn, the
 /// tool it runs, an approval it waits for, subagents it waits on.
-#[derive(Clone, Default, Debug, PartialEq)]
+#[derive(Clone, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Doing {
     pub now: Option<String>,
     /// When and how the last turn ended.
@@ -2528,13 +2530,41 @@ impl Doing {
 /// What each log said so far, and how many bytes of it that covers.
 /// `session.list` runs every 1.5 s per client; reading every log whole each
 /// time meant parsing tens of MB of JSON per poll.
+/// A daemon start seeds it from each session's `meta.json` ([`SavedMeta`]),
+/// so the first list after a restart reads only what was appended since.
 static METAS: Mutex<Option<HashMap<PathBuf, MetaSoFar>>> = Mutex::new(None);
 
-/// Bytes of a log read so far, and its [`Meta`] up to there.
-type MetaSoFar = (u64, Option<Meta>);
+/// Bytes of a log read so far, its [`Meta`] up to there, and how far
+/// `meta.json` has got.
+#[derive(Clone, Default)]
+struct MetaSoFar {
+    read: u64,
+    meta: Option<Meta>,
+    /// The `read` that `meta.json` holds.
+    saved: u64,
+    /// When `meta.json` was last written by this process.
+    saved_at: Option<std::time::Instant>,
+}
 
-/// The log's [`Meta`], reading only what was appended since the last call.
-/// A log that got shorter (replaced, rewritten) is read again from the start.
+/// `meta.json` is rewritten at most this often per session while its log
+/// grows; [`save_metas`] (after every list) writes what is left.
+const META_SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What `sessions/<id>/meta.json` holds: a log's [`Meta`] after its first
+/// `read` bytes. A file of another `version` is ignored (read in full and
+/// rewritten), so bump it when [`Meta`] or [`Doing`] change meaning.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedMeta {
+    version: u32,
+    read: u64,
+    meta: Meta,
+}
+
+const META_VERSION: u32 = 1;
+
+/// The log's [`Meta`], reading only what was appended since the last call
+/// (or since `meta.json` was saved). A log that got shorter (replaced,
+/// rewritten) is read again from the start.
 fn read_meta(log: &Path) -> Option<Meta> {
     let len = std::fs::metadata(log).ok()?.len();
     let cached = METAS
@@ -2543,18 +2573,129 @@ fn read_meta(log: &Path) -> Option<Meta> {
         .get_or_insert_with(HashMap::new)
         .get(log)
         .cloned()
-        .filter(|(read, _)| *read <= len);
-    let (offset, meta) = cached.unwrap_or((0, None));
-    if offset == len {
-        return meta;
+        .filter(|c| c.read <= len);
+    let fresh = cached.is_none();
+    let mut so_far = match cached {
+        Some(c) => c,
+        None => load_meta(log, len).unwrap_or_default(),
+    };
+    if so_far.read == len && !fresh {
+        return so_far.meta;
     }
-    let (read, meta) = read_meta_from(log, offset, meta)?;
+    if so_far.read != len {
+        let (read, meta) = read_meta_from(log, so_far.read, so_far.meta.take())?;
+        so_far.read = read;
+        so_far.meta = meta;
+    }
+    let due = so_far.saved != so_far.read
+        && so_far
+            .saved_at
+            .is_none_or(|at| at.elapsed() >= META_SAVE_EVERY);
+    if due {
+        so_far.saved_at = Some(std::time::Instant::now());
+        if save_meta(log, &so_far) {
+            so_far.saved = so_far.read;
+        }
+    }
+    let meta = so_far.meta.clone();
     METAS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get_or_insert_with(HashMap::new)
-        .insert(log.to_owned(), (read, meta.clone()));
+        .insert(log.to_owned(), so_far);
     meta
+}
+
+/// Where a session log's [`SavedMeta`] lives: `meta.json` beside it. Only
+/// for session folders' `session.jsonl`.
+fn meta_path(log: &Path) -> Option<PathBuf> {
+    (log.file_name()? == "session.jsonl").then(|| log.with_file_name("meta.json"))
+}
+
+/// The saved [`Meta`] of a log `len` bytes long, if `meta.json` is there,
+/// parses, has this [`META_VERSION`], covers no more than the log and ends
+/// on a line end of a log of the same session. Anything else: `None`, and the
+/// log is read in full.
+fn load_meta(log: &Path, len: u64) -> Option<MetaSoFar> {
+    use std::io::{Read, Seek, SeekFrom};
+    let text = std::fs::read(meta_path(log)?).ok()?;
+    let saved: SavedMeta = serde_json::from_slice(&text).ok()?;
+    if saved.version != META_VERSION || saved.read == 0 || saved.read > len {
+        return None;
+    }
+    // The same log it was saved for: its first event is of the same session
+    // and the saved offset ends a line.
+    let mut file = std::fs::File::open(log).ok()?;
+    let mut first = String::new();
+    BufReader::new(&mut file).read_line(&mut first).ok()?;
+    let event: Event = serde_json::from_str(first.trim_end()).ok()?;
+    if event.session != saved.meta.session {
+        return None;
+    }
+    file.seek(SeekFrom::Start(saved.read - 1)).ok()?;
+    let mut byte = [0u8; 1];
+    file.read_exact(&mut byte).ok()?;
+    if byte[0] != b'\n' {
+        return None;
+    }
+    Some(MetaSoFar {
+        read: saved.read,
+        meta: Some(saved.meta),
+        saved: saved.read,
+        saved_at: None,
+    })
+}
+
+/// Writes `meta.json` for `log` (a temporary file renamed over it, so a
+/// reader never sees half of one); `false` when it could not.
+fn save_meta(log: &Path, so_far: &MetaSoFar) -> bool {
+    static TMP: AtomicU64 = AtomicU64::new(0);
+    let (Some(path), Some(meta)) = (meta_path(log), so_far.meta.clone()) else {
+        return false;
+    };
+    let saved = SavedMeta {
+        version: META_VERSION,
+        read: so_far.read,
+        meta,
+    };
+    let Ok(text) = serde_json::to_vec(&saved) else {
+        return false;
+    };
+    let tmp = path.with_file_name(format!(
+        "meta.json.{}.{}.tmp",
+        std::process::id(),
+        TMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path));
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&tmp);
+        tracing::debug!(path = %path.display(), %error, "meta.json not saved");
+        return false;
+    }
+    true
+}
+
+/// Writes every `meta.json` that is behind what [`read_meta`] read (the
+/// writes [`META_SAVE_EVERY`] held back).
+fn save_metas() {
+    let behind: Vec<(PathBuf, MetaSoFar)> = METAS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .iter()
+        .filter(|(_, c)| c.saved != c.read && c.meta.is_some())
+        .map(|(p, c)| (p.clone(), c.clone()))
+        .collect();
+    for (log, so_far) in behind {
+        if !save_meta(&log, &so_far) {
+            continue;
+        }
+        let mut metas = METAS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(c) = metas.get_or_insert_with(HashMap::new).get_mut(&log) {
+            c.saved = c.saved.max(so_far.read).min(c.read);
+            c.saved_at = Some(std::time::Instant::now());
+        }
+    }
 }
 
 /// Folds the complete lines of `log` after byte `offset` into `meta`;
@@ -3335,6 +3476,123 @@ mod meta_tests {
         // Replaced by a shorter log: read again from the start.
         std::fs::write(&log, format!("{}\n", lines[..2].join("\n"))).unwrap();
         assert_eq!(read_meta(&log).unwrap().head, Some(1));
+    }
+
+    fn fixture_lines() -> Vec<String> {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/sessions/phase3-mock/session.jsonl");
+        std::fs::read_to_string(fixture)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A new daemon: nothing cached in memory for `log`.
+    fn forget(log: &std::path::Path) {
+        super::METAS
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .remove(log);
+    }
+
+    fn full(log: &std::path::Path) -> super::Meta {
+        read_meta_from(log, 0, None).unwrap().1.unwrap()
+    }
+
+    fn saved_read(log: &std::path::Path) -> u64 {
+        let text = std::fs::read(log.with_file_name("meta.json")).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&text).unwrap()["read"]
+            .as_u64()
+            .unwrap()
+    }
+
+    #[test]
+    fn meta_json_seeds_a_new_daemon_and_matches_a_full_read() {
+        let lines = fixture_lines();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("session.jsonl");
+        let half = lines.len() / 2;
+        std::fs::write(&log, format!("{}\n", lines[..half].join("\n"))).unwrap();
+        let first = read_meta(&log).unwrap();
+        let len = std::fs::metadata(&log).unwrap().len();
+        assert_eq!(saved_read(&log), len, "the first read saves meta.json");
+        assert_eq!(first, full(&log));
+
+        // A new daemon, and the log grew meanwhile.
+        forget(&log);
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(f, "{}", lines[half..].join("\n")).unwrap();
+        let seeded = read_meta(&log).unwrap();
+        assert_eq!(seeded, full(&log));
+        assert_eq!(seeded.head, Some(lines.len() as u64 - 1));
+
+        // It really came from meta.json: a title only the file has shows.
+        forget(&log);
+        let text = std::fs::read(log.with_file_name("meta.json")).unwrap();
+        let mut saved: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        saved["meta"]["title"] = "from meta.json".into();
+        std::fs::write(log.with_file_name("meta.json"), saved.to_string()).unwrap();
+        assert_eq!(
+            read_meta(&log).unwrap().title.as_deref(),
+            Some("from meta.json")
+        );
+    }
+
+    #[test]
+    fn meta_json_is_saved_after_a_list_when_held_back() {
+        let lines = fixture_lines();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("session.jsonl");
+        std::fs::write(&log, format!("{}\n", lines[..2].join("\n"))).unwrap();
+        read_meta(&log).unwrap();
+        // Within META_SAVE_EVERY of the first save: held back.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(f, "{}", lines[2..].join("\n")).unwrap();
+        read_meta(&log).unwrap();
+        let len = std::fs::metadata(&log).unwrap().len();
+        assert!(saved_read(&log) < len);
+        super::save_metas();
+        assert_eq!(saved_read(&log), len);
+    }
+
+    #[test]
+    fn meta_json_past_the_end_of_a_truncated_log_means_a_full_read() {
+        let lines = fixture_lines();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("session.jsonl");
+        std::fs::write(&log, format!("{}\n", lines.join("\n"))).unwrap();
+        read_meta(&log).unwrap();
+        forget(&log);
+        std::fs::write(&log, format!("{}\n", lines[..3].join("\n"))).unwrap();
+        let meta = read_meta(&log).unwrap();
+        assert_eq!(meta, full(&log));
+        assert_eq!(meta.head, Some(2));
+        assert_eq!(saved_read(&log), std::fs::metadata(&log).unwrap().len());
+    }
+
+    #[test]
+    fn corrupt_or_old_meta_json_means_a_full_read_and_a_rewrite() {
+        let lines = fixture_lines();
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("session.jsonl");
+        std::fs::write(&log, format!("{}\n", lines.join("\n"))).unwrap();
+        let len = std::fs::metadata(&log).unwrap().len();
+        let meta_json = log.with_file_name("meta.json");
+        for bad in [
+            "{not json".to_owned(),
+            json!({ "version": 0, "read": len, "meta": serde_json::to_value(full(&log)).unwrap() })
+                .to_string(),
+            // Ends mid-line.
+            json!({ "version": super::META_VERSION, "read": len - 3, "meta": serde_json::to_value(full(&log)).unwrap() })
+                .to_string(),
+        ] {
+            forget(&log);
+            std::fs::write(&meta_json, &bad).unwrap();
+            assert_eq!(read_meta(&log).unwrap(), full(&log), "{bad}");
+            assert_eq!(saved_read(&log), len, "rewritten after {bad}");
+        }
     }
 }
 
