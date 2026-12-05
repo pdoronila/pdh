@@ -1063,3 +1063,25 @@ fn a_failed_attach_sends_nothing_and_gives_the_message_back() {
         }]
     );
 }
+
+#[test]
+fn a_read_folds_into_the_transcript_and_the_attach_goes_on_from_it() {
+    let events = fixture();
+    let last = events.iter().map(|e| e.seq).max().unwrap();
+    let mut app = app_with(&[]);
+    let fresh = "0199aaaa-0000-7000-8000-000000000002";
+    let read = crate::peek_request(fresh);
+    assert!(read.compact && read.from_seq == 0 && read.topics.is_empty());
+    // A failed read attaches from 0.
+    assert_eq!(crate::fold_read(&mut app, fresh, None), 0);
+    assert_eq!(
+        crate::fold_read(&mut app, fresh, Some(events.clone())),
+        last + 1
+    );
+    assert!(app.transcripts.contains_key(fresh));
+    // A session this TUI already has is not refolded.
+    assert_eq!(
+        crate::fold_read(&mut app, fresh, Some(Vec::new())),
+        last + 1
+    );
+}

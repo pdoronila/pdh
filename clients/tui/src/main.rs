@@ -17,7 +17,7 @@ mod tests;
 mod ui;
 mod vt;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,6 +59,8 @@ struct Conn {
     notices: Notices,
     /// Sessions this connection is attached to.
     attached: BTreeSet<String>,
+    /// Sessions a background open is attaching right now.
+    attaching: BTreeSet<String>,
 }
 
 /// Connects (starting the daemon if needed) in the background; the result
@@ -70,6 +72,7 @@ fn spawn_connect(endpoint: Endpoint, tx: tokio::sync::mpsc::UnboundedSender<Outc
                 client: Arc::new(client),
                 notices,
                 attached: BTreeSet::new(),
+                attaching: BTreeSet::new(),
             }),
             Err(e) => Outcome::ConnectFailed(e.to_string()),
         };
@@ -191,6 +194,24 @@ enum Outcome {
     CommandResult(serde_json::Value),
     /// Actions to perform: messages held while a session opened.
     Perform(Vec<Action>),
+    /// A background open read `id` (`None`: no read, or it failed). The
+    /// main loop folds the events and answers with the `from_seq` to
+    /// attach from, or `None` when `id` needs no attach any more.
+    Peeked {
+        id: String,
+        events: Option<Vec<proto::Event>>,
+        reply: tokio::sync::oneshot::Sender<Option<u64>>,
+    },
+    /// A background attach answered.
+    Attached {
+        id: String,
+        result: Result<(), String>,
+    },
+    /// A background batch stopped (an attach failed): these were not opened.
+    Unopened {
+        ids: Vec<String>,
+        error: String,
+    },
 }
 
 /// Refreshes the session list and attaches to every live session not yet
@@ -204,21 +225,6 @@ async fn refresh(conn: &mut Option<Conn>, app: &mut App, tx: &Results) {
             return;
         }
     }
-    let live: Vec<String> = app
-        .sessions
-        .iter()
-        .filter(|s| s.state != proto::SessionState::Stopped)
-        .map(|s| s.session_id.clone())
-        .chain(app.current.clone())
-        .collect();
-    for id in live {
-        if c.attached.contains(&id) {
-            continue;
-        }
-        if attach(c, app, &id, tx).await.is_err() {
-            break;
-        }
-    }
     if app.current.is_none()
         && let Some(first) = app
             .sessions
@@ -228,6 +234,132 @@ async fn refresh(conn: &mut Option<Conn>, app: &mut App, tx: &Results) {
         let id = first.session_id.clone();
         app.switch_to(&id);
     }
+    // The session you are looking at first, so it draws without waiting
+    // for the others.
+    if let Some(id) = app.current.clone()
+        && needs_open(c, &id)
+        && attach(c, app, &id, tx).await.is_err()
+    {
+        return;
+    }
+    // Every other live session in the background (for notifications); one
+    // already being opened is left to that batch.
+    let rest: Vec<(String, bool, BTreeMap<String, String>)> = app
+        .sessions
+        .iter()
+        .filter(|s| s.state != proto::SessionState::Stopped)
+        .map(|s| s.session_id.clone())
+        .filter(|id| needs_open(c, id) && !app.opening.contains(id))
+        .map(|id| {
+            let peek = !app.transcripts.contains_key(&id);
+            let env = session_env(app, &id);
+            (id, peek, env)
+        })
+        .collect();
+    if rest.is_empty() {
+        return;
+    }
+    for (id, ..) in &rest {
+        app.attach_started(id);
+    }
+    spawn_open(c.client.clone(), rest, tx.clone());
+}
+
+/// Whether `id` still needs an attach on this connection: not attached,
+/// and no background attach of it in flight.
+fn needs_open(c: &Conn, id: &str) -> bool {
+    !c.attached.contains(id) && !c.attaching.contains(id)
+}
+
+/// The env a session's profile is granted (sent with its attach).
+fn session_env(app: &App, id: &str) -> BTreeMap<String, String> {
+    app.sessions
+        .iter()
+        .find(|s| s.session_id == id)
+        .and_then(|s| s.profile.as_deref())
+        .map(pdh_client::granted_env)
+        .unwrap_or_default()
+}
+
+/// Opens `sessions` (id, read first?, env) one after another off the main
+/// loop: each read goes to the main loop as [`Outcome::Peeked`] and is
+/// folded there before its attach is sent, so live events never arrive
+/// ahead of what was read. The first failed attach stops the batch.
+fn spawn_open(
+    client: Arc<Client>,
+    sessions: Vec<(String, bool, BTreeMap<String, String>)>,
+    tx: Results,
+) {
+    tokio::spawn(async move {
+        let mut queue = sessions.into_iter();
+        while let Some((id, peek, env)) = queue.next() {
+            let events = if peek {
+                client
+                    .call(peek_request(&id))
+                    .await
+                    .ok()
+                    .map(|page| page.events)
+            } else {
+                None
+            };
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            if tx
+                .send(Outcome::Peeked {
+                    id: id.clone(),
+                    events,
+                    reply,
+                })
+                .is_err()
+            {
+                return;
+            }
+            let Ok(from) = answer.await else { return };
+            let Some(from) = from else { continue };
+            let result = client
+                .call(proto::SessionAttach {
+                    session_id: id.clone(),
+                    topics: Vec::new(),
+                    from_seq: Some(from),
+                    compact: true,
+                    env,
+                })
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let failed = result.as_ref().err().cloned();
+            let _ = tx.send(Outcome::Attached { id, result });
+            if let Some(error) = failed {
+                let ids = queue.map(|(id, ..)| id).collect();
+                let _ = tx.send(Outcome::Unopened { ids, error });
+                return;
+            }
+        }
+    });
+}
+
+/// The read before an attach: the whole log, compacted, without resuming.
+fn peek_request(id: &str) -> proto::LogRead {
+    proto::LogRead {
+        session_id: id.to_owned(),
+        from_seq: 0,
+        limit: None,
+        topics: Vec::new(),
+        compact: true,
+    }
+}
+
+/// Folds a session's read (`None`: none, or it failed) into its transcript
+/// the way live events fold, unless this TUI already has one; returns the
+/// `from_seq` to attach from.
+fn fold_read(app: &mut App, id: &str, events: Option<Vec<proto::Event>>) -> u64 {
+    if let Some(events) = events
+        && !app.transcripts.contains_key(id)
+    {
+        for event in &events {
+            app.apply(id, event);
+        }
+    }
+    app.transcripts.get(id).map_or(0, |t| t.next_seq())
 }
 
 /// Where background results go.
@@ -245,30 +377,13 @@ async fn attach(
     tx: &Results,
 ) -> Result<(), pdh_client::ClientError> {
     app.attach_started(id);
-    if !app.transcripts.contains_key(id)
-        && let Ok(page) = c
-            .client
-            .call(proto::LogRead {
-                session_id: id.to_owned(),
-                from_seq: 0,
-                limit: None,
-                topics: Vec::new(),
-                compact: true,
-            })
-            .await
-    {
-        for event in &page.events {
-            app.apply(id, event);
-        }
-    }
-    let from = app.transcripts.get(id).map_or(0, |t| t.next_seq());
-    let env = app
-        .sessions
-        .iter()
-        .find(|s| s.session_id == id)
-        .and_then(|s| s.profile.as_deref())
-        .map(pdh_client::granted_env)
-        .unwrap_or_default();
+    let events = if app.transcripts.contains_key(id) {
+        None
+    } else {
+        c.client.call(peek_request(id)).await.ok().map(|p| p.events)
+    };
+    let from = fold_read(app, id, events);
+    let env = session_env(app, id);
     let r = c
         .client
         .call(proto::SessionAttach {
@@ -365,7 +480,7 @@ async fn perform(
         Action::OpenMain => match client.call(proto::SessionMain { profile: None }).await {
             Ok(main) => {
                 let id = main.session_id;
-                if !c.attached.contains(&id)
+                if needs_open(c, &id)
                     && let Err(e) = attach(c, app, &id, &tx).await
                 {
                     app.status = format!("attach failed: {e}");
@@ -383,7 +498,7 @@ async fn perform(
                 if let Ok(list) = client.call(proto::SessionList {}).await {
                     app.sessions = app::nest(list);
                 }
-                if !c.attached.contains(&id)
+                if needs_open(c, &id)
                     && let Err(e) = attach(c, app, &id, &tx).await
                 {
                     app.status = format!("attach failed: {e}");
@@ -401,7 +516,7 @@ async fn perform(
             Err(e) => app.status = format!("no fresh main session: {e}"),
         },
         Action::Attach(id) => {
-            if !c.attached.contains(&id) {
+            if needs_open(c, &id) {
                 app.status = "attaching…".into();
                 if let Err(e) = attach(c, app, &id, &tx).await {
                     app.status = format!("attach failed: {e}");
@@ -821,6 +936,42 @@ async fn handle_outcome(
     match outcome {
         Outcome::CommandResult(result) => app.command_result(&result),
         Outcome::Perform(actions) => actions,
+        Outcome::Peeked { id, events, reply } => {
+            let from = match conn.as_mut() {
+                Some(c) if needs_open(c, &id) => {
+                    c.attaching.insert(id.clone());
+                    Some(fold_read(app, &id, events))
+                }
+                // Attached meanwhile (you opened it), or disconnected.
+                _ => None,
+            };
+            if from.is_none() && conn.as_ref().is_none_or(|c| !c.attached.contains(&id)) {
+                app.opening.remove(&id);
+            }
+            let _ = reply.send(from);
+            Vec::new()
+        }
+        Outcome::Attached { id, result } => {
+            if let Some(c) = conn.as_mut() {
+                c.attaching.remove(&id);
+                if result.is_ok() {
+                    c.attached.insert(id.clone());
+                }
+            }
+            match result {
+                Ok(()) => app.attach_answered(&id),
+                Err(e) => {
+                    app.attach_failed(&id, &e);
+                    Vec::new()
+                }
+            }
+        }
+        Outcome::Unopened { ids, error } => {
+            for id in ids {
+                app.attach_failed(&id, &error);
+            }
+            Vec::new()
+        }
         Outcome::Created(id) => {
             apply_outcome(app, conn, Outcome::Created(id.clone()), tx).await;
             app.forked(&id)
@@ -834,7 +985,11 @@ async fn handle_outcome(
 
 async fn apply_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome, tx: &Results) {
     match outcome {
-        Outcome::CommandResult(_) | Outcome::Perform(_) => {}
+        Outcome::CommandResult(_)
+        | Outcome::Perform(_)
+        | Outcome::Peeked { .. }
+        | Outcome::Attached { .. }
+        | Outcome::Unopened { .. } => {}
         Outcome::Status(s) => app.status = s,
         Outcome::Plugins(session, list) => {
             if app.current.as_deref() == Some(session.as_str()) {
@@ -865,7 +1020,7 @@ async fn apply_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome,
             refresh(conn, app, tx).await;
             app.switch_to(&id);
             if let Some(c) = conn.as_mut()
-                && !c.attached.contains(&id)
+                && needs_open(c, &id)
                 && let Err(e) = attach(c, app, &id, tx).await
             {
                 app.status = format!("attach failed: {e}");
