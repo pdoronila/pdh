@@ -17,13 +17,13 @@
                   {
                     "label": "seen 2 times",
                     "tone": ""
+                  },
+                  {
+                    "label": "pdh · from session 01aaaaaa · 3h ago",
+                    "tone": ""
                   }
                 ],
                 "type": "badges"
-              },
-              {
-                "text": "pdh · from session 01aaaaaa · 3h ago",
-                "type": "text"
               },
               {
                 "detail": "apple_containers_meet_the_contract_and_isolate fails: network when granted.\nAlone too.",
@@ -33,8 +33,11 @@
                 "type": "entry"
               },
               {
-                "text": "**Prompt:** Find why the container gets no network.",
-                "type": "markdown"
+                "detail": "Find why the container gets no network.",
+                "tag": "PROMPT",
+                "text": "Find why the container gets no network.",
+                "tone": "",
+                "type": "entry"
               },
               {
                 "args": {
@@ -42,6 +45,7 @@
                 },
                 "command": "start",
                 "label": "Start",
+                "tone": "primary",
                 "type": "button"
               },
               {
@@ -50,6 +54,7 @@
                 },
                 "command": "plan",
                 "label": "Plan",
+                "tone": "",
                 "type": "button"
               },
               {
@@ -58,22 +63,7 @@
                 },
                 "command": "edit",
                 "label": "Edit",
-                "type": "button"
-              },
-              {
-                "args": {
-                  "id": "todo-here"
-                },
-                "command": "deny",
-                "label": "Deny",
-                "type": "button"
-              },
-              {
-                "args": {
-                  "id": "todo-here"
-                },
-                "command": "delete",
-                "label": "Delete",
+                "tone": "",
                 "type": "button"
               },
               {
@@ -82,6 +72,25 @@
                 },
                 "command": "done",
                 "label": "Done",
+                "tone": "",
+                "type": "button"
+              },
+              {
+                "args": {
+                  "id": "todo-here"
+                },
+                "command": "deny",
+                "label": "Deny",
+                "tone": "danger",
+                "type": "button"
+              },
+              {
+                "args": {
+                  "id": "todo-here"
+                },
+                "command": "delete",
+                "label": "Delete",
+                "tone": "danger",
                 "type": "button"
               },
               {
@@ -90,6 +99,7 @@
                 },
                 "command": "open",
                 "label": "Open source session",
+                "tone": "quiet",
                 "type": "button"
               }
             ],
@@ -107,13 +117,13 @@
                   {
                     "label": "researching",
                     "tone": "warn"
+                  },
+                  {
+                    "label": "other · from session s1 · 5m ago",
+                    "tone": ""
                   }
                 ],
                 "type": "badges"
-              },
-              {
-                "text": "other · from session s1 · 5m ago",
-                "type": "text"
               },
               {
                 "detail": "seen in test.sh",
@@ -128,22 +138,7 @@
                 },
                 "command": "edit",
                 "label": "Edit",
-                "type": "button"
-              },
-              {
-                "args": {
-                  "id": "todo-there"
-                },
-                "command": "deny",
-                "label": "Deny",
-                "type": "button"
-              },
-              {
-                "args": {
-                  "id": "todo-there"
-                },
-                "command": "delete",
-                "label": "Delete",
+                "tone": "",
                 "type": "button"
               },
               {
@@ -152,6 +147,25 @@
                 },
                 "command": "done",
                 "label": "Done",
+                "tone": "",
+                "type": "button"
+              },
+              {
+                "args": {
+                  "id": "todo-there"
+                },
+                "command": "deny",
+                "label": "Deny",
+                "tone": "danger",
+                "type": "button"
+              },
+              {
+                "args": {
+                  "id": "todo-there"
+                },
+                "command": "delete",
+                "label": "Delete",
+                "tone": "danger",
                 "type": "button"
               },
               {
@@ -160,6 +174,7 @@
                 },
                 "command": "open",
                 "label": "Open session",
+                "tone": "quiet",
                 "type": "button"
               },
               {
@@ -168,6 +183,7 @@
                 },
                 "command": "open",
                 "label": "Open source session",
+                "tone": "quiet",
                 "type": "button"
               }
             ],

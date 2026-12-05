@@ -3100,6 +3100,44 @@ pub fn button(id: &str, label: &str, color: Hsla) -> gpui::Stateful<gpui::Div> {
         .child(label.to_owned())
 }
 
+/// A view button in its tone (ADR 0007 addendum): `primary` is filled,
+/// `danger` red, `quiet` borderless and dim, anything else neutral.
+pub fn toned_button(id: &str, label: &str, tone: &str) -> gpui::Stateful<gpui::Div> {
+    let el = div()
+        .id(SharedString::from(id.to_owned()))
+        .flex_none()
+        .px_2p5()
+        .py_0p5()
+        .rounded_md()
+        .text_sm()
+        .cursor_pointer()
+        .child(label.to_owned());
+    match tone {
+        "primary" => el
+            .border_1()
+            .border_color(theme::accent())
+            .bg(theme::accent())
+            .text_color(theme::bg())
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .hover(|s| s.opacity(0.85)),
+        "danger" => el
+            .border_1()
+            .border_color(theme::border())
+            .text_color(theme::red())
+            .hover(|s| s.border_color(theme::red()).bg(theme::raised())),
+        "quiet" => el
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .text_color(theme::dim())
+            .hover(|s| s.text_color(theme::fg()).bg(theme::raised())),
+        _ => el
+            .border_1()
+            .border_color(theme::border())
+            .text_color(theme::fg())
+            .hover(|s| s.bg(theme::raised())),
+    }
+}
+
 pub fn icon_button(id: &str, label: &str, _hint: &str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(SharedString::from(id.to_owned()))
@@ -6262,6 +6300,18 @@ mod tests {
         let button = cx
             .debug_bounds(Box::leak(format!("action-{start}").into_boxed_str()))
             .expect("Start is drawn");
+        // Start, Plan and Edit sit on one row, left to right.
+        let row: Vec<_> = (start..start + 3)
+            .map(|i| {
+                cx.debug_bounds(Box::leak(format!("action-{i}").into_boxed_str()))
+                    .expect("a card button")
+            })
+            .collect();
+        assert!(
+            row.windows(2)
+                .all(|w| w[0].origin.y == w[1].origin.y && w[0].origin.x < w[1].origin.x),
+            "one row: {row:?}"
+        );
         cx.simulate_click(button.center(), Modifiers::none());
         assert!(h.sent().iter().any(|c| matches!(c,
             Cmd::UiCommand { session, plugin, command, args, .. }
@@ -7838,6 +7888,76 @@ mod tests {
         click(cx, "agent-chip");
         paint(cx);
         assert_eq!(h.root.read_with(cx, |r, _| r.picker), Some(Picker::Agent));
+    }
+
+    /// The Plan tab: its buttons on one row, fixed above the plan, which
+    /// scrolls on its own.
+    #[gpui::test]
+    fn the_plan_tabs_buttons_are_one_row_and_stay_while_the_plan_scrolls(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let text: String = (0..200).map(|i| format!("{i}. step {i}\n")).collect();
+        let tree = json!({ "type": "panel", "title": "", "children": [
+            { "type": "badges", "items": [{ "label": "Plan 1", "tone": "" }] },
+            { "type": "button", "label": "Approve & run", "command": "approve", "tone": "primary" },
+            { "type": "button", "label": "Approve & run (auto)", "command": "approve" },
+            { "type": "button", "label": "Edit", "command": "edit" },
+            { "type": "button", "label": "Send back", "command": "revise", "tone": "quiet" },
+            { "type": "scroll", "id": "plan", "follow": "none", "children": [
+                { "type": "panel", "title": "", "children": [{ "type": "markdown", "text": text }] }
+            ] },
+        ] });
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.switch_to("s", cx);
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    event(
+                        1,
+                        "ui.view.updated",
+                        json!({ "plugin": "pdh.plan", "view": "plan", "region": "main",
+                                "title": "Plan", "tree": tree }),
+                    ),
+                ),
+                cx,
+            );
+            root.choose_main_tab(1);
+        });
+        paint(cx);
+        let buttons = |cx: &mut VisualTestContext| {
+            (0..4)
+                .map(|i| {
+                    cx.debug_bounds(Box::leak(format!("action-{i}").into_boxed_str()))
+                        .expect("a plan button")
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = buttons(cx);
+        assert!(
+            before
+                .windows(2)
+                .all(|w| w[0].origin.y == w[1].origin.y && w[0].origin.x < w[1].origin.x),
+            "one row: {before:?}"
+        );
+        let region = cx
+            .debug_bounds("view-scroll-plan")
+            .expect("the plan scrolls on its own");
+        assert!(
+            region.origin.y > before[0].origin.y,
+            "the buttons are above it"
+        );
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: region.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-400.))),
+            ..Default::default()
+        });
+        paint(cx);
+        let key = crate::panels::view_scroll_key("s", "pdh.plan", "plan", "plan");
+        let scrolled = h.root.read_with(cx, |r, _| {
+            f32::from(r.view_scroll.borrow()[&key].handle.offset().y)
+        });
+        assert!(scrolled < 0., "the plan scrolled: {scrolled}");
+        assert_eq!(buttons(cx), before, "the buttons stay put");
     }
 
     #[gpui::test]

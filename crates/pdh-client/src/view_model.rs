@@ -43,6 +43,7 @@ pub fn actions(all: &BTreeMap<(String, String), Node>) -> Vec<Action> {
                 label,
                 command,
                 args,
+                ..
             } => out.push(Action {
                 plugin: plugin.clone(),
                 view: view.clone(),
@@ -80,9 +81,12 @@ pub fn actions(all: &BTreeMap<(String, String), Node>) -> Vec<Action> {
     out
 }
 
-/// Consecutive `stat` nodes are drawn as one row of tiles.
+/// Consecutive `stat` nodes are drawn as one row of tiles, and consecutive
+/// `button` nodes as one row of buttons (in order, so action numbering is
+/// unchanged).
 pub enum Block<'a> {
     Stats(Vec<(&'a str, &'a str)>),
+    Buttons(Vec<&'a Node>),
     Node(&'a Node),
 }
 
@@ -95,6 +99,12 @@ pub fn blocks(children: &[Node]) -> Vec<Block<'_>> {
                 continue;
             }
             out.push(Block::Stats(vec![(label, value)]));
+        } else if matches!(c, Node::Button { .. }) {
+            if let Some(Block::Buttons(row)) = out.last_mut() {
+                row.push(c);
+                continue;
+            }
+            out.push(Block::Buttons(vec![c]));
         } else {
             out.push(Block::Node(c));
         }
@@ -106,6 +116,33 @@ pub fn blocks(children: &[Node]) -> Vec<Block<'_>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn consecutive_buttons_form_one_row() {
+        let tree = Node::parse(&json!({"type": "panel", "children": [
+            {"type": "button", "label": "Start", "command": "start", "tone": "primary"},
+            {"type": "button", "label": "Edit", "command": "edit"},
+            {"type": "text", "text": "between"},
+            {"type": "button", "label": "Open", "command": "open", "tone": "quiet"}
+        ]}));
+        let Node::Panel { children, .. } = &tree else {
+            panic!("a panel");
+        };
+        let shape: Vec<String> = blocks(children)
+            .iter()
+            .map(|b| match b {
+                Block::Buttons(row) => format!("buttons {}", row.len()),
+                Block::Stats(_) => "stats".into(),
+                Block::Node(_) => "node".into(),
+            })
+            .collect();
+        assert_eq!(shape, ["buttons 2", "node", "buttons 1"]);
+        assert!(matches!(&children[0], Node::Button { tone, .. } if tone == "primary"));
+        let mut all = BTreeMap::new();
+        all.insert(("p".to_owned(), "v".to_owned()), tree.clone());
+        let labels: Vec<_> = actions(&all).into_iter().map(|a| a.label).collect();
+        assert_eq!(labels, ["Start", "Edit", "Open"]);
+    }
 
     #[test]
     fn toolbar_chips_are_actions_in_draw_order() {

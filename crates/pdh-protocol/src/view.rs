@@ -45,11 +45,15 @@ pub enum Node {
         #[serde(default)]
         text: String,
     },
+    /// `tone`: `primary` (the main action), `danger`, `quiet` (navigation)
+    /// or empty (default). Clients without tones ignore it.
     Button {
         label: String,
         command: String,
         #[serde(default)]
         args: Value,
+        #[serde(default)]
+        tone: String,
     },
     Form {
         #[serde(default)]
@@ -264,6 +268,7 @@ impl Node {
                 label: str_of("label"),
                 command: str_of("command"),
                 args: value.get("args").cloned().unwrap_or(Value::Null),
+                tone: str_of("tone"),
             },
             "form" => Node::Form {
                 fields: serde_json::from_value(value["fields"].clone()).unwrap_or_default(),
@@ -368,6 +373,7 @@ impl Node {
                 label,
                 command,
                 args,
+                ..
             } => out.push((label.as_str(), command.as_str(), args)),
             Node::Toolbar { items } => out.extend(
                 items
@@ -476,6 +482,7 @@ mod tests {
                         label: "Go".into(),
                         command: "go".into(),
                         args: Value::Null,
+                        tone: String::new(),
                     }],
                 },
             ],

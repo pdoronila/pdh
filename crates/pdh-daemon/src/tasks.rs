@@ -598,7 +598,7 @@ fn age(created: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
 /// (collapsed) and prompt, and Start, Plan, Edit, Deny, Delete, Done.
 fn todo_card(t: &Task, forms: &Forms, now: DateTime<Utc>) -> Value {
     let id = json!({ "id": t.id });
-    let button = |label: &str, command: &str| json!({ "type": "button", "label": label, "command": command, "args": id });
+    let button = |label: &str, command: &str, tone: &str| json!({ "type": "button", "label": label, "command": command, "args": id, "tone": tone });
     let short = |s: &str| s.chars().take(8).collect::<String>();
     let mut lines = Vec::new();
     let mut badges = Vec::new();
@@ -617,7 +617,6 @@ fn todo_card(t: &Task, forms: &Forms, now: DateTime<Utc>) -> Value {
     if t.occurrences > 1 {
         badges.push(json!({ "label": format!("seen {} times", t.occurrences), "tone": "" }));
     }
-    lines.push(json!({ "type": "badges", "items": badges }));
     let mut about = Vec::new();
     if let Some(repo) = &t.repo {
         about.push(repo.file_name().map_or_else(
@@ -632,11 +631,18 @@ fn todo_card(t: &Task, forms: &Forms, now: DateTime<Utc>) -> Value {
     if !when.is_empty() {
         about.push(when);
     }
-    lines.push(json!({ "type": "text", "text": about.join(" · ") }));
+    // The badges and where it is from, on one line.
+    if !about.is_empty() {
+        badges.push(json!({ "label": about.join(" · "), "tone": "" }));
+    }
+    lines.push(json!({ "type": "badges", "items": badges }));
     let first = t.context.lines().next().unwrap_or_default();
     lines.push(json!({ "type": "entry", "tag": "CONTEXT", "tone": "context", "text": first, "detail": t.context }));
     if let Some(p) = t.prompt.as_deref().filter(|p| !p.trim().is_empty()) {
-        lines.push(json!({ "type": "markdown", "text": format!("**Prompt:** {p}") }));
+        let first = p.lines().next().unwrap_or_default();
+        lines.push(
+            json!({ "type": "entry", "tag": "PROMPT", "tone": "", "text": first, "detail": p }),
+        );
     }
     match forms.get(&t.id).map(String::as_str) {
         Some("edit") => {
@@ -645,36 +651,38 @@ fn todo_card(t: &Task, forms: &Forms, now: DateTime<Utc>) -> Value {
                     { "name": "title", "label": "Title", "value": t.title },
                     { "name": "prompt", "label": "Prompt", "value": t.prompt.clone().unwrap_or_default() },
                 ] }));
-            lines.push(button("Cancel", "cancel"));
+            lines.push(button("Cancel", "cancel", ""));
         }
         Some("deny") => {
             lines.push(
                 json!({ "type": "form", "submit": format!("deny:{}", t.id), "submit_label": "Deny",
                 "fields": [{ "name": "reason", "label": "Why not (optional)", "value": "" }] }),
             );
-            lines.push(button("Cancel", "cancel"));
+            lines.push(button("Cancel", "cancel", ""));
         }
         _ if t.confirm_discard => {
             lines.push(json!({ "type": "markdown", "text": "**Delete this todo?** It goes from the list for good." }));
-            lines.push(button("Yes, delete", "delete"));
-            lines.push(button("Keep", "keep"));
+            lines.push(button("Yes, delete", "delete", "danger"));
+            lines.push(button("Keep", "keep", ""));
         }
+        // Main action first, then the others, the destructive ones, and
+        // navigation (quiet, on the right).
         _ => {
             if t.status == Status::Proposed {
-                lines.push(button("Start", "start"));
-                lines.push(button("Plan", "plan"));
+                lines.push(button("Start", "start", "primary"));
+                lines.push(button("Plan", "plan", ""));
             }
-            lines.push(button("Edit", "edit"));
-            lines.push(button("Deny", "deny"));
-            lines.push(button("Delete", "delete"));
-            lines.push(button("Done", "done"));
+            lines.push(button("Edit", "edit", ""));
+            lines.push(button("Done", "done", ""));
+            lines.push(button("Deny", "deny", "danger"));
+            lines.push(button("Delete", "delete", "danger"));
         }
     }
     if let Some(child) = &t.child_session {
-        lines.push(json!({ "type": "button", "label": "Open session", "command": "open", "args": { "session": child } }));
+        lines.push(json!({ "type": "button", "label": "Open session", "command": "open", "args": { "session": child }, "tone": "quiet" }));
     }
     if !t.session.is_empty() {
-        lines.push(json!({ "type": "button", "label": "Open source session", "command": "open", "args": { "session": t.session } }));
+        lines.push(json!({ "type": "button", "label": "Open source session", "command": "open", "args": { "session": t.session }, "tone": "quiet" }));
     }
     json!({ "type": "panel", "title": t.title, "children": lines })
 }
@@ -813,7 +821,7 @@ fn factory_gated(t: &Task, factory: bool) -> bool {
 /// One task with its buttons.
 fn task_card(t: &Task, factory: bool) -> Value {
     let id = json!({ "id": t.id });
-    let button = |label: &str, command: &str| json!({ "type": "button", "label": label, "command": command, "args": id });
+    let button = |label: &str, command: &str, tone: &str| json!({ "type": "button", "label": label, "command": command, "args": id, "tone": tone });
     let mut lines = Vec::new();
     let mut meta = Vec::new();
     if let Some(b) = &t.branch {
@@ -876,12 +884,12 @@ fn task_card(t: &Task, factory: bool) -> Value {
     }
     if t.confirm_discard {
         lines.push(json!({ "type": "markdown", "text": "**Discard?** This deletes the worktree and the branch, with any work not merged." }));
-        lines.push(button("Yes, discard", "discard"));
-        lines.push(button("Keep", "keep"));
+        lines.push(button("Yes, discard", "discard", "danger"));
+        lines.push(button("Keep", "keep", ""));
     } else if !t.conflicts.is_empty() {
         lines.push(json!({ "type": "markdown", "text": format!("**Conflicts** with your branch in: {}", t.conflicts.join(", ")) }));
-        lines.push(button("Ask agent to rebase", "rebase"));
-        lines.push(button("Discard", "discard"));
+        lines.push(button("Ask agent to rebase", "rebase", "primary"));
+        lines.push(button("Discard", "discard", "danger"));
     } else if t.mergeable() {
         let checked = factory_gated(t, factory);
         let gated = t.repo.as_deref().is_some_and(gated);
@@ -897,14 +905,16 @@ fn task_card(t: &Task, factory: bool) -> Value {
                 "Merge"
             },
             "merge",
+            "primary",
         ));
         if checked {
             lines.push(button(
                 if passed { "Check again" } else { "Check" },
                 "check",
+                "",
             ));
         }
-        lines.push(button("Discard", "discard"));
+        lines.push(button("Discard", "discard", "danger"));
     } else if t.worktree_exists() {
         lines.push(button(
             if t.status == Status::Failed {
@@ -913,15 +923,16 @@ fn task_card(t: &Task, factory: bool) -> Value {
                 "Clean up"
             },
             "discard",
+            "danger",
         ));
     } else {
-        lines.push(button("Dismiss", "dismiss"));
+        lines.push(button("Dismiss", "dismiss", ""));
     }
     if t.kind == Kind::Subagent {
-        lines.push(json!({ "type": "button", "label": "Open session", "command": "open", "args": { "session": t.child_session.clone().unwrap_or_else(|| t.session.clone()) } }));
+        lines.push(json!({ "type": "button", "label": "Open session", "command": "open", "args": { "session": t.child_session.clone().unwrap_or_else(|| t.session.clone()) }, "tone": "quiet" }));
     }
     if let Some(session) = t.review.as_ref().and_then(|r| r["session"].as_str()) {
-        lines.push(json!({ "type": "button", "label": "Open review", "command": "open", "args": { "session": session } }));
+        lines.push(json!({ "type": "button", "label": "Open review", "command": "open", "args": { "session": session }, "tone": "quiet" }));
     }
     json!({ "type": "panel", "title": t.title, "children": lines })
 }
@@ -2953,7 +2964,8 @@ mod tests {
             "regression",
             "seen 2 times",
             "pdh · from session 01aaaaaa · 3h ago",
-            "**Prompt:**",
+            "\"tag\":\"PROMPT\"",
+            "\"tone\":\"primary\"",
         ] {
             assert!(card.contains(want), "{want}: {card}");
         }
@@ -2971,9 +2983,9 @@ mod tests {
                 "Start",
                 "Plan",
                 "Edit",
+                "Done",
                 "Deny",
                 "Delete",
-                "Done",
                 "Open source session"
             ]
         );
@@ -2983,9 +2995,9 @@ mod tests {
             other,
             [
                 "Edit",
+                "Done",
                 "Deny",
                 "Delete",
-                "Done",
                 "Open session",
                 "Open source session"
             ]

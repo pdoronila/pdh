@@ -129,13 +129,21 @@ pub fn tree(dir: &Path, mode: &str) -> Value {
     };
     let text = std::fs::read_to_string(latest)
         .unwrap_or_else(|e| format!("(could not read the plan: {e})"));
+    let mut badges = vec![json!({ "label": format!("Plan {n}"), "tone": "" })];
+    if mode == "plan" {
+        badges.push(json!({ "label": "waiting for your approval", "tone": "warn" }));
+    }
+    // The header and buttons stay put; the plan scrolls under them in a
+    // card (ADR 0033).
     let mut children = vec![
-        json!({ "type": "text", "text": format!("Plan {n}{}", if mode == "plan" { " · waiting for your approval" } else { "" }) }),
-        json!({ "type": "button", "label": "Approve & run", "command": "approve", "args": { "n": n, "mode": "ask" } }),
+        json!({ "type": "badges", "items": badges }),
+        json!({ "type": "button", "label": "Approve & run", "command": "approve", "args": { "n": n, "mode": "ask" }, "tone": "primary" }),
         json!({ "type": "button", "label": "Approve & run (auto)", "command": "approve", "args": { "n": n, "mode": "auto" } }),
         json!({ "type": "button", "label": "Edit", "command": "edit", "args": { "n": n } }),
-        json!({ "type": "button", "label": "Send back", "command": "revise", "args": { "n": n } }),
-        json!({ "type": "markdown", "text": text }),
+        json!({ "type": "button", "label": "Send back", "command": "revise", "args": { "n": n }, "tone": "quiet" }),
+        json!({ "type": "scroll", "id": "plan", "follow": "none", "children": [
+            { "type": "panel", "title": "", "children": [{ "type": "markdown", "text": text }] }
+        ] }),
     ];
     if all.len() > 1 {
         let earlier: Vec<String> = all[..all.len() - 1]
@@ -146,7 +154,7 @@ pub fn tree(dir: &Path, mode: &str) -> Value {
         children
             .push(json!({ "type": "text", "text": format!("Earlier: {}", earlier.join(", ")) }));
     }
-    json!({ "type": "panel", "title": "Plan", "children": children })
+    json!({ "type": "panel", "title": "", "children": children })
 }
 
 /// The last tree emitted, so an unchanged view is not logged again.
@@ -333,6 +341,24 @@ mod tests {
                 && t.contains("Earlier: plan 1")
                 && t.contains("waiting for your approval")
         );
+        // One row of buttons above a scroll region holding the plan.
+        let shown = tree(&dir, "plan");
+        let kinds: Vec<&str> = shown["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "badges", "button", "button", "button", "button", "scroll", "text"
+            ]
+        );
+        assert_eq!(shown["children"][1]["tone"], "primary");
+        assert_eq!(shown["children"][4]["tone"], "quiet");
+        assert_eq!(shown["children"][5]["id"], "plan");
+        assert!(!tree(&dir, "ask").to_string().contains("waiting"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

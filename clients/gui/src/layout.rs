@@ -228,7 +228,7 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .children(self.view_body_with(plugin, view, global, cx))
+                    .children(self.view_body_with(plugin, view, global, false, cx))
                     .into_any_element()
             }
             None => div().into_any_element(),

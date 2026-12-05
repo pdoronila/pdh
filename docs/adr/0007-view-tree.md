@@ -32,7 +32,8 @@ Plugins can't call a UI toolkit. The design doc specifies a declarative view tre
 6. **Shared client model** (`pdh_client::view_model`):
    - the list of views;
    - the actions (buttons and form submits) in draw order, so selection means the same thing in every client;
-   - stat grouping: consecutive `stat` nodes form one row of tiles.
+   - stat grouping: consecutive `stat` nodes form one row of tiles; consecutive `button` nodes form one row too.
+   - Addendum: a `button` may carry a `tone` (`primary`, `danger`, `quiet`, or empty for the default); older clients ignore it.
 
    Each client only draws: ratatui in the TUI's Panels tab, GPUI elements in `pdh-gui`.
 7. **v1 limits:**

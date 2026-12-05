@@ -10,7 +10,7 @@ use pdh_client::view_model::{self, Action, Block};
 
 use crate::markdown;
 use crate::theme;
-use crate::window::{Root, button};
+use crate::window::{Root, button, toned_button};
 
 impl Root {
     /// The views of `region`, in draw order: (plugin, view, title). The
@@ -57,7 +57,7 @@ impl Root {
     /// One view's tree, its buttons numbered as `view_model::actions`
     /// numbers them across every view.
     fn view_body(&self, plugin: &str, view: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.view_body_with(plugin, view, false, cx)
+        self.view_body_with(plugin, view, false, plugin == PLAN_PLUGIN, cx)
     }
 
     pub(crate) fn view_body_with(
@@ -65,6 +65,7 @@ impl Root {
         plugin: &str,
         view: &str,
         wrap: bool,
+        page: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let t = self.view_transcript(plugin, view)?;
@@ -82,6 +83,8 @@ impl Root {
             entries: 0,
             wrap,
             inputs: &self.form_inputs,
+            page,
+            depth: 0,
         };
         Some(render_node(tree, &mut draw, cx))
     }
@@ -210,6 +213,9 @@ impl Root {
             entries: 0,
             wrap: false,
             inputs: &self.form_inputs,
+            page: plugin == PLAN_PLUGIN,
+            // The split's nodes are the top-level panel's children.
+            depth: 1,
         };
         let key = view_scroll_key(
             self.current.as_deref().unwrap_or(""),
@@ -244,16 +250,14 @@ impl Root {
             (state.handle.clone(), state.follow)
         };
         let mut header = div().flex_none().flex().flex_col().gap_2().pb_2();
-        if !split.title.is_empty() {
+        if !split.title.is_empty() && !draw.page {
             header = header.child(
                 div()
                     .text_color(theme::accent())
                     .child(split.title.to_owned()),
             );
         }
-        for n in split.before {
-            header = header.child(render_node(n, &mut draw, cx));
-        }
+        header = header.children(render_blocks(split.before, &mut draw, cx));
         let mut region = div()
             .id(SharedString::from(format!("view-scroll-{}", split.id)))
             .debug_selector({
@@ -279,9 +283,7 @@ impl Root {
                     }
                 }
             }));
-        for n in split.children {
-            region = region.child(render_node(n, &mut draw, cx));
-        }
+        region = region.children(render_blocks(split.children, &mut draw, cx));
         let body =
             div()
                 .relative()
@@ -313,9 +315,7 @@ impl Root {
                     )
                 });
         let mut footer = div().flex_none().flex().flex_col().gap_2();
-        for n in split.after {
-            footer = footer.child(render_node(n, &mut draw, cx));
-        }
+        footer = footer.children(render_blocks(split.after, &mut draw, cx));
         Some(
             div()
                 .id("main-view")
@@ -673,6 +673,89 @@ pub struct Draw<'a> {
     pub inputs: &'a std::cell::RefCell<
         std::collections::HashMap<String, gpui::Entity<crate::input::TextInput>>,
     >,
+    /// A full page (the Tasks page, the Plan tab): the top-level panel
+    /// draws no box, titled panels inside it are section headings, the
+    /// rest are cards with edges. Other views keep plain panels.
+    pub page: bool,
+    /// Panels entered so far (0: the view's top-level node).
+    pub depth: usize,
+}
+
+/// A panel's children, consecutive stats as one row of tiles and
+/// consecutive buttons as one row (`quiet` ones on the right).
+pub fn render_blocks(
+    children: &[Node],
+    d: &mut Draw<'_>,
+    cx: &mut Context<Root>,
+) -> Vec<AnyElement> {
+    let mut out = Vec::new();
+    for b in view_model::blocks(children) {
+        out.push(match b {
+            Block::Stats(row) => div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(row.into_iter().map(|(label, value)| {
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme::bg())
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::dim())
+                                .child(label.to_owned()),
+                        )
+                        .child(div().child(value.to_owned()))
+                }))
+                .into_any_element(),
+            Block::Buttons(row) => {
+                let mut el = div().flex().flex_wrap().gap_2().items_center();
+                let mut spaced = false;
+                for n in row {
+                    let quiet = matches!(n, Node::Button { tone, .. } if tone == "quiet");
+                    if quiet && !spaced {
+                        el = el.child(div().flex_1());
+                        spaced = true;
+                    }
+                    if let Node::Button { label, tone, .. } = n {
+                        el = el.child(action_button(label, tone, d, cx));
+                    }
+                }
+                el.into_any_element()
+            }
+            Block::Node(c) => render_node(c, d, cx),
+        });
+    }
+    out
+}
+
+/// One view button, wired to the next action in `d`.
+fn action_button(
+    label: &str,
+    tone: &str,
+    d: &mut Draw<'_>,
+    cx: &mut Context<Root>,
+) -> gpui::Stateful<gpui::Div> {
+    let i = d.index;
+    d.index += 1;
+    let action = d.actions.get(i).cloned();
+    let mut el = if d.page {
+        toned_button(&format!("action-{i}"), label, tone)
+    } else {
+        button(&format!("action-{i}"), label, theme::accent())
+    }
+    .debug_selector(move || format!("action-{i}"));
+    if let Some(action) = action {
+        el = el.on_click(cx.listener(move |this, _e, _w, cx| {
+            this.run_action(&action);
+            cx.notify();
+        }));
+    }
+    el
 }
 
 /// The `Root::expanded` key of an entry row: the view and the row's tag and
@@ -685,40 +768,46 @@ pub fn entry_key(view: &str, tag: &str, text: &str) -> String {
 pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement {
     match n {
         Node::Panel { title, children } => {
-            let mut el = div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .rounded_md()
-                .bg(theme::surface());
-            if !title.is_empty() {
-                el = el.child(div().text_color(theme::accent()).child(title.clone()));
+            let depth = d.depth;
+            let mut el = div().flex().flex_col();
+            if !d.page {
+                el = el.gap_2().p_3().rounded_md().bg(theme::surface());
+                if !title.is_empty() {
+                    el = el.child(div().text_color(theme::accent()).child(title.clone()));
+                }
+            } else if depth == 0 {
+                // The page itself: no box, no title (the page names it).
+                el = el.gap_5();
+            } else if depth == 1 && !title.is_empty() {
+                // A section: a small heading over its cards.
+                el = el.gap_2().child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::dim())
+                        .child(title.clone()),
+                );
+            } else {
+                el = el
+                    .gap_1p5()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::border());
+                if !title.is_empty() {
+                    el = el.child(
+                        div()
+                            .text_color(theme::fg())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(title.clone()),
+                    );
+                }
             }
-            for b in view_model::blocks(children) {
-                el = match b {
-                    Block::Stats(row) => el.child(div().flex().flex_wrap().gap_2().children(
-                        row.into_iter().map(|(label, value)| {
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(theme::bg())
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::dim())
-                                        .child(label.to_owned()),
-                                )
-                                .child(div().child(value.to_owned()))
-                        }),
-                    )),
-                    Block::Node(c) => el.child(render_node(c, d, cx)),
-                };
-            }
-            el.into_any_element()
+            d.depth = depth + 1;
+            let kids = render_blocks(children, d, cx);
+            d.depth = depth;
+            el.children(kids).into_any_element()
         }
         Node::Text { text } => div().child(text.clone()).into_any_element(),
         Node::Markdown { text } => {
@@ -865,18 +954,8 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
             }
             col.child(div().flex().child(el)).into_any_element()
         }
-        Node::Button { label, .. } => {
-            let i = d.index;
-            d.index += 1;
-            let action = d.actions.get(i).cloned();
-            let mut el = button(&format!("action-{i}"), label, theme::accent())
-                .debug_selector(move || format!("action-{i}"));
-            if let Some(action) = action {
-                el = el.on_click(cx.listener(move |this, _e, _w, cx| {
-                    this.run_action(&action);
-                    cx.notify();
-                }));
-            }
+        Node::Button { label, tone, .. } => {
+            let el = action_button(label, tone, d, cx);
             div().flex().child(el).into_any_element()
         }
         Node::Timeline { lanes, total_ms } => {

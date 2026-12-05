@@ -72,6 +72,11 @@ fn node(
                         }
                         out.push(Line::from(spans));
                     }
+                    Block::Buttons(row) => {
+                        for c in row {
+                            node(out, c, indent + 2, width, sel, action);
+                        }
+                    }
                     Block::Node(c) => node(out, c, indent + 2, width, sel, action),
                 }
             }

@@ -11,11 +11,11 @@
 //! transcript, attached for the life of the connection, so both work with
 //! no session open. `global` views from ordinary sessions are ignored.
 
-use gpui::{AnyElement, Context, div, prelude::*};
+use gpui::{AnyElement, Context, div, prelude::*, px};
 use pdh_client::{Region, Transcript};
 
 use crate::theme;
-use crate::window::{Root, button};
+use crate::window::{Root, button, toned_button};
 
 /// The global view the page shows.
 pub(crate) const TASKS_PLUGIN: &str = "pdh.tasks";
@@ -147,7 +147,7 @@ impl Root {
     }
 
     pub(crate) fn tasks_view(&self, cx: &mut Context<Self>) -> AnyElement {
-        let body = self.view_body_with(TASKS_PLUGIN, TASKS_VIEW, true, cx);
+        let body = self.view_body_with(TASKS_PLUGIN, TASKS_VIEW, true, true, cx);
         let content = match (body, &self.global.error) {
             (None, Some(error)) => div()
                 .debug_selector(|| "tasks-error".into())
@@ -178,8 +178,7 @@ impl Root {
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .child(body)
+                .child(div().w_full().max_w(px(880.)).mx_auto().pb_6().child(body))
                 .into_any_element(),
             (None, None) => div()
                 .debug_selector(|| "tasks-empty".into())
@@ -203,12 +202,15 @@ impl Root {
             .py_4()
             .child(
                 div()
+                    .w_full()
+                    .max_w(px(880.))
+                    .mx_auto()
                     .flex()
                     .items_center()
                     .justify_between()
                     .child(div().text_lg().child(self.tasks_title()))
                     .child(
-                        button("tasks-close", "Close", theme::dim())
+                        toned_button("tasks-close", "Close", "quiet")
                             .debug_selector(|| "tasks-close".into())
                             .on_click(cx.listener(|this, _, _, cx| this.close_tasks(cx))),
                     ),
