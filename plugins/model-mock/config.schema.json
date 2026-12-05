@@ -17,6 +17,16 @@
     "model": {
       "type": "string",
       "description": "The model name it reports (router tests)"
+    },
+    "models": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Routing hint the daemon writes on the model slot (codemax, mode); ignored: the mock replays its script"
+    },
+    "mode_models": {
+      "type": "object",
+      "additionalProperties": { "type": "array", "items": { "type": "string" } },
+      "description": "Model lists by mode the daemon writes for codemax (ADR 0025); ignored"
     }
   },
   "additionalProperties": false

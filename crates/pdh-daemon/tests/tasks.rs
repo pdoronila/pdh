@@ -839,11 +839,12 @@ async fn first_turn(home: &Path, id: &str) -> (String, String) {
     panic!("session {id} never started a turn");
 }
 
-/// ADR 0032 phase 2: a todo's Plan and Start buttons have the daemon start
-/// a session in the todo's repo, on its prompt, in plan mode or the default
-/// one; the todo is then researching or accepted, with the session.
+/// ADR 0032 phase 2: a todo's Plan, Codemax and Start buttons have the
+/// daemon start a session in the todo's repo, on its prompt, in plan mode,
+/// with codemax on, or in the default mode; the todo is then researching or
+/// accepted, with the session.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_todo_starts_its_session_in_plan_or_the_default_mode() {
+async fn a_todo_starts_its_session_in_plan_codemax_or_the_default_mode() {
     let home = TempDir::new().unwrap();
     let repo: PathBuf = home.path().join("repo");
     std::fs::create_dir_all(repo.join(".pdh")).unwrap();
@@ -853,7 +854,7 @@ async fn a_todo_starts_its_session_in_plan_or_the_default_mode() {
     );
     std::fs::write(
         repo.join(".pdh/mock-fix.json"),
-        json!({ "responses": [{ "text": "on it" }, { "text": "on it" }] }).to_string(),
+        json!({ "responses": [{ "text": "on it" }, { "text": "on it" }, { "text": "on it" }] }).to_string(),
     )
     .unwrap();
     let base = mock_profile(home.path());
@@ -892,6 +893,7 @@ async fn a_todo_starts_its_session_in_plan_or_the_default_mode() {
         .put(&mut todo("todo-a", Some("Make the cache warm.")))
         .unwrap();
     store.put(&mut todo("todo-b", None)).unwrap();
+    store.put(&mut todo("todo-c", None)).unwrap();
 
     let socket = home.path().join("d.sock");
     let daemon = Daemon::serve(ServeOptions {
@@ -944,6 +946,40 @@ async fn a_todo_starts_its_session_in_plan_or_the_default_mode() {
     assert!(text.starts_with("Todo todo-b\n\nSeen in test.sh"), "{text}");
     assert_ne!(mode, "plan");
 
+    let out = press("codemax", "todo-c").await;
+    assert_eq!(out["action"]["kind"], "open-session", "{out}");
+    let codemaxed = out["action"]["session"].as_str().unwrap().to_owned();
+    assert_ne!(codemaxed, planned);
+    assert_ne!(codemaxed, started);
+    let (text, _mode) = first_turn(home.path(), &codemaxed).await;
+    assert!(text.starts_with("Todo todo-c\n\nSeen in test.sh"), "{text}");
+    let settings: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            home.path()
+                .join("sessions")
+                .join(&codemaxed)
+                .join("settings.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings["codemax"], true, "{settings}");
+    let started_settings: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            home.path()
+                .join("sessions")
+                .join(&started)
+                .join("settings.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // Off is the default, which settings.json leaves out.
+    assert!(
+        !started_settings["codemax"].as_bool().unwrap_or(false),
+        "{started_settings}"
+    );
+
     let a = store.get("todo-a").unwrap();
     assert_eq!(a.status, pdh_daemon::tasks::Status::Researching);
     assert_eq!(a.child_session.as_deref(), Some(planned.as_str()));
@@ -951,6 +987,10 @@ async fn a_todo_starts_its_session_in_plan_or_the_default_mode() {
     let b = store.get("todo-b").unwrap();
     assert_eq!(b.status, pdh_daemon::tasks::Status::Accepted);
     assert_eq!(b.child_session.as_deref(), Some(started.as_str()));
+    let c = store.get("todo-c").unwrap();
+    assert_eq!(c.status, pdh_daemon::tasks::Status::Accepted);
+    assert_eq!(c.child_session.as_deref(), Some(codemaxed.as_str()));
+    assert_eq!(c.resolution.unwrap().action, "codemax");
     // The new sessions run in the todo's repo.
     let sessions = client.call(proto::SessionList {}).await.unwrap();
     let ws_of = |sid: &str| {

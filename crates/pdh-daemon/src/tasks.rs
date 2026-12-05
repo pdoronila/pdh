@@ -595,7 +595,7 @@ fn age(created: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
 }
 
 /// A todo's card (ADR 0032 decision 4): what it is, where from, its context
-/// (collapsed) and prompt, and Start, Plan, Edit, Deny, Delete, Done.
+/// (collapsed) and prompt, and Start, Plan, Codemax, Edit, Deny, Delete, Done.
 fn todo_card(t: &Task, forms: &Forms, now: DateTime<Utc>) -> Value {
     let id = json!({ "id": t.id });
     let button = |label: &str, command: &str, tone: &str| json!({ "type": "button", "label": label, "command": command, "args": id, "tone": tone });
@@ -671,6 +671,7 @@ fn todo_card(t: &Task, forms: &Forms, now: DateTime<Utc>) -> Value {
             if t.status == Status::Proposed {
                 lines.push(button("Start", "start", "primary"));
                 lines.push(button("Plan", "plan", ""));
+                lines.push(button("Codemax", "codemax", ""));
             }
             lines.push(button("Edit", "edit", ""));
             lines.push(button("Done", "done", ""));
@@ -1668,10 +1669,16 @@ impl Shared {
         self.turns.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Start (`plan: false`) or Plan a todo (ADR 0032 decision 5): a new
-    /// session in its repo on its prompt, in the user's default mode or in
-    /// plan mode; the todo is accepted or researching, with the session.
-    async fn start_todo(&self, todo: &mut Task, plan: bool) -> Result<String, String> {
+    /// Start, Plan or Codemax a todo (ADR 0032 decision 5): a new session in
+    /// its repo on its prompt, in the user's default mode, in plan mode, or
+    /// with codemax on; the todo is accepted (researching for Plan), with
+    /// the session.
+    async fn start_todo(
+        &self,
+        todo: &mut Task,
+        plan: bool,
+        codemax: bool,
+    ) -> Result<String, String> {
         if todo.kind != Kind::Todo {
             return Err(format!("`{}` is not a todo", todo.id));
         }
@@ -1708,10 +1715,17 @@ impl Shared {
                     child: false,
                     mode: plan.then(|| "plan".to_owned()),
                     patches: Vec::new(),
+                    codemax: codemax.then_some(true),
                 },
             )
             .await?;
-        let action = if plan { "plan" } else { "start" };
+        let action = if plan {
+            "plan"
+        } else if codemax {
+            "codemax"
+        } else {
+            "start"
+        };
         todo.status = if plan {
             Status::Researching
         } else {
@@ -2576,8 +2590,8 @@ impl Ui {
             }
             // A todo's session (ADR 0032 decision 5): the daemon starts it,
             // and the client opens it.
-            "start" | "plan" => {
-                let id = s.start_todo(&mut task, name == "plan").await?;
+            "start" | "plan" | "codemax" => {
+                let id = s.start_todo(&mut task, name == "plan", name == "codemax").await?;
                 Ok(json!({ "action": { "kind": "open-session", "session": id } }))
             }
             // The gates can take minutes, so they run in the background. The
@@ -2982,6 +2996,7 @@ mod tests {
             [
                 "Start",
                 "Plan",
+                "Codemax",
                 "Edit",
                 "Done",
                 "Deny",

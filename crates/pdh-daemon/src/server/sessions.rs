@@ -1033,7 +1033,7 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
                         patches,
                         safe: false,
                         agent: spec.agent.clone(),
-                        codemax: None,
+                        codemax: spec.codemax,
                         code_mode: None,
                     },
                     parent,

@@ -70,7 +70,7 @@ Status: accepted (2026-11-28; proposed 2026-11-27). See **As built** at the end.
    - mark the todo `researching` or `accepted`, with `child_session` and a `resolution`, and emit `task.triaged {action, session}`;
    - answer `{action: {kind: "open-session", session}}`, which the GUI and TUI already open.
 
-   In a session without a daemon (in-process runs) the buttons say so. Tested by `tasks::a_todo_starts_its_session_in_plan_or_the_default_mode` (through the daemon: Plan's session starts in plan mode with the research line and the prompt, Start's in the default mode with title and context, both in the todo's repo, and the store shows each todo's status and session).
+   In a session without a daemon (in-process runs) the buttons say so. Tested by `tasks::a_todo_starts_its_session_in_plan_codemax_or_the_default_mode` (through the daemon: Plan's session starts in plan mode with the research line and the prompt, Start's in the default mode with title and context, both in the todo's repo, and the store shows each todo's status and session).
 3. **Panel.** Decision 4 in the tasks view tree, the GUI and the TUI: Todos section, card, Start, Plan, Edit, Deny (with reason), Delete, Done. *Done when:* view-tree tests for each button's result, GUI tests that Start opens the new session, and the TUI lists todos.
    **Done.** The tasks view has a **Todos · n** section above Done (`tree_full`, `todo_card`): open todos (proposed, researching), the session's repo first, then the others, newest first in each. A card shows:
    - badges for the category, "researching" and "seen N times";
@@ -123,3 +123,6 @@ All four phases are done; each phase's note above says what was built and how it
 - Open forms (Edit, Deny) belong to the session whose panel opened them.
 - Delete reuses the task's `confirm_discard` flag to ask once.
 - Eval runs keep their task list in the run's folder.
+
+## Addendum: Codemax button
+A proposed todo's card also has a Codemax button (command `codemax`): the daemon starts the todo's session like Start, with `Start.codemax = Some(true)` (ADR 0025), so it begins in plan mode on the plan model and implements on the implement model after approval. The todo becomes accepted with resolution `codemax`. Tested in `tasks::a_todo_starts_its_session_in_plan_codemax_or_the_default_mode` (the session's settings.json has codemax on; Start's follows the default). The mock model's config schema accepts the `models`/`mode_models` routing keys codemax writes on the model slot, and ignores them.

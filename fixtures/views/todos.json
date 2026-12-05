@@ -61,6 +61,15 @@
                 "args": {
                   "id": "todo-here"
                 },
+                "command": "codemax",
+                "label": "Codemax",
+                "tone": "",
+                "type": "button"
+              },
+              {
+                "args": {
+                  "id": "todo-here"
+                },
                 "command": "edit",
                 "label": "Edit",
                 "tone": "",

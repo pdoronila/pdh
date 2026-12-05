@@ -126,6 +126,8 @@ pub struct Start {
     pub mode: Option<String>,
     /// Patches by name or path, on top of those Settings switch on.
     pub patches: Vec<String>,
+    /// Codemax for the new session (ADR 0025); none: Settings' default.
+    pub codemax: Option<bool>,
 }
 
 fn svc(name: &str) -> ServiceName {
@@ -241,6 +243,7 @@ fn start_spec(input: &Value, caller: Caller) -> Result<Start, String> {
             .flatten()
             .filter_map(|p| p.as_str().map(str::to_owned))
             .collect(),
+        codemax: None,
     })
 }
 
