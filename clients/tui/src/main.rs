@@ -156,7 +156,7 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint)
                         app.connected = true;
                         app.status = format!("connected to daemon {}", c.client.info.daemon_version);
                         conn = Some(c);
-                        refresh(&mut conn, app).await;
+                        refresh(&mut conn, app, &result_tx).await;
                     }
                     Some(Outcome::ConnectFailed(e)) => {
                         app.status = format!("daemon unavailable: {e} (retrying)");
@@ -165,7 +165,7 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint)
                         connecting = false;
                     }
                     Some(outcome) => {
-                        for action in handle_outcome(app, &mut conn, outcome).await {
+                        for action in handle_outcome(app, &mut conn, outcome, &result_tx).await {
                             perform(app, &mut conn, action, &result_tx).await;
                         }
                     }
@@ -173,7 +173,7 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint)
                 }
             }
             _ = tick.tick() => {
-                refresh(&mut conn, app).await;
+                refresh(&mut conn, app, &result_tx).await;
             }
         }
     }
@@ -189,11 +189,13 @@ enum Outcome {
     Hits(Vec<proto::SearchHit>),
     Created(String),
     CommandResult(serde_json::Value),
+    /// Actions to perform: messages held while a session opened.
+    Perform(Vec<Action>),
 }
 
 /// Refreshes the session list and attaches to every live session not yet
 /// attached (backfilling from what this TUI has already seen).
-async fn refresh(conn: &mut Option<Conn>, app: &mut App) {
+async fn refresh(conn: &mut Option<Conn>, app: &mut App, tx: &Results) {
     let Some(c) = conn.as_mut() else { return };
     match c.client.call(proto::SessionList {}).await {
         Ok(list) => app.sessions = app::nest(list),
@@ -213,7 +215,7 @@ async fn refresh(conn: &mut Option<Conn>, app: &mut App) {
         if c.attached.contains(&id) {
             continue;
         }
-        if attach(c, app, &id).await.is_err() {
+        if attach(c, app, &id, tx).await.is_err() {
             break;
         }
     }
@@ -228,7 +230,37 @@ async fn refresh(conn: &mut Option<Conn>, app: &mut App) {
     }
 }
 
-async fn attach(c: &mut Conn, app: &mut App, id: &str) -> Result<(), pdh_client::ClientError> {
+/// Where background results go.
+type Results = tokio::sync::mpsc::UnboundedSender<Outcome>;
+
+/// Opens `id`: a session this TUI has not seen yet is read first
+/// (`log.read`, compact; folded like live events) so it draws before the
+/// attach's resume ends, then attached from what was read. A failed read
+/// still attaches, from 0. Messages held while it opened go to the main
+/// loop as [`Outcome::Perform`].
+async fn attach(
+    c: &mut Conn,
+    app: &mut App,
+    id: &str,
+    tx: &Results,
+) -> Result<(), pdh_client::ClientError> {
+    app.attach_started(id);
+    if !app.transcripts.contains_key(id)
+        && let Ok(page) = c
+            .client
+            .call(proto::LogRead {
+                session_id: id.to_owned(),
+                from_seq: 0,
+                limit: None,
+                topics: Vec::new(),
+                compact: true,
+            })
+            .await
+    {
+        for event in &page.events {
+            app.apply(id, event);
+        }
+    }
     let from = app.transcripts.get(id).map_or(0, |t| t.next_seq());
     let env = app
         .sessions
@@ -237,7 +269,8 @@ async fn attach(c: &mut Conn, app: &mut App, id: &str) -> Result<(), pdh_client:
         .and_then(|s| s.profile.as_deref())
         .map(pdh_client::granted_env)
         .unwrap_or_default();
-    c.client
+    let r = c
+        .client
         .call(proto::SessionAttach {
             session_id: id.to_owned(),
             topics: Vec::new(),
@@ -245,9 +278,21 @@ async fn attach(c: &mut Conn, app: &mut App, id: &str) -> Result<(), pdh_client:
             compact: true,
             env,
         })
-        .await?;
-    c.attached.insert(id.to_owned());
-    Ok(())
+        .await;
+    match r {
+        Ok(_) => {
+            c.attached.insert(id.to_owned());
+            let held = app.attach_answered(id);
+            if !held.is_empty() {
+                let _ = tx.send(Outcome::Perform(held));
+            }
+            Ok(())
+        }
+        Err(e) => {
+            app.attach_failed(id, &e.to_string());
+            Err(e)
+        }
+    }
 }
 
 async fn perform(
@@ -321,7 +366,7 @@ async fn perform(
             Ok(main) => {
                 let id = main.session_id;
                 if !c.attached.contains(&id)
-                    && let Err(e) = attach(c, app, &id).await
+                    && let Err(e) = attach(c, app, &id, &tx).await
                 {
                     app.status = format!("attach failed: {e}");
                     return;
@@ -339,7 +384,7 @@ async fn perform(
                     app.sessions = app::nest(list);
                 }
                 if !c.attached.contains(&id)
-                    && let Err(e) = attach(c, app, &id).await
+                    && let Err(e) = attach(c, app, &id, &tx).await
                 {
                     app.status = format!("attach failed: {e}");
                     return;
@@ -358,7 +403,7 @@ async fn perform(
         Action::Attach(id) => {
             if !c.attached.contains(&id) {
                 app.status = "attaching…".into();
-                if let Err(e) = attach(c, app, &id).await {
+                if let Err(e) = attach(c, app, &id, &tx).await {
                     app.status = format!("attach failed: {e}");
                     return;
                 }
@@ -767,23 +812,29 @@ fn spawn_plugins(
 
 /// Applies a background result; returns the actions it leads to (a
 /// command's result, or what to do in a fork a command made).
-async fn handle_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome) -> Vec<Action> {
+async fn handle_outcome(
+    app: &mut App,
+    conn: &mut Option<Conn>,
+    outcome: Outcome,
+    tx: &Results,
+) -> Vec<Action> {
     match outcome {
         Outcome::CommandResult(result) => app.command_result(&result),
+        Outcome::Perform(actions) => actions,
         Outcome::Created(id) => {
-            apply_outcome(app, conn, Outcome::Created(id.clone())).await;
+            apply_outcome(app, conn, Outcome::Created(id.clone()), tx).await;
             app.forked(&id)
         }
         other => {
-            apply_outcome(app, conn, other).await;
+            apply_outcome(app, conn, other, tx).await;
             Vec::new()
         }
     }
 }
 
-async fn apply_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome) {
+async fn apply_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome, tx: &Results) {
     match outcome {
-        Outcome::CommandResult(_) => {}
+        Outcome::CommandResult(_) | Outcome::Perform(_) => {}
         Outcome::Status(s) => app.status = s,
         Outcome::Plugins(session, list) => {
             if app.current.as_deref() == Some(session.as_str()) {
@@ -811,11 +862,11 @@ async fn apply_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome)
         }
         Outcome::Connected(_) | Outcome::ConnectFailed(_) => {}
         Outcome::Created(id) => {
-            refresh(conn, app).await;
+            refresh(conn, app, tx).await;
             app.switch_to(&id);
             if let Some(c) = conn.as_mut()
                 && !c.attached.contains(&id)
-                && let Err(e) = attach(c, app, &id).await
+                && let Err(e) = attach(c, app, &id, tx).await
             {
                 app.status = format!("attach failed: {e}");
                 return;

@@ -310,6 +310,12 @@ pub struct App {
     pub unread: BTreeMap<String, bool>,
     /// What to do in a command's fork once it exists: (submit, insert).
     pub after_fork: Option<(Option<String>, Option<String>)>,
+    /// Sessions being opened (read, then attached): a message sent to one
+    /// waits in [`App::pending_submits`] until the attach answers.
+    pub opening: BTreeSet<String>,
+    /// Messages held for a session still opening: (session, text, images,
+    /// when), sent in order once it is attached.
+    pub pending_submits: Vec<(String, String, Vec<proto::Image>, Option<proto::When>)>,
     ctrl_c: Option<Instant>,
 }
 
@@ -350,6 +356,8 @@ impl App {
             defaults: (profile.to_owned(), workspace.to_owned()),
             unread: BTreeMap::new(),
             after_fork: None,
+            opening: BTreeSet::new(),
+            pending_submits: Vec::new(),
             ctrl_c: None,
         }
     }
@@ -392,12 +400,7 @@ impl App {
                 .transcript()
                 .is_some_and(Transcript::running)
                 .then_some(proto::When::Queue);
-            return vec![Action::Submit {
-                session,
-                text: text.to_owned(),
-                images: Vec::new(),
-                when,
-            }];
+            return self.submit(session, text.to_owned(), Vec::new(), when);
         }
         if let Some(text) = result["insert"].as_str() {
             self.composer = TextInput::new(text);
@@ -535,15 +538,84 @@ impl App {
         }]
     }
 
+    /// A message for `session`: sent now, or held while the session is
+    /// still opening (sent by [`App::attach_answered`]).
+    pub fn submit(
+        &mut self,
+        session: String,
+        text: String,
+        images: Vec<proto::Image>,
+        when: Option<proto::When>,
+    ) -> Vec<Action> {
+        if self.opening.contains(&session) {
+            self.pending_submits.push((session, text, images, when));
+            self.status = "sending when the session is ready…".into();
+            return Vec::new();
+        }
+        vec![Action::Submit {
+            session,
+            text,
+            images,
+            when,
+        }]
+    }
+
+    /// `session` is being opened: messages to it wait for the attach.
+    pub fn attach_started(&mut self, session: &str) {
+        self.opening.insert(session.to_owned());
+    }
+
+    /// `session` is attached: the messages held for it, in order.
+    pub fn attach_answered(&mut self, session: &str) -> Vec<Action> {
+        self.opening.remove(session);
+        let (held, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_submits)
+            .into_iter()
+            .partition(|(s, ..)| s == session);
+        self.pending_submits = rest;
+        held.into_iter()
+            .map(|(session, text, images, when)| Action::Submit {
+                session,
+                text,
+                images,
+                when,
+            })
+            .collect()
+    }
+
+    /// `session` could not be attached: nothing held for it is sent. The
+    /// current session's messages go back into the composer; a background
+    /// session's stay held for the next attach.
+    pub fn attach_failed(&mut self, session: &str, error: &str) {
+        self.opening.remove(session);
+        if self.current.as_deref() == Some(session) {
+            let (held, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_submits)
+                .into_iter()
+                .partition(|(s, ..)| s == session);
+            self.pending_submits = rest;
+            if !held.is_empty() {
+                let mut texts: Vec<String> = held.iter().map(|(_, t, ..)| t.clone()).collect();
+                if !self.composer.text().trim().is_empty() {
+                    texts.push(self.composer.text().to_owned());
+                }
+                self.composer = TextInput::new(&texts.join("\n"));
+                for (_, _, images, _) in held {
+                    self.images.extend(images);
+                }
+                self.focus = Focus::Composer;
+            }
+            self.status = format!("attach failed: {error}");
+        } else if self.pending_submits.iter().any(|(s, ..)| s == session) {
+            self.status = format!(
+                "attach failed: {error}; the message to {} is not sent yet",
+                short(session)
+            );
+        }
+    }
+
     /// After a command's fork exists: resend or prefill.
     pub fn forked(&mut self, id: &str) -> Vec<Action> {
         match self.after_fork.take() {
-            Some((Some(text), _)) => vec![Action::Submit {
-                session: id.to_owned(),
-                text,
-                images: Vec::new(),
-                when: None,
-            }],
+            Some((Some(text), _)) => self.submit(id.to_owned(), text, Vec::new(), None),
             Some((None, Some(text))) => {
                 self.composer = TextInput::new(&text);
                 Vec::new()
@@ -994,12 +1066,9 @@ impl App {
                     .is_some_and(Transcript::running)
                     .then_some(proto::When::Steer);
                 self.scroll = 0;
-                vec![Action::Submit {
-                    session,
-                    text: self.composer.take(),
-                    images: std::mem::take(&mut self.images),
-                    when,
-                }]
+                let text = self.composer.take();
+                let images = std::mem::take(&mut self.images);
+                self.submit(session, text, images, when)
             }
             // Ctrl-L ("later"): queue for the next turn (a plain send when
             // idle).
@@ -1014,12 +1083,9 @@ impl App {
                     .transcript()
                     .is_some_and(Transcript::running)
                     .then_some(proto::When::Queue);
-                vec![Action::Submit {
-                    session,
-                    text: self.composer.take(),
-                    images: std::mem::take(&mut self.images),
-                    when,
-                }]
+                let text = self.composer.take();
+                let images = std::mem::take(&mut self.images);
+                self.submit(session, text, images, when)
             }
             KeyCode::Esc => {
                 self.focus = Focus::Main;

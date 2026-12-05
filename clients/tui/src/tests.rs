@@ -1010,3 +1010,56 @@ fn slash_archive_lists_and_unarchives() {
     );
     assert_eq!(crate::app::parse_slash("/unarchive"), None);
 }
+
+#[test]
+fn a_message_to_a_session_still_opening_waits_for_the_attach() {
+    let mut app = app_with(&[]);
+    app.attach_started(ID);
+    assert_eq!(typed(&mut app, "hello"), vec![]);
+    assert!(app.composer.is_empty());
+    assert_eq!(app.status, "sending when the session is ready…");
+    assert_eq!(typed(&mut app, "again"), vec![]);
+    assert_eq!(app.pending_submits.len(), 2);
+    // Another session's attach sends nothing held for this one.
+    assert_eq!(app.attach_answered("other"), vec![]);
+    let sent = |text: &str| Action::Submit {
+        session: ID.into(),
+        text: text.into(),
+        images: vec![],
+        when: None,
+    };
+    assert_eq!(app.attach_answered(ID), vec![sent("hello"), sent("again")]);
+    assert!(app.pending_submits.is_empty());
+    // Attached: messages go straight out again.
+    assert_eq!(typed(&mut app, "now"), vec![sent("now")]);
+}
+
+#[test]
+fn a_failed_attach_sends_nothing_and_gives_the_message_back() {
+    let mut app = app_with(&[]);
+    app.attach_started(ID);
+    assert_eq!(typed(&mut app, "hello"), vec![]);
+    app.attach_failed(ID, "boom");
+    assert!(app.pending_submits.is_empty());
+    assert_eq!(app.composer.text(), "hello");
+    assert!(app.status.contains("boom"), "{}", app.status);
+    // A background session keeps its message for the next attach.
+    app.composer.take();
+    app.attach_started("bg");
+    app.after_fork = Some((Some("resend".into()), None));
+    assert_eq!(app.forked("bg"), vec![]);
+    app.attach_failed("bg", "boom");
+    assert_eq!(app.pending_submits.len(), 1);
+    assert!(app.status.contains("not sent"), "{}", app.status);
+    assert!(app.composer.is_empty());
+    app.attach_started("bg");
+    assert_eq!(
+        app.attach_answered("bg"),
+        vec![Action::Submit {
+            session: "bg".into(),
+            text: "resend".into(),
+            images: vec![],
+            when: None,
+        }]
+    );
+}
