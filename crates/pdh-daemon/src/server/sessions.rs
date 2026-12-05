@@ -776,10 +776,15 @@ fn paused_end(
 /// A paused turn's open "Continue?" request in a log, and its step count.
 fn open_offer(log: &Path) -> Option<(Event, u64)> {
     let scan = scan_events(log, 0, |e| later::wants(&e.topic, &e.payload)).ok()?;
-    let pause = pause_in(&scan.events).filter(|p| p.answer == later::Answer::Open)?;
+    open_offer_in(&scan.events)
+}
+
+/// [`open_offer`] in events [`later::wants`] kept.
+fn open_offer_in(events: &[Event]) -> Option<(Event, u64)> {
+    let pause = pause_in(events).filter(|p| p.answer == later::Answer::Open)?;
     let seq = pause.offer?;
     let more = pause.more();
-    let request = scan.events.into_iter().find(|e| e.seq == seq)?;
+    let request = events.iter().find(|e| e.seq == seq)?.clone();
     Some((request, more))
 }
 
@@ -788,7 +793,9 @@ fn open_offer(log: &Path) -> Option<(Event, u64)> {
 /// since), ends the paused turn incomplete (`not_continued`), so the log
 /// stops reading `continuing` and waits on it return. Not submitted again:
 /// nothing starts on its own after a restart (as with queued messages).
-/// True if it did.
+/// True if it did. (A resume uses [`close_unstarted_yes_in`] on the scan
+/// it shares with the queue and [`open_offer_in`].)
+#[cfg(test)]
 fn close_unstarted_yes(kernel: &pdh_kernel::Kernel, log: &Path) -> bool {
     if let Err(error) = kernel.flush_log() {
         tracing::warn!(%error, "reading a paused turn's answer from the log");
@@ -796,12 +803,17 @@ fn close_unstarted_yes(kernel: &pdh_kernel::Kernel, log: &Path) -> bool {
     let Ok(scan) = scan_events(log, 0, |e| later::wants(&e.topic, &e.payload)) else {
         return false;
     };
-    let Some(pause) = pause_in(&scan.events).filter(|p| p.answer == later::Answer::Approved) else {
+    close_unstarted_yes_in(kernel, &scan.events)
+}
+
+/// [`close_unstarted_yes`] in events [`later::wants`] kept (read after a
+/// flush of the kernel's log).
+fn close_unstarted_yes_in(kernel: &pdh_kernel::Kernel, events: &[Event]) -> bool {
+    let Some(pause) = pause_in(events).filter(|p| p.answer == later::Answer::Approved) else {
         return false;
     };
     let id = later::call_id(pause.seq);
-    let Some(yes) = scan
-        .events
+    let Some(yes) = events
         .iter()
         .find(|e| e.topic == "tool.call.approval.resolved" && e.payload["call_id"] == id.as_str())
     else {
@@ -1999,21 +2011,30 @@ impl Sessions {
             "resume: session started"
         );
         let clock = std::time::Instant::now();
-        // Messages queued before a restart wait again (nothing starts on
-        // its own: the client shows them with Send and ✕).
-        let queue = if resume {
+        // One pass over the log for what a resume picks up again: the
+        // queue, and a paused turn's "Continue?" (open, or answered yes
+        // just before the restart). Flushed first so the scan sees all.
+        let (queued, paused): (Vec<Event>, Vec<Event>) = if resume {
+            if let Err(error) = session.kernel().flush_log() {
+                tracing::warn!(%error, "resume: flushing the log");
+            }
             scan_events(&dir.join("session.jsonl"), 0, |e| {
-                super::queue::Queue::wants(&e.topic)
+                super::queue::Queue::wants(&e.topic) || later::wants(&e.topic, &e.payload)
             })
             .map(|scan| {
-                super::queue::Queue::restore(
-                    scan.events.iter().map(|e| (e.topic.as_str(), &e.payload)),
-                )
+                scan.events
+                    .into_iter()
+                    .partition(|e| super::queue::Queue::wants(&e.topic))
             })
+            .inspect_err(|error| tracing::warn!(%error, "resume: reading the log"))
             .unwrap_or_default()
         } else {
-            super::queue::Queue::default()
+            Default::default()
         };
+        // Messages queued before a restart wait again (nothing starts on
+        // its own: the client shows them with Send and ✕).
+        let queue =
+            super::queue::Queue::restore(queued.iter().map(|e| (e.topic.as_str(), &e.payload)));
         tracing::debug!(
             ms = clock.elapsed().as_millis() as u64,
             "resume: queue restored"
@@ -2032,14 +2053,15 @@ impl Sessions {
         // A paused turn's "Continue?" still open from before the restart
         // can be answered again.
         let mut offers = HashMap::new();
-        if resume && let Some((request, more)) = open_offer(&r.log()) {
+        // (restore_pending logs nothing, so the same scan serves both.)
+        if resume && let Some((request, more)) = open_offer_in(&paused) {
             if let Some(id) = request.payload["call_id"].as_str() {
                 offers.insert(id.to_owned(), more);
             }
             r.session.restore_pending(request);
         }
         if resume {
-            close_unstarted_yes(r.session.kernel(), &r.log());
+            close_unstarted_yes_in(r.session.kernel(), &paused);
         }
         match r
             .session
