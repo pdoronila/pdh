@@ -337,6 +337,8 @@ pub enum Update {
         session: String,
         reason: String,
     },
+    /// `session.attach` answered for `session`.
+    Attached(String),
 }
 
 pub fn start(endpoint: Endpoint) -> (mpsc::UnboundedSender<Cmd>, mpsc::UnboundedReceiver<Update>) {
@@ -577,6 +579,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 });
                 return;
             }
+            let _ = up.send(Update::Attached(session.clone()));
             // Its settings as they are now: a replay from a later seq would
             // miss the event that set them (the chips would read defaults).
             if let Ok(settings) = client

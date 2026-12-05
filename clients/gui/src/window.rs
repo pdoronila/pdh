@@ -979,7 +979,11 @@ impl Root {
                 self.completion_query = Some(query);
             }
             Update::CommandResult(result) => self.command_result(result, cx),
-            Update::AttachFailed { session, reason } => self.attach_failed(&session, reason),
+            Update::AttachFailed { session, reason } => {
+                self.attach_answered(&session);
+                self.attach_failed(&session, reason);
+            }
+            Update::Attached(session) => self.attach_answered(&session),
             u @ (Update::TerminalTabs { .. }
             | Update::TerminalOpened { .. }
             | Update::TerminalError { .. }
@@ -1032,6 +1036,13 @@ impl Root {
         });
     }
 
+    /// `session.attach` answered (either way) for `session`.
+    fn attach_answered(&mut self, session: &str) {
+        if self.current.as_deref() == Some(session) {
+            crate::boot::mark(crate::boot::Mark::AttachReply);
+        }
+    }
+
     /// `session.attach` failed: forgotten and set aside, so the poll doesn't
     /// retry it but the next click (or a reconnect) does, and the reason
     /// shown where it is seen.
@@ -1072,6 +1083,9 @@ impl Root {
             None => {}
         }
         let current = self.current.as_deref() == Some(session.as_str());
+        if current {
+            crate::boot::mark(crate::boot::Mark::ChatPopulated);
+        }
         if current && self.follow {
             self.scroll.scroll_to_bottom();
         }
@@ -1888,6 +1902,10 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::boot::mark(crate::boot::Mark::FirstFrame);
+        if !self.sessions.is_empty() {
+            crate::boot::mark(crate::boot::Mark::SidebarPopulated);
+        }
         // A handed-over scroll position, once there is enough transcript.
         if let Some(y) = self.pending_scroll
             && self.transcript().is_some()

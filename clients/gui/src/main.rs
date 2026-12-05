@@ -14,6 +14,8 @@ mod activity;
 #[cfg(target_os = "macos")]
 mod archive;
 #[cfg(target_os = "macos")]
+mod boot;
+#[cfg(target_os = "macos")]
 mod bridge;
 #[cfg(target_os = "macos")]
 mod chat;
@@ -54,6 +56,7 @@ mod workspace_dialog;
 
 #[cfg(target_os = "macos")]
 fn main() {
+    let _ = boot::START.set(std::time::Instant::now());
     window::run();
 }
 
