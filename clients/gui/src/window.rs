@@ -360,9 +360,9 @@ pub struct Root {
     prefetching: Option<String>,
     /// The read-ahead was queued (once per connection).
     prefetch_queued: bool,
-    /// A message sent while its session was still opening: (session,
-    /// text, images), sent once its attach answers.
-    held_attach: Option<(String, String, Vec<proto::Image>)>,
+    /// Messages sent while their session was still opening: (session,
+    /// text, images), sent in order once its attach answers.
+    held_attach: Vec<(String, String, Vec<proto::Image>)>,
     /// Each session's events as received (peeks, snapshots, then live),
     /// for the transcript snapshots; dropped above [`snapshot::CAP`].
     stores: HashMap<String, snapshot::Store>,
@@ -631,7 +631,7 @@ impl Root {
             prefetch: Default::default(),
             prefetching: None,
             prefetch_queued: false,
-            held_attach: None,
+            held_attach: Vec::new(),
             stores: HashMap::new(),
             store_lru: Vec::new(),
             viewed: Vec::new(),
@@ -1256,19 +1256,35 @@ impl Root {
             Update::AttachFailed { session, reason } => {
                 self.attach_answered(&session);
                 self.attach_failed(&session, reason);
-                if let Some((text, images)) = self.take_held(&session) {
-                    // Back in the composer, to send once it opens.
-                    if self.composer.read(cx).text().trim().is_empty() {
+                // Back in the composer, to send once it opens; held for
+                // a session not on screen, they go with its next attach.
+                if self.current.as_deref() == Some(session.as_str()) {
+                    let held = self.take_held(&session);
+                    if !held.is_empty() {
+                        let mut texts: Vec<String> = Vec::new();
+                        for (text, images) in held {
+                            if !text.is_empty() {
+                                texts.push(text);
+                            }
+                            self.images.extend(images);
+                        }
+                        let draft = self.composer.read(cx).text().trim().to_owned();
+                        if !draft.is_empty() {
+                            texts.push(draft);
+                        }
+                        let text = texts.join("\n\n");
                         self.composer.update(cx, |c, cx| c.set_text(&text, cx));
                     }
-                    self.images.extend(images);
                 }
             }
             Update::Attached(session) => {
                 self.attach_answered(&session);
-                if let Some((text, images)) = self.take_held(&session) {
+                let held = self.take_held(&session);
+                if !held.is_empty() {
                     self.status = "sent".into();
-                    self.submit_now(session, text, images, None, cx);
+                }
+                for (text, images) in held {
+                    self.submit_now(session.clone(), text, images, None, cx);
                 }
             }
             u @ (Update::TerminalTabs { .. }
@@ -1383,13 +1399,15 @@ impl Root {
         self.peeking.contains_key(session) || self.attaching.contains(session)
     }
 
-    fn take_held(&mut self, session: &str) -> Option<(String, Vec<proto::Image>)> {
-        if self.held_attach.as_ref()?.0 != session {
-            return None;
-        }
-        self.held_attach
-            .take()
+    /// The messages held for `session`'s attach, oldest first.
+    fn take_held(&mut self, session: &str) -> Vec<(String, Vec<proto::Image>)> {
+        let (mine, rest) = std::mem::take(&mut self.held_attach)
+            .into_iter()
+            .partition(|(s, _, _)| s == session);
+        self.held_attach = rest;
+        mine.into_iter()
             .map(|(_, text, images)| (text, images))
+            .collect()
     }
 
     /// Up to [`PREFETCH`] recent top-level sessions to read ahead (never
@@ -1474,10 +1492,23 @@ impl Root {
         if !applied {
             return;
         }
-        if let Some(store) = self.stores.get_mut(&session)
-            && !store.extend(std::iter::once(event))
-        {
-            self.stores.remove(&session);
+        match self.stores.get_mut(&session) {
+            Some(store) => {
+                if !store.extend(std::iter::once(event)) {
+                    self.stores.remove(&session);
+                }
+            }
+            // The current session without a store (created here, or its
+            // store evicted): one starts only with the log's first event,
+            // so a snapshot never misses its beginning.
+            None if event.seq == 0 && self.current.as_deref() == Some(session.as_str()) => {
+                let mut store = snapshot::Store::default();
+                if store.extend(std::iter::once(event)) {
+                    self.stores.insert(session.clone(), store);
+                    self.touch_store(&session);
+                }
+            }
+            None => {}
         }
         self.terminal_event(&session, event);
         match sessions::label(event) {
@@ -1760,7 +1791,7 @@ impl Root {
         let when = self.running().then_some(when);
         let images = std::mem::take(&mut self.images);
         if self.opening(&session) {
-            self.held_attach = Some((session, text, images));
+            self.held_attach.push((session, text, images));
             self.status = "sending when the session is ready…".into();
             self.composer.update(cx, |c, cx| c.set_text("", cx));
             self.history_pos = None;
@@ -3495,6 +3526,97 @@ mod tests {
             assert_eq!(root.composer.read(cx).text(), "again", "given back");
         });
         assert_eq!(submits(&h.sent()), 0);
+    }
+
+    /// Two messages sent while the session opens both wait, go in order
+    /// once it attaches, and come back together if the attach fails.
+    #[gpui::test]
+    fn two_submits_wait_for_the_attach_in_order(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+        });
+        h.sent();
+        cx.simulate_input("one");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("two");
+        cx.simulate_keystrokes("enter");
+        let texts = |sent: &[Cmd]| -> Vec<String> {
+            sent.iter()
+                .filter_map(|c| match c {
+                    Cmd::Submit { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(texts(&h.sent()).is_empty(), "held while opening");
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::Peeked {
+                    session: "s".into(),
+                    events: Vec::new(),
+                },
+                cx,
+            );
+            root.apply(Update::Attached("s".into()), cx);
+        });
+        assert_eq!(texts(&h.sent()), vec!["one".to_owned(), "two".to_owned()]);
+        // Again, and this time the attach fails: both come back.
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Disconnected("lost".into()), cx);
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+        });
+        cx.simulate_input("three");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("four");
+        cx.simulate_keystrokes("enter");
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::AttachFailed {
+                    session: "s".into(),
+                    reason: "gone".into(),
+                },
+                cx,
+            );
+            assert_eq!(root.composer.read(cx).text(), "three\n\nfour");
+            assert!(root.held_attach.is_empty());
+        });
+        assert!(texts(&h.sent()).is_empty());
+    }
+
+    /// A session created here has no store: its live events from seq 0
+    /// start one (so it gets a snapshot); a store never starts mid-log.
+    #[gpui::test]
+    fn live_events_from_the_start_make_a_store(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Created("new".into()), cx);
+            assert!(!root.stores.contains_key("new"));
+            for seq in 0..2 {
+                root.apply(
+                    Update::Event(
+                        "new".into(),
+                        event(seq, "session.user", json!({ "text": "go" })),
+                    ),
+                    cx,
+                );
+            }
+            let snaps = root.snapshots();
+            assert_eq!(snaps.len(), 1);
+            assert_eq!((snaps[0].0.as_str(), snaps[0].1), ("new", 2));
+            assert_eq!(snaps[0].2.len(), 2);
+            // Evicted: later events don't start a store missing the start.
+            root.stores.remove("new");
+            root.apply(
+                Update::Event(
+                    "new".into(),
+                    event(2, "session.user", json!({ "text": "more" })),
+                ),
+                cx,
+            );
+            assert!(!root.stores.contains_key("new"));
+            assert!(root.snapshots().is_empty());
+        });
     }
 
     /// Once the current session opened, the 3 most recent other top-level

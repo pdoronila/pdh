@@ -85,12 +85,16 @@ fn write(home: &Path, (id, next_seq, events): &Snapshot) -> std::io::Result<()> 
         text.push_str(&serde_json::to_string(e).map_err(std::io::Error::other)?);
         text.push('\n');
     }
-    let tmp = path.with_extension("jsonl.tmp");
+    // Unique per write, so concurrent writes never share (or sweep) one.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("jsonl.{}-{n}.tmp", std::process::id()));
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, &path)
 }
 
-/// Writes `snapshots` and removes every other file in the directory.
+/// Writes `snapshots` and removes every other snapshot in the directory
+/// (a `.tmp` file is another write in progress and is left alone).
 pub fn write_all(home: &Path, snapshots: &[Snapshot]) {
     let dir = dir(home);
     if std::fs::create_dir_all(&dir).is_err() {
@@ -107,7 +111,7 @@ pub fn write_all(home: &Path, snapshots: &[Snapshot]) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !kept.contains(&name) {
+        if !name.ends_with(".tmp") && !kept.contains(&name) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -173,6 +177,12 @@ mod tests {
         write_all(&h, &[("s".into(), 2, events.clone())]);
         assert_eq!(load(&h, "s"), Some((2, events)));
         assert!(!dir(&h).join("old.jsonl").exists(), "others removed");
+        std::fs::write(dir(&h).join("t.jsonl.1-0.tmp"), "x").unwrap();
+        write_all(&h, &[("s".into(), 2, load(&h, "s").unwrap().1)]);
+        assert!(
+            dir(&h).join("t.jsonl.1-0.tmp").exists(),
+            "another write's temporary file is kept"
+        );
         assert_eq!(load(&h, "missing"), None);
         let _ = std::fs::remove_dir_all(&h);
     }

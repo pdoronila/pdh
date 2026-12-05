@@ -41,6 +41,7 @@ mod persist;
 mod settings;
 #[cfg(target_os = "macos")]
 mod sidebar;
+#[cfg(target_os = "macos")]
 mod snapshot;
 #[cfg(target_os = "macos")]
 mod tasks_page;
