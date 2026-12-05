@@ -366,6 +366,9 @@ pub struct Root {
     /// Each session's events as received (peeks, snapshots, then live),
     /// for the transcript snapshots; dropped above [`snapshot::CAP`].
     stores: HashMap<String, snapshot::Store>,
+    /// Sessions viewed or read, most recent first: besides the current
+    /// one, only the first [`snapshot::STORES`] keep a store.
+    store_lru: Vec<String>,
     /// Sessions viewed, most recent first (at most [`snapshot::KEEP`]).
     viewed: Vec<String>,
     /// The session a snapshot opened at boot and where it ended, checked
@@ -630,6 +633,7 @@ impl Root {
             prefetch_queued: false,
             held_attach: None,
             stores: HashMap::new(),
+            store_lru: Vec::new(),
             viewed: Vec::new(),
             boot_snapshot: None,
             current: None,
@@ -939,6 +943,26 @@ impl Root {
         self.viewed.retain(|v| v != id);
         self.viewed.insert(0, id.to_owned());
         self.viewed.truncate(snapshot::KEEP);
+        self.touch_store(id);
+    }
+
+    /// `id` was viewed or read: first in [`Self::store_lru`]. Stores of
+    /// sessions neither current nor among the [`snapshot::STORES`] most
+    /// recent are dropped (their transcripts stay).
+    fn touch_store(&mut self, id: &str) {
+        self.store_lru.retain(|v| v != id);
+        self.store_lru.insert(0, id.to_owned());
+        let current = self.current.as_deref();
+        let keep: Vec<String> = self
+            .store_lru
+            .iter()
+            .filter(|v| Some(v.as_str()) != current)
+            .take(snapshot::STORES)
+            .cloned()
+            .chain(current.map(str::to_owned))
+            .collect();
+        self.store_lru.retain(|v| keep.contains(v));
+        self.stores.retain(|k, _| keep.contains(k));
     }
 
     /// The snapshots to keep: the current session and those viewed last.
@@ -1345,6 +1369,7 @@ impl Root {
         if !store.extend(events) {
             self.stores.remove(session);
         }
+        self.touch_store(session);
         if self.current.as_deref() == Some(session) {
             crate::boot::mark(crate::boot::Mark::ChatPopulated);
             if self.follow {
@@ -3572,6 +3597,32 @@ mod tests {
         cx.run_until_parked();
         let (next, events) = snapshot::load(&h.home, "s").expect("written on leaving");
         assert_eq!((next, events.len()), (3, 3));
+    }
+
+    /// Only the current session and the [`snapshot::STORES`] most recently
+    /// viewed or read keep their events in memory; transcripts all stay.
+    #[gpui::test]
+    fn stores_are_kept_for_the_current_and_six_recent_sessions(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let go = || vec![*event(0, "session.user", json!({ "text": "go" }))];
+        h.root.update(cx, |root, cx| {
+            root.current = Some("cur".into());
+            root.fold("cur", &go());
+            for i in 0..9 {
+                root.fold(&format!("s{i}"), &go());
+            }
+            let mut kept: Vec<String> = root.stores.keys().cloned().collect();
+            kept.sort();
+            assert_eq!(kept, ["cur", "s3", "s4", "s5", "s6", "s7", "s8"]);
+            assert_eq!(root.transcripts.len(), 10, "transcripts stay");
+            // Viewing s4 makes it current; a new read then drops the
+            // oldest one kept (s3), never the one left (cur).
+            root.switch_to("s4", cx);
+            root.fold("s9", &go());
+            let mut kept: Vec<String> = root.stores.keys().cloned().collect();
+            kept.sort();
+            assert_eq!(kept, ["cur", "s4", "s5", "s6", "s7", "s8", "s9"]);
+        });
     }
 
     /// A snapshot ahead of the session's log is dropped: attached from 0.

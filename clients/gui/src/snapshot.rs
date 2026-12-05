@@ -13,6 +13,10 @@ use serde::{Deserialize, Serialize};
 /// Sessions (most recently viewed) whose snapshot is kept.
 pub const KEEP: usize = 3;
 
+/// Sessions besides the current one whose events stay in memory (most
+/// recently viewed or read first); older ones drop theirs.
+pub const STORES: usize = 6;
+
 /// A session's events above this (serialized) are not kept.
 pub const CAP: usize = 8 * 1024 * 1024;
 
