@@ -196,17 +196,22 @@ enum Outcome {
     /// main loop folds the events and answers with the `from_seq` to
     /// attach from, or `None` when `id` needs no attach any more.
     Peeked {
+        /// The connection the open runs on; a result from an older one is
+        /// stale (the same below).
+        client: Arc<Client>,
         id: String,
         events: Option<Vec<proto::Event>>,
         reply: tokio::sync::oneshot::Sender<Option<u64>>,
     },
     /// A background attach answered.
     Attached {
+        client: Arc<Client>,
         id: String,
         result: Result<(), String>,
     },
     /// A background batch stopped (an attach failed): these were not opened.
     Unopened {
+        client: Arc<Client>,
         ids: Vec<String>,
         error: String,
     },
@@ -239,10 +244,7 @@ async fn refresh(conn: &mut Option<Conn>, app: &mut App, tx: &Results) {
     let mut rest: Vec<(String, bool, BTreeMap<String, String>)> = Vec::new();
     if let Some(current) = app.current.clone()
         && needs_open(c, app, &current)
-        && !app.opening.contains(&current)
     {
-        // The session you are looking at opens first, on the same machinery
-        // as the rest, so the main loop never waits for it.
         let peek = !app.transcripts.contains_key(&current);
         let env = session_env(app, &current);
         rest.push((current, peek, env));
@@ -256,7 +258,7 @@ async fn refresh(conn: &mut Option<Conn>, app: &mut App, tx: &Results) {
         if rest.iter().any(|(r, ..)| *r == id) {
             continue;
         }
-        if !needs_open(c, app, &id) || app.opening.contains(&id) {
+        if !needs_open(c, app, &id) {
             continue;
         }
         let peek = !app.transcripts.contains_key(&id);
@@ -276,6 +278,23 @@ async fn refresh(conn: &mut Option<Conn>, app: &mut App, tx: &Results) {
 /// no background attach of it in flight, and no open started for it.
 fn needs_open(c: &Conn, app: &App, id: &str) -> bool {
     !c.attached.contains(id) && !c.attaching.contains(id) && !app.opening.contains(id)
+}
+
+/// Opens `id` now, on its own, because you are looking at it: also when a
+/// background batch has it queued (that batch skips it once this one has
+/// read it). Nothing when it is attached or being attached.
+fn open_now(c: &Conn, app: &mut App, id: &str, tx: &Results) {
+    if c.attached.contains(id) || c.attaching.contains(id) {
+        return;
+    }
+    let peek = !app.transcripts.contains_key(id);
+    let env = session_env(app, id);
+    app.attach_started(id);
+    spawn_open(
+        c.client.clone(),
+        vec![(id.to_owned(), peek, env)],
+        tx.clone(),
+    );
 }
 
 /// The env a session's profile is granted (sent with its attach).
@@ -312,6 +331,7 @@ fn spawn_open(
             let (reply, answer) = tokio::sync::oneshot::channel();
             if tx
                 .send(Outcome::Peeked {
+                    client: client.clone(),
                     id: id.clone(),
                     events,
                     reply,
@@ -334,10 +354,18 @@ fn spawn_open(
                 .map(|_| ())
                 .map_err(|e| e.to_string());
             let failed = result.as_ref().err().cloned();
-            let _ = tx.send(Outcome::Attached { id, result });
+            let _ = tx.send(Outcome::Attached {
+                client: client.clone(),
+                id,
+                result,
+            });
             if let Some(error) = failed {
                 let ids = queue.map(|(id, ..)| id).collect();
-                let _ = tx.send(Outcome::Unopened { ids, error });
+                let _ = tx.send(Outcome::Unopened {
+                    client: client.clone(),
+                    ids,
+                    error,
+                });
                 return;
             }
         }
@@ -367,6 +395,13 @@ fn fold_read(app: &mut App, id: &str, events: Option<Vec<proto::Event>>) -> u64 
         }
     }
     app.transcripts.get(id).map_or(0, |t| t.next_seq())
+}
+
+/// Whether the current connection neither has `id` attached nor is
+/// attaching it (true when disconnected).
+fn idle_on(conn: &Option<Conn>, id: &str) -> bool {
+    conn.as_ref()
+        .is_none_or(|c| !c.attached.contains(id) && !c.attaching.contains(id))
 }
 
 /// Where background results go.
@@ -442,12 +477,7 @@ async fn perform(
         Action::OpenMain => match client.call(proto::SessionMain { profile: None }).await {
             Ok(main) => {
                 let id = main.session_id;
-                if needs_open(c, app, &id) {
-                    let peek = !app.transcripts.contains_key(&id);
-                    let env = session_env(app, &id);
-                    app.attach_started(&id);
-                    spawn_open(client.clone(), vec![(id.clone(), peek, env)], tx.clone());
-                }
+                open_now(c, app, &id, &tx);
                 app.switch_to(&id);
                 app.status = "main session".into();
             }
@@ -460,12 +490,7 @@ async fn perform(
                 if let Ok(list) = client.call(proto::SessionList {}).await {
                     app.sessions = app::nest(list);
                 }
-                if needs_open(c, app, &id) {
-                    let peek = !app.transcripts.contains_key(&id);
-                    let env = session_env(app, &id);
-                    app.attach_started(&id);
-                    spawn_open(client.clone(), vec![(id.clone(), peek, env)], tx.clone());
-                }
+                open_now(c, app, &id, &tx);
                 app.switch_to(&id);
                 app.status = match rotated.previous {
                     Some(old) => format!(
@@ -478,14 +503,13 @@ async fn perform(
             Err(e) => app.status = format!("no fresh main session: {e}"),
         },
         Action::Attach(id) => {
-            if needs_open(c, app, &id) {
-                // Opened off the main loop like any other session, so the
-                // draw never waits for it; the held messages go out when it
-                // answers (Outcome::Attached).
-                let peek = !app.transcripts.contains_key(&id);
-                let env = session_env(app, &id);
-                app.attach_started(&id);
-                spawn_open(client.clone(), vec![(id.clone(), peek, env)], tx.clone());
+            if c.attached.contains(&id) {
+                app.status.clear();
+            } else {
+                // Opened off the main loop, ahead of any background batch,
+                // so the draw never waits for it; the held messages go out
+                // when it answers (Outcome::Attached).
+                open_now(c, app, &id, &tx);
                 app.status = "opening the session…".into();
             }
             app.switch_to(&id);
@@ -899,29 +923,44 @@ async fn handle_outcome(
 ) -> Vec<Action> {
     match outcome {
         Outcome::CommandResult(result) => app.command_result(&result),
-        Outcome::Peeked { id, events, reply } => {
+        Outcome::Peeked {
+            client,
+            id,
+            events,
+            reply,
+        } => {
             let from = match conn.as_mut() {
-                // The open was started by refresh/attach; the app is marked
-                // `opening` and must fold its read, then allow the attach.
+                // The open was started by refresh/attach on this connection;
+                // the app is marked `opening` and must fold its read, then
+                // allow the attach.
                 Some(c)
-                    if !c.attached.contains(&id)
+                    if Arc::ptr_eq(&c.client, &client)
+                        && !c.attached.contains(&id)
                         && app.opening.contains(&id)
                         && !c.attaching.contains(&id) =>
                 {
                     c.attaching.insert(id.clone());
                     Some(fold_read(app, &id, events))
                 }
-                // Attached meanwhile (you opened it), or disconnected.
+                // Attached or being attached meanwhile (you opened it), or
+                // a stale connection, or disconnected.
                 _ => None,
             };
-            if from.is_none() && conn.as_ref().is_none_or(|c| !c.attached.contains(&id)) {
+            if from.is_none() && idle_on(conn, &id) {
                 app.opening.remove(&id);
             }
             let _ = reply.send(from);
             Vec::new()
         }
-        Outcome::Attached { id, result } => {
-            if let Some(c) = conn.as_mut() {
+        Outcome::Attached { client, id, result } => {
+            let Some(c) = conn.as_mut().filter(|c| Arc::ptr_eq(&c.client, &client)) else {
+                // An older connection's attach: this one must attach again.
+                if idle_on(conn, &id) {
+                    app.opening.remove(&id);
+                }
+                return Vec::new();
+            };
+            {
                 c.attaching.remove(&id);
                 if result.is_ok() {
                     c.attached.insert(id.clone());
@@ -940,8 +979,17 @@ async fn handle_outcome(
                 }
             }
         }
-        Outcome::Unopened { ids, error } => {
+        Outcome::Unopened { client, ids, error } => {
+            let stale = conn
+                .as_ref()
+                .is_none_or(|c| !Arc::ptr_eq(&c.client, &client));
             for id in ids {
+                if stale {
+                    if idle_on(conn, &id) {
+                        app.opening.remove(&id);
+                    }
+                    continue;
+                }
                 app.attach_failed(&id, &error);
             }
             Vec::new()
@@ -992,13 +1040,8 @@ async fn apply_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome,
         Outcome::Created(id) => {
             refresh(conn, app, tx).await;
             app.switch_to(&id);
-            if let Some(c) = conn.as_mut()
-                && needs_open(c, app, &id)
-            {
-                let peek = !app.transcripts.contains_key(&id);
-                let env = session_env(app, &id);
-                app.attach_started(&id);
-                spawn_open(c.client.clone(), vec![(id.clone(), peek, env)], tx.clone());
+            if let Some(c) = conn.as_ref() {
+                open_now(c, app, &id, tx);
             }
             app.focus = app::Focus::Composer;
             app.status = format!("session {}", app::short(&id));
