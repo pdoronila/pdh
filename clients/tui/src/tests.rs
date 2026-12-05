@@ -1200,6 +1200,32 @@ fn a_long_transcript_draws_only_the_newest_steps() {
         text[starts[0]],
         "▴ 100 earlier steps · Enter to show 80 more"
     );
+    // One step is singular: a window that leaves a single step hidden.
+    // 30 turns of 6 steps = 180; a window of 179 hides exactly one step.
+    let mut one = long_app(30, 5);
+    one.shown_steps.insert(ID.into(), 179);
+    assert_eq!(one.shown().hidden, 1, "budget 179 leaves 1 hidden step");
+    let (lines, starts) = ui::transcript_lines(&one, one.transcript().unwrap(), 120);
+    let one_text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    assert_eq!(
+        one_text[starts[0]],
+        "▴ 1 earlier step · Enter to show 1 more"
+    );
+    // A single skipped item is also singular: budget 5 cuts the newest
+    // turn to 4 of its 5 items.
+    let mut one_item = long_app(30, 5);
+    one_item.shown_steps.insert(ID.into(), 5);
+    let shown = one_item.shown();
+    assert_eq!(shown.first, 29, "{shown:?}");
+    assert_eq!(shown.skip, 1, "{shown:?}");
+    let (lines, _) = ui::transcript_lines(&one_item, one_item.transcript().unwrap(), 120);
+    let one_item_text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    assert!(
+        one_item_text
+            .iter()
+            .any(|l| l.contains("… 1 earlier step of this turn is not shown")),
+        "{one_item_text:#?}"
+    );
     assert!(text.iter().any(|l| l.contains("message 30")));
     assert!(text.iter().any(|l| l.contains("message 17")));
     assert!(!text.iter().any(|l| l.contains("message 16")));
@@ -1218,7 +1244,8 @@ fn enter_on_show_earlier_widens_the_window_until_all_shows() {
     assert_eq!(app.picks()[app.pick], Pick::Earlier);
     app.on_key(key(KeyCode::Enter));
     assert_eq!(app.shown_steps.get(ID), Some(&(2 * WINDOW)));
-    assert_eq!(app.pick, 0);
+    // The cursor stays on the row that was selected (not reset to the row).
+    assert_eq!(app.picks()[app.pick], Pick::Earlier);
     assert_eq!(app.shown().hidden, 20);
     let (_, starts) = ui::transcript_lines(&app, app.transcript().unwrap(), 120);
     assert_eq!(starts.len(), app.picks().len());
@@ -1230,4 +1257,44 @@ fn enter_on_show_earlier_widens_the_window_until_all_shows() {
     let mut app = long_app(30, 5);
     app.on_key(key(KeyCode::Home));
     assert!(app.on_key(key(KeyCode::Char('f'))).is_empty());
+}
+
+#[test]
+fn the_selected_call_stays_selected_as_the_window_moves() {
+    use crate::app::Pick;
+    let mut app = long_app(30, 5);
+    // Select the newest turn's first call.
+    let i = app
+        .picks()
+        .iter()
+        .rposition(|p| matches!(p, Pick::Call(_)))
+        .expect("a call");
+    let wanted = app.picks()[i].clone();
+    app.pick = i;
+    // Stream a turn in (its items are drawn, so the window shifts and the
+    // cursor must stay on the same call).
+    let seq = 900_001u64;
+    let user = fixture()
+        .into_iter()
+        .find(|e| e.topic == "session.user")
+        .unwrap();
+    let user = Event { seq, ..user };
+    let call = fixture()
+        .into_iter()
+        .find(|e| e.topic == "tool.call.requested")
+        .unwrap();
+    let call = Event {
+        seq: seq + 1,
+        payload: serde_json::json!({ "call_id": "call-9", "name": "fs.read", "input": { "path": "f" } }),
+        ..call
+    };
+    for e in [user, call] {
+        app.apply(ID, &e);
+    }
+    assert_eq!(
+        app.picks().get(app.pick),
+        Some(&wanted),
+        "the selected call fell out of the window: {:?}",
+        app.picks().get(app.pick)
+    );
 }

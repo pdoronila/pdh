@@ -256,8 +256,9 @@ pub fn transcript_lines(app: &App, t: &Transcript, width: u16) -> (Vec<Line<'sta
         starts.push(lines.len());
         let mut line = Line::from(Span::styled(
             format!(
-                "▴ {} earlier steps · Enter to show {} more",
+                "▴ {} earlier {} · Enter to show {} more",
                 shown.hidden,
+                if shown.hidden == 1 { "step" } else { "steps" },
                 shown.hidden.min(WINDOW)
             ),
             DIM,
@@ -288,7 +289,11 @@ pub fn transcript_lines(app: &App, t: &Transcript, width: u16) -> (Vec<Line<'sta
         }
         if skip > 0 {
             lines.push(Line::from(Span::styled(
-                format!("  … {skip} earlier steps of this turn are not shown"),
+                format!(
+                    "  … {skip} earlier step{} of this turn {} not shown",
+                    if skip == 1 { "" } else { "s" },
+                    if skip == 1 { "is" } else { "are" }
+                ),
                 DIM,
             )));
         }

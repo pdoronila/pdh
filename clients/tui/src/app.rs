@@ -685,9 +685,18 @@ impl App {
 
     /// Applies a daemon event. Returns a notification to raise, if any.
     pub fn apply(&mut self, session: &str, event: &Event) -> Option<String> {
+        // Capture the selected row before the event shifts the window;
+        // afterwards it is re-anchored (see `fix_selection`).
+        let current = self.current.as_deref() == Some(session);
+        let before = current
+            .then(|| self.picks().get(self.pick).cloned())
+            .flatten();
         let t = self.transcripts.entry(session.to_owned()).or_default();
         if !t.apply(event) {
             return None;
+        }
+        if let Some(before) = before {
+            self.fix_selection(before);
         }
         let log = self.logs.entry(session.to_owned()).or_default();
         log.push_back(event.clone());
@@ -807,6 +816,43 @@ impl App {
             .copied()
             .unwrap_or(WINDOW);
         window(t.turns.as_slice(), budget)
+    }
+
+    /// Where the selected row sits in [`App::picks`], re-anchored after a
+    /// streamed step shifted the window (a step can drop a call row off the
+    /// top). The selected row stays selected when it is still drawn;
+    /// otherwise the cursor falls to the header of the turn containing it
+    /// (that turn's message is always drawn), or to the tail of the window
+    /// when the whole turn is hidden.
+    pub fn fix_selection(&mut self, before: Pick) {
+        let picks = self.picks();
+        if let Some(pos) = picks.iter().position(|p| p == &before) {
+            self.pick = pos;
+            return;
+        }
+        let turn_idx = match &before {
+            Pick::Turn(i) => Some(*i),
+            Pick::Call(id) => self.turn_index_of_call(id),
+            Pick::Earlier => None,
+        };
+        if let Some(i) = turn_idx
+            && let Some(pos) = picks.iter().position(|p| p == &Pick::Turn(i))
+        {
+            self.pick = pos;
+            return;
+        }
+        self.pick = picks.len().saturating_sub(1);
+    }
+
+    fn turn_index_of_call(&self, call_id: &str) -> Option<usize> {
+        self.transcript()?.turns.iter().position(|t| {
+            t.items.iter().any(|i| match i {
+                pdh_client::Item::Tool(c) => {
+                    c.call_id == call_id || c.children.iter().any(|k| k.call_id == call_id)
+                }
+                _ => false,
+            })
+        })
     }
 
     pub fn picks(&self) -> Vec<Pick> {
@@ -1263,7 +1309,6 @@ impl App {
                     if let Some(id) = self.current.clone() {
                         let budget = self.shown_steps.get(&id).copied().unwrap_or(WINDOW);
                         self.shown_steps.insert(id, budget.saturating_add(WINDOW));
-                        self.pick = 0;
                     }
                 }
                 _ => {}
