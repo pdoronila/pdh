@@ -159,6 +159,10 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint)
                         app.connected = true;
                         app.status = format!("connected to daemon {}", c.client.info.daemon_version);
                         conn = Some(c);
+                        // Opens begun on an older connection no longer count:
+                        // this one opens them again (their late results are
+                        // dropped as stale).
+                        app.opening.clear();
                         refresh(&mut conn, app, &result_tx).await;
                     }
                     Some(Outcome::ConnectFailed(e)) => {
@@ -208,12 +212,6 @@ enum Outcome {
         client: Arc<Client>,
         id: String,
         result: Result<(), String>,
-    },
-    /// A background batch stopped (an attach failed): these were not opened.
-    Unopened {
-        client: Arc<Client>,
-        ids: Vec<String>,
-        error: String,
     },
 }
 
@@ -310,15 +308,14 @@ fn session_env(app: &App, id: &str) -> BTreeMap<String, String> {
 /// Opens `sessions` (id, read first?, env) one after another off the main
 /// loop: each read goes to the main loop as [`Outcome::Peeked`] and is
 /// folded there before its attach is sent, so live events never arrive
-/// ahead of what was read. The first failed attach stops the batch.
+/// ahead of what was read. Each session's attach answers on its own.
 fn spawn_open(
     client: Arc<Client>,
     sessions: Vec<(String, bool, BTreeMap<String, String>)>,
     tx: Results,
 ) {
     tokio::spawn(async move {
-        let mut queue = sessions.into_iter();
-        while let Some((id, peek, env)) = queue.next() {
+        for (id, peek, env) in sessions {
             let events = if peek {
                 client
                     .call(peek_request(&id))
@@ -353,21 +350,13 @@ fn spawn_open(
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string());
-            let failed = result.as_ref().err().cloned();
+            // A failed attach (an archived session, say) does not stop the
+            // rest of the batch.
             let _ = tx.send(Outcome::Attached {
                 client: client.clone(),
                 id,
                 result,
             });
-            if let Some(error) = failed {
-                let ids = queue.map(|(id, ..)| id).collect();
-                let _ = tx.send(Outcome::Unopened {
-                    client: client.clone(),
-                    ids,
-                    error,
-                });
-                return;
-            }
         }
     });
 }
@@ -979,21 +968,6 @@ async fn handle_outcome(
                 }
             }
         }
-        Outcome::Unopened { client, ids, error } => {
-            let stale = conn
-                .as_ref()
-                .is_none_or(|c| !Arc::ptr_eq(&c.client, &client));
-            for id in ids {
-                if stale {
-                    if idle_on(conn, &id) {
-                        app.opening.remove(&id);
-                    }
-                    continue;
-                }
-                app.attach_failed(&id, &error);
-            }
-            Vec::new()
-        }
         Outcome::Created(id) => {
             apply_outcome(app, conn, Outcome::Created(id.clone()), tx).await;
             app.forked(&id)
@@ -1007,10 +981,7 @@ async fn handle_outcome(
 
 async fn apply_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome, tx: &Results) {
     match outcome {
-        Outcome::CommandResult(_)
-        | Outcome::Peeked { .. }
-        | Outcome::Attached { .. }
-        | Outcome::Unopened { .. } => {}
+        Outcome::CommandResult(_) | Outcome::Peeked { .. } | Outcome::Attached { .. } => {}
         Outcome::Status(s) => app.status = s,
         Outcome::Plugins(session, list) => {
             if app.current.as_deref() == Some(session.as_str()) {
