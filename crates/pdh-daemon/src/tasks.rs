@@ -424,6 +424,17 @@ pub fn merge(task: &Task) -> Result<Merged, MergeError> {
     })
 }
 
+/// The note for a task after a Discard: says so when its branch is still
+/// in the repo ([`remove`] could not delete it), else none.
+fn kept_branch_note(task: &Task) -> Option<String> {
+    let (Some(repo), Some(branch)) = (&task.repo, &task.branch) else {
+        return None;
+    };
+    git_ok(repo, &["rev-parse", "--verify", "--quiet", branch])
+        .unwrap_or(false)
+        .then(|| format!("discarded; the branch {branch} could not be deleted and was kept"))
+}
+
 /// Removes a task's worktree (its folder under `$PDH_HOME/worktrees/<id>/`
 /// too) and its branch. `force` also drops uncommitted and unmerged work.
 pub fn remove(task: &Task, home: &Path, force: bool) -> Result<(), String> {
@@ -2239,6 +2250,7 @@ impl Shared {
     fn discard(&self, task: &mut Task) -> Result<(), String> {
         let force = task.status != Status::Merged;
         remove(task, &self.home, force)?;
+        task.note = kept_branch_note(task);
         task.status = if task.status == Status::Merged {
             Status::Merged
         } else {
@@ -3247,6 +3259,23 @@ mod tests {
                     .into()
             ))
         );
+    }
+
+    #[test]
+    fn kept_branch_note_names_a_branch_discard_could_not_delete() {
+        let r = Rig::new();
+        let t = r.sub("ee55", "echo a2>a");
+        // A stale ref lock makes `git branch -D` fail.
+        let lock = r.repo.join(".git/refs/heads/pdh/sub-ee55.lock");
+        std::fs::write(&lock, "").unwrap();
+        remove(&t, &r.home, true).unwrap();
+        assert!(!r.home.join("worktrees/ee55").exists());
+        let note = kept_branch_note(&t).unwrap();
+        assert!(note.contains("pdh/sub-ee55"), "{note}");
+        // Deleted: no note.
+        std::fs::remove_file(&lock).unwrap();
+        remove(&t, &r.home, true).unwrap();
+        assert_eq!(kept_branch_note(&t), None);
     }
 
     #[test]

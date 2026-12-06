@@ -601,10 +601,11 @@ impl Service {
     }
 }
 
-/// The worktree `wt` and its HEAD, as [`worktree_head`] finds them; when
-/// that fails (the task list removed the worktree after self.merge, or is
-/// removing it) and `merged` has a commit for `wt`, that commit, except for
-/// self.merge, which has nothing left to merge.
+/// The worktree `wt` and its HEAD, as [`worktree_head`] finds them. Only
+/// when the worktree directory is gone (the task list removed it after
+/// self.merge) and `merged` has a commit for `wt` is that commit used,
+/// except for self.merge, which has nothing left to merge. A worktree that
+/// still exists (dirty, say) always gets [`worktree_head`]'s error.
 fn resolve_worktree(
     repo: &Path,
     wt: &Path,
@@ -615,6 +616,9 @@ fn resolve_worktree(
         Ok(found) => return Ok(found),
         Err(error) => error,
     };
+    if wt.exists() {
+        return Err(refuse(error));
+    }
     match merged.get(wt) {
         Some(commit) if action == "self.merge" => Err(refuse(format!(
             "{} was already merged (commit {commit}) and its worktree removed; \
@@ -1506,6 +1510,25 @@ mod tests {
             panic!("resolved a missing worktree")
         };
         assert!(m.starts_with("git "), "{m}");
+    }
+
+    #[test]
+    fn a_dirty_worktree_is_refused_even_with_a_recorded_merge() {
+        let (_dir, repo, wt) = repo_and_worktree();
+        sh(&wt, "echo b > b && git add b && git commit -qm b");
+        let Ok((top, commit)) = resolve_worktree(&repo, &wt, &BTreeMap::new(), "self.upgrade")
+        else {
+            panic!("a live worktree resolves")
+        };
+        let mut merged = BTreeMap::new();
+        merged.insert(wt.clone(), commit.clone());
+        merged.insert(top, commit.clone());
+        std::fs::write(wt.join("c"), "uncommitted\n").unwrap();
+        let Err(Refusal(m)) = resolve_worktree(&repo, &wt, &merged, "self.upgrade") else {
+            panic!("a dirty worktree resolved to the recorded commit")
+        };
+        assert!(m.contains("uncommitted changes"), "{m}");
+        assert!(!m.contains(&commit), "{m}");
     }
 
     fn counting_config(repo: &Path, home: &Path, counter: &Path, tag: &str) -> Config {
