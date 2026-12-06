@@ -1606,7 +1606,7 @@ fn a_failed_batch_leaves_unsent_messages_pending() {
     assert!(app.batch_in_flight.is_empty());
     assert!(app.batch_id_for.is_empty());
     // The current session's unsent message goes back to the composer.
-    let status = crate::batch_failed_status(&mut app, ID, "boom");
+    let status = crate::batch_failed_status(&mut app, ID, "boom", true);
     assert_eq!(
         status,
         "submit failed: boom; 1 held message returned to the composer (the first may have been delivered)"
@@ -1625,7 +1625,7 @@ fn after_a_failed_background_batch_a_new_message_cannot_overtake_the_held_ones()
     assert_eq!(app.attach_answered("bg").len(), 1);
     // "one" went out; the call for "two" failed.
     assert!(app.batch_outcome("bg", 1, 1));
-    let status = crate::batch_failed_status(&mut app, "bg", "boom");
+    let status = crate::batch_failed_status(&mut app, "bg", "boom", true);
     // "two" may have reached the daemon: let go, never sent again.
     assert!(
         status.contains("1 message for bg may have been delivered (not sent again)"),
@@ -1984,4 +1984,26 @@ fn the_reconnect_sequence_end_to_end() {
     );
     assert_eq!(app.composer.text(), "mine");
     assert!(app.pending_submits.is_empty());
+}
+
+#[test]
+fn a_batch_refused_by_the_daemon_keeps_the_failed_message_held() {
+    let mut app = app_with(&[]);
+    app.attach_started("bg");
+    app.submit("bg".into(), "one".into(), vec![], None);
+    app.submit("bg".into(), "two".into(), vec![], None);
+    assert_eq!(app.attach_answered("bg").len(), 1);
+    // "one" went out; the daemon refused "two" (e.g. busy upgrading):
+    // it was not delivered, so it stays held, in order.
+    assert!(app.batch_outcome("bg", 1, 1));
+    let status = crate::batch_failed_status(&mut app, "bg", "busy", false);
+    assert!(!status.contains("may have been delivered"), "{status}");
+    assert_eq!(held_texts(&app), ["two"]);
+    // The current session's go back to the composer without the note.
+    let mut app = app_with_a_batch();
+    assert!(app.batch_outcome(ID, 1, 1));
+    assert_eq!(
+        crate::batch_failed_status(&mut app, ID, "busy", false),
+        "submit failed: busy; 1 held message returned to the composer"
+    );
 }

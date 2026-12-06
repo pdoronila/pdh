@@ -237,13 +237,16 @@ enum Outcome {
         batch_id: u64,
         sent: usize,
     },
-    /// A `SubmitHeld` batch stopped at a failure after `sent` messages;
-    /// the failed one may have been delivered (see `batch_failed_status`).
+    /// A `SubmitHeld` batch stopped at a failure after `sent` messages.
+    /// `maybe_delivered`: the connection was lost during the failed call,
+    /// so it may have reached the daemon; a daemon refusal (an RPC error)
+    /// was not delivered (see `batch_failed_status`).
     BatchFailed {
         session: String,
         batch_id: u64,
         sent: usize,
         error: String,
+        maybe_delivered: bool,
     },
 }
 
@@ -690,11 +693,13 @@ async fn perform(
                         })
                         .await
                     {
+                        let maybe_delivered = !matches!(e, pdh_client::ClientError::Rpc(_));
                         let _ = tx.send(Outcome::BatchFailed {
                             session,
                             batch_id,
                             sent,
                             error: e.to_string(),
+                            maybe_delivered,
                         });
                         return;
                     }
@@ -1040,16 +1045,19 @@ fn fail_attach(attaching: &mut BTreeSet<String>, app: &mut App, id: &str, error:
 /// named, and the rest stay held and go out, in order, ahead of the next
 /// message to it (or once it is attached again after a reconnect).
 /// Returns the status line.
-fn batch_failed_status(app: &mut App, session: &str, error: &str) -> String {
+fn batch_failed_status(app: &mut App, session: &str, error: &str, maybe_delivered: bool) -> String {
     if app.current.as_deref() == Some(session) {
         let n = app.return_held_to_composer(session);
         let what = if n == 1 { "message" } else { "messages" };
-        return format!(
-            "submit failed: {error}; {n} held {what} returned to the composer (the first may have been delivered)"
-        );
+        let note = if maybe_delivered {
+            " (the first may have been delivered)"
+        } else {
+            ""
+        };
+        return format!("submit failed: {error}; {n} held {what} returned to the composer{note}");
     }
     let mut status = format!("submit failed: {error}");
-    if app.let_go_first_held(session) {
+    if maybe_delivered && app.let_go_first_held(session) {
         status.push_str(&format!(
             "; 1 message for {} may have been delivered (not sent again)",
             app::short(session)
@@ -1157,9 +1165,10 @@ async fn handle_outcome(
             batch_id,
             sent,
             error,
+            maybe_delivered,
         } => {
             if app.batch_outcome(&session, batch_id, sent) {
-                app.status = batch_failed_status(app, &session, &error);
+                app.status = batch_failed_status(app, &session, &error, maybe_delivered);
             } else if let Some(status) = app.orphan_result(batch_id, Some(sent)) {
                 app.status = status;
             }
