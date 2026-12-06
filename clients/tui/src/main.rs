@@ -162,8 +162,9 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint)
                         conn = Some(c);
                         // Opens begun on an older connection no longer count:
                         // this one opens them again (their late results are
-                        // dropped as stale).
-                        app.opening.clear();
+                        // dropped as stale), and backoff from the old one
+                        // does not delay them.
+                        app.clear_opening_state();
                         refresh(&mut conn, app, &result_tx).await;
                         // Messages held for a session this connection does
                         // not reopen get a word instead of waiting silently.
@@ -221,6 +222,20 @@ enum Outcome {
         client: Arc<Client>,
         id: String,
         result: Result<(), String>,
+    },
+    /// A `SubmitHeld` batch sent all `sent` of its messages.
+    BatchDone {
+        session: String,
+        batch_id: u64,
+        sent: usize,
+    },
+    /// A `SubmitHeld` batch stopped at a failure after `sent` messages;
+    /// the rest stay held.
+    BatchFailed {
+        session: String,
+        batch_id: u64,
+        sent: usize,
+        error: String,
     },
 }
 
@@ -648,8 +663,15 @@ async fn perform(
                 }
             });
         }
-        Action::SubmitHeld { session, messages } => {
+        Action::SubmitHeld {
+            session,
+            batch_id,
+            messages,
+        } => {
+            // One task, one message at a time; the main loop learns how many
+            // went out (BatchDone/BatchFailed) and sets the status.
             tokio::spawn(async move {
+                let mut sent = 0usize;
                 for (text, images, when) in messages {
                     if let Err(e) = client
                         .call(proto::TurnSubmit {
@@ -660,10 +682,21 @@ async fn perform(
                         })
                         .await
                     {
-                        let _ = tx.send(Outcome::Status(format!("submit failed: {e}")));
+                        let _ = tx.send(Outcome::BatchFailed {
+                            session,
+                            batch_id,
+                            sent,
+                            error: e.to_string(),
+                        });
                         return;
                     }
+                    sent += 1;
                 }
+                let _ = tx.send(Outcome::BatchDone {
+                    session,
+                    batch_id,
+                    sent,
+                });
             });
         }
         Action::Unqueue { session, id, send } => {
@@ -954,6 +987,58 @@ fn attached_action(same_conn: bool, ok: bool) -> AttachedDecision {
     }
 }
 
+/// A read for `id` arrived on this connection: `id` is attaching from now
+/// on; folds the read and returns the `from_seq` to attach from.
+fn peek_bookkeeping(
+    attaching: &mut BTreeSet<String>,
+    app: &mut App,
+    id: &str,
+    events: Option<Vec<proto::Event>>,
+) -> u64 {
+    attaching.insert(id.to_owned());
+    fold_read(app, id, events)
+}
+
+/// `id` attached: moves it from attaching to attached, clears its backoff
+/// and an opening status, and returns the held batch (if any).
+fn settle_attach(
+    attached: &mut BTreeSet<String>,
+    attaching: &mut BTreeSet<String>,
+    app: &mut App,
+    id: &str,
+) -> Vec<Action> {
+    attaching.remove(id);
+    attached.insert(id.to_owned());
+    app.attach_succeeded(id);
+    if app.status == "opening the session…" || app.status == "sending when the session is ready…"
+    {
+        app.status.clear();
+    }
+    app.attach_answered(id)
+}
+
+/// `id`'s attach failed: no longer attaching; backs it off (and returns its
+/// held messages to the composer if it is the current session).
+fn fail_attach(attaching: &mut BTreeSet<String>, app: &mut App, id: &str, error: &str) {
+    attaching.remove(id);
+    app.attach_failed(id, error);
+}
+
+/// The status after a held batch failed: how many held messages for
+/// `session` are still not sent.
+fn batch_failed_status(app: &App, session: &str, error: &str) -> String {
+    let left = app
+        .pending_submits
+        .iter()
+        .filter(|(s, ..)| s == session)
+        .count();
+    let what = if left == 1 { "message" } else { "messages" };
+    format!(
+        "submit failed: {error}; {left} held {what} not sent for {}",
+        app::short(session)
+    )
+}
+
 /// Applies a background result; returns the actions it leads to (a
 /// command's result, or what to do in a fork a command made).
 async fn handle_outcome(
@@ -982,8 +1067,7 @@ async fn handle_outcome(
                         c.attaching.contains(&id),
                     ) =>
                 {
-                    c.attaching.insert(id.clone());
-                    Some(fold_read(app, &id, events))
+                    Some(peek_bookkeeping(&mut c.attaching, app, &id, events))
                 }
                 // Attached or being attached meanwhile (you opened it), or
                 // a stale connection, or disconnected.
@@ -1007,29 +1091,42 @@ async fn handle_outcome(
                     let Some(c) = conn.as_mut() else {
                         return Vec::new();
                     };
-                    c.attaching.remove(&id);
-                    c.attached.insert(id.clone());
-                    app.attach_succeeded(&id);
-                    if app.status == "opening the session…"
-                        || app.status == "sending when the session is ready…"
-                    {
-                        app.status.clear();
-                    }
-                    app.attach_answered(&id)
+                    settle_attach(&mut c.attached, &mut c.attaching, app, &id)
                 }
                 AttachedDecision::SettleErr => {
                     let Some(c) = conn.as_mut() else {
                         return Vec::new();
                     };
-                    c.attaching.remove(&id);
                     let e = match result {
                         Ok(()) => "attach failed".to_owned(),
                         Err(e) => e,
                     };
-                    app.attach_failed(&id, &e);
+                    fail_attach(&mut c.attaching, app, &id, &e);
                     Vec::new()
                 }
             }
+        }
+        Outcome::BatchDone {
+            session,
+            batch_id,
+            sent,
+        } => {
+            if app.batch_outcome(&session, batch_id, sent) {
+                app.take_followup_batch(&session).into_iter().collect()
+            } else {
+                Vec::new()
+            }
+        }
+        Outcome::BatchFailed {
+            session,
+            batch_id,
+            sent,
+            error,
+        } => {
+            if app.batch_outcome(&session, batch_id, sent) {
+                app.status = batch_failed_status(app, &session, &error);
+            }
+            Vec::new()
         }
         Outcome::Created(id) => {
             apply_outcome(app, conn, Outcome::Created(id.clone()), tx).await;
@@ -1044,7 +1141,11 @@ async fn handle_outcome(
 
 async fn apply_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome, tx: &Results) {
     match outcome {
-        Outcome::CommandResult(_) | Outcome::Peeked { .. } | Outcome::Attached { .. } => {}
+        Outcome::CommandResult(_)
+        | Outcome::Peeked { .. }
+        | Outcome::Attached { .. }
+        | Outcome::BatchDone { .. }
+        | Outcome::BatchFailed { .. } => {}
         Outcome::Status(s) => app.status = s,
         Outcome::Plugins(session, list) => {
             if app.current.as_deref() == Some(session.as_str()) {

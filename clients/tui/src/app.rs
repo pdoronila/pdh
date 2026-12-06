@@ -137,10 +137,15 @@ pub enum Action {
         /// While a turn runs: steer into it or queue (ADR 0021).
         when: Option<proto::When>,
     },
-    /// Held messages for one session, in order: sent one at a time by a
-    /// single task (a `Submit` per message can be reordered by the daemon).
+    /// Held messages for one session, in order: sent one at a time by one
+    /// task (a `Submit` per message can be reordered by the daemon). The
+    /// messages stay in [`App::pending_submits`] until the batch reports
+    /// which were sent (`Outcome::BatchDone`/`BatchFailed`).
     SubmitHeld {
         session: String,
+        /// The batch this action belongs to; its outcome is only accepted
+        /// with the same id (a stale batch is dropped).
+        batch_id: u64,
         messages: Vec<(String, Vec<proto::Image>, Option<proto::When>)>,
     },
     /// Opens the main session (`session.main`), creating it on first use.
@@ -268,9 +273,6 @@ pub enum Slash {
     Unarchive(String),
 }
 
-/// `/agent planner`, `/model openrouter/deepseek/deepseek-v4-flash`, ...;
-/// `None` for ordinary text (including unknown `/words`).
-/// `/name args` (not `//...`) as (name, args).
 /// How long a session whose attach just failed waits before it may be
 /// opened again, by consecutive failure count.
 pub fn backoff_delay(failures: u32) -> Duration {
@@ -283,6 +285,9 @@ pub fn backoff_delay(failures: u32) -> Duration {
     }
 }
 
+/// `/agent planner`, `/model openrouter/deepseek/deepseek-v4-flash`, ...;
+/// `None` for ordinary text (including unknown `/words`).
+/// `/name args` (not `//...`) as (name, args).
 pub fn parse_command(text: &str) -> Option<(String, String)> {
     let rest = text.trim().strip_prefix('/')?;
     if rest.is_empty() || rest.starts_with('/') {
@@ -385,9 +390,17 @@ pub struct App {
     /// Sessions being opened (read, then attached): a message sent to one
     /// waits in [`App::pending_submits`] until the attach answers.
     pub opening: BTreeSet<String>,
-    /// Messages held for a session still opening: (session, text, images,
-    /// when), sent in order once it is attached.
+    /// Messages held for a session still opening or mid-batch: (session,
+    /// text, images, when), sent in order once it is attached. These stay
+    /// in the list for the whole batch; `attach_answered` only issues the
+    /// first one.
     pub pending_submits: Vec<(String, String, Vec<proto::Image>, Option<proto::When>)>,
+    /// Sessions with a `SubmitHeld` batch running right now (the gate).
+    pub batch_in_flight: BTreeSet<String>,
+    /// Session -> the `batch_id` of its current `SubmitHeld` batch.
+    pub batch_id_for: BTreeMap<String, u64>,
+    /// Counter for batch ids.
+    pub batch_seq: u64,
     /// Consecutive attach failures per session (backoff, see `backoff_delay`).
     pub attach_fails: BTreeMap<String, u32>,
     /// Session -> when it may be opened again (the failure's retry deadline).
@@ -435,6 +448,9 @@ impl App {
             after_fork: None,
             opening: BTreeSet::new(),
             pending_submits: Vec::new(),
+            batch_in_flight: BTreeSet::new(),
+            batch_id_for: BTreeMap::new(),
+            batch_seq: 0,
             attach_fails: BTreeMap::new(),
             attach_retry_at: BTreeMap::new(),
             ctrl_c: None,
@@ -618,7 +634,8 @@ impl App {
     }
 
     /// A message for `session`: sent now, or held while the session is
-    /// still opening (sent by [`App::attach_answered`]).
+    /// still opening or its batch is running (sent by
+    /// [`App::attach_answered`] / [`App::take_followup_batch`]).
     pub fn submit(
         &mut self,
         session: String,
@@ -626,7 +643,7 @@ impl App {
         images: Vec<proto::Image>,
         when: Option<proto::When>,
     ) -> Vec<Action> {
-        if self.opening.contains(&session) {
+        if self.opening.contains(&session) || self.batch_in_flight.contains(&session) {
             self.pending_submits.push((session, text, images, when));
             self.status = "sending when the session is ready…".into();
             return Vec::new();
@@ -644,24 +661,91 @@ impl App {
         self.opening.insert(session.to_owned());
     }
 
-    /// `session` is attached: the messages held for it, as one ordered
-    /// `SubmitHeld` (sent one at a time); `vec![]` when none are held.
+    /// `session` is attached: the held messages for it stay in
+    /// [`App::pending_submits`] and go out as one ordered `SubmitHeld`
+    /// (sent one at a time); `vec![]` when none are held. A batch id is
+    /// issued here; the batch's outcome is only accepted with that id.
     pub fn attach_answered(&mut self, session: &str) -> Vec<Action> {
         self.opening.remove(session);
-        let (held, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_submits)
-            .into_iter()
-            .partition(|(s, ..)| s == session);
-        self.pending_submits = rest;
+        let held: Vec<_> = self
+            .pending_submits
+            .iter()
+            .filter(|(s, ..)| s == session)
+            .cloned()
+            .collect();
         if held.is_empty() {
             return Vec::new();
         }
+        self.batch_seq += 1;
+        let batch_id = self.batch_seq;
+        self.batch_in_flight.insert(session.to_owned());
+        self.batch_id_for.insert(session.to_owned(), batch_id);
         vec![Action::SubmitHeld {
             session: session.to_owned(),
+            batch_id,
             messages: held
                 .into_iter()
                 .map(|(_, text, images, when)| (text, images, when))
                 .collect(),
         }]
+    }
+
+    /// `session`'s batch reported `sent` successful messages: removes the
+    /// first `sent` held entries for `session` (in order, keeping the rest:
+    /// post-batch typed messages and the other sessions') and drops the
+    /// gate state.
+    pub fn advance_batch(&mut self, session: &str, sent: usize) {
+        let mut kept: Vec<_> = Vec::with_capacity(self.pending_submits.len());
+        let mut removed = 0usize;
+        for (s, text, images, when) in std::mem::take(&mut self.pending_submits) {
+            if s == session && removed < sent {
+                removed += 1;
+                continue;
+            }
+            kept.push((s, text, images, when));
+        }
+        self.pending_submits = kept;
+        self.batch_in_flight.remove(session);
+        self.batch_id_for.remove(session);
+    }
+
+    /// The messages left for `session` after its batch made progress
+    /// (post-batch typed ones), as the next ordered `SubmitHeld`; `None`
+    /// when nothing is left.
+    pub fn take_followup_batch(&mut self, session: &str) -> Option<Action> {
+        let held: Vec<_> = self
+            .pending_submits
+            .iter()
+            .filter(|(s, ..)| s == session)
+            .cloned()
+            .collect();
+        if held.is_empty() {
+            return None;
+        }
+        self.batch_seq += 1;
+        let batch_id = self.batch_seq;
+        self.batch_in_flight.insert(session.to_owned());
+        self.batch_id_for.insert(session.to_owned(), batch_id);
+        Some(Action::SubmitHeld {
+            session: session.to_owned(),
+            batch_id,
+            messages: held
+                .into_iter()
+                .map(|(_, text, images, when)| (text, images, when))
+                .collect(),
+        })
+    }
+
+    /// `session`'s batch (`batch_id`) reported its result (`sent`
+    /// successful): applies the outcome and returns whether it was the
+    /// live batch. A stale or duplicate `batch_id` drops the result and
+    /// returns `false`.
+    pub fn batch_outcome(&mut self, session: &str, batch_id: u64, sent: usize) -> bool {
+        if self.batch_id_for.get(session) != Some(&batch_id) {
+            return false;
+        }
+        self.advance_batch(session, sent);
+        true
     }
 
     /// The `attach_failed` composer path, factored out so the reconnect
@@ -725,6 +809,20 @@ impl App {
             .filter(|deadline| now < *deadline)
     }
 
+    /// A reconnect happened: everything the old connection was doing to
+    /// open sessions is gone. Clears `opening`, the in-flight batch gates
+    /// and any attach backoff — a failure from an attach in flight when
+    /// the connection dropped must not delay reopening on the new
+    /// connection. Pending messages, the composer and everything else are
+    /// untouched.
+    pub fn clear_opening_state(&mut self) {
+        self.opening.clear();
+        self.batch_in_flight.clear();
+        self.batch_id_for.clear();
+        self.attach_fails.clear();
+        self.attach_retry_at.clear();
+    }
+
     /// After a reconnect: the current session's held messages that will
     /// not be sent go back into the composer; other sessions' are named.
     /// One notice per session (empty when nothing is held).
@@ -769,6 +867,7 @@ impl App {
             if attached.contains(session)
                 || attaching.contains(session)
                 || self.opening.contains(session)
+                || self.batch_in_flight.contains(session)
             {
                 continue;
             }

@@ -1027,14 +1027,22 @@ fn a_message_to_a_session_still_opening_waits_for_the_attach() {
         app.attach_answered(ID),
         vec![Action::SubmitHeld {
             session: ID.into(),
+            batch_id: 1,
             messages: vec![
                 ("hello".into(), vec![], None),
                 ("again".into(), vec![], None)
             ],
         }]
     );
+    // The batch's messages stay held until it reports what it sent.
+    assert_eq!(app.pending_submits.len(), 2);
+    assert!(app.batch_in_flight.contains(ID));
+    assert!(app.batch_outcome(ID, 1, 2));
     assert!(app.pending_submits.is_empty());
-    // Attached: messages go straight out again, one at a time.
+    assert!(app.batch_in_flight.is_empty());
+    assert_eq!(app.take_followup_batch(ID), None);
+    // Attached and no batch running: messages go straight out again, one
+    // at a time.
     assert_eq!(
         typed(&mut app, "now"),
         vec![Action::Submit {
@@ -1069,6 +1077,7 @@ fn a_failed_attach_sends_nothing_and_gives_the_message_back() {
         app.attach_answered("bg"),
         vec![Action::SubmitHeld {
             session: "bg".into(),
+            batch_id: 1,
             messages: vec![("resend".into(), vec![], None)],
         }]
     );
@@ -1084,9 +1093,11 @@ fn held_messages_for_other_sessions_keep_their_place() {
         app.attach_answered("a"),
         vec![Action::SubmitHeld {
             session: "a".into(),
+            batch_id: 1,
             messages: vec![("1".into(), vec![], None), ("3".into(), vec![], None)],
         }]
     );
+    assert!(app.batch_outcome("a", 1, 2));
     let rest: Vec<&str> = app
         .pending_submits
         .iter()
@@ -1530,4 +1541,141 @@ fn pick_at_agrees_with_picks_row_for_row() {
     let mut app = app_with(&code_mode_log());
     app.expanded.insert("run1".into());
     check(&app);
+}
+
+/// Two messages held for `ID` while it opens, then the attach answers:
+/// batch 1 is in flight with both.
+fn app_with_a_batch() -> App {
+    let mut app = app_with(&[]);
+    app.attach_started(ID);
+    typed(&mut app, "one");
+    typed(&mut app, "two");
+    assert_eq!(app.attach_answered(ID).len(), 1);
+    assert_eq!(app.batch_id_for.get(ID), Some(&1));
+    app
+}
+
+fn held_texts(app: &App) -> Vec<&str> {
+    app.pending_submits
+        .iter()
+        .map(|(_, t, ..)| t.as_str())
+        .collect()
+}
+
+#[test]
+fn advance_batch_removes_only_sent_and_keeps_post_batch_messages() {
+    let mut app = app_with_a_batch();
+    // Typed while the batch runs: waits behind it.
+    assert_eq!(typed(&mut app, "three"), vec![]);
+    assert_eq!(app.status, "sending when the session is ready…");
+    app.pending_submits
+        .push(("other".into(), "x".into(), vec![], None));
+    assert!(app.batch_outcome(ID, 1, 2));
+    assert_eq!(held_texts(&app), ["three", "x"]);
+    // The same result again is a duplicate: dropped.
+    assert!(!app.batch_outcome(ID, 1, 2));
+    assert_eq!(held_texts(&app), ["three", "x"]);
+}
+
+#[test]
+fn a_successful_batch_sends_only_the_post_batch_messages_as_a_follow_up() {
+    let mut app = app_with_a_batch();
+    typed(&mut app, "three");
+    assert!(app.batch_outcome(ID, 1, 2));
+    assert_eq!(
+        app.take_followup_batch(ID),
+        Some(Action::SubmitHeld {
+            session: ID.into(),
+            batch_id: 2,
+            messages: vec![("three".into(), vec![], None)],
+        })
+    );
+    // The follow-up is a gate of its own.
+    assert!(app.batch_in_flight.contains(ID));
+    assert!(app.batch_outcome(ID, 2, 1));
+    assert!(app.pending_submits.is_empty());
+    assert_eq!(app.take_followup_batch(ID), None);
+    assert!(app.batch_in_flight.is_empty());
+}
+
+#[test]
+fn a_failed_batch_leaves_unsent_messages_pending() {
+    let mut app = app_with_a_batch();
+    assert!(app.batch_outcome(ID, 1, 1));
+    assert_eq!(held_texts(&app), ["two"]);
+    assert!(app.batch_in_flight.is_empty());
+    assert!(app.batch_id_for.is_empty());
+    let status = crate::batch_failed_status(&app, ID, "boom");
+    assert!(
+        status.starts_with("submit failed: boom; 1 held message not sent for "),
+        "{status}"
+    );
+}
+
+#[test]
+fn a_stale_batch_result_is_dropped() {
+    let mut app = app_with_a_batch();
+    app.attach_failed("gone", "boom");
+    // A reconnect: the old connection's batch no longer counts, and
+    // backoff from it does not delay the new one.
+    app.clear_opening_state();
+    assert!(app.batch_in_flight.is_empty() && app.batch_id_for.is_empty());
+    assert!(app.attach_fails.is_empty() && app.attach_retry_at.is_empty());
+    assert!(!app.batch_outcome(ID, 1, 2));
+    assert_eq!(held_texts(&app), ["one", "two"]);
+}
+
+#[test]
+fn held_not_reopening_skips_a_session_with_a_batch_in_flight() {
+    use std::collections::BTreeSet;
+    use std::time::Instant;
+    let app = app_with_a_batch();
+    let none = BTreeSet::new();
+    assert!(app.held_not_reopening(&none, &none, Instant::now()).is_empty());
+}
+
+#[test]
+fn settling_an_open_updates_attaching_attached_and_the_backoff() {
+    use std::collections::BTreeSet;
+    let events = fixture();
+    let last = events.iter().map(|e| e.seq).max().unwrap();
+    let fresh = "0199aaaa-0000-7000-8000-000000000003";
+    let mut app = app_with(&[]);
+    let mut attached = BTreeSet::new();
+    let mut attaching = BTreeSet::new();
+    app.attach_started(fresh);
+    assert_eq!(
+        crate::peek_bookkeeping(&mut attaching, &mut app, fresh, Some(events)),
+        last + 1
+    );
+    assert!(attaching.contains(fresh));
+    assert!(app.transcripts.contains_key(fresh));
+
+    // A failure: no longer attaching, backed off, not attached.
+    app.pending_submits
+        .push((fresh.into(), "hi".into(), vec![], None));
+    crate::fail_attach(&mut attaching, &mut app, fresh, "boom");
+    assert!(attaching.is_empty() && attached.is_empty());
+    assert_eq!(app.attach_fails.get(fresh), Some(&1));
+    assert!(app.attach_retry_at.contains_key(fresh));
+    assert!(app.status.contains("retrying"), "{}", app.status);
+
+    // Opened again and attached: held messages go out as a batch.
+    app.attach_started(fresh);
+    attaching.insert(fresh.to_owned());
+    app.status = "opening the session…".into();
+    let actions = crate::settle_attach(&mut attached, &mut attaching, &mut app, fresh);
+    assert!(attaching.is_empty());
+    assert!(attached.contains(fresh));
+    assert!(app.status.is_empty(), "{}", app.status);
+    assert!(app.attach_fails.is_empty() && app.attach_retry_at.is_empty());
+    assert!(!app.opening.contains(fresh));
+    assert_eq!(
+        actions,
+        vec![Action::SubmitHeld {
+            session: fresh.into(),
+            batch_id: 1,
+            messages: vec![("hi".into(), vec![], None)],
+        }]
+    );
 }
