@@ -56,6 +56,19 @@ Status: accepted (2026-11-25; proposed 2026-11-24). Builds on ADR 0025 (codemax)
    - at most `review_rounds` rounds (default 2) per user request.
 
    The review is a turn the user sees and can stop, not a hidden side call.
+
+   **Addendum (2026-12-06): reviews are top-level only.** A review turn
+   queues itself through `sessions@1`, which runs after the running turn.
+   That is right for a top-level session, where the turn keeps going and
+   the review is the next thing the user sees; it is wrong for an
+   `agent.run` child, which returns its final answer when its turn ends. A
+   review queued afterwards would change the branch after the parent
+   already has the result, and the parent's own codemax review (and the
+   factory's merge review, when the change lands) still cover it. So
+   `settings::compose` turns `review` off for child sessions (and mounts no
+   `sessions` slot for the guard, since the review is the only turn the
+   guard queues), while handback stays on: a handback is a mid-turn routing
+   change inside the child's own turn, not a turn of its own.
 7. **Everything codemax does is a setting.** Settings → Models → Codemax holds it all, in `settings.toml` under `[codemax]` (ADR 0025's table, extended):
    - **Models**, each any ticked `provider/model` (decision 4):
      - `plan`: plans, and takes over on a handback (default `claude-plan/claude-opus-5-5`);

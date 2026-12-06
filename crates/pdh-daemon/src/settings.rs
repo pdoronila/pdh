@@ -305,7 +305,7 @@ pub fn compose(
         crate::agent::apply_with_settings(&mut effective, a, &budgets)?;
     }
     if settings.codemax {
-        let picks = user.as_ref().map(|u| u.codemax.clone()).unwrap_or_default();
+        let picks = codemax_picks(settings, user.as_ref());
         codemax(&mut effective, &picks, home);
     }
     if code_mode_on {
@@ -340,6 +340,23 @@ pub fn compose(
         layers: composed.layers,
         default_mode: composed.default_mode,
     })
+}
+
+/// Codemax's picks for a session: the settings.toml ones, with the review
+/// turned off for a child session (`agent.run`). A child returns its final
+/// answer when its turn ends, so a review turn queued afterwards would
+/// change the branch after the parent already has the result; the parent's
+/// own review and the factory's merge review still cover it. Handback is
+/// unchanged.
+fn codemax_picks(
+    settings: &Settings,
+    user: Option<&crate::user_settings::UserSettings>,
+) -> crate::user_settings::Codemax {
+    let mut picks = user.map(|u| u.codemax.clone()).unwrap_or_default();
+    if settings.child.is_some() {
+        picks.review = Some(false);
+    }
+    picks
 }
 
 /// Codemax's routing: `mode_models` with the plan model first in plan mode
@@ -424,8 +441,10 @@ fn guard(profile: &mut Profile, picks: &crate::user_settings::Codemax, home: &Pa
     // The handback ledger, shared by this home's sessions (decision 9).
     entry.data = codemax_ledger(home).parent().map(Path::to_owned);
     profile.plugins.push(entry);
-    // The review turn is queued through sessions@1 (decision 6).
-    if profile.entry("sessions").is_none()
+    // The review turn is queued through sessions@1 (decision 6), so the
+    // slot is there only for a review (handback needs no sessions).
+    if picks.review()
+        && profile.entry("sessions").is_none()
         && let Ok(sessions) =
             toml::from_str::<crate::profile::Entry>("slot = \"sessions\"\nnative = \"sessions\"")
     {
@@ -1294,6 +1313,65 @@ config = { models = ["claude-plan/claude-opus-5-5", "commandcode/x"] }
             .set(&json!({ "switch_on_approval": true, "handback": false, "review": true }))
             .unwrap();
         assert_eq!(guard(&picks).0.unwrap()["handback"], false);
+    }
+
+    /// A child session's guard gets review off (agent.run returns the
+    /// child's answer when its turn ends, so a review turn would change the
+    /// branch after the parent has it) and no `sessions` slot, while
+    /// handback stays. A top-level session keeps review and the slot.
+    #[test]
+    fn codemax_review_off_and_sessions_out_in_child_sessions() {
+        let base: Profile = toml::from_str(
+            "[[plugin]]\nslot = \"model\"\nnative = \"router\"\n\n\
+             [[plugin]]\nslot = \"loop\"\nwasm = \"/d/loop-react\"\n",
+        )
+        .unwrap();
+        let top = Settings {
+            source: None,
+            patches: vec![],
+            agent: None,
+            mode: ask(),
+            safe: false,
+            codemax: true,
+            code_mode: false,
+            unattended: false,
+            child: None,
+        };
+        let child = Settings {
+            child: Some(ChildLimits::default()),
+            ..top.clone()
+        };
+        let picks = crate::user_settings::Codemax {
+            implement: Some("local/inkling".into()),
+            ..Default::default()
+        };
+        let user = crate::user_settings::UserSettings {
+            codemax: picks,
+            ..Default::default()
+        };
+        let top_picks = codemax_picks(&top, Some(&user));
+        let child_picks = codemax_picks(&child, Some(&user));
+        assert!(top_picks.review(), "top-level keeps review");
+        assert!(!child_picks.review(), "child: review off");
+        assert!(child_picks.handback(), "handback stays");
+        assert_eq!(child_picks.working_model(), top_picks.working_model());
+
+        let mounted = |picks: &crate::user_settings::Codemax| {
+            let mut p = base.clone();
+            codemax(&mut p, picks, Path::new("/home"));
+            p
+        };
+        let with_review = mounted(&top_picks);
+        assert!(with_review.entry("sessions").is_some(), "top-level review queues");
+        let no_review = mounted(&child_picks);
+        assert!(
+            no_review.entry("sessions").is_none(),
+            "child review off: no sessions slot"
+        );
+        assert!(no_review.entry(GUARD).is_some(), "handback still mounted");
+        // Safe sessions have no user settings either way.
+        let safe = codemax_picks(&child, None);
+        assert!(!safe.review(), "child with no user settings: review still off");
     }
 
     #[test]
