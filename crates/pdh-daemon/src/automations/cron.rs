@@ -62,7 +62,8 @@ fn field(text: &str, name: &str, lo: u32, hi: u32) -> Result<(u64, bool), String
             v += step;
         }
     }
-    Ok((bits, text == "*"))
+    // Vixie cron: a field starting with `*` (also `*/n`) is unrestricted.
+    Ok((bits, text.starts_with('*')))
 }
 
 /// Parses a cron expression.

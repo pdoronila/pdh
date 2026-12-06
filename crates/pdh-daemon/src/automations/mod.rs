@@ -226,6 +226,13 @@ impl Shared {
             let session = args["session"].as_str().ok_or("needs `session`")?;
             return Ok(json!({ "action": { "kind": "open-session", "session": session } }));
         }
+        // Page edits wait for a launch in flight, so the engine's save of
+        // the same automation cannot undo them (Run now takes it itself).
+        let _firing = if name == "run_now" {
+            None
+        } else {
+            Some(self.firing.lock().await)
+        };
         let now = Utc::now();
         let answer = match name.split_once(':') {
             Some(("save", id)) => {

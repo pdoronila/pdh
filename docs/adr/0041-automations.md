@@ -75,6 +75,12 @@ work goes through, and with the person deciding how far they go.
 - The background loop and Run now fire under one lock, so a todo or a due
   schedule is recorded before the other path looks; a schedule due while
   its last session still runs records a skipped run.
+- Page edits take the same lock, so a launch in flight cannot write back
+  an automation that was switched off, edited or deleted meanwhile.
+- The watcher answers guarded merge approvals on purpose (the grant is
+  the human's standing yes); external asks (`external: true`) still ask.
+  A merge approval left pending across a daemon restart is not re-sent,
+  so it waits for a person.
 - A `pipeline:<name>` action's grant file is on the session hosting the
   run; its stage sessions do not get it, so their merges still ask.
 

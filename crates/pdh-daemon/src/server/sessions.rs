@@ -886,6 +886,7 @@ pub(crate) fn auto_merge_approves(request: &Value) -> bool {
         .as_str()
         .is_some_and(|n| AUTO_MERGE_TOOLS.contains(&n))
         && request.get("parent").is_none_or(Value::is_null)
+        && request["external"] != true
 }
 
 /// Whether an automation session answers this approval itself: a merge
@@ -3160,6 +3161,7 @@ mod auto_merge_tests {
             assert!(!ok(&json!({ "name": name })), "{name}");
         }
         assert!(!ok(&json!({ "name": "self.merge", "parent": "c1" })));
+        assert!(!ok(&json!({ "name": "self.merge", "external": true })));
     }
 
     #[test]
