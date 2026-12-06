@@ -1151,7 +1151,7 @@ async fn handle_outcome(
             sent,
         } => {
             if !app.batch_outcome(&session, batch_id, sent) {
-                app.orphan_result(batch_id, None);
+                app.orphan_result(batch_id, None, false);
                 return Vec::new();
             }
             let next: Vec<Action> = app.take_followup_batch(&session).into_iter().collect();
@@ -1169,7 +1169,7 @@ async fn handle_outcome(
         } => {
             if app.batch_outcome(&session, batch_id, sent) {
                 app.status = batch_failed_status(app, &session, &error, maybe_delivered);
-            } else if let Some(status) = app.orphan_result(batch_id, Some(sent)) {
+            } else if let Some(status) = app.orphan_result(batch_id, Some(sent), maybe_delivered) {
                 app.status = status;
             }
             Vec::new()

@@ -779,32 +779,66 @@ impl App {
 
     /// The result of a batch a reconnect let go (`failed_after`: `Some(sent)`
     /// when it stopped at a failure after `sent` successful calls, `None`
-    /// when all went out). The message at index `sent` is the one whose
-    /// call failed on the dropped connection: it may have reached the
-    /// daemon, and so may anything the old task was still sending, so
-    /// everything from it onward is treated as possibly delivered and is
-    /// never held or sent again. The current session gets it back in the
-    /// composer (to resend by hand if it did not arrive); another session's
-    /// is named in the returned status line.
-    pub fn orphan_result(&mut self, batch_id: u64, failed_after: Option<usize>) -> Option<String> {
+    /// when all went out). The batch task stops at its first failed call,
+    /// so only the message at index `sent` can have reached the daemon, and
+    /// only when `maybe_delivered` (the connection was lost; a daemon
+    /// refusal was not delivered); the ones after it were never sent. The
+    /// current session gets them all back in the composer (to resend by
+    /// hand); another session's possibly delivered one is named and let
+    /// go, and the rest are held again.
+    pub fn orphan_result(
+        &mut self,
+        batch_id: u64,
+        failed_after: Option<usize>,
+        maybe_delivered: bool,
+    ) -> Option<String> {
         let (session, msgs) = self.orphan_batches.remove(&batch_id)?;
         let sent = failed_after?;
-        let tail: Vec<_> = msgs.into_iter().skip(sent).collect();
+        let mut tail: Vec<_> = msgs.into_iter().skip(sent).collect();
         if tail.is_empty() {
             return None;
         }
-        let n = tail.len();
-        let what = if n == 1 { "message" } else { "messages" };
+        let plural = |n: usize| if n == 1 { "message" } else { "messages" };
         if self.current.as_deref() == Some(session.as_str()) {
+            let n = tail.len();
             self.give_back_to_composer(tail);
+            let note = if maybe_delivered {
+                " (the first may have been delivered)"
+            } else {
+                ""
+            };
             return Some(format!(
-                "{n} {what} may have been delivered before the reconnect (not sent again): returned to the composer"
+                "{n} {} not sent before the reconnect: returned to the composer{note}",
+                plural(n)
             ));
         }
-        Some(format!(
-            "{n} {what} for {} may have been delivered before the reconnect: not sent again",
-            short(&session)
-        ))
+        let mut parts = Vec::new();
+        if maybe_delivered {
+            tail.remove(0);
+            parts.push(format!(
+                "1 message for {} may have been delivered before the reconnect: not sent again",
+                short(&session)
+            ));
+        }
+        if !tail.is_empty() {
+            let n = tail.len();
+            parts.push(format!(
+                "{n} {} for {} not sent before the reconnect: held again",
+                plural(n),
+                short(&session)
+            ));
+            let held = tail
+                .into_iter()
+                .map(|(text, images, when)| (session.clone(), text, images, when));
+            if self.batch_in_flight.contains(&session) {
+                // A batch is running from the front of the list: go behind it.
+                self.pending_submits.extend(held);
+            } else {
+                let rest = std::mem::take(&mut self.pending_submits);
+                self.pending_submits = held.chain(rest).collect();
+            }
+        }
+        Some(parts.join("; "))
     }
 
     /// Puts `msgs` into the composer, in order and ahead of what is typed
@@ -905,12 +939,14 @@ impl App {
     /// [`App::reopen_held_batches`]).
     pub fn clear_opening_state(&mut self) -> Vec<String> {
         let now = Instant::now();
-        self.backed_off = self
-            .attach_retry_at
-            .iter()
-            .filter(|(_, deadline)| now < **deadline)
-            .map(|(s, _)| s.clone())
-            .collect();
+        // Extended, not replaced: a session backed off before an earlier
+        // reconnect stays named until it attaches.
+        self.backed_off.extend(
+            self.attach_retry_at
+                .iter()
+                .filter(|(_, deadline)| now < **deadline)
+                .map(|(s, _)| s.clone()),
+        );
         self.opening.clear();
         self.attach_fails.clear();
         self.attach_retry_at.clear();

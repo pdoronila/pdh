@@ -1672,7 +1672,7 @@ fn a_reconnect_mid_batch_never_sends_the_batch_again() {
     assert!(!app.batch_outcome(ID, 1, 1));
     // It failed after "one": "two" may have been delivered, so it comes
     // back to the composer and is never held or sent again.
-    let status = app.orphan_result(1, Some(1)).unwrap();
+    let status = app.orphan_result(1, Some(1), true).unwrap();
     assert!(status.contains("may have been delivered"), "{status}");
     assert_eq!(app.composer.text(), "two");
     assert_eq!(held_texts(&app), ["three"]);
@@ -1687,37 +1687,50 @@ fn a_batch_let_go_by_a_reconnect_gives_back_what_it_did_not_send() {
     assert!(app.pending_submits.is_empty());
     // The old task's call for "two" failed after "one" went out: "two"
     // may have been delivered, so it comes back to the composer.
-    let status = app.orphan_result(1, Some(1)).unwrap();
+    let status = app.orphan_result(1, Some(1), true).unwrap();
     assert_eq!(
         status,
-        "1 message may have been delivered before the reconnect (not sent again): returned to the composer"
+        "1 message not sent before the reconnect: returned to the composer (the first may have been delivered)"
     );
     assert_eq!(app.composer.text(), "two");
     assert!(app.pending_submits.is_empty());
     // Reported once only.
-    assert_eq!(app.orphan_result(1, Some(1)), None);
+    assert_eq!(app.orphan_result(1, Some(1), true), None);
 
-    // A background session's tail, from the failed call on, is named and
-    // never held again: only what the old batch never carried is held.
-    let mut app = app_with(&[]);
-    app.attach_started("bg");
-    app.submit("bg".into(), "one".into(), vec![], None);
-    app.submit("bg".into(), "two".into(), vec![], None);
-    assert_eq!(app.attach_answered("bg").len(), 1);
-    app.submit("bg".into(), "three".into(), vec![], None);
-    app.clear_opening_state();
-    assert_eq!(held_texts(&app), ["three"]);
+    // A background session: the batch stopped at its failed call, so only
+    // that one ("one") may have been delivered; it is named and let go.
+    // "two" was never sent: held again, ahead of what came later.
+    let bg_batch = || {
+        let mut app = app_with(&[]);
+        app.attach_started("bg");
+        app.submit("bg".into(), "one".into(), vec![], None);
+        app.submit("bg".into(), "two".into(), vec![], None);
+        assert_eq!(app.attach_answered("bg").len(), 1);
+        app.submit("bg".into(), "three".into(), vec![], None);
+        app.clear_opening_state();
+        assert_eq!(held_texts(&app), ["three"]);
+        app
+    };
+    let mut app = bg_batch();
     assert_eq!(
-        app.orphan_result(1, Some(0)).unwrap(),
-        "2 messages for bg may have been delivered before the reconnect: not sent again"
+        app.orphan_result(1, Some(0), true).unwrap(),
+        "1 message for bg may have been delivered before the reconnect: not sent again; \
+         1 message for bg not sent before the reconnect: held again"
     );
-    assert_eq!(held_texts(&app), ["three"]);
+    assert_eq!(held_texts(&app), ["two", "three"]);
     assert!(app.composer.is_empty());
+    // A daemon refusal delivered nothing: both are held again, in order.
+    let mut app = bg_batch();
+    assert_eq!(
+        app.orphan_result(1, Some(0), false).unwrap(),
+        "2 messages for bg not sent before the reconnect: held again"
+    );
+    assert_eq!(held_texts(&app), ["one", "two", "three"]);
 
     // A batch that finished sends nothing back.
     let mut app = app_with_a_batch();
     app.clear_opening_state();
-    assert_eq!(app.orphan_result(1, None), None);
+    assert_eq!(app.orphan_result(1, None, false), None);
     assert!(app.orphan_batches.is_empty());
 }
 
@@ -1959,7 +1972,7 @@ fn the_reconnect_sequence_end_to_end() {
     // The old batch reports late: "one" went out, "two" failed. "two"
     // comes back to the composer and is never sent again.
     assert!(!app.batch_outcome(ID, 1, 1));
-    let status = app.orphan_result(1, Some(1)).unwrap();
+    let status = app.orphan_result(1, Some(1), true).unwrap();
     assert!(status.contains("returned to the composer"), "{status}");
     assert_eq!(app.composer.text(), "two");
     assert!(app.batch_outcome(ID, 3, 1));
@@ -2006,4 +2019,15 @@ fn a_batch_refused_by_the_daemon_keeps_the_failed_message_held() {
         crate::batch_failed_status(&mut app, ID, "busy", false),
         "submit failed: busy; 1 held message returned to the composer"
     );
+}
+
+#[test]
+fn a_second_reconnect_still_names_a_backed_off_session() {
+    let mut app = app_with(&[]);
+    app.attach_failed("gone", "boom");
+    app.clear_opening_state();
+    app.clear_opening_state();
+    assert!(app.backed_off.contains("gone"));
+    app.attach_succeeded("gone");
+    assert!(!app.backed_off.contains("gone"));
 }
