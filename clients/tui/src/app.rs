@@ -273,6 +273,9 @@ pub enum Slash {
     Unarchive(String),
 }
 
+/// One held message: text, images and when (steer/queue).
+pub type HeldMessage = (String, Vec<proto::Image>, Option<proto::When>);
+
 /// How long a session whose attach just failed waits before it may be
 /// opened again, by consecutive failure count.
 pub fn backoff_delay(failures: u32) -> Duration {
@@ -402,6 +405,10 @@ pub struct App {
     /// Session -> how many held messages its current batch carries (the
     /// first that many of its `pending_submits` entries).
     pub batch_len: BTreeMap<String, usize>,
+    /// Batches let go by a reconnect while in flight, by batch id: their
+    /// session and messages. Never sent again; when the old task's result
+    /// arrives, the messages it did not send are given back.
+    pub orphan_batches: BTreeMap<u64, (String, Vec<HeldMessage>)>,
     /// Counter for batch ids.
     pub batch_seq: u64,
     /// Consecutive attach failures per session (backoff, see `backoff_delay`).
@@ -454,6 +461,7 @@ impl App {
             batch_in_flight: BTreeSet::new(),
             batch_id_for: BTreeMap::new(),
             batch_len: BTreeMap::new(),
+            orphan_batches: BTreeMap::new(),
             batch_seq: 0,
             attach_fails: BTreeMap::new(),
             attach_retry_at: BTreeMap::new(),
@@ -762,6 +770,49 @@ impl App {
         true
     }
 
+    /// The result of a batch a reconnect let go (`failed_after`: `Some(sent)`
+    /// when it stopped at a failure, `None` when all went out). The messages
+    /// it never sent come back: into the composer for the current session,
+    /// else held for the session again. Returns the status line, if any.
+    pub fn orphan_result(&mut self, batch_id: u64, failed_after: Option<usize>) -> Option<String> {
+        let (session, msgs) = self.orphan_batches.remove(&batch_id)?;
+        let sent = failed_after?;
+        let unsent: Vec<_> = msgs.into_iter().skip(sent).collect();
+        if unsent.is_empty() {
+            return None;
+        }
+        let n = unsent.len();
+        let what = if n == 1 { "message" } else { "messages" };
+        if self.current.as_deref() == Some(session.as_str()) {
+            let mut texts: Vec<String> = unsent.iter().map(|(t, ..)| t.clone()).collect();
+            if !self.composer.text().trim().is_empty() {
+                texts.push(self.composer.text().to_owned());
+            }
+            self.composer = TextInput::new(&texts.join("\n"));
+            for (_, images, _) in unsent {
+                self.images.extend(images);
+            }
+            self.focus = Focus::Composer;
+            return Some(format!(
+                "{n} {what} not sent before the reconnect: returned to the composer"
+            ));
+        }
+        let held = unsent
+            .into_iter()
+            .map(|(text, images, when)| (session.clone(), text, images, when));
+        if self.batch_in_flight.contains(&session) {
+            // A batch is running from the front of the list: go behind it.
+            self.pending_submits.extend(held);
+        } else {
+            let rest = std::mem::take(&mut self.pending_submits);
+            self.pending_submits = held.chain(rest).collect();
+        }
+        Some(format!(
+            "{n} {what} for {} not sent before the reconnect: held again",
+            short(&session)
+        ))
+    }
+
     /// The `attach_failed` composer path, factored out so the reconnect
     /// notice can reuse it: holds for `current` go back into the composer.
     pub fn return_held_to_composer(&mut self, session: &str) -> usize {
@@ -839,6 +890,16 @@ impl App {
         let in_flight: Vec<(String, usize)> =
             std::mem::take(&mut self.batch_len).into_iter().collect();
         for (session, n) in in_flight {
+            if let Some(id) = self.batch_id_for.get(&session).copied() {
+                let msgs: Vec<_> = self
+                    .pending_submits
+                    .iter()
+                    .filter(|(s, ..)| *s == session)
+                    .take(n)
+                    .map(|(_, text, images, when)| (text.clone(), images.clone(), *when))
+                    .collect();
+                self.orphan_batches.insert(id, (session.clone(), msgs));
+            }
             self.advance_batch(&session, n);
             let what = if n == 1 { "message" } else { "messages" };
             notices.push(format!(

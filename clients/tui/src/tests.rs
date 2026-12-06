@@ -1663,6 +1663,41 @@ fn a_reconnect_mid_batch_never_sends_the_batch_again() {
 }
 
 #[test]
+fn a_batch_let_go_by_a_reconnect_gives_back_what_it_did_not_send() {
+    let mut app = app_with_a_batch();
+    app.clear_opening_state();
+    assert!(app.pending_submits.is_empty());
+    // The old task failed after sending "one": "two" comes back.
+    let status = app.orphan_result(1, Some(1)).unwrap();
+    assert!(status.contains("returned to the composer"), "{status}");
+    assert_eq!(app.composer.text(), "two");
+    // Reported once only.
+    assert_eq!(app.orphan_result(1, Some(1)), None);
+
+    // A background session's unsent tail is held again, ahead of the rest.
+    let mut app = app_with(&[]);
+    app.attach_started("bg");
+    app.submit("bg".into(), "one".into(), vec![], None);
+    app.submit("bg".into(), "two".into(), vec![], None);
+    assert_eq!(app.attach_answered("bg").len(), 1);
+    app.submit("bg".into(), "three".into(), vec![], None);
+    app.clear_opening_state();
+    assert_eq!(held_texts(&app), ["three"]);
+    assert!(
+        app.orphan_result(1, Some(0))
+            .unwrap()
+            .contains("held again")
+    );
+    assert_eq!(held_texts(&app), ["one", "two", "three"]);
+
+    // A batch that finished sends nothing back.
+    let mut app = app_with_a_batch();
+    app.clear_opening_state();
+    assert_eq!(app.orphan_result(1, None), None);
+    assert!(app.orphan_batches.is_empty());
+}
+
+#[test]
 fn a_stale_batch_result_is_dropped() {
     let mut app = app_with_a_batch();
     app.attach_failed("gone", "boom");

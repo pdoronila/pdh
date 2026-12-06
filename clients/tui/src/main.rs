@@ -1024,8 +1024,6 @@ fn fail_attach(attaching: &mut BTreeSet<String>, app: &mut App, id: &str, error:
     app.attach_failed(id, error);
 }
 
-/// The status after a held batch failed: how many held messages for
-/// `session` are still not sent.
 /// After a failed batch: the current session's unsent messages go back
 /// into the composer; another session's stay held and go out, in order,
 /// ahead of the next message to it. Returns the status line.
@@ -1120,6 +1118,7 @@ async fn handle_outcome(
             sent,
         } => {
             if !app.batch_outcome(&session, batch_id, sent) {
+                app.orphan_result(batch_id, None);
                 return Vec::new();
             }
             let next: Vec<Action> = app.take_followup_batch(&session).into_iter().collect();
@@ -1136,6 +1135,8 @@ async fn handle_outcome(
         } => {
             if app.batch_outcome(&session, batch_id, sent) {
                 app.status = batch_failed_status(app, &session, &error);
+            } else if let Some(status) = app.orphan_result(batch_id, Some(sent)) {
+                app.status = status;
             }
             Vec::new()
         }
