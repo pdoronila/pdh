@@ -186,6 +186,16 @@ async fn run(args: &[String]) -> Result<()> {
     }
 }
 
+/// The session id of `<home>/sessions/<id>` (or any dir named by a session
+/// id), or `None` when the dir does not name one. The daemon's leftover
+/// sweep labels a session's containers from the log's path, so the folder
+/// and the session id must agree.
+fn session_id_from_dir(dir: &std::path::Path) -> Option<pdh_log::SessionId> {
+    let name = dir.file_name()?;
+    let uuid = name.to_string_lossy().parse::<uuid::Uuid>().ok()?;
+    Some(pdh_log::SessionId(uuid))
+}
+
 /// Phase 3's path: the session lives in this process.
 async fn run_in_process(args: RunArgs) -> Result<()> {
     let home = pdh_home();
@@ -193,11 +203,10 @@ async fn run_in_process(args: RunArgs) -> Result<()> {
     let (session_dir, resume) = match (&args.resume, args.session_dir) {
         (Some(dir), _) => (PathBuf::from(dir), true),
         (None, Some(dir)) => (dir, false),
-        (None, None) => (
-            home.join("sessions")
-                .join(pdh_log::SessionId::new().to_string()),
-            false,
-        ),
+        (None, None) => {
+            let id = pdh_log::SessionId::new();
+            (home.join("sessions").join(id.to_string()), false)
+        }
     };
     std::fs::create_dir_all(&session_dir)
         .with_context(|| format!("creating {}", session_dir.display()))?;
@@ -246,7 +255,7 @@ async fn run_in_process(args: RunArgs) -> Result<()> {
             transcript: Some(Box::new(std::io::stdout())),
             redaction_key: None,
             replay: None,
-            session_id: None,
+            session_id: session_id_from_dir(&session_dir),
             // This process is the client: its env wins over the keychain,
             // as it does for `pdh run` through the daemon.
             env: granted,
@@ -1690,4 +1699,29 @@ async fn models(args: &[String]) -> Result<()> {
         print!("{}", pdh_daemon::catalog::models_table(&rows));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_id_from_dir_reads_a_uuid_folder() {
+        let dir = std::path::PathBuf::from("/tmp/x/sessions/123e4567-e89b-42d3-a456-426614174000");
+        let id = session_id_from_dir(&dir).unwrap();
+        assert_eq!(
+            id.to_string(),
+            "123e4567-e89b-42d3-a456-426614174000"
+        );
+    }
+
+    #[test]
+    fn session_id_from_dir_rejects_a_plain_name() {
+        assert_eq!(session_id_from_dir(std::path::Path::new("/tmp/x/notes")), None);
+    }
+
+    #[test]
+    fn session_id_from_dir_rejects_a_root() {
+        assert_eq!(session_id_from_dir(std::path::Path::new("/")), None);
+    }
 }

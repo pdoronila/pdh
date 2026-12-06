@@ -52,9 +52,14 @@ Phase 6 adds a sandbox service with a provider for macOS, and supervision for pr
    - carry a valid session id (`pdh.session` parses as a UUID; anything else, such as `../..`, is kept and never becomes a path);
    - belong to a session not running in this daemon;
    - belong to a session whose log exists at `<home>/sessions/<id>/session.jsonl` (no log there: kept, with a tracing line);
-   - belong to a session whose log no other writer holds (the sweep takes the log's writer lock without waiting; a busy lock means another process has the session open, so its containers stay).
+   - belong to a session whose log no other writer holds (the sweep takes the log's writer lock without waiting on a blocking thread, to prove the session is dead; a busy lock means another process has the session open, so its containers stay).
 
-   Each removal is recorded as `sandbox.leftover.removed {sandbox_id, backend, reason: "daemon start"}` in that session's log, written through the lock it took. A log that cannot be opened for another reason keeps its containers too (with a warning): without the lock nothing proves the session is dead. A container that will not go is logged and skipped. The sweep is `pdh_daemon::server::leftovers::remove_leftovers`.
+   In-process `pdh run` sessions use their folder's id (the folder is
+   named by it), so they carry the same label and are swept like any other
+   session logged under a home. The lock is taken only as a probe and is
+   released before the container is destroyed, so a session resumed in
+   between never waits on a slow Apple delete; the lock is taken again afterwards to record
+   `sandbox.leftover.removed {sandbox_id, backend, reason: "daemon start"}` in that session's log, best effort: if that fails (the session came back, or anything else) it is skipped with a warning and the sweep still succeeds. A log that cannot be opened for another reason keeps its containers too (with a warning): without the lock nothing proves the session is dead. A container that will not go is logged and skipped. The sweep is `pdh_daemon::server::leftovers::remove_leftovers`.
 8. **The local backend** runs on the host with guest paths mapped to their mounts. It provides **no isolation**. It exists so the contract runs in CI (Linux has no Apple Containers) and on machines without a runtime. Its `isolated()` is false, so process plugins get host paths.
 
 ## Consequences

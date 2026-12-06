@@ -5,8 +5,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use pdh_daemon::server::leftovers::{Removed, owner_tag, remove_leftovers};
 use pdh_kernel::BoxFuture;
@@ -15,10 +16,19 @@ use pdh_sandbox::{Backend, Labelled, SandboxError, Spec};
 use serde_json::json;
 use tempfile::TempDir;
 
+/// A probe the test runs inside `destroy`: it tries to take the log's
+/// writer lock and records whether it succeeded (i.e. the lock is free and
+/// released before the destroy).
+struct Probe {
+    log: PathBuf,
+    succeeded: Arc<Mutex<Option<bool>>>,
+}
+
 struct Fake {
     listed: Vec<Labelled>,
     destroyed: Mutex<Vec<String>>,
     stuck: &'static str,
+    probe: Option<Probe>,
 }
 
 impl Backend for Fake {
@@ -41,6 +51,11 @@ impl Backend for Fake {
     fn destroy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), SandboxError>> {
         Box::pin(async move {
             self.destroyed.lock().unwrap().push(id.to_owned());
+            if let Some(probe) = &self.probe {
+                let succeeded = JsonlSink::open_waiting(&probe.log, Duration::ZERO).is_ok();
+                *probe.succeeded.lock().unwrap() = Some(succeeded);
+                // The probe's lock is dropped: the sweep must not hold it.
+            }
             if id == self.stuck {
                 Err(SandboxError::Backend("XPC timeout".into()))
             } else {
@@ -107,6 +122,7 @@ async fn leftover_sweep_takes_only_this_homes_dead_sessions_containers() {
         ],
         destroyed: Mutex::new(Vec::new()),
         stuck: "c-stuck",
+        probe: None,
     };
 
     let removed = remove_leftovers(&fake, "sandbox-fake", home.path(), |s| s == live).await;
@@ -174,4 +190,37 @@ fn leftover_owner_only_for_sessions_logged_under_a_home() {
     ] {
         assert_eq!(owner_tag(&other, &id), None, "{}", other.display());
     }
+}
+
+#[tokio::test]
+async fn the_log_lock_is_not_held_while_a_container_is_destroyed() {
+    let home = TempDir::new().unwrap();
+    let tag = pdh_sandbox::home_tag(home.path());
+    let id = SessionId::new().to_string();
+    let (log, sink) = session_log(home.path(), &id);
+    drop(sink);
+    let succeeded = Arc::new(Mutex::new(None::<bool>));
+    let fake = Fake {
+        listed: vec![labelled("c-dead", &id, Some(&tag))],
+        destroyed: Mutex::new(Vec::new()),
+        stuck: "c-stuck",
+        probe: Some(Probe {
+            log: log.clone(),
+            succeeded: Arc::clone(&succeeded),
+        }),
+    };
+
+    let removed = remove_leftovers(&fake, "sandbox-fake", home.path(), |_| false).await;
+
+    // The lock was free while the container was being destroyed (and the
+    // event is still appended afterwards).
+    assert_eq!(*succeeded.lock().unwrap(), Some(true));
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].error, None);
+    let events: Vec<_> = Reader::open(&log)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|e| e.topic == "sandbox.leftover.removed")
+        .collect();
+    assert_eq!(events.len(), 1);
 }

@@ -82,35 +82,57 @@ pub async fn remove_leftovers(
             tracing::info!(id = %c.id, session = %c.session, "sandbox without a log under this home; keeping it");
             continue;
         }
-        // Holding the log's writer lock while removing keeps the session
-        // from being resumed (here or elsewhere) halfway through.
-        let mut sink = match JsonlSink::open_waiting(&log, Duration::ZERO) {
-            Ok(s) => s,
-            Err(LogError::Busy { .. }) => continue,
-            Err(error) => {
+        // The lock is taken on a blocking thread, as a probe: busy means
+        // another process has the session open, and the lock is released
+        // before the destroy, so a session resumed here never waits on a
+        // slow Apple delete. Without the lock nothing proves the session is
+        // dead.
+        let probe_log = log.clone();
+        let probe = tokio::task::spawn_blocking(move || {
+            JsonlSink::open_waiting(&probe_log, Duration::ZERO).map(drop)
+        })
+        .await;
+        match probe {
+            Ok(Ok(())) => {}
+            Ok(Err(LogError::Busy { .. })) => continue,
+            Ok(Err(error)) => {
                 // Without the lock nothing proves the session is dead.
                 tracing::warn!(id = %c.id, session = %c.session, %error, "unreadable log; keeping its sandbox");
                 continue;
             }
-        };
-        let error = backend.destroy(&c.id).await.err().map(|e| e.to_string());
-        match &error {
-            Some(error) => {
-                tracing::warn!(id = %c.id, session = %c.session, %error, "could not remove a leftover sandbox");
+            Err(error) => {
+                tracing::warn!(id = %c.id, session = %c.session, %error, "unreadable log; keeping its sandbox");
+                continue;
             }
-            None => {
-                let draft = EventDraft::new(
-                    "sandbox.leftover.removed",
-                    PluginRef::new("pdh.daemon", env!("CARGO_PKG_VERSION")),
-                    ScopeId(0),
-                    json!({ "sandbox_id": c.id, "backend": backend_name, "reason": "daemon start" }),
-                );
-                if let Err(error) = sink.append(draft).and_then(|_| sink.flush()) {
+        }
+        let error = backend.destroy(&c.id).await.err().map(|e| e.to_string());
+        if error.is_none() {
+            // Best effort: the session may have come back while the
+            // container was destroyed, in which case the event is skipped.
+            let event_log = log.clone();
+            let draft = EventDraft::new(
+                "sandbox.leftover.removed",
+                PluginRef::new("pdh.daemon", env!("CARGO_PKG_VERSION")),
+                ScopeId(0),
+                json!({ "sandbox_id": c.id, "backend": backend_name, "reason": "daemon start" }),
+            );
+            let recorded = tokio::task::spawn_blocking(move || {
+                JsonlSink::open_waiting(&event_log, Duration::ZERO)
+                    .and_then(|mut s| s.append(draft).map(|_| ()).and_then(|_| s.flush()))
+            })
+            .await;
+            match recorded {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(session = %c.session, %error, "recording a removed leftover sandbox");
+                }
+                Err(error) => {
                     tracing::warn!(session = %c.session, %error, "recording a removed leftover sandbox");
                 }
             }
+        } else {
+            tracing::warn!(id = %c.id, session = %c.session, error = ?error, "could not remove a leftover sandbox");
         }
-        drop(sink);
         removed.push(Removed {
             sandbox_id: c.id,
             session: c.session,
