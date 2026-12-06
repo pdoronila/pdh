@@ -843,7 +843,7 @@ impl App {
         self.fix_selection_with(&picks, before);
     }
 
-    /// Like [`fix_selection`](Self::fix_selection), but for a picks list
+    /// Like `fix_selection`, but for a picks list
     /// already computed (the common case: [`apply`](Self::apply) holds one).
     fn fix_selection_with(&mut self, picks: &[Pick], before: Pick) {
         if let Some(pos) = picks.iter().position(|p| p == &before) {
