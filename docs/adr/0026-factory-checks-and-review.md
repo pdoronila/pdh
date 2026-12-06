@@ -77,5 +77,6 @@ Status: accepted (2026-11-23). Phase 1 of `ROADMAP.md`.
 - **Trust:** like the checks, the steps come from the main checkout's
   `.pdh/project.toml`, after the merge, which a human approved.
 - PDH's own file rebuilds the plugins (`just plugins`) when plugins or the
-  WIT changed, and builds pdh, the GUI and the TUI when crates or clients
-  changed; the running daemon is not replaced (restart it or self.upgrade).
+  WIT changed; when crates or clients change it only announces the upgrade
+  (the daemon step has no `run`: it says to hand over with `pdh upgrade
+  --from` or self.upgrade). The running daemon is not replaced.

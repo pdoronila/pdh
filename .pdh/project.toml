@@ -24,18 +24,14 @@ timeout_s = 1800          # per command
 agent = "reviewer"        # name or path; default the built-in reviewer
 block_on = "block"        # "block" (default) or "changes": which verdict stops the merge
 
-# After a merge, in the main checkout (ADR 0026 addendum): rebuild what the
-# merge touched, in the background, one deploy at a time.
+# What runs in this checkout after a merge (ADR 0026, addendum 2026-12-06).
 [[deploy]]
 name = "plugins"
 run = [["just", "plugins"]]
 paths = ["plugins/", "plugins-proc/", "proc-plugins/", "crates/pdh-wit/"]
-notice = "Plugins rebuilt into {repo}/plugins-dist."
-timeout_s = 1800
+notice = "Plugins rebuilt in {repo}/plugins-dist: new sessions load them, open ones after /refresh."
 
 [[deploy]]
 name = "daemon"
-run = [["cargo", "build", "-p", "pdh-daemon", "-p", "pdh-gui", "-p", "pdh-tui"]]
-paths = ["crates/", "clients/", "proc-plugins/"]
-notice = "pdh, the GUI and the TUI rebuilt in {repo}: restart the daemon (pdh daemon stop) or self.upgrade to run it."
-timeout_s = 1800
+paths = ["crates/", "clients/", "Cargo.toml", "Cargo.lock"]
+notice = "The running daemon and clients are the old build. Hand over with `pdh upgrade --from {repo}` (or self.upgrade); the GUI then offers New build · Restart."
