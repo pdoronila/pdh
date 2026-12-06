@@ -273,17 +273,30 @@ pub fn deploy_note(d: &Deployed) -> String {
     note
 }
 
-/// Starts `repo`'s deploy steps for a merge from `before` to `after` in
-/// the background (events `project.deploy.started`/`.finished`; `done`
-/// hears the outcome). `None` when no step applies; else what it said.
-pub fn spawn_deploy(
-    ctx: &pdh_kernel::Context,
-    repo: PathBuf,
-    before: String,
-    after: String,
-    source: Value,
-    done: impl FnOnce(&Deployed) + Send + 'static,
-) -> Option<String> {
+/// The deploy a merge from `before` to `after` calls for, before it starts
+/// ([`plan_deploy`]), so a caller can record it first ([`start_deploy`]).
+#[derive(Debug, Clone)]
+pub struct DeployPlan {
+    pub repo: PathBuf,
+    pub before: String,
+    pub after: String,
+    pub steps: Vec<DeployStep>,
+    /// The files the merge changed.
+    pub changed: Vec<String>,
+    /// The names of the steps that apply to them.
+    pub applying: Vec<String>,
+}
+
+impl DeployPlan {
+    /// What starting it says: `deploying in the background: <steps>`.
+    pub fn describe(&self) -> String {
+        format!("deploying in the background: {}", self.applying.join(", "))
+    }
+}
+
+/// `repo`'s deploy steps for a merge from `before` to `after`. `None` when
+/// no step applies.
+pub fn plan_deploy(repo: PathBuf, before: String, after: String) -> Option<DeployPlan> {
     let steps = Project::load(&repo).ok().flatten()?.deploy;
     if steps.is_empty() {
         return None;
@@ -297,6 +310,49 @@ pub fn spawn_deploy(
     if applying.is_empty() {
         return None;
     }
+    Some(DeployPlan {
+        repo,
+        before,
+        after,
+        steps,
+        changed,
+        applying,
+    })
+}
+
+/// Starts `repo`'s deploy steps for a merge from `before` to `after` in
+/// the background (events `project.deploy.started`/`.finished`; `done`
+/// hears the outcome). `None` when no step applies; else what it said.
+pub fn spawn_deploy(
+    ctx: &pdh_kernel::Context,
+    repo: PathBuf,
+    before: String,
+    after: String,
+    source: Value,
+    done: impl FnOnce(&Deployed) + Send + 'static,
+) -> Option<String> {
+    let plan = plan_deploy(repo, before, after)?;
+    start_deploy(ctx, plan, source, done)
+}
+
+/// Starts a [`DeployPlan`] in the background, in `ctx`'s scope (disposing
+/// it cancels a running step, without a finished event). `None` when it
+/// could not start; else [`DeployPlan::describe`].
+pub fn start_deploy(
+    ctx: &pdh_kernel::Context,
+    plan: DeployPlan,
+    source: Value,
+    done: impl FnOnce(&Deployed) + Send + 'static,
+) -> Option<String> {
+    let said = plan.describe();
+    let DeployPlan {
+        repo,
+        before,
+        after,
+        steps,
+        changed,
+        applying,
+    } = plan;
     let _ = ctx.emit(
         "project.deploy.started",
         json!({ "repo": repo, "before": before, "after": after, "steps": applying, "source": source }),
@@ -315,7 +371,7 @@ pub fn spawn_deploy(
         tracing::warn!("the deploy could not start: {e}");
         return None;
     }
-    Some(format!("deploying in the background: {}", applying.join(", ")))
+    Some(said)
 }
 
 /// The built-in reviewer: `agents/factory/reviewer.toml` next to the

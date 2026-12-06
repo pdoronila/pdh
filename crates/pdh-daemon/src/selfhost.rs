@@ -575,6 +575,9 @@ impl Service {
             cause,
         );
         // The repo's [[deploy]] steps the merge touched, in the background.
+        // They run in this self-host service's scope: disposing it (the
+        // session ends, a refresh, a daemon handover) cancels a running
+        // step, and no `project.deploy.finished` is logged for it.
         let deploying = crate::project::spawn_deploy(
             &self.ctx,
             repo.clone(),

@@ -68,7 +68,12 @@ Status: accepted (2026-11-23). Phase 1 of `ROADMAP.md`.
   file under one, empty: always), `notice` (said when it ran, `{repo}` = the
   checkout) and `timeout_s`. They run in the background, one deploy at a
   time per daemon, and stop at the first failure. The merge is done either
-  way: a failed deploy doesn't undo it, it is reported.
+  way: a failed deploy doesn't undo it, it is reported. The merged task is
+  saved (note `merged; deploying in the background: <steps>`) before the
+  deploy starts, so its outcome is the last word. A deploy runs in the
+  scope of the plugin that merged (the session's tasks or self-host
+  service): disposing it (the session ends, a refresh, a daemon handover)
+  cancels a running step, and no `project.deploy.finished` is logged.
 - **Events:** `project.deploy.started {repo, before, after, steps, source}`
   and `project.deploy.finished {repo, after, source, passed, ran, skipped,
   results, notices}`. A task's note says how it went (`merged; deployed:

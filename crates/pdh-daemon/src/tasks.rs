@@ -2233,17 +2233,25 @@ impl Shared {
                 if let Err(error) = remove(&task, &self.home, false) {
                     task.note = Some(format!("merged; cleaning up failed: {error}"));
                 }
-                let deploying = if fresh {
-                    self.deploy_after(id, &task, before)
+                // The deploy's outcome rewrites the note when it ends, so
+                // the merged task is saved before the deploy starts.
+                let plan = if fresh {
+                    self.deploy_plan(&task, before)
                 } else {
                     None
                 };
-                if let Some(deploying) = &deploying
+                if let Some(plan) = &plan
                     && task.note.is_none()
                 {
-                    task.note = Some(format!("merged; {deploying}"));
+                    task.note = Some(format!("merged; {}", plan.describe()));
                 }
                 self.put(&mut task)?;
+                let planned = plan.as_ref().map(|p| format!("merged; {}", p.describe()));
+                let deploying = plan.and_then(|plan| self.deploy_after(id, plan));
+                if deploying.is_none() && planned.is_some() && task.note == planned {
+                    task.note = Some("merged; the deploy could not start".into());
+                    self.put(&mut task)?;
+                }
                 Ok(match deploying {
                     Some(deploying) => format!("{said}; {deploying}"),
                     None => said,
@@ -2268,22 +2276,31 @@ impl Shared {
         }
     }
 
-    /// Starts the repo's deploy steps for the merge just made (from
-    /// `before` to the checkout's HEAD); when they end, the task's note
-    /// says how it went. `None` when nothing deploys.
-    fn deploy_after(
-        self: &Arc<Self>,
-        id: &str,
+    /// The repo's deploy steps for the merge just made (from `before` to
+    /// the checkout's HEAD). `None` when nothing deploys.
+    fn deploy_plan(
+        &self,
         task: &Task,
         before: Option<String>,
-    ) -> Option<String> {
+    ) -> Option<crate::project::DeployPlan> {
         let repo = task.repo.clone()?;
         let before = before?;
         let after = git(&repo, &["rev-parse", "HEAD"]).ok()?;
+        crate::project::plan_deploy(repo, before, after)
+    }
+
+    /// Starts `plan` for the merged task `id` (already saved); when it
+    /// ends, the task's note says how it went. `None` when it could not
+    /// start.
+    fn deploy_after(
+        self: &Arc<Self>,
+        id: &str,
+        plan: crate::project::DeployPlan,
+    ) -> Option<String> {
         let me = Arc::clone(self);
         let id = id.to_owned();
         let source = json!({ "task": id });
-        crate::project::spawn_deploy(&self.ctx, repo, before, after, source, move |d| {
+        crate::project::start_deploy(&self.ctx, plan, source, move |d| {
             let Some(mut task) = me.store.get(&id) else {
                 return;
             };
@@ -3676,5 +3693,60 @@ mod tests {
         guard.disarm();
         drop(guard);
         assert_eq!(shared.store.get("t-stuck").unwrap().status, Status::Merging);
+    }
+
+    /// A notice-only deploy step finishes at once; the task's last note is
+    /// still its outcome, not "deploying in the background".
+    #[tokio::test]
+    async fn a_merged_tasks_last_note_is_its_deploys_outcome() {
+        let r = Rig::new();
+        std::fs::create_dir_all(r.repo.join(".pdh")).unwrap();
+        std::fs::write(
+            r.repo.join(crate::project::FILE),
+            "[[deploy]]\nname = \"notice\"\nnotice = \"restart it\"\n",
+        )
+        .unwrap();
+        sh(&r.repo, "git add .pdh && git commit -qm project");
+        let t = r.sub("ee55", "echo a2>a");
+        let kernel = pdh_kernel::KernelBuilder::new(r.home.join("s.jsonl"))
+            .start()
+            .unwrap();
+        let grab = Arc::new(Grab {
+            manifest: Manifest::new("test.grab", "0"),
+            ctx: std::sync::OnceLock::new(),
+        });
+        kernel
+            .mount(Arc::clone(&grab) as Arc<dyn Plugin>)
+            .await
+            .unwrap();
+        let shared = Arc::new(Shared {
+            ctx: grab.ctx.get().unwrap().clone(),
+            store: Store::new(&r.home),
+            session: "s1".into(),
+            workspace: r.repo.clone(),
+            home: r.home.clone(),
+            factory: true,
+            global: false,
+            last: Mutex::new(String::new()),
+            orchestrator: None,
+            forms: Mutex::new(Forms::new()),
+            proposals: Mutex::new((0, 0)),
+            turns: std::sync::atomic::AtomicU64::new(0),
+        });
+        let mut stored = t.clone();
+        shared.store.put(&mut stored).unwrap();
+        let said = shared.merge_now(&t.id, stored).await.unwrap();
+        assert!(said.contains("deploying in the background: notice"), "{said}");
+        let mut note = String::new();
+        for _ in 0..100 {
+            let got = shared.store.get(&t.id).unwrap();
+            assert_eq!(got.status, Status::Merged);
+            note = got.note.unwrap_or_default();
+            if note.starts_with("merged; deployed:") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(note, "merged; deployed: notice restart it");
     }
 }
