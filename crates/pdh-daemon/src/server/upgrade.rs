@@ -335,10 +335,16 @@ impl Sessions {
             .map_err(|e| err(format!("starting {}: {e}", binary.display())))?;
         let payload = serde_json::to_vec(handoff).map_err(|e| err(e.to_string()))?;
         let mut stdin = child.stdin.take().ok_or_else(|| err("no stdin"))?;
-        stdin
-            .write_all(&payload)
-            .await
-            .map_err(|e| err(format!("handing over: {e}")))?;
+        if let Err(e) = stdin.write_all(&payload).await {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                // The child is already gone (e.g. it is a build that exits on
+                // start); reading its output below will say why.
+                tracing::debug!("handing over failed with broken pipe: {e}");
+            } else {
+                let _ = child.kill().await;
+                return Err(err(format!("handing over: {e}")));
+            }
+        }
         drop(stdin);
         let stdout = child.stdout.take().ok_or_else(|| err("no stdout"))?;
         let mut lines = BufReader::new(stdout).lines();
@@ -351,7 +357,15 @@ impl Sessions {
                     return Err(err(format!("the new daemon failed: {reason}")));
                 }
             }
-            Err(err("the new daemon exited before it was ready"))
+            // Its stdout closed: the child is gone (or went away). Include
+            // its exit status when we can read it; the phrase matters.
+            let status = match child.try_wait() {
+                Ok(Some(status)) => format!(" ({status})"),
+                _ => String::new(),
+            };
+            Err(err(format!(
+                "the new daemon exited before it was ready{status}"
+            )))
         })
         .await;
         match ready {

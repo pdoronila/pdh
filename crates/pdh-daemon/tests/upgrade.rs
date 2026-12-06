@@ -333,12 +333,10 @@ async fn a_failed_handoff_keeps_the_old_daemon_and_its_sessions() {
             commit: None,
         })
         .await;
+    let failed = failed.unwrap_err().to_string();
     assert!(
-        failed
-            .unwrap_err()
-            .to_string()
-            .contains("exited before it was ready"),
-        "{}",
+        failed.contains("exited before it was ready"),
+        "{failed}\n{}",
         rig.daemon_log()
     );
     assert!(
