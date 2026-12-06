@@ -1234,3 +1234,120 @@ async fn a_paused_review_waits_for_you_then_checks_again() {
         (Some("review"), Some("rv"))
     );
 }
+
+// ---- the global host's Run form --------------------------------------------
+
+/// `sessions@1` for the global host's Run form: starts `p1`, and its
+/// `command` fails (`fail`) or answers without a `run`.
+struct HostSessions {
+    fail: bool,
+    calls: Mutex<Vec<(String, Value)>>,
+}
+
+impl ServiceObj for HostSessions {
+    fn call<'a>(
+        &'a self,
+        method: &'a str,
+        args: Value,
+    ) -> BoxFuture<'a, Result<Value, ServiceError>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((method.to_owned(), args.clone()));
+        let out = match method {
+            "start" => Ok(json!({ "id": "p1" })),
+            "command" if self.fail => Err(ServiceError::Failed("no such plugin".into())),
+            "command" => Ok(json!({ "note": "no pipeline here" })),
+            "delete" => Ok(json!({ "deleted": args["id"] })),
+            other => panic!("sessions@1.{other}"),
+        };
+        Box::pin(async move { out })
+    }
+}
+
+struct HostRig {
+    manifest: Manifest,
+    sessions: Arc<HostSessions>,
+    ctx: OnceLock<Context>,
+}
+
+impl Plugin for HostRig {
+    fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+    fn apply(&self, ctx: &Context) -> Result<(), BoxError> {
+        ctx.provide(
+            svc("sessions@1"),
+            Arc::clone(&self.sessions) as Arc<dyn ServiceObj>,
+        )?;
+        let _ = self.ctx.set(ctx.clone());
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_form_run_that_does_not_start_deletes_its_new_session() {
+    for fail in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        git_repo(&repo);
+        let log = dir.path().join("session.jsonl");
+        let mut builder = KernelBuilder::new(&log);
+        for c in pdh_native::collections() {
+            builder = builder.collection(c);
+        }
+        let kernel = builder.start().unwrap();
+        let sessions = Arc::new(HostSessions {
+            fail,
+            calls: Mutex::new(Vec::new()),
+        });
+        let rig = Arc::new(HostRig {
+            manifest: Manifest::new("test.host", "0")
+                .provides(svc("sessions@1"))
+                .optionally(svc("ui@1")),
+            sessions: Arc::clone(&sessions),
+            ctx: OnceLock::new(),
+        });
+        kernel
+            .mount(Arc::clone(&rig) as Arc<dyn Plugin>)
+            .await
+            .unwrap();
+        let plugin = PipelinePlugin::new(
+            "global".into(),
+            dir.path().join("global"),
+            dir.path().join("home"),
+            log.clone(),
+            &json!({ "global": true }),
+        );
+        kernel.mount(Arc::new(plugin)).await.unwrap();
+        kernel.settle().await.unwrap();
+
+        let ui = rig.ctx.get().unwrap().inject_all(&svc("ui@1")).unwrap();
+        let out = ui[0]
+            .call(
+                "command",
+                json!({ "plugin": super::ID, "name": "run", "args": {
+                    "definition": { "stage": [{ "id": "a", "kind": "agent", "prompt": "x" }] },
+                    "input": "the issue", "repo": repo } }),
+            )
+            .await
+            .unwrap();
+        let note = out["result"]["note"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(out["result"]["run"].is_null(), "{out}");
+        if fail {
+            assert!(note.contains("no such plugin"), "{note}");
+        } else {
+            assert!(
+                note.contains("did not start it: no pipeline here"),
+                "{note}"
+            );
+        }
+        let methods: Vec<(String, Value)> = sessions.calls.lock().unwrap().clone();
+        let names: Vec<&str> = methods.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(names, ["start", "command", "delete"]);
+        assert_eq!(methods[2].1["id"], "p1");
+    }
+}

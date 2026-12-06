@@ -1248,6 +1248,24 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
         })
     }
 
+    /// Only an unused session goes: never the global host, none with a turn
+    /// in its log or one running (so a plugin can't delete real work).
+    fn delete(&self, id: &str) -> pdh_kernel::BoxFuture<'_, Result<(), String>> {
+        let id = id.to_owned();
+        Box::pin(async move {
+            let s = self.sessions()?;
+            uuid_of(&id).map_err(|e| e.message)?;
+            s.refuse_global(&id, "deleted").map_err(|e| e.message)?;
+            let used = self.read(&id, 1)?.as_array().is_some_and(|t| !t.is_empty());
+            let busy = s.get(&id).await.is_some_and(|r| r.turn_running());
+            if used || busy {
+                return Err(format!("session {id} has turns: not deleted"));
+            }
+            s.delete(&id).await.map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
     fn read(&self, id: &str, turns: usize) -> Result<Value, String> {
         let s = self.sessions()?;
         uuid_of(id).map_err(|e| e.message)?;

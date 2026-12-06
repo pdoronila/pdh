@@ -102,6 +102,15 @@ pub trait Orchestrator: Send + Sync {
         let _ = (id, plugin, command, args);
         Box::pin(async { Err("not available here".to_owned()) })
     }
+    /// Deletes session `id`, for a plugin cleaning up a session it started
+    /// idle that never got its work (a pipeline run from the global host
+    /// whose `command` failed). Only `sessions@1` reaches it, not a tool.
+    /// Implementations refuse anything but an unused session: not the
+    /// global host, no turns, no turn running.
+    fn delete(&self, id: &str) -> BoxFuture<'_, Result<(), String>> {
+        let _ = id;
+        Box::pin(async { Err("not supported".to_owned()) })
+    }
 }
 
 /// `sessions.start`'s input.
@@ -562,6 +571,15 @@ impl ServiceObj for SessionsService {
                     .await
                     .map_err(ServiceError::Failed);
             }
+            // Plugins only: the model's `sessions.*` tools have no delete.
+            if method == "delete" {
+                let daemon = self.0.daemon.as_ref().ok_or_else(|| {
+                    ServiceError::Failed("sessions@1 needs the daemon".to_owned())
+                })?;
+                let id = args["id"].as_str().unwrap_or_default();
+                daemon.delete(id).await.map_err(ServiceError::Failed)?;
+                return Ok(json!({ "deleted": id }));
+            }
             if !matches!(
                 method,
                 "workspaces" | "list" | "start" | "send" | "read" | "wait"
@@ -595,6 +613,18 @@ mod tests {
         let plain = start_spec(&json!({ "workspace": "/tmp", "task": "x" }), Caller::Model)
             .expect("a plain start");
         assert!(plain.patches.is_empty() && plain.task == "x");
+    }
+
+    #[test]
+    fn delete_is_not_a_model_tool() {
+        let names: Vec<String> = super::specs()
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s["name"].as_str().map(str::to_owned))
+            .collect();
+        assert!(names.iter().any(|n| n == "sessions.start"), "{names:?}");
+        assert!(!names.iter().any(|n| n.contains("delete")), "{names:?}");
     }
 
     #[test]

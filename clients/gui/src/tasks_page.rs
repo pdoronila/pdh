@@ -35,6 +35,8 @@ pub(crate) struct GlobalHost {
     /// Why the last attach failed: shown on the Tasks page until a retry
     /// (opening the page or a side tab, or its Retry button) succeeds.
     pub error: Option<String>,
+    /// A `FindGlobal` retry (after a failed lookup) is on its way.
+    pub finding: bool,
 }
 
 impl GlobalHost {
@@ -76,14 +78,31 @@ impl Root {
                 ..Default::default()
             };
         }
+        self.global.finding = false;
         self.attach_global();
+    }
+
+    /// `session.global` failed: the Tasks page shows why, and the host is
+    /// looked up again on its Retry or when the page or a side tab opens.
+    pub(crate) fn global_not_found(&mut self, error: String) {
+        if self.global.id.is_some() {
+            return;
+        }
+        self.global.finding = false;
+        self.global.error = Some(error);
     }
 
     /// Attaches the global host unless it is attached or an attach is on
     /// its way: after it was found, and again (a retry) when the Tasks page
     /// or a side tab opens after a failed attach.
+    /// With no host yet after a failed lookup, looks it up again instead
+    /// (once at a time).
     pub(crate) fn attach_global(&mut self) {
         let Some(id) = self.global.id.clone() else {
+            if self.global.error.is_some() && !self.global.finding {
+                self.global.finding = true;
+                self.send(crate::bridge::Cmd::FindGlobal);
+            }
             return;
         };
         if self.global.attached || self.global.attaching {

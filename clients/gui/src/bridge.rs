@@ -278,6 +278,9 @@ pub enum Update {
     Main(String),
     /// The global host's id (`session.global`, ADR 0038).
     Global(String),
+    /// `session.global` failed: why (the Tasks page shows it, and looks
+    /// the host up again on its Retry or when it opens).
+    GlobalFailed(String),
     /// `AttachGlobal` answered: `Ok` attached, `Err` why it failed (the
     /// window retries and shows the reason meanwhile).
     GlobalAttached {
@@ -867,8 +870,12 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
             Ok(global) => {
                 let _ = up.send(Update::Global(global.session_id));
             }
-            // A daemon from before ADR 0038: the Tasks page waits.
-            Err(e) => status(format!("no global task list: {}", reason(&e))),
+            // E.g. a daemon from before ADR 0038: the Tasks page says so.
+            Err(e) => {
+                let why = reason(&e);
+                status(format!("no global task list: {why}"));
+                let _ = up.send(Update::GlobalFailed(why));
+            }
         },
         Cmd::AttachGlobal { session, from_seq } => {
             let result = client

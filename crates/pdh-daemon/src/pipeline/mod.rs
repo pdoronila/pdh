@@ -959,13 +959,24 @@ impl Ui {
                     "repo": repo, "input": input } }),
             )
             .await
-            .map_err(|e| e.to_string())?;
-        let run = answer["run"].as_str().ok_or_else(|| {
-            format!(
-                "the session {session} did not start it: {}",
-                answer["note"].as_str().unwrap_or("no answer")
-            )
-        })?;
+            .map_err(|e| e.to_string())
+            .and_then(|answer| match answer["run"].as_str() {
+                Some(run) => Ok(run.to_owned()),
+                None => Err(format!(
+                    "the session {session} did not start it: {}",
+                    answer["note"].as_str().unwrap_or("no answer")
+                )),
+            });
+        let run = match answer {
+            Ok(run) => run,
+            Err(error) => {
+                // Don't leave the empty session behind (best effort).
+                if let Err(cleanup) = sessions.call("delete", json!({ "id": session })).await {
+                    tracing::warn!(%cleanup, %session, "pipeline: could not delete its host");
+                }
+                return Err(error);
+            }
+        };
         // Its summary is written by now: list it under Runs.
         e.publish();
         Ok(json!({

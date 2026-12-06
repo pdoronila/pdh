@@ -1185,6 +1185,7 @@ impl Root {
                 self.switch_to(&id, cx);
             }
             Update::Global(id) => self.global_found(id),
+            Update::GlobalFailed(error) => self.global_not_found(error),
             Update::GlobalAttached { session, result } => self.global_attached(session, result),
             Update::Created(id) => {
                 self.status = "session started".into();
@@ -6550,6 +6551,50 @@ mod tests {
         paint(cx);
         assert_eq!(attaches(&h.sent()), 0, "attached: no more attaches");
         assert!(cx.debug_bounds("tasks-empty").is_some());
+    }
+
+    /// ADR 0038: a failed `session.global` is not left on "Loading
+    /// tasks…": the page shows why, and its Retry (or opening it again)
+    /// looks the host up again, once at a time.
+    #[gpui::test]
+    fn a_failed_global_lookup_shows_the_error_and_is_retried(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let finds = |sent: &[Cmd]| sent.iter().filter(|c| **c == Cmd::FindGlobal).count();
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Connected("t".into()), cx);
+        });
+        assert_eq!(finds(&h.sent()), 1, "looked up on connecting");
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::GlobalFailed("unknown method".into()), cx);
+            root.open_tasks(cx);
+            assert!(root.global.id.is_none());
+            assert_eq!(root.global.error.as_deref(), Some("unknown method"));
+        });
+        assert_eq!(finds(&h.sent()), 1, "opening the page looks it up again");
+        paint(cx);
+        assert!(cx.debug_bounds("tasks-error").is_some(), "the error shows");
+        assert!(
+            cx.debug_bounds("tasks-empty").is_none(),
+            "not 'Loading tasks…'"
+        );
+        click(cx, "tasks-retry");
+        assert_eq!(finds(&h.sent()), 0, "one lookup on its way at a time");
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::GlobalFailed("still down".into()), cx);
+        });
+        click(cx, "tasks-retry");
+        assert_eq!(finds(&h.sent()), 1, "Retry looks it up again");
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Global("g".into()), cx);
+            assert!(root.global.error.is_none() && !root.global.finding);
+        });
+        let sent = h.sent();
+        assert_eq!(finds(&sent), 0);
+        assert!(
+            sent.iter()
+                .any(|c| matches!(c, Cmd::AttachGlobal { session, .. } if session == "g")),
+            "found: attached"
+        );
     }
 
     /// ADR 0037: Main, then the Archive and Tasks buttons, then Sessions
