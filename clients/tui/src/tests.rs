@@ -1743,8 +1743,6 @@ fn a_stale_batch_result_is_dropped() {
     assert_eq!(app.clear_opening_state().len(), 1);
     assert!(app.batch_in_flight.is_empty() && app.batch_id_for.is_empty());
     assert!(app.attach_fails.is_empty() && app.attach_retry_at.is_empty());
-    // ...but it is remembered for the reconnect notice.
-    assert!(app.backed_off.contains("gone"));
     assert!(!app.batch_outcome(ID, 1, 2));
     // Handed to the old connection: let go, never sent again.
     assert!(held_texts(&app).is_empty());
@@ -1817,24 +1815,23 @@ fn add_session(app: &mut App, id: &str, state: proto::SessionState) {
 }
 
 #[test]
-fn a_backoff_cleared_by_a_reconnect_is_still_named_backing_off() {
+fn a_reconnect_clears_the_backoff_so_only_stopped_sessions_are_named() {
     use std::collections::BTreeSet;
     use std::time::Instant;
     let mut app = app_with(&[]);
+    add_session(&mut app, "gated", proto::SessionState::Stopped);
     app.pending_submits
         .push(("gated".into(), "m".into(), vec![], None));
     app.attach_failed("gated", "boom");
-    app.clear_opening_state();
-    // The gate itself is gone: the new connection may reopen it now.
-    assert_eq!(app.gated_till("gated", Instant::now()), None);
     let none = BTreeSet::new();
     assert_eq!(
         app.held_not_reopening(&none, &none, Instant::now()),
         vec![("gated".to_owned(), 1, "backing off")]
     );
-    // Attached again: no longer backing off.
-    app.attach_succeeded("gated");
-    assert!(app.backed_off.is_empty());
+    app.clear_opening_state();
+    // The gate is gone: a live session would be opened again; one the new
+    // connection does not reopen is stopped.
+    assert_eq!(app.gated_till("gated", Instant::now()), None);
     assert_eq!(
         app.held_not_reopening(&none, &none, Instant::now()),
         vec![("gated".to_owned(), 1, "stopped")]
@@ -1896,8 +1893,8 @@ fn reopen_held_batches_sends_only_for_attached_live_sessions() {
 }
 
 /// The reconnect sequence as the main loop runs it on `Connected`:
-/// clear_opening_state, refresh (opens what is live), reopen_held_batches,
-/// reconnect_notices; then the attach answers and the old batch reports.
+/// clear_opening_state, refresh (opens what is live), reconnect_notices;
+/// then the attaches answer and the old batch reports.
 #[test]
 fn the_reconnect_sequence_end_to_end() {
     use std::collections::BTreeSet;
@@ -1932,20 +1929,13 @@ fn the_reconnect_sequence_end_to_end() {
         )]
     );
     assert_eq!(held_texts(&app), ["three", "x", "s", "g"]);
-    // refresh: the current session is opening again; bg is already
-    // attached on the new connection (stopped sessions are not opened).
+    // refresh: the live sessions open again on the new connection, whose
+    // attached set starts empty (stopped sessions are not opened).
     app.attach_started(ID);
-    let attached: BTreeSet<String> = [bg.to_owned()].into();
+    app.attach_started(bg);
+    let attached: BTreeSet<String> = BTreeSet::new();
     let attaching = BTreeSet::new();
     let now = Instant::now();
-    assert_eq!(
-        app.reopen_held_batches(&attached, &attaching, now),
-        vec![Action::SubmitHeld {
-            session: bg.into(),
-            batch_id: 2,
-            messages: vec![("x".into(), vec![], None)],
-        }]
-    );
     let notices = app.reconnect_notices(&attached, &attaching, now);
     assert_eq!(
         notices,
@@ -1955,10 +1945,19 @@ fn the_reconnect_sequence_end_to_end() {
                 crate::app::short(st)
             ),
             format!(
-                "not sent: 1 message for {} (backing off)",
+                "not sent: 1 message for {} (stopped)",
                 crate::app::short(gt)
             ),
         ]
+    );
+    // bg attaches: its held message goes out.
+    assert_eq!(
+        app.attach_answered(bg),
+        vec![Action::SubmitHeld {
+            session: bg.into(),
+            batch_id: 2,
+            messages: vec![("x".into(), vec![], None)],
+        }]
     );
     // The current session attaches: only "three" goes out.
     assert_eq!(
@@ -2022,12 +2021,45 @@ fn a_batch_refused_by_the_daemon_keeps_the_failed_message_held() {
 }
 
 #[test]
-fn a_second_reconnect_still_names_a_backed_off_session() {
+fn a_late_orphan_result_sends_its_unsent_messages_once_the_session_is_attached() {
+    use std::collections::BTreeSet;
+    use std::time::Instant;
     let mut app = app_with(&[]);
-    app.attach_failed("gone", "boom");
+    add_session(&mut app, "bg", proto::SessionState::Idle);
+    app.attach_started("bg");
+    app.submit("bg".into(), "one".into(), vec![], None);
+    app.submit("bg".into(), "two".into(), vec![], None);
+    assert_eq!(app.attach_answered("bg").len(), 1);
     app.clear_opening_state();
+    // Reattached on the new connection with nothing held; then the old
+    // batch reports: "one" refused by the daemon, "two" never sent.
+    assert!(app.attach_answered("bg").is_empty());
+    assert!(app.orphan_result(1, Some(0), false).is_some());
+    let attached: BTreeSet<String> = ["bg".to_owned()].into();
+    let none = BTreeSet::new();
+    assert_eq!(
+        app.reopen_held_batches(&attached, &none, Instant::now()),
+        vec![Action::SubmitHeld {
+            session: "bg".into(),
+            batch_id: 2,
+            messages: vec![("one".into(), vec![], None), ("two".into(), vec![], None)],
+        }]
+    );
+}
+
+#[test]
+fn re_held_messages_go_behind_the_batch_in_flight_but_ahead_of_later_ones() {
+    let mut app = app_with(&[]);
+    app.attach_started("bg");
+    app.submit("bg".into(), "one".into(), vec![], None);
+    assert_eq!(app.attach_answered("bg").len(), 1);
     app.clear_opening_state();
-    assert!(app.backed_off.contains("gone"));
-    app.attach_succeeded("gone");
-    assert!(!app.backed_off.contains("gone"));
+    // The new connection's batch (a, b) is in flight, "c" typed behind it.
+    app.attach_started("bg");
+    app.submit("bg".into(), "a".into(), vec![], None);
+    app.submit("bg".into(), "b".into(), vec![], None);
+    assert_eq!(app.attach_answered("bg").len(), 1);
+    app.submit("bg".into(), "c".into(), vec![], None);
+    assert!(app.orphan_result(1, Some(0), false).is_some());
+    assert_eq!(held_texts(&app), ["a", "b", "one", "c"]);
 }

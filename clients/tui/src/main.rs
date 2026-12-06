@@ -166,21 +166,15 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint)
                         // does not delay them.
                         let mut notices = app.clear_opening_state();
                         refresh(&mut conn, app, &result_tx).await;
-                        // Messages held for a session already attached go
-                        // out now (no attach will answer for it); those for
-                        // a session this connection does not reopen get a
-                        // word instead of waiting silently.
-                        let mut resend = Vec::new();
+                        // Messages held for a session this connection does
+                        // not reopen get a word instead of waiting silently;
+                        // the rest go out when their attach answers.
                         if let Some(c) = conn.as_ref() {
                             let now = Instant::now();
-                            resend = app.reopen_held_batches(&c.attached, &c.attaching, now);
                             notices.extend(app.reconnect_notices(&c.attached, &c.attaching, now));
                             if !notices.is_empty() {
                                 app.status = format!("connected to daemon {version}; {}", notices.join("; "));
                             }
-                        }
-                        for action in resend {
-                            perform(app, &mut conn, action, &result_tx).await;
                         }
                     }
                     Some(Outcome::ConnectFailed(e)) => {
@@ -1171,6 +1165,11 @@ async fn handle_outcome(
                 app.status = batch_failed_status(app, &session, &error, maybe_delivered);
             } else if let Some(status) = app.orphan_result(batch_id, Some(sent), maybe_delivered) {
                 app.status = status;
+                // Re-held messages for a session attached meanwhile: nothing
+                // else would send them.
+                if let Some(c) = conn.as_ref() {
+                    return app.reopen_held_batches(&c.attached, &c.attaching, Instant::now());
+                }
             }
             Vec::new()
         }

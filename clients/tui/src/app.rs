@@ -411,10 +411,6 @@ pub struct App {
     /// failed onward may have been delivered, so they go back to the
     /// composer (current session) or are named (another session).
     pub orphan_batches: BTreeMap<u64, (String, Vec<HeldMessage>)>,
-    /// Sessions that were backed off when the last reconnect cleared the
-    /// backoff: [`App::held_not_reopening`] still says "backing off" for
-    /// them. A successful attach removes a session.
-    pub backed_off: BTreeSet<String>,
     /// Counter for batch ids.
     pub batch_seq: u64,
     /// Consecutive attach failures per session (backoff, see `backoff_delay`).
@@ -468,7 +464,6 @@ impl App {
             batch_id_for: BTreeMap::new(),
             batch_len: BTreeMap::new(),
             orphan_batches: BTreeMap::new(),
-            backed_off: BTreeSet::new(),
             batch_seq: 0,
             attach_fails: BTreeMap::new(),
             attach_retry_at: BTreeMap::new(),
@@ -830,13 +825,25 @@ impl App {
             let held = tail
                 .into_iter()
                 .map(|(text, images, when)| (session.clone(), text, images, when));
-            if self.batch_in_flight.contains(&session) {
-                // A batch is running from the front of the list: go behind it.
-                self.pending_submits.extend(held);
+            // Ahead of everything held for the session, but behind a batch
+            // in flight (it runs from the front of the session's entries and
+            // has already gone out): messages typed later stay behind them.
+            let skip = if self.batch_in_flight.contains(&session) {
+                self.batch_len.get(&session).copied().unwrap_or(0)
             } else {
-                let rest = std::mem::take(&mut self.pending_submits);
-                self.pending_submits = held.chain(rest).collect();
-            }
+                0
+            };
+            let at = self
+                .pending_submits
+                .iter()
+                .enumerate()
+                .filter(|(_, (s, ..))| *s == session)
+                .map(|(i, _)| i)
+                .nth(skip)
+                .unwrap_or(self.pending_submits.len());
+            let tail_entries = self.pending_submits.split_off(at);
+            self.pending_submits.extend(held);
+            self.pending_submits.extend(tail_entries);
         }
         Some(parts.join("; "))
     }
@@ -911,7 +918,6 @@ impl App {
 
     /// `session` attached: clears its backoff.
     pub fn attach_succeeded(&mut self, session: &str) {
-        self.backed_off.remove(session);
         self.attach_fails.remove(session);
         self.attach_retry_at.remove(session);
     }
@@ -929,8 +935,8 @@ impl App {
     /// open sessions is gone. Clears `opening`, the in-flight batch gates
     /// and any attach backoff — a failure from an attach in flight when
     /// the connection dropped must not delay reopening on the new
-    /// connection; the sessions that were backed off are remembered in
-    /// [`App::backed_off`] so the reconnect notice can still say so. A
+    /// connection (so every live session is opened again, and a held
+    /// message the new connection does not reopen is a stopped session's). A
     /// batch in flight was handed to the old connection and may have been
     /// delivered (its task can still be sending), so its messages are let
     /// go rather than sent again; the return names them, one notice per
@@ -938,15 +944,6 @@ impl App {
     /// attached again ([`App::attach_answered`] /
     /// [`App::reopen_held_batches`]).
     pub fn clear_opening_state(&mut self) -> Vec<String> {
-        let now = Instant::now();
-        // Extended, not replaced: a session backed off before an earlier
-        // reconnect stays named until it attaches.
-        self.backed_off.extend(
-            self.attach_retry_at
-                .iter()
-                .filter(|(_, deadline)| now < **deadline)
-                .map(|(s, _)| s.clone()),
-        );
         self.opening.clear();
         self.attach_fails.clear();
         self.attach_retry_at.clear();
@@ -1005,12 +1002,14 @@ impl App {
         notices
     }
 
-    /// After a reconnect: held messages for a session already attached on
-    /// the new connection go out as a fresh ordered `SubmitHeld` batch each
-    /// (no attach will answer for it, so nothing else would send them).
+    /// Held messages for a session already attached and idle go out as a
+    /// fresh ordered `SubmitHeld` batch each: no attach will answer for it,
+    /// so nothing else would send them. Called when a late orphan result
+    /// re-holds messages ([`App::orphan_result`]), which usually arrives
+    /// after the session attached on the new connection.
     /// Sessions still opening or attaching are left to
     /// [`App::attach_answered`] (sending here too would send twice); a
-    /// session with a batch in flight, backed off, stopped or missing from
+    /// session with a batch in flight, backing off, stopped or missing from
     /// the list keeps its messages (the reconnect notice names those). The
     /// batch a reconnect let go is never among them: its messages left
     /// `pending_submits` in [`App::clear_opening_state`].
@@ -1028,7 +1027,6 @@ impl App {
                 || self.opening.contains(session)
                 || self.batch_in_flight.contains(session)
                 || self.gated_till(session, now).is_some()
-                || self.backed_off.contains(session)
                 || self.is_stopped(session)
             {
                 continue;
@@ -1051,9 +1049,10 @@ impl App {
 
     /// Messages held for a session that will not reopen right now:
     /// `(session, count, reason)`, distinct per session, where `reason` is
-    /// `backing off` when the session is gated by a failure (or was when
-    /// the last reconnect cleared the backoff), else `stopped` (or missing
-    /// from the session list).
+    /// `backing off` when the session is gated by a failure, else `stopped`
+    /// (or missing from the session list). A reconnect clears the backoff
+    /// and opens every live session again, so its notice only names
+    /// stopped ones.
     pub fn held_not_reopening(
         &self,
         attached: &BTreeSet<String>,
@@ -1069,12 +1068,11 @@ impl App {
             {
                 continue;
             }
-            let reason =
-                if self.gated_till(session, now).is_some() || self.backed_off.contains(session) {
-                    "backing off"
-                } else {
-                    "stopped"
-                };
+            let reason = if self.gated_till(session, now).is_some() {
+                "backing off"
+            } else {
+                "stopped"
+            };
             if let Some(entry) = out.iter_mut().find(|(s, ..)| s == session) {
                 entry.1 += 1;
             } else {
