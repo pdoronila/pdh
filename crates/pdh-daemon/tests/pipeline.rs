@@ -622,7 +622,8 @@ async fn a_run_from_the_global_form_is_hosted_by_a_new_session_whose_gate_asks()
 }
 
 /// A run from the global form whose new host can't start it (its profile
-/// has no pipeline plugin): the error comes back and the empty "Pipeline:
+/// has no pipeline plugin): the reason comes back as a note (no run) and the
+/// empty "Pipeline:
 /// <name>" session is deleted again (sessions@1 `delete`).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_global_form_run_that_fails_to_start_leaves_no_host_session() {
@@ -648,12 +649,14 @@ async fn a_global_form_run_that_fails_to_start_leaves_no_host_session() {
                           "profile": plain }),
         })
         .await;
-    let error = format!("{out:?}");
-    assert!(
-        out.is_err() || out.as_ref().is_ok_and(|v| v["run"].is_null()),
-        "{error}"
+    // The form answers with a note (no run): the host's start failed.
+    let out = out.unwrap();
+    assert_eq!(
+        out,
+        json!({ "note": "session is not ready: no UI plugin pdh.pipeline" }),
+        "the run should fail to start"
     );
-    assert!(!error.contains("\"run\":\""), "no run started: {error}");
+    let error = out["note"].to_string();
     let listed = client.call(proto::SessionList {}).await.unwrap();
     let left: Vec<_> = listed
         .iter()

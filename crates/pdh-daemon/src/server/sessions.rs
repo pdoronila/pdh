@@ -3944,3 +3944,6 @@ mod resume_tests {
         s.close(&running.id).await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod delete_tests;
