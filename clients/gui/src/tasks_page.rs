@@ -200,15 +200,25 @@ impl Root {
                 .flex_col()
                 .child(div().w_full().max_w(px(880.)).mx_auto().pb_6().child(body))
                 .into_any_element(),
-            (None, None) => div()
-                .debug_selector(|| "tasks-empty".into())
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(theme::dim())
-                .child("Loading tasks…")
-                .into_any_element(),
+            (None, None) => {
+                let text = if !self.global.attached {
+                    "Connecting to the daemon's task list…"
+                } else {
+                    "Loading tasks…"
+                };
+                div()
+                    .debug_selector(|| "tasks-empty".into())
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(theme::dim())
+                    .child(
+                        // The text as a selector too, so tests tell the two apart.
+                        div().debug_selector(|| text.into()).child(text),
+                    )
+                    .into_any_element()
+            }
         };
         div()
             .id("tasks-page")

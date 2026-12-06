@@ -6426,6 +6426,11 @@ mod tests {
             cx.debug_bounds("tasks-empty").is_some(),
             "loading until its view arrives"
         );
+        assert!(
+            cx.debug_bounds("Connecting to the daemon's task list…").is_some(),
+            "not attached yet: connecting"
+        );
+        assert!(cx.debug_bounds("Loading tasks…").is_none());
         // `receive`, as the bridge delivers it: Root repaints for it.
         h.root.update(cx, |root, cx| {
             root.receive(
@@ -6551,6 +6556,10 @@ mod tests {
         paint(cx);
         assert_eq!(attaches(&h.sent()), 0, "attached: no more attaches");
         assert!(cx.debug_bounds("tasks-empty").is_some());
+        assert!(
+            cx.debug_bounds("Loading tasks…").is_some(),
+            "attached, the view not here yet: loading"
+        );
     }
 
     /// ADR 0038: a failed `session.global` is not left on "Loading

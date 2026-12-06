@@ -819,6 +819,12 @@ async fn the_coding_profile_boots_with_every_tool() {
             .any(|t| t.starts_with("terminal.") || t.starts_with("ui.")),
         "{tools:?}"
     );
+    // The session checklist (ADR 0037) is on the list; the task list's
+    // task.add is not (todo.write replaces it), but task.done/task.list are.
+    assert!(tools.contains(&"todo.write"), "{tools:?}");
+    assert!(tools.contains(&"task.done"), "{tools:?}");
+    assert!(tools.contains(&"task.list"), "{tools:?}");
+    assert!(!tools.contains(&"task.add"), "{tools:?}");
     let spec_bytes = request.payload["tools"].to_string().len();
     eprintln!(
         "coding profile: {} tools, {spec_bytes} bytes of specs",

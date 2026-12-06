@@ -222,14 +222,28 @@ fn folder(root: &Path, session: &str) -> PathBuf {
     root.join(session)
 }
 
-/// The last tree emitted, so an unchanged view is not logged again.
-static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// The last tree emitted per session, so an unchanged view is not logged
+/// again (the map is keyed by session: one process serves every session
+/// that mounts the plugin).
+static LAST: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// `changed` for `session`: the payload to log, unless this session already
+/// saw this exact tree (then `None`).
+fn deduped(
+    last: &mut std::collections::BTreeMap<String, String>,
+    session: &str,
+    todos: &[Todo],
+) -> Option<String> {
+    changed(last.entry(session.to_owned()).or_default(), todos)
+}
 
 fn publish(todos: &[Todo]) {
+    let session = session();
     let mut last = LAST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(payload) = changed(&mut last, todos) {
+    if let Some(payload) = deduped(&mut last, &session, todos) {
         host::emit("ui.view.updated", &payload);
     }
 }
@@ -386,6 +400,24 @@ mod tests {
         assert_eq!(t["children"].as_array().unwrap().len(), 4);
         assert_eq!(t["children"][3]["text"], "☐ pending · Commit");
         assert_eq!(title(&[]), "Todos 0/0");
+    }
+
+    #[test]
+    fn todo_view_dedupe_is_per_session() {
+        let a = parse(&json!({ "todos": [item("a", "pending")] })).unwrap();
+        let b = parse(&json!({ "todos": [item("b", "pending")] })).unwrap();
+        let mut last: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        // Same tree, two sessions: each logs once.
+        assert!(deduped(&mut last, "s1", &a).is_some());
+        assert!(deduped(&mut last, "s2", &a).is_some(), "a per-session dedupe");
+        // The same session again: nothing new.
+        assert!(deduped(&mut last, "s1", &a).is_none());
+        assert!(deduped(&mut last, "s2", &a).is_none());
+        // A different list for one session does not change the other's.
+        assert!(deduped(&mut last, "s1", &b).is_some());
+        assert!(deduped(&mut last, "s1", &b).is_none());
+        assert!(deduped(&mut last, "s2", &a).is_none(), "s2's entry is still its own");
     }
 
     #[test]
