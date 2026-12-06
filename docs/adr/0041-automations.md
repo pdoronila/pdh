@@ -72,7 +72,15 @@ work goes through, and with the person deciding how far they go.
   wait; choose mode `plan` to keep it (plan approval is never
   auto-answered).
 
+- The background loop and Run now fire under one lock, so a todo or a due
+  schedule is recorded before the other path looks; a schedule due while
+  its last session still runs records a skipped run.
+- A `pipeline:<name>` action's grant file is on the session hosting the
+  run; its stage sessions do not get it, so their merges still ask.
+
 ## Open questions
+
+- Passing the grant to a pipeline's merge stage.
 
 - Tools for the main session to list and change automations.
 - Webhook and CI triggers (ROADMAP workstream 2).

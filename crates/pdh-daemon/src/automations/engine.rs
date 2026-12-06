@@ -180,10 +180,12 @@ impl Engine {
 
     /// A schedule's launch, capped and one at a time: records its run.
     async fn fire_cron(&self, a: &mut Automation, now: DateTime<Utc>) -> Option<Fired> {
-        if self.busy(a).await {
-            return None;
-        }
-        let (session, note) = if runs_today(a, now) >= a.max_per_day as usize {
+        let (session, note) = if self.busy(a).await {
+            (
+                None,
+                "skipped: its last session is still running".to_owned(),
+            )
+        } else if runs_today(a, now) >= a.max_per_day as usize {
             (None, "daily limit reached".to_owned())
         } else {
             match a.workspace.clone().filter(|w| w.is_dir()) {

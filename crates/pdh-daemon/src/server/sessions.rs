@@ -888,6 +888,15 @@ pub(crate) fn auto_merge_approves(request: &Value) -> bool {
         && request.get("parent").is_none_or(Value::is_null)
 }
 
+/// Whether an automation session answers this approval itself: a merge
+/// outside a script, while Settings' `automation_auto_merge` is on (read now).
+pub(crate) fn auto_merge_grants(request: &Value, home: &Path) -> bool {
+    auto_merge_approves(request)
+        && crate::user_settings::UserSettings::load_or_default(home)
+            .unwrap_or_default()
+            .automation_auto_merge
+}
+
 /// Approves an automation session's own merges (ADR 0041) while Settings'
 /// `automation_auto_merge` is on, read at each approval; otherwise they are
 /// left for a human. Every grant is logged first as `automation.auto_approved`.
@@ -910,18 +919,12 @@ fn watch_auto_merge(r: &Arc<Running>, home: PathBuf) {
     let me = Arc::downgrade(r);
     tokio::spawn(async move {
         while let Some(e) = events.recv().await {
-            if !auto_merge_approves(&e.payload) {
+            if !auto_merge_grants(&e.payload, &home) {
                 continue;
             }
             let Some(running) = me.upgrade() else {
                 return;
             };
-            let on = crate::user_settings::UserSettings::load_or_default(&home)
-                .unwrap_or_default()
-                .automation_auto_merge;
-            if !on {
-                continue;
-            }
             let Some(call_id) = e.payload["call_id"].as_str() else {
                 continue;
             };
@@ -3140,6 +3143,7 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 
 #[cfg(test)]
 mod auto_merge_tests {
+    #![allow(clippy::unwrap_used)]
     use serde_json::json;
 
     #[test]
@@ -3156,6 +3160,26 @@ mod auto_merge_tests {
             assert!(!ok(&json!({ "name": name })), "{name}");
         }
         assert!(!ok(&json!({ "name": "self.merge", "parent": "c1" })));
+    }
+
+    #[test]
+    fn auto_merge_grants_only_while_the_setting_is_on() {
+        use super::auto_merge_grants as grants;
+        let home = tempfile::tempdir().unwrap();
+        let merge = json!({ "name": "self.merge", "call_id": "c" });
+        assert!(!grants(&merge, home.path()), "no settings.toml: off");
+        std::fs::write(
+            home.path().join("settings.toml"),
+            "automation_auto_merge = true\n",
+        )
+        .unwrap();
+        assert!(grants(&merge, home.path()));
+        assert!(!grants(&json!({ "name": "self.upgrade" }), home.path()));
+        std::fs::write(home.path().join("settings.toml"), "").unwrap();
+        assert!(
+            !grants(&merge, home.path()),
+            "switched off: read at each approval"
+        );
     }
 }
 

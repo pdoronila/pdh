@@ -854,7 +854,8 @@ async fn a_todo_starts_its_session_in_plan_codemax_or_the_default_mode() {
     );
     std::fs::write(
         repo.join(".pdh/mock-fix.json"),
-        json!({ "responses": [{ "text": "on it" }, { "text": "on it" }, { "text": "on it" }] }).to_string(),
+        json!({ "responses": [{ "text": "on it" }, { "text": "on it" }, { "text": "on it" }] })
+            .to_string(),
     )
     .unwrap();
     let base = mock_profile(home.path());

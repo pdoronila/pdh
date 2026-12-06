@@ -45,6 +45,7 @@ mod settings;
 mod sidebar;
 #[cfg(target_os = "macos")]
 mod snapshot;
+#[cfg(target_os = "macos")]
 mod tasks_page;
 #[cfg(target_os = "macos")]
 mod terminal;

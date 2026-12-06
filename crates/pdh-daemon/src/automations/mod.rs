@@ -67,6 +67,9 @@ pub(crate) struct Shared {
     home: PathBuf,
     forms: Mutex<Forms>,
     last: Mutex<String>,
+    /// Held while automations fire (the loop and Run now): a todo or a
+    /// schedule is recorded before the other path looks at it.
+    firing: tokio::sync::Mutex<()>,
 }
 
 impl Plugin for AutomationsPlugin {
@@ -139,12 +142,14 @@ impl Shared {
             home: home.to_path_buf(),
             forms: Mutex::new(Forms::new()),
             last: Mutex::new(String::new()),
+            firing: tokio::sync::Mutex::new(()),
         }
     }
 
     /// Fires what is due, then redraws.
     async fn round(&self) {
         if let Some(engine) = &self.engine {
+            let _firing = self.firing.lock().await;
             let mut fired = engine.scan_todos(Utc::now()).await;
             fired.extend(engine.tick(Utc::now()).await);
             for f in fired {
@@ -322,7 +327,10 @@ impl Shared {
                 "run_now" => {
                     let a = self.get(args)?;
                     let engine = self.engine.as_ref().ok_or("needs the daemon")?;
-                    let fired = engine.run_now(&a.id, now).await?;
+                    let fired = {
+                        let _firing = self.firing.lock().await;
+                        engine.run_now(&a.id, now).await?
+                    };
                     self.log_fired(&fired);
                     let note = match &fired.session {
                         Some(s) => format!("started {}: session {s}", fired.target),
