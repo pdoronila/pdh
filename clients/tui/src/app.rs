@@ -685,18 +685,31 @@ impl App {
 
     /// Applies a daemon event. Returns a notification to raise, if any.
     pub fn apply(&mut self, session: &str, event: &Event) -> Option<String> {
-        // Capture the selected row before the event shifts the window;
-        // afterwards it is re-anchored (see `fix_selection`).
+        // Capture the identity of the selected row before the event shifts
+        // the window; afterwards it is re-anchored (see `fix_selection`).
+        // The transcript is the only thing that decides whether an event
+        // applies (a duplicate sequence is ignored), so the cursor and the
+        // row list are only touched when there is something to apply.
         let current = self.current.as_deref() == Some(session);
-        let before = current
-            .then(|| self.picks().get(self.pick).cloned())
-            .flatten();
+        let would_apply = self
+            .transcripts
+            .get(session)
+            .and_then(|t| t.last_seq)
+            .is_none_or(|l| event.seq > l);
+        let before = if current && would_apply {
+            self.pick_at(self.pick)
+        } else {
+            None
+        };
         let t = self.transcripts.entry(session.to_owned()).or_default();
         if !t.apply(event) {
             return None;
         }
         if let Some(before) = before {
-            self.fix_selection(before);
+            // The event applied and the cursor is re-anchored: the row list
+            // is computed once here and reused by `fix_selection_with`.
+            let picks = self.picks();
+            self.fix_selection_with(&picks, before);
         }
         let log = self.logs.entry(session.to_owned()).or_default();
         log.push_back(event.clone());
@@ -822,10 +835,18 @@ impl App {
     /// streamed step shifted the window (a step can drop a call row off the
     /// top). The selected row stays selected when it is still drawn;
     /// otherwise the cursor falls to the header of the turn containing it
-    /// (that turn's message is always drawn), or to the tail of the window
-    /// when the whole turn is hidden.
+    /// (that turn's message is always drawn), or to the "show earlier" row
+    /// when the whole turn is hidden. An empty window leaves `pick` alone.
+    /// Only tests call it; `apply` passes its own row list.
+    #[cfg(test)]
     pub fn fix_selection(&mut self, before: Pick) {
         let picks = self.picks();
+        self.fix_selection_with(&picks, before);
+    }
+
+    /// Like [`fix_selection`](Self::fix_selection), but for a picks list
+    /// already computed (the common case: [`apply`](Self::apply) holds one).
+    fn fix_selection_with(&mut self, picks: &[Pick], before: Pick) {
         if let Some(pos) = picks.iter().position(|p| p == &before) {
             self.pick = pos;
             return;
@@ -841,7 +862,16 @@ impl App {
             self.pick = pos;
             return;
         }
-        self.pick = picks.len().saturating_sub(1);
+        // The whole turn (and the call) is hidden: the only row left to
+        // show progress is the "show earlier" row, so the cursor lands there.
+        if let Some(pos) = picks.iter().position(|p| p == &Pick::Earlier) {
+            self.pick = pos;
+            return;
+        }
+        // No "show earlier" row left to land on: either the window is
+        // empty (leave the cursor at 0) or it has no earlier steps (the
+        // bottom row is the only one left).
+        self.pick = if picks.is_empty() { 0 } else { picks.len() - 1 };
     }
 
     fn turn_index_of_call(&self, call_id: &str) -> Option<usize> {
@@ -853,6 +883,53 @@ impl App {
                 _ => false,
             })
         })
+    }
+
+    /// The row `index` within `c`'s rows as [`call_picks`](Self::call_picks)
+    /// lays them out from `*at`, advancing `*at` past them when it is not
+    /// there.
+    fn call_pick_at(&self, c: &pdh_client::ToolCall, index: usize, at: &mut usize) -> Option<Pick> {
+        if *at == index {
+            return Some(Pick::Call(c.call_id.clone()));
+        }
+        *at += 1;
+        if self.expanded.contains(&c.call_id) {
+            for child in &c.children {
+                if let Some(p) = self.call_pick_at(child, index, at) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+
+    /// The pick at `index` without building the whole list: cheap, only the
+    /// window and the row it lands on are touched.
+    pub(crate) fn pick_at(&self, index: usize) -> Option<Pick> {
+        let t = self.transcript()?;
+        let shown = self.shown();
+        let hidden = usize::from(shown.hidden > 0);
+        if shown.hidden > 0 && index == 0 {
+            return Some(Pick::Earlier);
+        }
+        let mut i = hidden;
+        for (n, turn) in t.turns.iter().enumerate().skip(shown.first) {
+            if turn.number > 0 {
+                if i == index {
+                    return Some(Pick::Turn(n));
+                }
+                i += 1;
+            }
+            let start = if n == shown.first { shown.skip } else { 0 };
+            for item in turn.items.iter().skip(start) {
+                if let pdh_client::Item::Tool(c) = item
+                    && let Some(p) = self.call_pick_at(c, index, &mut i)
+                {
+                    return Some(p);
+                }
+            }
+        }
+        None
     }
 
     pub fn picks(&self) -> Vec<Pick> {

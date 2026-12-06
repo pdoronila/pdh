@@ -1263,7 +1263,7 @@ fn enter_on_show_earlier_widens_the_window_until_all_shows() {
 fn the_selected_call_stays_selected_as_the_window_moves() {
     use crate::app::Pick;
     let mut app = long_app(30, 5);
-    // Select the newest turn's first call.
+    // Select the last drawn call (rposition finds the last `Pick::Call` in the window).
     let i = app
         .picks()
         .iter()
@@ -1297,4 +1297,86 @@ fn the_selected_call_stays_selected_as_the_window_moves() {
         "the selected call fell out of the window: {:?}",
         app.picks().get(app.pick)
     );
+}
+
+#[test]
+fn the_cursor_falls_to_the_earlier_row_when_its_whole_turn_scrolls_off() {
+    use crate::app::Pick;
+    // Directly: a call in turn 1, which a 30-turn transcript hides whole.
+    let mut app = long_app(30, 5);
+    assert!(!app.picks().contains(&Pick::Turn(0)));
+    app.pick = 5;
+    app.fix_selection(Pick::Call("c1-0".into()));
+    assert_eq!(app.picks()[app.pick], Pick::Earlier);
+
+    // Streamed: 13 turns of 6 steps fit the window; select a call in the
+    // first turn, then stream turns until that turn is gone.
+    let mut app = long_app(13, 5);
+    let picks = app.picks();
+    assert_ne!(picks[0], Pick::Earlier);
+    app.pick = picks
+        .iter()
+        .position(|p| p == &Pick::Call("c1-0".into()))
+        .expect("turn 1's first call is drawn");
+    let user = fixture()
+        .into_iter()
+        .find(|e| e.topic == "session.user")
+        .unwrap();
+    let call = fixture()
+        .into_iter()
+        .find(|e| e.topic == "tool.call.requested")
+        .unwrap();
+    let mut seq = 900_001u64;
+    for n in 0..20 {
+        let u = Event {
+            seq,
+            ..user.clone()
+        };
+        let c = Event {
+            seq: seq + 1,
+            payload: serde_json::json!({ "call_id": format!("s{n}"), "name": "fs.read", "input": { "path": "f" } }),
+            ..call.clone()
+        };
+        seq += 2;
+        app.apply(ID, &u);
+        app.apply(ID, &c);
+    }
+    let picks = app.picks();
+    assert!(!picks.contains(&Pick::Turn(0)), "turn 1 is still drawn");
+    assert_eq!(picks.get(app.pick), Some(&Pick::Earlier));
+}
+
+#[test]
+fn an_event_already_applied_leaves_the_cursor_alone() {
+    let events = fixture();
+    let mut app = app_with(&events);
+    app.focus = Focus::Main;
+    let n = app.picks().len();
+    assert!(n > 1);
+    app.pick = n - 1;
+    for e in &events[..10] {
+        assert!(app.apply(ID, e).is_none());
+    }
+    assert_eq!(app.pick, n - 1);
+    // Out of range stays out of range: nothing re-anchors it.
+    app.pick = 999;
+    app.apply(ID, &events[events.len() - 1]);
+    assert_eq!(app.pick, 999);
+}
+
+#[test]
+fn pick_at_agrees_with_picks_row_for_row() {
+    let check = |app: &App| {
+        let picks = app.picks();
+        for (i, p) in picks.iter().enumerate() {
+            assert_eq!(app.pick_at(i).as_ref(), Some(p), "row {i}");
+        }
+        assert_eq!(app.pick_at(picks.len()), None);
+    };
+    check(&long_app(30, 5));
+    check(&long_app(3, 2));
+    // An expanded code.run with nested calls.
+    let mut app = app_with(&code_mode_log());
+    app.expanded.insert("run1".into());
+    check(&app);
 }
