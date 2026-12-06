@@ -20,7 +20,7 @@ mod vt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossterm::event::{
@@ -157,13 +157,22 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint)
                     Some(Outcome::Connected(c)) => {
                         connecting = false;
                         app.connected = true;
-                        app.status = format!("connected to daemon {}", c.client.info.daemon_version);
+                        let version = c.client.info.daemon_version.clone();
+                        app.status = format!("connected to daemon {version}");
                         conn = Some(c);
                         // Opens begun on an older connection no longer count:
                         // this one opens them again (their late results are
                         // dropped as stale).
                         app.opening.clear();
                         refresh(&mut conn, app, &result_tx).await;
+                        // Messages held for a session this connection does
+                        // not reopen get a word instead of waiting silently.
+                        if let Some(c) = conn.as_ref() {
+                            let notices = app.reconnect_notices(&c.attached, &c.attaching, Instant::now());
+                            if !notices.is_empty() {
+                                app.status = format!("connected to daemon {version}; {}", notices.join("; "));
+                            }
+                        }
                     }
                     Some(Outcome::ConnectFailed(e)) => {
                         app.status = format!("daemon unavailable: {e} (retrying)");
@@ -275,7 +284,10 @@ async fn refresh(conn: &mut Option<Conn>, app: &mut App, tx: &Results) {
 /// Whether `id` still needs an attach on this connection: not attached,
 /// no background attach of it in flight, and no open started for it.
 fn needs_open(c: &Conn, app: &App, id: &str) -> bool {
-    !c.attached.contains(id) && !c.attaching.contains(id) && !app.opening.contains(id)
+    !c.attached.contains(id)
+        && !c.attaching.contains(id)
+        && !app.opening.contains(id)
+        && app.gated_till(id, Instant::now()).is_none()
 }
 
 /// Opens `id` now, on its own, because you are looking at it: also when a
@@ -636,6 +648,24 @@ async fn perform(
                 }
             });
         }
+        Action::SubmitHeld { session, messages } => {
+            tokio::spawn(async move {
+                for (text, images, when) in messages {
+                    if let Err(e) = client
+                        .call(proto::TurnSubmit {
+                            session_id: session.clone(),
+                            text,
+                            images,
+                            when,
+                        })
+                        .await
+                    {
+                        let _ = tx.send(Outcome::Status(format!("submit failed: {e}")));
+                        return;
+                    }
+                }
+            });
+        }
         Action::Unqueue { session, id, send } => {
             tokio::spawn(async move {
                 let r = client
@@ -895,6 +925,35 @@ fn spawn_plugins(
     });
 }
 
+/// Whether a background open read should fold its events and allow the
+/// attach: same connection, not attached, the session is opening and not
+/// already attaching (a stale connection, a session already attached, or
+/// one already being attached must not fold).
+fn peek_folds(same_conn: bool, attached: bool, opening: bool, attaching: bool) -> bool {
+    same_conn && !attached && opening && !attaching
+}
+
+/// What to do with an attach result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachedDecision {
+    /// Stale connection: drop the result.
+    Ignore,
+    /// Attached: fold, then answer with the held messages.
+    SettleOk,
+    /// Attach failed: back off, return held messages to the composer.
+    SettleErr,
+}
+
+fn attached_action(same_conn: bool, ok: bool) -> AttachedDecision {
+    if !same_conn {
+        AttachedDecision::Ignore
+    } else if ok {
+        AttachedDecision::SettleOk
+    } else {
+        AttachedDecision::SettleErr
+    }
+}
+
 /// Applies a background result; returns the actions it leads to (a
 /// command's result, or what to do in a fork a command made).
 async fn handle_outcome(
@@ -916,10 +975,12 @@ async fn handle_outcome(
                 // the app is marked `opening` and must fold its read, then
                 // allow the attach.
                 Some(c)
-                    if Arc::ptr_eq(&c.client, &client)
-                        && !c.attached.contains(&id)
-                        && app.opening.contains(&id)
-                        && !c.attaching.contains(&id) =>
+                    if peek_folds(
+                        Arc::ptr_eq(&c.client, &client),
+                        c.attached.contains(&id),
+                        app.opening.contains(&id),
+                        c.attaching.contains(&id),
+                    ) =>
                 {
                     c.attaching.insert(id.clone());
                     Some(fold_read(app, &id, events))
@@ -935,19 +996,20 @@ async fn handle_outcome(
             Vec::new()
         }
         Outcome::Attached { client, id, result } => {
-            let Some(c) = conn.as_mut().filter(|c| Arc::ptr_eq(&c.client, &client)) else {
+            let same_conn = conn
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(&c.client, &client));
+            match attached_action(same_conn, result.is_ok()) {
                 // An older connection's attach: dropped. The new connection
                 // cleared `opening` and opens the session again.
-                return Vec::new();
-            };
-            {
-                c.attaching.remove(&id);
-                if result.is_ok() {
+                AttachedDecision::Ignore => Vec::new(),
+                AttachedDecision::SettleOk => {
+                    let Some(c) = conn.as_mut() else {
+                        return Vec::new();
+                    };
+                    c.attaching.remove(&id);
                     c.attached.insert(id.clone());
-                }
-            }
-            match result {
-                Ok(()) => {
+                    app.attach_succeeded(&id);
                     if app.status == "opening the session…"
                         || app.status == "sending when the session is ready…"
                     {
@@ -955,7 +1017,15 @@ async fn handle_outcome(
                     }
                     app.attach_answered(&id)
                 }
-                Err(e) => {
+                AttachedDecision::SettleErr => {
+                    let Some(c) = conn.as_mut() else {
+                        return Vec::new();
+                    };
+                    c.attaching.remove(&id);
+                    let e = match result {
+                        Ok(()) => "attach failed".to_owned(),
+                        Err(e) => e,
+                    };
                     app.attach_failed(&id, &e);
                     Vec::new()
                 }

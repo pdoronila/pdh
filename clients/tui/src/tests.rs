@@ -1022,16 +1022,28 @@ fn a_message_to_a_session_still_opening_waits_for_the_attach() {
     assert_eq!(app.pending_submits.len(), 2);
     // Another session's attach sends nothing held for this one.
     assert_eq!(app.attach_answered("other"), vec![]);
-    let sent = |text: &str| Action::Submit {
-        session: ID.into(),
-        text: text.into(),
-        images: vec![],
-        when: None,
-    };
-    assert_eq!(app.attach_answered(ID), vec![sent("hello"), sent("again")]);
+    // Held messages go out as one ordered batch.
+    assert_eq!(
+        app.attach_answered(ID),
+        vec![Action::SubmitHeld {
+            session: ID.into(),
+            messages: vec![
+                ("hello".into(), vec![], None),
+                ("again".into(), vec![], None)
+            ],
+        }]
+    );
     assert!(app.pending_submits.is_empty());
-    // Attached: messages go straight out again.
-    assert_eq!(typed(&mut app, "now"), vec![sent("now")]);
+    // Attached: messages go straight out again, one at a time.
+    assert_eq!(
+        typed(&mut app, "now"),
+        vec![Action::Submit {
+            session: ID.into(),
+            text: "now".into(),
+            images: vec![],
+            when: None,
+        }]
+    );
 }
 
 #[test]
@@ -1055,13 +1067,152 @@ fn a_failed_attach_sends_nothing_and_gives_the_message_back() {
     app.attach_started("bg");
     assert_eq!(
         app.attach_answered("bg"),
-        vec![Action::Submit {
+        vec![Action::SubmitHeld {
             session: "bg".into(),
-            text: "resend".into(),
-            images: vec![],
-            when: None,
+            messages: vec![("resend".into(), vec![], None)],
         }]
     );
+}
+
+#[test]
+fn held_messages_for_other_sessions_keep_their_place() {
+    let mut app = app_with(&[]);
+    for (s, t) in [("a", "1"), ("b", "2"), ("a", "3"), ("b", "4")] {
+        app.pending_submits.push((s.into(), t.into(), vec![], None));
+    }
+    assert_eq!(
+        app.attach_answered("a"),
+        vec![Action::SubmitHeld {
+            session: "a".into(),
+            messages: vec![("1".into(), vec![], None), ("3".into(), vec![], None)],
+        }]
+    );
+    let rest: Vec<&str> = app
+        .pending_submits
+        .iter()
+        .map(|(_, t, ..)| t.as_str())
+        .collect();
+    assert_eq!(rest, ["2", "4"]);
+}
+
+#[test]
+fn backoff_delay_doubles_up_to_a_minute() {
+    use crate::app::backoff_delay;
+    use std::time::Duration;
+    let secs: Vec<u64> = (1..=7).map(|n| backoff_delay(n).as_secs()).collect();
+    assert_eq!(secs, [5, 10, 20, 40, 60, 60, 60]);
+    assert_eq!(backoff_delay(1), Duration::from_secs(5));
+}
+
+#[test]
+fn a_failed_attach_backs_the_session_off_until_it_succeeds() {
+    use std::time::{Duration, Instant};
+    let mut app = app_with(&[]);
+    app.attach_started("bg");
+    app.pending_submits
+        .push(("bg".into(), "hi".into(), vec![], None));
+    let before = Instant::now();
+    app.attach_failed("bg", "boom");
+    assert_eq!(app.attach_fails.get("bg"), Some(&1));
+    let deadline = app.gated_till("bg", before).expect("gated");
+    assert!(deadline >= before + Duration::from_secs(5));
+    assert!(app.status.contains("retrying in 5s"), "{}", app.status);
+    assert_eq!(app.gated_till("bg", deadline), None);
+    assert_eq!(app.gated_till("other", before), None);
+    app.attach_started("bg");
+    app.attach_failed("bg", "boom");
+    assert_eq!(app.attach_fails.get("bg"), Some(&2));
+    assert!(app.status.contains("retrying in 10s"), "{}", app.status);
+    app.attach_succeeded("bg");
+    assert!(app.attach_fails.is_empty());
+    assert!(app.attach_retry_at.is_empty());
+    assert_eq!(app.gated_till("bg", Instant::now()), None);
+}
+
+#[test]
+fn held_not_reopening_names_stopped_and_backed_off_sessions() {
+    use std::collections::BTreeSet;
+    use std::time::Instant;
+    let mut app = app_with(&[]);
+    for s in ["stopped", "gated", "stopped", "live", "busy", "open"] {
+        app.pending_submits
+            .push((s.into(), "m".into(), vec![], None));
+    }
+    app.attach_failed("gated", "boom");
+    app.attach_started("open");
+    let attached: BTreeSet<String> = ["live".to_owned()].into();
+    let attaching: BTreeSet<String> = ["busy".to_owned()].into();
+    assert_eq!(
+        app.held_not_reopening(&attached, &attaching, Instant::now()),
+        vec![
+            ("stopped".to_owned(), 2, "stopped"),
+            ("gated".to_owned(), 1, "backing off"),
+        ]
+    );
+}
+
+#[test]
+fn a_reconnect_returns_the_current_sessions_held_messages() {
+    use std::collections::BTreeSet;
+    use std::time::Instant;
+    let mut app = app_with(&[]);
+    app.pending_submits
+        .push((ID.into(), "mine".into(), vec![], None));
+    app.pending_submits.push((
+        "01b00000-0000-7000-8000-000000000002".into(),
+        "x".into(),
+        vec![],
+        None,
+    ));
+    app.pending_submits.push((
+        "01b00000-0000-7000-8000-000000000002".into(),
+        "y".into(),
+        vec![],
+        None,
+    ));
+    let none = BTreeSet::new();
+    let notices = app.reconnect_notices(&none, &none, Instant::now());
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert_eq!(notices[0], "returned 1 held message to the composer");
+    assert!(
+        notices[1].starts_with("not sent: 2 messages for "),
+        "{}",
+        notices[1]
+    );
+    assert!(notices[1].ends_with("(stopped)"), "{}", notices[1]);
+    assert_eq!(app.composer.text(), "mine");
+    assert_eq!(app.pending_submits.len(), 2);
+    // Nothing held: nothing to say.
+    let mut quiet = app_with(&[]);
+    assert!(
+        quiet
+            .reconnect_notices(&none, &none, Instant::now())
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_read_folds_only_on_its_own_connection_while_opening() {
+    use crate::peek_folds;
+    // Same connection, opening, neither attached nor attaching: fold and attach.
+    assert!(peek_folds(true, false, true, false));
+    // A stale connection's read is dropped.
+    assert!(!peek_folds(false, false, true, false));
+    // Attached meanwhile (you opened it yourself).
+    assert!(!peek_folds(true, true, true, false));
+    // Already being attached (open_now raced a background batch).
+    assert!(!peek_folds(true, false, true, true));
+    // No longer opening (a reconnect cleared it).
+    assert!(!peek_folds(true, false, false, false));
+}
+
+#[test]
+fn an_attach_result_settles_only_on_its_own_connection() {
+    use crate::{AttachedDecision, attached_action};
+    assert_eq!(attached_action(false, true), AttachedDecision::Ignore);
+    assert_eq!(attached_action(false, false), AttachedDecision::Ignore);
+    assert_eq!(attached_action(true, true), AttachedDecision::SettleOk);
+    assert_eq!(attached_action(true, false), AttachedDecision::SettleErr);
 }
 
 #[test]

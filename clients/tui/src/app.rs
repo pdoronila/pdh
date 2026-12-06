@@ -3,7 +3,7 @@
 //! whole thing is testable without a terminal.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use pdh_client::pdh_protocol::{self as proto, Event};
@@ -137,6 +137,12 @@ pub enum Action {
         /// While a turn runs: steer into it or queue (ADR 0021).
         when: Option<proto::When>,
     },
+    /// Held messages for one session, in order: sent one at a time by a
+    /// single task (a `Submit` per message can be reordered by the daemon).
+    SubmitHeld {
+        session: String,
+        messages: Vec<(String, Vec<proto::Image>, Option<proto::When>)>,
+    },
     /// Opens the main session (`session.main`), creating it on first use.
     OpenMain,
     /// `/main new`: starts a fresh main session (`session.main.new`) and
@@ -265,6 +271,18 @@ pub enum Slash {
 /// `/agent planner`, `/model openrouter/deepseek/deepseek-v4-flash`, ...;
 /// `None` for ordinary text (including unknown `/words`).
 /// `/name args` (not `//...`) as (name, args).
+/// How long a session whose attach just failed waits before it may be
+/// opened again, by consecutive failure count.
+pub fn backoff_delay(failures: u32) -> Duration {
+    match failures {
+        1 => Duration::from_secs(5),
+        2 => Duration::from_secs(10),
+        3 => Duration::from_secs(20),
+        4 => Duration::from_secs(40),
+        _ => Duration::from_secs(60),
+    }
+}
+
 pub fn parse_command(text: &str) -> Option<(String, String)> {
     let rest = text.trim().strip_prefix('/')?;
     if rest.is_empty() || rest.starts_with('/') {
@@ -370,6 +388,10 @@ pub struct App {
     /// Messages held for a session still opening: (session, text, images,
     /// when), sent in order once it is attached.
     pub pending_submits: Vec<(String, String, Vec<proto::Image>, Option<proto::When>)>,
+    /// Consecutive attach failures per session (backoff, see `backoff_delay`).
+    pub attach_fails: BTreeMap<String, u32>,
+    /// Session -> when it may be opened again (the failure's retry deadline).
+    pub attach_retry_at: BTreeMap<String, Instant>,
     ctrl_c: Option<Instant>,
 }
 
@@ -413,6 +435,8 @@ impl App {
             after_fork: None,
             opening: BTreeSet::new(),
             pending_submits: Vec::new(),
+            attach_fails: BTreeMap::new(),
+            attach_retry_at: BTreeMap::new(),
             ctrl_c: None,
         }
     }
@@ -620,51 +644,146 @@ impl App {
         self.opening.insert(session.to_owned());
     }
 
-    /// `session` is attached: the messages held for it, in order.
+    /// `session` is attached: the messages held for it, as one ordered
+    /// `SubmitHeld` (sent one at a time); `vec![]` when none are held.
     pub fn attach_answered(&mut self, session: &str) -> Vec<Action> {
         self.opening.remove(session);
         let (held, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_submits)
             .into_iter()
             .partition(|(s, ..)| s == session);
         self.pending_submits = rest;
-        held.into_iter()
-            .map(|(session, text, images, when)| Action::Submit {
-                session,
-                text,
-                images,
-                when,
-            })
-            .collect()
+        if held.is_empty() {
+            return Vec::new();
+        }
+        vec![Action::SubmitHeld {
+            session: session.to_owned(),
+            messages: held
+                .into_iter()
+                .map(|(_, text, images, when)| (text, images, when))
+                .collect(),
+        }]
+    }
+
+    /// The `attach_failed` composer path, factored out so the reconnect
+    /// notice can reuse it: holds for `current` go back into the composer.
+    pub fn return_held_to_composer(&mut self, session: &str) -> usize {
+        let (held, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_submits)
+            .into_iter()
+            .partition(|(s, ..)| s == session);
+        self.pending_submits = rest;
+        if held.is_empty() {
+            return 0;
+        }
+        let mut texts: Vec<String> = held.iter().map(|(_, t, ..)| t.clone()).collect();
+        if !self.composer.text().trim().is_empty() {
+            texts.push(self.composer.text().to_owned());
+        }
+        self.composer = TextInput::new(&texts.join("\n"));
+        let n = held.len();
+        for (_, _, images, _) in held {
+            self.images.extend(images);
+        }
+        self.focus = Focus::Composer;
+        n
     }
 
     /// `session` could not be attached: nothing held for it is sent. The
     /// current session's messages go back into the composer; a background
-    /// session's stay held for the next attach.
+    /// session's stay held for the next attach. A failed attach backs the
+    /// session off for a while instead of re-opening it every tick.
     pub fn attach_failed(&mut self, session: &str, error: &str) {
         self.opening.remove(session);
+        let failures = self.attach_fails.entry(session.to_owned()).or_default();
+        *failures += 1;
+        let delay = backoff_delay(*failures);
+        self.attach_retry_at
+            .insert(session.to_owned(), Instant::now() + delay);
         if self.current.as_deref() == Some(session) {
-            let (held, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_submits)
-                .into_iter()
-                .partition(|(s, ..)| s == session);
-            self.pending_submits = rest;
-            if !held.is_empty() {
-                let mut texts: Vec<String> = held.iter().map(|(_, t, ..)| t.clone()).collect();
-                if !self.composer.text().trim().is_empty() {
-                    texts.push(self.composer.text().to_owned());
-                }
-                self.composer = TextInput::new(&texts.join("\n"));
-                for (_, _, images, _) in held {
-                    self.images.extend(images);
-                }
-                self.focus = Focus::Composer;
-            }
-            self.status = format!("attach failed: {error}");
+            self.return_held_to_composer(session);
+            self.status = format!("attach failed: {error} (retrying in {}s)", delay.as_secs());
         } else if self.pending_submits.iter().any(|(s, ..)| s == session) {
             self.status = format!(
-                "attach failed: {error}; the message to {} is not sent yet",
-                short(session)
+                "attach failed: {error}; the message to {} is not sent yet (retrying in {}s)",
+                short(session),
+                delay.as_secs()
             );
         }
+    }
+
+    /// `session` attached: clears its backoff.
+    pub fn attach_succeeded(&mut self, session: &str) {
+        self.attach_fails.remove(session);
+        self.attach_retry_at.remove(session);
+    }
+
+    /// When `session` may be opened again (the deadline from a failure),
+    /// or `None` if it is not backed off.
+    pub fn gated_till(&self, session: &str, now: Instant) -> Option<Instant> {
+        self.attach_retry_at
+            .get(session)
+            .copied()
+            .filter(|deadline| now < *deadline)
+    }
+
+    /// After a reconnect: the current session's held messages that will
+    /// not be sent go back into the composer; other sessions' are named.
+    /// One notice per session (empty when nothing is held).
+    pub fn reconnect_notices(
+        &mut self,
+        attached: &BTreeSet<String>,
+        attaching: &BTreeSet<String>,
+        now: Instant,
+    ) -> Vec<String> {
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let mut notices = Vec::new();
+        for (session, count, reason) in self.held_not_reopening(attached, attaching, now) {
+            if self.current.as_deref() == Some(session.as_str()) {
+                let n = self.return_held_to_composer(&session);
+                notices.push(format!(
+                    "returned {n} held message{} to the composer",
+                    plural(n)
+                ));
+            } else {
+                notices.push(format!(
+                    "not sent: {count} message{} for {} ({reason})",
+                    plural(count),
+                    short(&session)
+                ));
+            }
+        }
+        notices
+    }
+
+    /// Messages held for a session that will not reopen right now:
+    /// `(session, count, reason)`, distinct per session, where `reason` is
+    /// `backing off` when the session is gated by a failure, else `stopped`
+    /// (or missing from the session list).
+    pub fn held_not_reopening(
+        &self,
+        attached: &BTreeSet<String>,
+        attaching: &BTreeSet<String>,
+        now: Instant,
+    ) -> Vec<(String, usize, &'static str)> {
+        let mut out: Vec<(String, usize, &'static str)> = Vec::new();
+        for (session, ..) in &self.pending_submits {
+            if attached.contains(session)
+                || attaching.contains(session)
+                || self.opening.contains(session)
+            {
+                continue;
+            }
+            let reason = if self.gated_till(session, now).is_some() {
+                "backing off"
+            } else {
+                "stopped"
+            };
+            if let Some(entry) = out.iter_mut().find(|(s, ..)| s == session) {
+                entry.1 += 1;
+            } else {
+                out.push((session.clone(), 1, reason));
+            }
+        }
+        out
     }
 
     /// After a command's fork exists: resend or prefill.
