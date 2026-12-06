@@ -101,7 +101,7 @@ pub async fn remove_leftovers(
                 continue;
             }
             Err(error) => {
-                tracing::warn!(id = %c.id, session = %c.session, %error, "unreadable log; keeping its sandbox");
+                tracing::warn!(id = %c.id, session = %c.session, %error, "the log probe failed; keeping its sandbox");
                 continue;
             }
         }
@@ -127,11 +127,13 @@ pub async fn remove_leftovers(
                     tracing::warn!(session = %c.session, %error, "recording a removed leftover sandbox");
                 }
                 Err(error) => {
-                    tracing::warn!(session = %c.session, %error, "recording a removed leftover sandbox");
+                    tracing::warn!(session = %c.session, %error, "recording a removed leftover sandbox: the task failed");
                 }
             }
         } else {
-            tracing::warn!(id = %c.id, session = %c.session, error = ?error, "could not remove a leftover sandbox");
+            if let Some(e) = &error {
+                tracing::warn!(id = %c.id, session = %c.session, error = %e, "could not remove a leftover sandbox");
+            }
         }
         removed.push(Removed {
             sandbox_id: c.id,
