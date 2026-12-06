@@ -399,6 +399,9 @@ pub struct App {
     pub batch_in_flight: BTreeSet<String>,
     /// Session -> the `batch_id` of its current `SubmitHeld` batch.
     pub batch_id_for: BTreeMap<String, u64>,
+    /// Session -> how many held messages its current batch carries (the
+    /// first that many of its `pending_submits` entries).
+    pub batch_len: BTreeMap<String, usize>,
     /// Counter for batch ids.
     pub batch_seq: u64,
     /// Consecutive attach failures per session (backoff, see `backoff_delay`).
@@ -450,6 +453,7 @@ impl App {
             pending_submits: Vec::new(),
             batch_in_flight: BTreeSet::new(),
             batch_id_for: BTreeMap::new(),
+            batch_len: BTreeMap::new(),
             batch_seq: 0,
             attach_fails: BTreeMap::new(),
             attach_retry_at: BTreeMap::new(),
@@ -648,6 +652,13 @@ impl App {
             self.status = "sending when the session is ready…".into();
             return Vec::new();
         }
+        if self.pending_submits.iter().any(|(s, ..)| *s == session) {
+            // Held messages left by a failed batch go out first, in order,
+            // with this one behind them.
+            self.pending_submits
+                .push((session.clone(), text, images, when));
+            return self.take_followup_batch(&session).into_iter().collect();
+        }
         vec![Action::Submit {
             session,
             text,
@@ -680,6 +691,7 @@ impl App {
         let batch_id = self.batch_seq;
         self.batch_in_flight.insert(session.to_owned());
         self.batch_id_for.insert(session.to_owned(), batch_id);
+        self.batch_len.insert(session.to_owned(), held.len());
         vec![Action::SubmitHeld {
             session: session.to_owned(),
             batch_id,
@@ -707,6 +719,7 @@ impl App {
         self.pending_submits = kept;
         self.batch_in_flight.remove(session);
         self.batch_id_for.remove(session);
+        self.batch_len.remove(session);
     }
 
     /// The messages left for `session` after its batch made progress
@@ -726,6 +739,7 @@ impl App {
         let batch_id = self.batch_seq;
         self.batch_in_flight.insert(session.to_owned());
         self.batch_id_for.insert(session.to_owned(), batch_id);
+        self.batch_len.insert(session.to_owned(), held.len());
         Some(Action::SubmitHeld {
             session: session.to_owned(),
             batch_id,
@@ -813,14 +827,28 @@ impl App {
     /// open sessions is gone. Clears `opening`, the in-flight batch gates
     /// and any attach backoff — a failure from an attach in flight when
     /// the connection dropped must not delay reopening on the new
-    /// connection. Pending messages, the composer and everything else are
-    /// untouched.
-    pub fn clear_opening_state(&mut self) {
+    /// connection. A batch in flight was handed to the old connection and
+    /// may have been delivered (its task can still be sending), so its
+    /// messages are let go rather than sent again; the return names them,
+    /// one notice per session. Other held messages stay.
+    pub fn clear_opening_state(&mut self) -> Vec<String> {
         self.opening.clear();
-        self.batch_in_flight.clear();
-        self.batch_id_for.clear();
         self.attach_fails.clear();
         self.attach_retry_at.clear();
+        let mut notices = Vec::new();
+        let in_flight: Vec<(String, usize)> =
+            std::mem::take(&mut self.batch_len).into_iter().collect();
+        for (session, n) in in_flight {
+            self.advance_batch(&session, n);
+            let what = if n == 1 { "message" } else { "messages" };
+            notices.push(format!(
+                "{n} {what} for {} may not have been sent (the connection dropped while sending)",
+                short(&session)
+            ));
+        }
+        self.batch_in_flight.clear();
+        self.batch_id_for.clear();
+        notices
     }
 
     /// After a reconnect: the current session's held messages that will

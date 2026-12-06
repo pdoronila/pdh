@@ -1605,11 +1605,61 @@ fn a_failed_batch_leaves_unsent_messages_pending() {
     assert_eq!(held_texts(&app), ["two"]);
     assert!(app.batch_in_flight.is_empty());
     assert!(app.batch_id_for.is_empty());
-    let status = crate::batch_failed_status(&app, ID, "boom");
-    assert!(
-        status.starts_with("submit failed: boom; 1 held message not sent for "),
-        "{status}"
+    // The current session's unsent message goes back to the composer.
+    let status = crate::batch_failed_status(&mut app, ID, "boom");
+    assert_eq!(
+        status,
+        "submit failed: boom; 1 held message returned to the composer"
     );
+    assert!(app.pending_submits.is_empty());
+    assert_eq!(app.composer.text(), "two");
+}
+
+#[test]
+fn after_a_failed_background_batch_a_new_message_cannot_overtake_the_held_ones() {
+    let mut app = app_with(&[]);
+    app.attach_started("bg");
+    app.submit("bg".into(), "one".into(), vec![], None);
+    app.submit("bg".into(), "two".into(), vec![], None);
+    assert_eq!(app.attach_answered("bg").len(), 1);
+    assert!(app.batch_outcome("bg", 1, 1));
+    let status = crate::batch_failed_status(&mut app, "bg", "boom");
+    assert!(status.contains("1 held message not sent for"), "{status}");
+    assert_eq!(held_texts(&app), ["two"]);
+    // The next message to it goes out behind the held one, in one batch.
+    assert_eq!(
+        app.submit("bg".into(), "three".into(), vec![], None),
+        vec![Action::SubmitHeld {
+            session: "bg".into(),
+            batch_id: 2,
+            messages: vec![("two".into(), vec![], None), ("three".into(), vec![], None)],
+        }]
+    );
+    assert!(app.batch_outcome("bg", 2, 2));
+    assert!(app.pending_submits.is_empty());
+}
+
+#[test]
+fn a_reconnect_mid_batch_never_sends_the_batch_again() {
+    let mut app = app_with_a_batch();
+    // Typed while the batch runs: not part of it.
+    typed(&mut app, "three");
+    let notices = app.clear_opening_state();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].starts_with("2 messages for "), "{}", notices[0]);
+    // Only the message the old batch never carried is still held.
+    assert_eq!(held_texts(&app), ["three"]);
+    // Reattached: just that one goes out.
+    assert_eq!(
+        app.attach_answered(ID),
+        vec![Action::SubmitHeld {
+            session: ID.into(),
+            batch_id: 2,
+            messages: vec![("three".into(), vec![], None)],
+        }]
+    );
+    // The old batch's late result is dropped.
+    assert!(!app.batch_outcome(ID, 1, 2));
 }
 
 #[test]
@@ -1618,11 +1668,12 @@ fn a_stale_batch_result_is_dropped() {
     app.attach_failed("gone", "boom");
     // A reconnect: the old connection's batch no longer counts, and
     // backoff from it does not delay the new one.
-    app.clear_opening_state();
+    assert_eq!(app.clear_opening_state().len(), 1);
     assert!(app.batch_in_flight.is_empty() && app.batch_id_for.is_empty());
     assert!(app.attach_fails.is_empty() && app.attach_retry_at.is_empty());
     assert!(!app.batch_outcome(ID, 1, 2));
-    assert_eq!(held_texts(&app), ["one", "two"]);
+    // Handed to the old connection: let go, never sent again.
+    assert!(held_texts(&app).is_empty());
 }
 
 #[test]
@@ -1631,7 +1682,10 @@ fn held_not_reopening_skips_a_session_with_a_batch_in_flight() {
     use std::time::Instant;
     let app = app_with_a_batch();
     let none = BTreeSet::new();
-    assert!(app.held_not_reopening(&none, &none, Instant::now()).is_empty());
+    assert!(
+        app.held_not_reopening(&none, &none, Instant::now())
+            .is_empty()
+    );
 }
 
 #[test]

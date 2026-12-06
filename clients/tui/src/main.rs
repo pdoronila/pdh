@@ -164,12 +164,12 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint)
                         // this one opens them again (their late results are
                         // dropped as stale), and backoff from the old one
                         // does not delay them.
-                        app.clear_opening_state();
+                        let mut notices = app.clear_opening_state();
                         refresh(&mut conn, app, &result_tx).await;
                         // Messages held for a session this connection does
                         // not reopen get a word instead of waiting silently.
                         if let Some(c) = conn.as_ref() {
-                            let notices = app.reconnect_notices(&c.attached, &c.attaching, Instant::now());
+                            notices.extend(app.reconnect_notices(&c.attached, &c.attaching, Instant::now()));
                             if !notices.is_empty() {
                                 app.status = format!("connected to daemon {version}; {}", notices.join("; "));
                             }
@@ -1026,15 +1026,23 @@ fn fail_attach(attaching: &mut BTreeSet<String>, app: &mut App, id: &str, error:
 
 /// The status after a held batch failed: how many held messages for
 /// `session` are still not sent.
-fn batch_failed_status(app: &App, session: &str, error: &str) -> String {
+/// After a failed batch: the current session's unsent messages go back
+/// into the composer; another session's stay held and go out, in order,
+/// ahead of the next message to it. Returns the status line.
+fn batch_failed_status(app: &mut App, session: &str, error: &str) -> String {
     let left = app
         .pending_submits
         .iter()
         .filter(|(s, ..)| s == session)
         .count();
     let what = if left == 1 { "message" } else { "messages" };
+    if app.current.as_deref() == Some(session) {
+        let n = app.return_held_to_composer(session);
+        let what = if n == 1 { "message" } else { "messages" };
+        return format!("submit failed: {error}; {n} held {what} returned to the composer");
+    }
     format!(
-        "submit failed: {error}; {left} held {what} not sent for {}",
+        "submit failed: {error}; {left} held {what} not sent for {} (they go before the next message to it)",
         app::short(session)
     )
 }
@@ -1111,11 +1119,14 @@ async fn handle_outcome(
             batch_id,
             sent,
         } => {
-            if app.batch_outcome(&session, batch_id, sent) {
-                app.take_followup_batch(&session).into_iter().collect()
-            } else {
-                Vec::new()
+            if !app.batch_outcome(&session, batch_id, sent) {
+                return Vec::new();
             }
+            let next: Vec<Action> = app.take_followup_batch(&session).into_iter().collect();
+            if next.is_empty() && app.status == "sending when the session is ready…" {
+                app.status.clear();
+            }
+            next
         }
         Outcome::BatchFailed {
             session,
