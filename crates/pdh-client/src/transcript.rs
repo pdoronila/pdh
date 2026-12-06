@@ -338,9 +338,15 @@ impl Transcript {
             .is_some_and(|t| t.status == TurnStatus::Running)
     }
 
+    /// Whether [`Transcript::apply`] would apply `event`: true unless it is
+    /// a duplicate of an event already applied (`event.seq <= last_seq`).
+    pub fn would_apply(&self, event: &Event) -> bool {
+        self.last_seq.is_none_or(|l| event.seq > l)
+    }
+
     /// Applies one event. Returns false if it was already applied.
     pub fn apply(&mut self, event: &Event) -> bool {
-        if self.last_seq.is_some_and(|l| event.seq <= l) {
+        if !self.would_apply(event) {
             return false;
         }
         self.last_seq = Some(event.seq);
@@ -814,5 +820,28 @@ mod tests {
         assert_eq!(t.todos.len(), 1);
         assert_eq!(t.todos[0].content, "Only");
         assert_eq!(t.todos[0].status, TodoStatus::Completed);
+    }
+
+    #[test]
+    fn would_apply_agrees_with_apply() {
+        let mut t = Transcript::default();
+        let e1 = todo_event(1, json!([]));
+        let e2 = todo_event(2, json!([]));
+        let e3 = todo_event(3, json!([]));
+        // Nothing applied yet: any event applies.
+        assert!(t.would_apply(&e1));
+        // The applied event is a duplicate now; an older one is too.
+        assert!(t.apply(&e1));
+        assert!(!t.would_apply(&e1));
+        let e0 = todo_event(0, json!([]));
+        assert!(!t.would_apply(&e0));
+        // A newer event applies, and `apply` agrees with the helper.
+        assert!(t.would_apply(&e2));
+        assert!(t.apply(&e2));
+        assert!(t.apply(&e3));
+        assert!(!t.would_apply(&e2), "e2 is now a duplicate");
+        assert!(!t.would_apply(&e3), "e3 is now a duplicate");
+        assert!(!t.apply(&e3), "apply agrees with would_apply");
+        assert!(t.would_apply(&todo_event(4, json!([]))));
     }
 }

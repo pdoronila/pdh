@@ -694,8 +694,7 @@ impl App {
         let would_apply = self
             .transcripts
             .get(session)
-            .and_then(|t| t.last_seq)
-            .is_none_or(|l| event.seq > l);
+            .is_none_or(|t| t.would_apply(event));
         let before = if current && would_apply {
             self.pick_at(self.pick)
         } else {
@@ -836,7 +835,7 @@ impl App {
     /// top). The selected row stays selected when it is still drawn;
     /// otherwise the cursor falls to the header of the turn containing it
     /// (that turn's message is always drawn), or to the "show earlier" row
-    /// when the whole turn is hidden. An empty window leaves `pick` alone.
+    /// when the whole turn is hidden. An empty window sets `pick` to 0.
     /// Only tests call it; `apply` passes its own row list.
     #[cfg(test)]
     pub fn fix_selection(&mut self, before: Pick) {
@@ -869,7 +868,7 @@ impl App {
             return;
         }
         // No "show earlier" row left to land on: either the window is
-        // empty (leave the cursor at 0) or it has no earlier steps (the
+        // empty (`pick` is set to 0) or it has no earlier steps (the
         // bottom row is the only one left).
         self.pick = if picks.is_empty() { 0 } else { picks.len() - 1 };
     }
