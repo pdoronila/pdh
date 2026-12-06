@@ -287,6 +287,7 @@ impl Plugin for SelfHost {
                 upgrader: self.upgrader.clone(),
                 passes: Mutex::new(BTreeMap::new()),
                 reviews: Mutex::new(BTreeMap::new()),
+                merged: Mutex::new(BTreeMap::new()),
                 latest,
             }),
         )?;
@@ -303,6 +304,10 @@ struct Service {
     /// Reviews that paused at max_steps, by commit: the next self.eval of
     /// that commit takes the review up again (as a task's Check does).
     reviews: Mutex<BTreeMap<String, Value>>,
+    /// Worktrees whose commit self.merge merged, by path (as given and as
+    /// git named it): the task list removes a merged worktree, and a later
+    /// self.upgrade of it uses the recorded commit.
+    merged: Mutex<BTreeMap<PathBuf, String>>,
     /// This session's most recent agent.run worktree.
     latest: Arc<Mutex<Option<PathBuf>>>,
 }
@@ -366,7 +371,13 @@ impl Service {
 
     /// A worktree of the configured repo, with a clean tree; its HEAD.
     fn worktree(&self, input: &Value) -> Result<(PathBuf, String), Refusal> {
-        let wt = match input["worktree"].as_str().filter(|w| !w.trim().is_empty()) {
+        let wt = self.worktree_path(input)?;
+        worktree_head(&self.config.repo, &wt).map_err(refuse)
+    }
+
+    /// The worktree path the input names (or the latest agent.run one).
+    fn worktree_path(&self, input: &Value) -> Result<PathBuf, Refusal> {
+        Ok(match input["worktree"].as_str().filter(|w| !w.trim().is_empty()) {
             Some(w) => expand_path(w.trim(), &self.config.repo),
             None => self
                 .latest
@@ -376,8 +387,7 @@ impl Service {
                 .ok_or_else(|| {
                     refuse("needs `worktree` (the path agent.run returned); no agent.run worktree in this session yet")
                 })?,
-        };
-        worktree_head(&self.config.repo, &wt).map_err(refuse)
+        })
     }
 
     async fn check(&self, input: &Value, call_id: &str, cause: Option<u64>) -> Outcome {
@@ -505,7 +515,11 @@ impl Service {
         action: &str,
         cause: Option<u64>,
     ) -> Result<(PathBuf, String, Pass), Refusal> {
-        let (wt, commit) = self.worktree(input)?;
+        let wt = self.worktree_path(input)?;
+        let (wt, commit) = {
+            let merged = self.merged.lock().unwrap_or_else(PoisonError::into_inner);
+            resolve_worktree(&self.config.repo, &wt, &merged, action)?
+        };
         let pass = self
             .passes
             .lock()
@@ -542,11 +556,18 @@ impl Service {
 
     fn merge(&self, input: &Value, cause: Option<u64>) -> Outcome {
         self.check_agent()?;
-        let (_, commit, _) = self.pass_for(input, "self.merge", cause)?;
+        let given = self.worktree_path(input)?;
+        let (wt, commit, _) = self.pass_for(input, "self.merge", cause)?;
         let repo = &self.config.repo;
         let into = git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])?;
         merge_blocker(repo, &into, &commit)?;
         git(repo, &["merge", "--ff-only", "-q", &commit])?;
+        // The task list removes the worktree once it sees the merge; a
+        // self.upgrade of it afterwards goes by this record.
+        let mut merged = self.merged.lock().unwrap_or_else(PoisonError::into_inner);
+        merged.insert(given, commit.clone());
+        merged.insert(wt, commit.clone());
+        drop(merged);
         self.emit(
             "selfhost.merged",
             json!({ "commit": commit, "into": into }),
@@ -577,6 +598,31 @@ impl Service {
             json!({ "scheduled": true, "commit": commit, "binary": pass.binary,
                    "note": "the daemon hands over to this build when the turn ends; this session resumes there with its history" }),
         )
+    }
+}
+
+/// The worktree `wt` and its HEAD, as [`worktree_head`] finds them; when
+/// that fails (the task list removed the worktree after self.merge, or is
+/// removing it) and `merged` has a commit for `wt`, that commit, except for
+/// self.merge, which has nothing left to merge.
+fn resolve_worktree(
+    repo: &Path,
+    wt: &Path,
+    merged: &BTreeMap<PathBuf, String>,
+    action: &str,
+) -> Result<(PathBuf, String), Refusal> {
+    let error = match worktree_head(repo, wt) {
+        Ok(found) => return Ok(found),
+        Err(error) => error,
+    };
+    match merged.get(wt) {
+        Some(commit) if action == "self.merge" => Err(refuse(format!(
+            "{} was already merged (commit {commit}) and its worktree removed; \
+             nothing left to merge (self.upgrade still works)",
+            wt.display()
+        ))),
+        Some(commit) => Ok((wt.to_path_buf(), commit.clone())),
+        None => Err(refuse(error)),
     }
 }
 
@@ -1429,6 +1475,37 @@ mod tests {
         );
         let wt = dir.path().join("wt");
         (dir, repo, wt)
+    }
+
+    #[test]
+    fn upgrade_after_merge_resolves_the_recorded_commit_when_the_worktree_is_gone() {
+        let (_dir, repo, wt) = repo_and_worktree();
+        sh(&wt, "echo b > b && git add b && git commit -qm b");
+        let mut merged = BTreeMap::new();
+        let Ok((top, commit)) = resolve_worktree(&repo, &wt, &merged, "self.upgrade") else {
+            panic!("a live worktree resolves")
+        };
+        // What self.merge records: the path as given and as git named it.
+        merged.insert(wt.clone(), commit.clone());
+        merged.insert(top, commit.clone());
+        sh(
+            &repo,
+            &format!("git worktree remove --force {}", wt.display()),
+        );
+        assert!(!wt.exists());
+        let Ok((_, got)) = resolve_worktree(&repo, &wt, &merged, "self.upgrade") else {
+            panic!("the recorded commit")
+        };
+        assert_eq!(got, commit);
+        let Err(Refusal(m)) = resolve_worktree(&repo, &wt, &merged, "self.merge") else {
+            panic!("merged twice")
+        };
+        assert!(m.contains("already merged"), "{m}");
+        // Never merged: git's own error.
+        let Err(Refusal(m)) = resolve_worktree(&repo, &wt, &BTreeMap::new(), "self.upgrade") else {
+            panic!("resolved a missing worktree")
+        };
+        assert!(m.starts_with("git "), "{m}");
     }
 
     fn counting_config(repo: &Path, home: &Path, counter: &Path, tag: &str) -> Config {

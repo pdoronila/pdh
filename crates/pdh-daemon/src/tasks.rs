@@ -442,7 +442,9 @@ pub fn remove(task: &Task, home: &Path, force: bool) -> Result<(), String> {
             .ok()
             .and_then(|w| w.parent().map(Path::to_path_buf))
             .filter(|p| p.parent() == Some(root.as_path()));
-        // Clean by `git status`; ignored build output may remain.
+        // Clean by `git status`; ignored build output may remain. The
+        // `<id>` folder goes only once git has let go of the worktree, and
+        // a failure here keeps the branch too.
         git(
             repo,
             &["worktree", "remove", "--force", &wt.display().to_string()],
@@ -454,8 +456,10 @@ pub fn remove(task: &Task, home: &Path, force: bool) -> Result<(), String> {
     let _ = git(repo, &["worktree", "prune"]);
     if let Some(branch) = &task.branch
         && git_ok(repo, &["rev-parse", "--verify", "--quiet", branch])?
+        && let Err(error) = git(repo, &["branch", if force { "-D" } else { "-d" }, branch])
     {
-        git(repo, &["branch", if force { "-D" } else { "-d" }, branch])?;
+        // The worktree is gone; the branch stays to be looked at.
+        tracing::warn!(%error, %branch, "task worktree removed, branch kept");
     }
     Ok(())
 }
@@ -3242,6 +3246,36 @@ mod tests {
                 "git rev-parse --verify pdh/sub-aa11^{commit}: fatal: Needed a single revision"
                     .into()
             ))
+        );
+    }
+
+    #[test]
+    fn remove_leaves_worktree_and_branch_when_it_cannot_clean_up() {
+        let r = Rig::new();
+        let t = r.sub("dd44", "echo a2>a");
+        let wt = t.worktree.clone().unwrap();
+        std::fs::write(wt.join("a"), "dirty\n").unwrap();
+        let err = remove(&t, &r.home, false).unwrap_err();
+        assert!(err.contains("uncommitted changes"), "{err}");
+        assert!(wt.join("a").is_file(), "the worktree stays");
+        assert!(
+            git_ok(
+                &r.repo,
+                &["rev-parse", "--verify", "--quiet", "pdh/sub-dd44"]
+            )
+            .unwrap()
+        );
+        // Clean but unmerged: the worktree goes, the branch stays (`-d`
+        // refuses it), and that is not an error.
+        sh(&wt, "git checkout -q a");
+        remove(&t, &r.home, false).unwrap();
+        assert!(!r.home.join("worktrees/dd44").exists());
+        assert!(
+            git_ok(
+                &r.repo,
+                &["rev-parse", "--verify", "--quiet", "pdh/sub-dd44"]
+            )
+            .unwrap()
         );
     }
 
