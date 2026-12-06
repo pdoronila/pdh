@@ -576,7 +576,10 @@ impl ServiceObj for SessionsService {
                 let daemon = self.0.daemon.as_ref().ok_or_else(|| {
                     ServiceError::Failed("sessions@1 needs the daemon".to_owned())
                 })?;
-                let id = args["id"].as_str().unwrap_or_default();
+                let id = args["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| ServiceError::Failed("delete needs `id`".to_owned()))?;
                 daemon.delete(id).await.map_err(ServiceError::Failed)?;
                 return Ok(json!({ "deleted": id }));
             }

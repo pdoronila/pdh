@@ -1249,7 +1249,14 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
     }
 
     /// Only an unused session goes: never the global host, none with a turn
-    /// in its log or one running (so a plugin can't delete real work).
+    /// in its log or one running, none with sessions under it (`delete`
+    /// would take them too) and none whose log has a `pipeline.` event (a
+    /// run's host), so a plugin can't delete real work.
+    ///
+    /// The checks read the disk, not under a lock; a turn running is looked
+    /// at again right before deleting. What remains: a turn or a child
+    /// session started in the moment between that last look and the delete
+    /// goes with the session.
     fn delete(&self, id: &str) -> pdh_kernel::BoxFuture<'_, Result<(), String>> {
         let id = id.to_owned();
         Box::pin(async move {
@@ -1259,6 +1266,17 @@ impl crate::orchestrator::Orchestrator for DaemonOrchestrator {
             let used = self.read(&id, 1)?.as_array().is_some_and(|t| !t.is_empty());
             let busy = s.get(&id).await.is_some_and(|r| r.turn_running());
             if used || busy {
+                return Err(format!("session {id} has turns: not deleted"));
+            }
+            if !s.descendants(&id).is_empty() {
+                return Err(format!("session {id} has sessions under it: not deleted"));
+            }
+            let events = read_events(&s.sessions_dir().join(&id).join("session.jsonl"), 0)
+                .map_err(|e| e.to_string())?;
+            if events.iter().any(|e| e.topic.starts_with("pipeline.")) {
+                return Err(format!("session {id} has run a pipeline: not deleted"));
+            }
+            if s.get(&id).await.is_some_and(|r| r.turn_running()) {
                 return Err(format!("session {id} has turns: not deleted"));
             }
             s.delete(&id).await.map_err(|e| e.to_string())?;

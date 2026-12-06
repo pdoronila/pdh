@@ -621,6 +621,49 @@ async fn a_run_from_the_global_form_is_hosted_by_a_new_session_whose_gate_asks()
     daemon.shutdown().await;
 }
 
+/// A run from the global form whose new host can't start it (its profile
+/// has no pipeline plugin): the error comes back and the empty "Pipeline:
+/// <name>" session is deleted again (sessions@1 `delete`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_global_form_run_that_fails_to_start_leaves_no_host_session() {
+    let rig = Rig::new();
+    rig.pipeline("gated", "[[stage]]\nid = \"approve\"\nkind = \"gate\"\n");
+    let plain_dir = rig.home.path().join("plain");
+    std::fs::create_dir_all(&plain_dir).unwrap();
+    let plain = mock_profile(&plain_dir);
+    let daemon = rig.daemon().await;
+    let (client, _notices) = Client::connect(&rig.socket, TOKEN, "test").await.unwrap();
+    let global = client
+        .call(proto::SessionGlobal {})
+        .await
+        .unwrap()
+        .session_id;
+    rig.attach(&client, &global).await;
+    let out = client
+        .call(proto::UiCommand {
+            session_id: global.clone(),
+            plugin: "pdh.pipeline".into(),
+            command: "run".into(),
+            args: json!({ "pipeline": "gated", "repo": rig.repo, "input": "ship it",
+                          "profile": plain }),
+        })
+        .await;
+    let error = format!("{out:?}");
+    assert!(
+        out.is_err() || out.as_ref().is_ok_and(|v| v["run"].is_null()),
+        "{error}"
+    );
+    assert!(!error.contains("\"run\":\""), "no run started: {error}");
+    let listed = client.call(proto::SessionList {}).await.unwrap();
+    let left: Vec<_> = listed
+        .iter()
+        .filter(|s| s.title.as_deref() == Some("Pipeline: gated"))
+        .map(|s| s.session_id.clone())
+        .collect();
+    assert!(left.is_empty(), "host left behind: {left:?} ({error})");
+    daemon.shutdown().await;
+}
+
 /// Retry: a run that failed at implement (the session's answer changed
 /// nothing) shows as failed in another session's Pipelines view, whose Retry
 /// goes to the hosting session. The implementing session is asked to carry
