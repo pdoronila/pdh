@@ -1,18 +1,27 @@
 //! A repo's `.pdh/project.toml` (ADR 0026): what has to pass before a task
-//! merges into it. Read from the trusted main checkout, never the task's
-//! worktree, so a branch can't loosen its own gate.
+//! merges into it, and what runs in the main checkout after a merge. Read
+//! from the trusted main checkout, never the task's worktree, so a branch
+//! can't loosen its own gate.
 //!
 //! ```toml
 //! [checks]
 //! build = [["cargo", "build", "--workspace"]]
 //! test  = [["cargo", "nextest", "run", "--workspace"]]
 //! lint  = [["cargo", "clippy", "--workspace", "--", "-D", "warnings"]]
+//! eval  = [["just", "eval"]]  # the repo's own evals, after lint
 //! timeout_s = 1800          # per command
 //!
 //! [review]
 //! agent = "reviewer"        # name or path; default agents/factory/reviewer.toml
 //! profile = "coding"        # the reviewer session's profile
 //! block_on = "block"        # "block" (default) or "changes"
+//!
+//! [[deploy]]                 # after a merge, in the main checkout, in order
+//! name = "plugins"
+//! run = [["just", "plugins"]]
+//! paths = ["plugins/"]       # only when the merge changed a file under one (empty: always)
+//! notice = "Plugins rebuilt in {repo}"   # said when it ran; {repo} = the checkout
+//! timeout_s = 1800
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -32,6 +41,8 @@ pub const TIMEOUT_S: u64 = 1800;
 pub struct Project {
     pub checks: Option<Checks>,
     pub review: Option<Review>,
+    /// Steps run in the main checkout after a merge, in order.
+    pub deploy: Vec<DeployStep>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -40,6 +51,23 @@ pub struct Checks {
     pub build: Vec<Vec<String>>,
     pub test: Vec<Vec<String>>,
     pub lint: Vec<Vec<String>>,
+    /// The repo's own evals, run after lint.
+    pub eval: Vec<Vec<String>>,
+    pub timeout_s: Option<u64>,
+}
+
+/// One `[[deploy]]` step: commands run in the main checkout after a merge.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeployStep {
+    pub name: String,
+    pub run: Vec<Vec<String>>,
+    /// Path prefixes: the step runs only when the merge changed a file
+    /// under one (empty: always).
+    pub paths: Vec<String>,
+    /// Said when the step ran; `{repo}` is the checkout.
+    pub notice: Option<String>,
+    /// Per command (default [`TIMEOUT_S`]).
     pub timeout_s: Option<u64>,
 }
 
@@ -105,7 +133,7 @@ impl Checked {
     }
 }
 
-/// Runs the checks in `worktree`, build then test then lint, stopping at
+/// Runs the checks in `worktree`, build, test, lint, then eval, stopping at
 /// the first failure. `started` hears each check's name as it starts.
 pub async fn check(
     checks: &Checks,
@@ -124,6 +152,7 @@ pub async fn check(
         ("build", &checks.build),
         ("test", &checks.test),
         ("lint", &checks.lint),
+        ("eval", &checks.eval),
     ] {
         for command in commands {
             started(name);
@@ -141,6 +170,152 @@ pub async fn check(
         }
     }
     out
+}
+
+/// What a deploy did.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Deployed {
+    pub passed: bool,
+    /// The steps that ran (and passed), in order.
+    pub ran: Vec<String>,
+    /// The steps whose paths the merge did not touch.
+    pub skipped: Vec<String>,
+    pub results: Vec<CheckResult>,
+    /// The notices of the steps that ran.
+    pub notices: Vec<String>,
+}
+
+/// One deploy at a time in this daemon (two merges must not build in one
+/// checkout at once).
+static DEPLOYING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Whether `step` runs for a merge that changed `changed`.
+pub fn step_applies(step: &DeployStep, changed: &[String]) -> bool {
+    step.paths.is_empty()
+        || changed
+            .iter()
+            .any(|f| step.paths.iter().any(|p| f.starts_with(p.as_str())))
+}
+
+/// The files that changed between two commits in `repo` (none when git
+/// can't say).
+pub fn changed_between(repo: &Path, before: &str, after: &str) -> Vec<String> {
+    crate::git::git(repo, &["diff", "--name-only", before, after])
+        .map(|out| {
+            out.lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Runs the deploy steps that apply to `changed` in `repo`, in order,
+/// stopping at the first failure.
+pub async fn deploy(
+    steps: &[DeployStep],
+    repo: &Path,
+    changed: &[String],
+    sink: Sink<'_>,
+) -> Deployed {
+    let _one = DEPLOYING.lock().await;
+    let env = [("CARGO_TARGET_DIR", None), ("CARGO_BUILD_BUILD_DIR", None)];
+    let mut out = Deployed {
+        passed: true,
+        ..Deployed::default()
+    };
+    for step in steps {
+        if !step_applies(step, changed) {
+            out.skipped.push(step.name.clone());
+            continue;
+        }
+        let timeout = Duration::from_secs(step.timeout_s.unwrap_or(TIMEOUT_S));
+        for command in &step.run {
+            let ran = run(command, repo, &env, timeout, sink).await;
+            out.results.push(CheckResult {
+                name: step.name.clone(),
+                command: command.clone(),
+                passed: ran.ok,
+                output: tail(&ran.output, 4000),
+            });
+            if !ran.ok {
+                out.passed = false;
+                return out;
+            }
+        }
+        out.ran.push(step.name.clone());
+        if let Some(notice) = &step.notice {
+            out.notices
+                .push(notice.replace("{repo}", &repo.display().to_string()));
+        }
+    }
+    out
+}
+
+/// A task's note after a deploy.
+pub fn deploy_note(d: &Deployed) -> String {
+    if !d.passed {
+        let (name, output) = d
+            .results
+            .last()
+            .map(|r| (r.name.as_str(), tail(&r.output, 300)))
+            .unwrap_or_default();
+        return format!("merged; deploy failed at {name}: {output}");
+    }
+    if d.ran.is_empty() {
+        return "merged".to_owned();
+    }
+    let mut note = format!("merged; deployed: {}", d.ran.join(", "));
+    if !d.notices.is_empty() {
+        note.push(' ');
+        note.push_str(&d.notices.join(" "));
+    }
+    note
+}
+
+/// Starts `repo`'s deploy steps for a merge from `before` to `after` in
+/// the background (events `project.deploy.started`/`.finished`; `done`
+/// hears the outcome). `None` when no step applies; else what it said.
+pub fn spawn_deploy(
+    ctx: &pdh_kernel::Context,
+    repo: PathBuf,
+    before: String,
+    after: String,
+    source: Value,
+    done: impl FnOnce(&Deployed) + Send + 'static,
+) -> Option<String> {
+    let steps = Project::load(&repo).ok().flatten()?.deploy;
+    if steps.is_empty() {
+        return None;
+    }
+    let changed = changed_between(&repo, &before, &after);
+    let applying: Vec<String> = steps
+        .iter()
+        .filter(|s| step_applies(s, &changed))
+        .map(|s| s.name.clone())
+        .collect();
+    if applying.is_empty() {
+        return None;
+    }
+    let _ = ctx.emit(
+        "project.deploy.started",
+        json!({ "repo": repo, "before": before, "after": after, "steps": applying, "source": source }),
+    );
+    let ctx2 = ctx.clone();
+    let spawned = ctx.spawn(async move {
+        let d = deploy(&steps, &repo, &changed, &crate::runner::quiet).await;
+        let _ = ctx2.emit(
+            "project.deploy.finished",
+            json!({ "repo": repo, "after": after, "source": source, "passed": d.passed,
+                    "ran": d.ran, "skipped": d.skipped, "results": d.results, "notices": d.notices }),
+        );
+        done(&d);
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("the deploy could not start: {e}");
+        return None;
+    }
+    Some(format!("deploying in the background: {}", applying.join(", ")))
 }
 
 /// The built-in reviewer: `agents/factory/reviewer.toml` next to the
@@ -378,6 +553,7 @@ mod tests {
             build: vec![sh("echo built")],
             test: vec![sh("echo failing; exit 3")],
             lint: vec![sh("echo never")],
+            eval: vec![sh("echo never")],
             timeout_s: Some(5),
         };
         let names = std::sync::Mutex::new(Vec::new());
@@ -402,6 +578,106 @@ mod tests {
         };
         let out = check(&slow, dir.path(), &|_| {}, &crate::runner::quiet).await;
         assert!(!out.passed && out.results[0].output.contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn eval_checks_run_after_lint() {
+        let dir = tempfile::tempdir().unwrap();
+        let sh = |c: &str| vec!["sh".to_owned(), "-c".to_owned(), c.to_owned()];
+        let checks = Checks {
+            lint: vec![sh("true")],
+            eval: vec![sh("echo evaluated")],
+            ..Default::default()
+        };
+        let names = std::sync::Mutex::new(Vec::new());
+        let out = check(
+            &checks,
+            dir.path(),
+            &|n| names.lock().unwrap().push(n.to_owned()),
+            &crate::runner::quiet,
+        )
+        .await;
+        assert!(out.passed);
+        assert_eq!(*names.lock().unwrap(), ["lint", "eval"]);
+        assert!(out.results[1].output.contains("evaluated"));
+    }
+
+    #[test]
+    fn deploy_steps_load_and_apply_by_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".pdh")).unwrap();
+        std::fs::write(
+            dir.path().join(FILE),
+            "[[deploy]]\nname = \"plugins\"\nrun = [[\"just\", \"plugins\"]]\npaths = [\"plugins/\"]\n\n[[deploy]]\nname = \"always\"\nnotice = \"hi\"\n",
+        )
+        .unwrap();
+        let p = Project::load(dir.path()).unwrap().unwrap();
+        assert_eq!(p.deploy.len(), 2);
+        let (plugins, always) = (&p.deploy[0], &p.deploy[1]);
+        assert!(step_applies(plugins, &["plugins/x/src/lib.rs".to_owned()]));
+        assert!(!step_applies(plugins, &["crates/a.rs".to_owned()]));
+        assert!(step_applies(always, &["crates/a.rs".to_owned()]));
+        assert!(step_applies(always, &[]));
+        std::fs::write(dir.path().join(FILE), "[[deploy]]\nnmae = \"x\"\n").unwrap();
+        assert!(Project::load(dir.path()).is_err(), "a typo is an error");
+    }
+
+    #[tokio::test]
+    async fn deploy_runs_in_order_skips_and_stops_at_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let sh = |c: &str| vec!["sh".to_owned(), "-c".to_owned(), c.to_owned()];
+        let step = |name: &str, run: Vec<Vec<String>>| DeployStep {
+            name: name.to_owned(),
+            run,
+            ..Default::default()
+        };
+        let steps = [
+            DeployStep {
+                notice: Some("a in {repo}".to_owned()),
+                ..step("a", vec![sh("echo a")])
+            },
+            DeployStep {
+                paths: vec!["nope/".to_owned()],
+                ..step("b", vec![sh("echo b")])
+            },
+            step("c", vec![sh("echo broke; exit 2")]),
+            step("d", vec![sh("echo never")]),
+        ];
+        let d = deploy(&steps, dir.path(), &["src/x".to_owned()], &crate::runner::quiet).await;
+        assert!(!d.passed);
+        assert_eq!(d.ran, ["a"]);
+        assert_eq!(d.skipped, ["b"]);
+        let names: Vec<_> = d.results.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["a", "c"]);
+        assert!(d.notices[0].contains(&dir.path().display().to_string()));
+        assert!(deploy_note(&d).starts_with("merged; deploy failed at c"));
+        assert!(deploy_note(&d).contains("broke"));
+
+        let only = [DeployStep {
+            notice: Some("restart it".to_owned()),
+            ..step("notice", vec![])
+        }];
+        let d = deploy(&only, dir.path(), &[], &crate::runner::quiet).await;
+        assert!(d.passed && d.results.is_empty());
+        assert_eq!(d.ran, ["notice"]);
+        assert_eq!(d.notices, ["restart it"]);
+        assert_eq!(deploy_note(&d), "merged; deployed: notice restart it");
+        let none = deploy(&[], dir.path(), &[], &crate::runner::quiet).await;
+        assert_eq!(deploy_note(&none), "merged");
+    }
+
+    #[test]
+    fn pdh_project_file_parses() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let p = Project::load(&root).unwrap().unwrap();
+        assert!(p.checks.is_some() && p.review.is_some());
+        assert!(!p.deploy.is_empty(), "PDH deploys after a merge");
+        for step in &p.deploy {
+            assert!(!step.name.is_empty());
+            for prefix in &step.paths {
+                assert!(root.join(prefix).exists(), "{}: {prefix} exists", step.name);
+            }
+        }
     }
 
     #[test]

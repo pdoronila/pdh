@@ -561,6 +561,7 @@ impl Service {
         let repo = &self.config.repo;
         let into = git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])?;
         merge_blocker(repo, &into, &commit)?;
+        let before = git(repo, &["rev-parse", "HEAD"])?;
         git(repo, &["merge", "--ff-only", "-q", &commit])?;
         // The task list removes the worktree once it sees the merge; a
         // self.upgrade of it afterwards goes by this record.
@@ -573,7 +574,16 @@ impl Service {
             json!({ "commit": commit, "into": into }),
             cause,
         );
-        Ok(json!({ "merged": commit, "into": into }))
+        // The repo's [[deploy]] steps the merge touched, in the background.
+        let deploying = crate::project::spawn_deploy(
+            &self.ctx,
+            repo.clone(),
+            before,
+            commit.clone(),
+            json!({ "self.merge": commit }),
+            |_| {},
+        );
+        Ok(json!({ "merged": commit, "into": into, "deploy": deploying }))
     }
 
     fn upgrade(&self, input: &Value, cause: Option<u64>) -> Outcome {
@@ -1006,7 +1016,7 @@ fn specs() -> Value {
     json!([
         { "name": "self.check", "description": "Run PDH's tests in a worktree (its HEAD, committed). Returns pass/fail, the scope and the end of each command's output. self.check is cached and scoped: it tests the crates the commit changed and their reverse dependencies, and reuses the recorded result for the same commit; fresh: true reruns, scope: \"workspace\" runs everything.", "input_schema": check },
         { "name": "self.eval", "description": "Build the worktree's HEAD and run the eval suite with that build against the trusted baseline (the eval gate). A pass is required before self.merge or self.upgrade.", "input_schema": wt },
-        { "name": "self.merge", "description": "Fast-forward the main checkout's branch to the worktree's HEAD. Uncommitted work in the main checkout is kept unless it touches the same files. Needs a passing self.eval for that commit; a human must approve.", "input_schema": wt, "requires_approval": true },
+        { "name": "self.merge", "description": "Fast-forward the main checkout's branch to the worktree's HEAD. Uncommitted work in the main checkout is kept unless it touches the same files. Needs a passing self.eval for that commit; a human must approve. Afterwards the repo's .pdh/project.toml [[deploy]] steps the merge touched run in the main checkout in the background (`deploy` says which).", "input_schema": wt, "requires_approval": true },
         { "name": "self.upgrade", "description": "Hand the running daemon over to the worktree's evaluated build when this turn ends; every session, this one included, resumes there with its history. Needs a passing self.eval; a human must approve.", "input_schema": wt, "requires_approval": true },
     ])
 }

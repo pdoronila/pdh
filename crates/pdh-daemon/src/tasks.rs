@@ -16,11 +16,14 @@
 //!     regression blocks the merge.
 //!   - **The software factory** (`config = { factory = true }`, the
 //!     `factory` patch, ADR 0026): a repo with `.pdh/project.toml` runs its
-//!     checks (build, test, lint) in the task's worktree, then the eval gate
+//!     checks (build, test, lint, eval) in the task's worktree, then the eval gate
 //!     if it has one, then a reviewer session (`sessions@1`) that answers
 //!     approve, changes or block. Any failure stops the merge with the
 //!     reason. **Check** runs the same without merging.
-//!   - **After a merge,** the worktree and the branch are removed.
+//!   - **After a merge,** the worktree and the branch are removed, and the
+//!     repo's `[[deploy]]` steps whose paths the merge touched run in the
+//!     main checkout in the background (`project.deploy.started` /
+//!     `.finished`); the task's note says how the deploy went.
 //!   - **Discard** asks once, then force-removes both.
 //! - **Store:** tasks are global, one file each in `$PDH_HOME/tasks/`.
 //!   - **Writes:** every write also logs `task.changed {id, status, title}`
@@ -2194,6 +2197,10 @@ impl Shared {
     async fn merge_now(self: &Arc<Self>, id: &str, mut task: Task) -> Result<String, String> {
         // The merge owns the task from here: a redraw meanwhile (which marks
         // tasks merged by other means) leaves a merging task alone.
+        let before = task
+            .repo
+            .as_deref()
+            .and_then(|repo| git(repo, &["rev-parse", "HEAD"]).ok());
         task.status = Status::Merging;
         task.note = Some("merging…".into());
         self.put(&mut task)?;
@@ -2205,6 +2212,7 @@ impl Shared {
         };
         match outcome {
             Ok(result) => {
+                let fresh = matches!(result, Merged::Merged { .. });
                 let said = match &result {
                     Merged::Merged {
                         commit,
@@ -2225,8 +2233,21 @@ impl Shared {
                 if let Err(error) = remove(&task, &self.home, false) {
                     task.note = Some(format!("merged; cleaning up failed: {error}"));
                 }
+                let deploying = if fresh {
+                    self.deploy_after(id, &task, before)
+                } else {
+                    None
+                };
+                if let Some(deploying) = &deploying
+                    && task.note.is_none()
+                {
+                    task.note = Some(format!("merged; {deploying}"));
+                }
                 self.put(&mut task)?;
-                Ok(said)
+                Ok(match deploying {
+                    Some(deploying) => format!("{said}; {deploying}"),
+                    None => said,
+                })
             }
             Err(MergeError::Conflicts(files)) => {
                 task.status = Status::Done;
@@ -2245,6 +2266,32 @@ impl Shared {
                 Err(why)
             }
         }
+    }
+
+    /// Starts the repo's deploy steps for the merge just made (from
+    /// `before` to the checkout's HEAD); when they end, the task's note
+    /// says how it went. `None` when nothing deploys.
+    fn deploy_after(
+        self: &Arc<Self>,
+        id: &str,
+        task: &Task,
+        before: Option<String>,
+    ) -> Option<String> {
+        let repo = task.repo.clone()?;
+        let before = before?;
+        let after = git(&repo, &["rev-parse", "HEAD"]).ok()?;
+        let me = Arc::clone(self);
+        let id = id.to_owned();
+        let source = json!({ "task": id });
+        crate::project::spawn_deploy(&self.ctx, repo, before, after, source, move |d| {
+            let Some(mut task) = me.store.get(&id) else {
+                return;
+            };
+            task.note = Some(crate::project::deploy_note(d));
+            if let Err(error) = me.put(&mut task) {
+                tracing::warn!(%error, "tasks: could not record the deploy");
+            }
+        })
     }
 
     fn discard(&self, task: &mut Task) -> Result<(), String> {

@@ -57,3 +57,25 @@ Status: accepted (2026-11-23). Phase 1 of `ROADMAP.md`.
   - streaming check output into the GUI (it goes to the log file and the note);
   - a capability gate on `sessions@1`;
   - running review and checks in parallel.
+
+## Addendum (2026-12-06): eval checks and deploy steps
+
+- **`[checks] eval`** runs after lint, in the task's worktree, like the
+  other checks: a repo's own evals, separate from PDH's eval gate.
+- **`[[deploy]]` steps** run after a merge (`task.merge`, the Tasks page's
+  Merge, `self.merge`) in the main checkout, in order: `name`, `run`
+  (commands), `paths` (prefixes; the step runs only when the merge changed a
+  file under one, empty: always), `notice` (said when it ran, `{repo}` = the
+  checkout) and `timeout_s`. They run in the background, one deploy at a
+  time per daemon, and stop at the first failure. The merge is done either
+  way: a failed deploy doesn't undo it, it is reported.
+- **Events:** `project.deploy.started {repo, before, after, steps, source}`
+  and `project.deploy.finished {repo, after, source, passed, ran, skipped,
+  results, notices}`. A task's note says how it went (`merged; deployed:
+  …` or `merged; deploy failed at <step>: …`); `self.merge` answers with
+  `deploy` (what started, or null).
+- **Trust:** like the checks, the steps come from the main checkout's
+  `.pdh/project.toml`, after the merge, which a human approved.
+- PDH's own file rebuilds the plugins (`just plugins`) when plugins or the
+  WIT changed, and builds pdh, the GUI and the TUI when crates or clients
+  changed; the running daemon is not replaced (restart it or self.upgrade).
