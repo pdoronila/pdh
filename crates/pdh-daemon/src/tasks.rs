@@ -1847,7 +1847,13 @@ impl Shared {
         if !task.mergeable() {
             return Err(not_ready(&task, "check"));
         }
-        self.check_task(task, which).await
+        let mut guard = Unstick::arm(self, id, "check");
+        let out = self.check_task(task, which).await;
+        guard.disarm();
+        if let Err(why) = &out {
+            self.stopped(id, why.clone());
+        }
+        out
     }
 
     /// [`Self::check`] on a task already found mergeable (the button marks
@@ -2091,7 +2097,13 @@ impl Shared {
         if !task.mergeable() {
             return Err(not_ready(&task, "merge"));
         }
-        self.merge_task(task).await
+        let mut guard = Unstick::arm(self, id, "merge");
+        let out = self.merge_task(task).await;
+        guard.disarm();
+        if let Err(why) = &out {
+            self.stopped(id, why.clone());
+        }
+        out
     }
 
     /// [`Self::merge`] on a task already found mergeable.
@@ -2294,6 +2306,47 @@ impl Shared {
             task.branch.clone().unwrap_or_default(),
             task.conflicts.join(", ")
         )
+    }
+}
+
+/// Puts a task back to Done (with a note) if a `task.merge` or `task.check`
+/// is dropped mid-await (the turn was cancelled) while the task is still
+/// Merging, so later merges are not refused as "already being merged".
+/// Armed by [`Unstick::arm`]; [`Unstick::disarm`] once the work returned.
+struct Unstick {
+    shared: Arc<Shared>,
+    id: String,
+    /// `merge` or `check`, for the note.
+    what: &'static str,
+    armed: bool,
+}
+
+impl Unstick {
+    fn arm(shared: &Arc<Shared>, id: &str, what: &'static str) -> Self {
+        Self {
+            shared: Arc::clone(shared),
+            id: id.to_owned(),
+            what,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Unstick {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared.stopped(
+                &self.id,
+                format!(
+                    "the {} was cancelled before it finished: Merge or Check to start again",
+                    self.what
+                ),
+            );
+        }
     }
 }
 
@@ -3442,5 +3495,76 @@ mod tests {
         assert!(store.put(&mut bad).is_err());
         assert_eq!(branch_id("pdh/sub-ab12"), Some("sub-ab12".into()));
         assert_eq!(branch_id("feature/x"), None);
+    }
+
+    /// A plugin that only keeps its context, to build a [`Shared`].
+    struct Grab {
+        manifest: Manifest,
+        ctx: std::sync::OnceLock<Context>,
+    }
+
+    impl Plugin for Grab {
+        fn manifest(&self) -> &Manifest {
+            &self.manifest
+        }
+        fn apply(&self, ctx: &Context) -> Result<(), BoxError> {
+            let _ = self.ctx.set(ctx.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_merge_or_check_does_not_leave_the_task_merging() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = pdh_kernel::KernelBuilder::new(dir.path().join("s.jsonl"))
+            .start()
+            .unwrap();
+        let grab = Arc::new(Grab {
+            manifest: Manifest::new("test.grab", "0"),
+            ctx: std::sync::OnceLock::new(),
+        });
+        kernel
+            .mount(Arc::clone(&grab) as Arc<dyn Plugin>)
+            .await
+            .unwrap();
+        let home = dir.path().join("home");
+        let shared = Arc::new(Shared {
+            ctx: grab.ctx.get().unwrap().clone(),
+            store: Store::new(&home),
+            session: "s1".into(),
+            workspace: dir.path().to_path_buf(),
+            home,
+            factory: false,
+            global: false,
+            last: Mutex::new(String::new()),
+            orchestrator: None,
+            forms: Mutex::new(Forms::new()),
+            proposals: Mutex::new((0, 0)),
+            turns: std::sync::atomic::AtomicU64::new(0),
+        });
+        let merging = || {
+            let mut t = Task {
+                id: "t-stuck".into(),
+                title: "x".into(),
+                status: Status::Merging,
+                branch: Some("pdh/sub-stuck".into()),
+                files: vec!["a.rs".into()],
+                ..Task::default()
+            };
+            shared.store.put(&mut t).unwrap();
+        };
+        // Dropped while armed (the turn was cancelled): back to Done.
+        merging();
+        drop(Unstick::arm(&shared, "t-stuck", "merge"));
+        let t = shared.store.get("t-stuck").unwrap();
+        assert_eq!(t.status, Status::Done);
+        assert!(t.note.as_deref().unwrap().contains("merge was cancelled"));
+        assert!(t.mergeable(), "Merge is offered again");
+        // Disarmed (the work returned): left alone.
+        merging();
+        let mut guard = Unstick::arm(&shared, "t-stuck", "check");
+        guard.disarm();
+        drop(guard);
+        assert_eq!(shared.store.get("t-stuck").unwrap().status, Status::Merging);
     }
 }
