@@ -1609,7 +1609,7 @@ fn a_failed_batch_leaves_unsent_messages_pending() {
     let status = crate::batch_failed_status(&mut app, ID, "boom");
     assert_eq!(
         status,
-        "submit failed: boom; 1 held message returned to the composer"
+        "submit failed: boom; 1 held message returned to the composer (the first may have been delivered)"
     );
     assert!(app.pending_submits.is_empty());
     assert_eq!(app.composer.text(), "two");
@@ -1621,18 +1621,28 @@ fn after_a_failed_background_batch_a_new_message_cannot_overtake_the_held_ones()
     app.attach_started("bg");
     app.submit("bg".into(), "one".into(), vec![], None);
     app.submit("bg".into(), "two".into(), vec![], None);
+    app.submit("bg".into(), "three".into(), vec![], None);
     assert_eq!(app.attach_answered("bg").len(), 1);
+    // "one" went out; the call for "two" failed.
     assert!(app.batch_outcome("bg", 1, 1));
     let status = crate::batch_failed_status(&mut app, "bg", "boom");
+    // "two" may have reached the daemon: let go, never sent again.
+    assert!(
+        status.contains("1 message for bg may have been delivered (not sent again)"),
+        "{status}"
+    );
     assert!(status.contains("1 held message not sent for"), "{status}");
-    assert_eq!(held_texts(&app), ["two"]);
+    assert_eq!(held_texts(&app), ["three"]);
     // The next message to it goes out behind the held one, in one batch.
     assert_eq!(
-        app.submit("bg".into(), "three".into(), vec![], None),
+        app.submit("bg".into(), "four".into(), vec![], None),
         vec![Action::SubmitHeld {
             session: "bg".into(),
             batch_id: 2,
-            messages: vec![("two".into(), vec![], None), ("three".into(), vec![], None)],
+            messages: vec![
+                ("three".into(), vec![], None),
+                ("four".into(), vec![], None)
+            ],
         }]
     );
     assert!(app.batch_outcome("bg", 2, 2));
@@ -1658,8 +1668,16 @@ fn a_reconnect_mid_batch_never_sends_the_batch_again() {
             messages: vec![("three".into(), vec![], None)],
         }]
     );
-    // The old batch's late result is dropped.
-    assert!(!app.batch_outcome(ID, 1, 2));
+    // The old batch's late result is not the live batch's.
+    assert!(!app.batch_outcome(ID, 1, 1));
+    // It failed after "one": "two" may have been delivered, so it comes
+    // back to the composer and is never held or sent again.
+    let status = app.orphan_result(1, Some(1)).unwrap();
+    assert!(status.contains("may have been delivered"), "{status}");
+    assert_eq!(app.composer.text(), "two");
+    assert_eq!(held_texts(&app), ["three"]);
+    assert!(app.batch_outcome(ID, 2, 1));
+    assert!(app.pending_submits.is_empty());
 }
 
 #[test]
@@ -1667,14 +1685,20 @@ fn a_batch_let_go_by_a_reconnect_gives_back_what_it_did_not_send() {
     let mut app = app_with_a_batch();
     app.clear_opening_state();
     assert!(app.pending_submits.is_empty());
-    // The old task failed after sending "one": "two" comes back.
+    // The old task's call for "two" failed after "one" went out: "two"
+    // may have been delivered, so it comes back to the composer.
     let status = app.orphan_result(1, Some(1)).unwrap();
-    assert!(status.contains("returned to the composer"), "{status}");
+    assert_eq!(
+        status,
+        "1 message may have been delivered before the reconnect (not sent again): returned to the composer"
+    );
     assert_eq!(app.composer.text(), "two");
+    assert!(app.pending_submits.is_empty());
     // Reported once only.
     assert_eq!(app.orphan_result(1, Some(1)), None);
 
-    // A background session's unsent tail is held again, ahead of the rest.
+    // A background session's tail, from the failed call on, is named and
+    // never held again: only what the old batch never carried is held.
     let mut app = app_with(&[]);
     app.attach_started("bg");
     app.submit("bg".into(), "one".into(), vec![], None);
@@ -1683,12 +1707,12 @@ fn a_batch_let_go_by_a_reconnect_gives_back_what_it_did_not_send() {
     app.submit("bg".into(), "three".into(), vec![], None);
     app.clear_opening_state();
     assert_eq!(held_texts(&app), ["three"]);
-    assert!(
-        app.orphan_result(1, Some(0))
-            .unwrap()
-            .contains("held again")
+    assert_eq!(
+        app.orphan_result(1, Some(0)).unwrap(),
+        "2 messages for bg may have been delivered before the reconnect: not sent again"
     );
-    assert_eq!(held_texts(&app), ["one", "two", "three"]);
+    assert_eq!(held_texts(&app), ["three"]);
+    assert!(app.composer.is_empty());
 
     // A batch that finished sends nothing back.
     let mut app = app_with_a_batch();
@@ -1706,6 +1730,8 @@ fn a_stale_batch_result_is_dropped() {
     assert_eq!(app.clear_opening_state().len(), 1);
     assert!(app.batch_in_flight.is_empty() && app.batch_id_for.is_empty());
     assert!(app.attach_fails.is_empty() && app.attach_retry_at.is_empty());
+    // ...but it is remembered for the reconnect notice.
+    assert!(app.backed_off.contains("gone"));
     assert!(!app.batch_outcome(ID, 1, 2));
     // Handed to the old connection: let go, never sent again.
     assert!(held_texts(&app).is_empty());
@@ -1767,4 +1793,195 @@ fn settling_an_open_updates_attaching_attached_and_the_backoff() {
             messages: vec![("hi".into(), vec![], None)],
         }]
     );
+}
+
+/// Adds a session `id` in `state` to the app's session list.
+fn add_session(app: &mut App, id: &str, state: proto::SessionState) {
+    let mut info = app.sessions[0].clone();
+    info.session_id = id.into();
+    info.state = state;
+    app.sessions.push(info);
+}
+
+#[test]
+fn a_backoff_cleared_by_a_reconnect_is_still_named_backing_off() {
+    use std::collections::BTreeSet;
+    use std::time::Instant;
+    let mut app = app_with(&[]);
+    app.pending_submits
+        .push(("gated".into(), "m".into(), vec![], None));
+    app.attach_failed("gated", "boom");
+    app.clear_opening_state();
+    // The gate itself is gone: the new connection may reopen it now.
+    assert_eq!(app.gated_till("gated", Instant::now()), None);
+    let none = BTreeSet::new();
+    assert_eq!(
+        app.held_not_reopening(&none, &none, Instant::now()),
+        vec![("gated".to_owned(), 1, "backing off")]
+    );
+    // Attached again: no longer backing off.
+    app.attach_succeeded("gated");
+    assert!(app.backed_off.is_empty());
+    assert_eq!(
+        app.held_not_reopening(&none, &none, Instant::now()),
+        vec![("gated".to_owned(), 1, "stopped")]
+    );
+}
+
+#[test]
+fn reopen_held_batches_sends_only_for_attached_live_sessions() {
+    use std::collections::BTreeSet;
+    use std::time::Instant;
+    let mut app = app_with(&[]);
+    for (id, state) in [
+        ("live", proto::SessionState::Idle),
+        ("opening", proto::SessionState::Idle),
+        ("gated", proto::SessionState::Idle),
+        ("stopped", proto::SessionState::Stopped),
+    ] {
+        add_session(&mut app, id, state);
+    }
+    for (s, t) in [
+        ("live", "a"),
+        ("opening", "o"),
+        ("gated", "g"),
+        ("live", "b"),
+        ("stopped", "s"),
+        ("missing", "m"),
+    ] {
+        app.pending_submits.push((s.into(), t.into(), vec![], None));
+    }
+    app.attach_started("opening");
+    app.attach_failed("gated", "boom");
+    let attached: BTreeSet<String> = ["live", "gated", "stopped", "missing"]
+        .map(str::to_owned)
+        .into();
+    let none = BTreeSet::new();
+    assert_eq!(
+        app.reopen_held_batches(&attached, &none, Instant::now()),
+        vec![Action::SubmitHeld {
+            session: "live".into(),
+            batch_id: 1,
+            messages: vec![("a".into(), vec![], None), ("b".into(), vec![], None)],
+        }]
+    );
+    assert!(app.batch_in_flight.contains("live"));
+    // Its batch is in flight: not sent twice.
+    assert!(
+        app.reopen_held_batches(&attached, &none, Instant::now())
+            .is_empty()
+    );
+    // The others keep their messages.
+    assert_eq!(held_texts(&app), ["a", "o", "g", "b", "s", "m"]);
+    // A session still attaching waits for its attach to answer.
+    let attaching: BTreeSet<String> = ["live".to_owned()].into();
+    app.advance_batch("live", 0);
+    assert!(
+        app.reopen_held_batches(&attached, &attaching, Instant::now())
+            .is_empty()
+    );
+}
+
+/// The reconnect sequence as the main loop runs it on `Connected`:
+/// clear_opening_state, refresh (opens what is live), reopen_held_batches,
+/// reconnect_notices; then the attach answers and the old batch reports.
+#[test]
+fn the_reconnect_sequence_end_to_end() {
+    use std::collections::BTreeSet;
+    use std::time::Instant;
+    let bg = "01c00000-0000-7000-8000-0000000000bb";
+    let st = "01c00000-0000-7000-8000-0000000000cc";
+    let gt = "01c00000-0000-7000-8000-0000000000dd";
+    // The current session has batch 1 (one, two) in flight and "three"
+    // typed behind it.
+    let mut app = app_with_a_batch();
+    typed(&mut app, "three");
+    add_session(&mut app, bg, proto::SessionState::Idle);
+    add_session(&mut app, st, proto::SessionState::Stopped);
+    add_session(&mut app, gt, proto::SessionState::Stopped);
+    // A background session attached with a message left held by an
+    // earlier failure; a stopped one; one backed off by a failed attach.
+    app.pending_submits
+        .push((bg.into(), "x".into(), vec![], None));
+    app.pending_submits
+        .push((st.into(), "s".into(), vec![], None));
+    app.pending_submits
+        .push((gt.into(), "g".into(), vec![], None));
+    app.attach_failed(gt, "boom");
+
+    // Connected.
+    let notices = app.clear_opening_state();
+    assert_eq!(
+        notices,
+        vec![format!(
+            "2 messages for {} may not have been sent (the connection dropped while sending)",
+            crate::app::short(ID)
+        )]
+    );
+    assert_eq!(held_texts(&app), ["three", "x", "s", "g"]);
+    // refresh: the current session is opening again; bg is already
+    // attached on the new connection (stopped sessions are not opened).
+    app.attach_started(ID);
+    let attached: BTreeSet<String> = [bg.to_owned()].into();
+    let attaching = BTreeSet::new();
+    let now = Instant::now();
+    assert_eq!(
+        app.reopen_held_batches(&attached, &attaching, now),
+        vec![Action::SubmitHeld {
+            session: bg.into(),
+            batch_id: 2,
+            messages: vec![("x".into(), vec![], None)],
+        }]
+    );
+    let notices = app.reconnect_notices(&attached, &attaching, now);
+    assert_eq!(
+        notices,
+        vec![
+            format!(
+                "not sent: 1 message for {} (stopped)",
+                crate::app::short(st)
+            ),
+            format!(
+                "not sent: 1 message for {} (backing off)",
+                crate::app::short(gt)
+            ),
+        ]
+    );
+    // The current session attaches: only "three" goes out.
+    assert_eq!(
+        app.attach_answered(ID),
+        vec![Action::SubmitHeld {
+            session: ID.into(),
+            batch_id: 3,
+            messages: vec![("three".into(), vec![], None)],
+        }]
+    );
+    // The old batch reports late: "one" went out, "two" failed. "two"
+    // comes back to the composer and is never sent again.
+    assert!(!app.batch_outcome(ID, 1, 1));
+    let status = app.orphan_result(1, Some(1)).unwrap();
+    assert!(status.contains("returned to the composer"), "{status}");
+    assert_eq!(app.composer.text(), "two");
+    assert!(app.batch_outcome(ID, 3, 1));
+    assert!(app.batch_outcome(bg, 2, 1));
+    assert_eq!(held_texts(&app), ["s", "g"]);
+
+    // The current session not reopening (stopped): its held messages go
+    // back to the composer.
+    let mut app = app_with(&[]);
+    app.sessions[0].state = proto::SessionState::Stopped;
+    app.pending_submits
+        .push((ID.into(), "mine".into(), vec![], None));
+    app.clear_opening_state();
+    let none = BTreeSet::new();
+    assert!(
+        app.reopen_held_batches(&none, &none, Instant::now())
+            .is_empty()
+    );
+    assert_eq!(
+        app.reconnect_notices(&none, &none, Instant::now()),
+        vec!["returned 1 held message to the composer".to_owned()]
+    );
+    assert_eq!(app.composer.text(), "mine");
+    assert!(app.pending_submits.is_empty());
 }

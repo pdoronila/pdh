@@ -166,13 +166,21 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint)
                         // does not delay them.
                         let mut notices = app.clear_opening_state();
                         refresh(&mut conn, app, &result_tx).await;
-                        // Messages held for a session this connection does
-                        // not reopen get a word instead of waiting silently.
+                        // Messages held for a session already attached go
+                        // out now (no attach will answer for it); those for
+                        // a session this connection does not reopen get a
+                        // word instead of waiting silently.
+                        let mut resend = Vec::new();
                         if let Some(c) = conn.as_ref() {
-                            notices.extend(app.reconnect_notices(&c.attached, &c.attaching, Instant::now()));
+                            let now = Instant::now();
+                            resend = app.reopen_held_batches(&c.attached, &c.attaching, now);
+                            notices.extend(app.reconnect_notices(&c.attached, &c.attaching, now));
                             if !notices.is_empty() {
                                 app.status = format!("connected to daemon {version}; {}", notices.join("; "));
                             }
+                        }
+                        for action in resend {
+                            perform(app, &mut conn, action, &result_tx).await;
                         }
                     }
                     Some(Outcome::ConnectFailed(e)) => {
@@ -230,7 +238,7 @@ enum Outcome {
         sent: usize,
     },
     /// A `SubmitHeld` batch stopped at a failure after `sent` messages;
-    /// the rest stay held.
+    /// the failed one may have been delivered (see `batch_failed_status`).
     BatchFailed {
         session: String,
         batch_id: u64,
@@ -1024,25 +1032,42 @@ fn fail_attach(attaching: &mut BTreeSet<String>, app: &mut App, id: &str, error:
     app.attach_failed(id, error);
 }
 
-/// After a failed batch: the current session's unsent messages go back
-/// into the composer; another session's stay held and go out, in order,
-/// ahead of the next message to it. Returns the status line.
+/// After a failed batch (its sent messages already removed): the first
+/// held message is the one whose call failed, and it may have reached the
+/// daemon (a dropped connection fails a call that was delivered), so it is
+/// never sent again. The current session's messages, that one included,
+/// go back into the composer; another session's failed one is let go and
+/// named, and the rest stay held and go out, in order, ahead of the next
+/// message to it (or once it is attached again after a reconnect).
+/// Returns the status line.
 fn batch_failed_status(app: &mut App, session: &str, error: &str) -> String {
+    if app.current.as_deref() == Some(session) {
+        let n = app.return_held_to_composer(session);
+        let what = if n == 1 { "message" } else { "messages" };
+        return format!(
+            "submit failed: {error}; {n} held {what} returned to the composer (the first may have been delivered)"
+        );
+    }
+    let mut status = format!("submit failed: {error}");
+    if app.let_go_first_held(session) {
+        status.push_str(&format!(
+            "; 1 message for {} may have been delivered (not sent again)",
+            app::short(session)
+        ));
+    }
     let left = app
         .pending_submits
         .iter()
         .filter(|(s, ..)| s == session)
         .count();
-    let what = if left == 1 { "message" } else { "messages" };
-    if app.current.as_deref() == Some(session) {
-        let n = app.return_held_to_composer(session);
-        let what = if n == 1 { "message" } else { "messages" };
-        return format!("submit failed: {error}; {n} held {what} returned to the composer");
+    if left > 0 {
+        let what = if left == 1 { "message" } else { "messages" };
+        status.push_str(&format!(
+            "; {left} held {what} not sent for {} (they go before the next message to it)",
+            app::short(session)
+        ));
     }
-    format!(
-        "submit failed: {error}; {left} held {what} not sent for {} (they go before the next message to it)",
-        app::short(session)
-    )
+    status
 }
 
 /// Applies a background result; returns the actions it leads to (a

@@ -406,9 +406,15 @@ pub struct App {
     /// first that many of its `pending_submits` entries).
     pub batch_len: BTreeMap<String, usize>,
     /// Batches let go by a reconnect while in flight, by batch id: their
-    /// session and messages. Never sent again; when the old task's result
-    /// arrives, the messages it did not send are given back.
+    /// session and messages. Never sent again, not even in part: when the
+    /// old task's result arrives, the messages from the one whose call
+    /// failed onward may have been delivered, so they go back to the
+    /// composer (current session) or are named (another session).
     pub orphan_batches: BTreeMap<u64, (String, Vec<HeldMessage>)>,
+    /// Sessions that were backed off when the last reconnect cleared the
+    /// backoff: [`App::held_not_reopening`] still says "backing off" for
+    /// them. A successful attach removes a session.
+    pub backed_off: BTreeSet<String>,
     /// Counter for batch ids.
     pub batch_seq: u64,
     /// Consecutive attach failures per session (backoff, see `backoff_delay`).
@@ -462,6 +468,7 @@ impl App {
             batch_id_for: BTreeMap::new(),
             batch_len: BTreeMap::new(),
             orphan_batches: BTreeMap::new(),
+            backed_off: BTreeSet::new(),
             batch_seq: 0,
             attach_fails: BTreeMap::new(),
             attach_retry_at: BTreeMap::new(),
@@ -771,46 +778,47 @@ impl App {
     }
 
     /// The result of a batch a reconnect let go (`failed_after`: `Some(sent)`
-    /// when it stopped at a failure, `None` when all went out). The messages
-    /// it never sent come back: into the composer for the current session,
-    /// else held for the session again. Returns the status line, if any.
+    /// when it stopped at a failure after `sent` successful calls, `None`
+    /// when all went out). The message at index `sent` is the one whose
+    /// call failed on the dropped connection: it may have reached the
+    /// daemon, and so may anything the old task was still sending, so
+    /// everything from it onward is treated as possibly delivered and is
+    /// never held or sent again. The current session gets it back in the
+    /// composer (to resend by hand if it did not arrive); another session's
+    /// is named in the returned status line.
     pub fn orphan_result(&mut self, batch_id: u64, failed_after: Option<usize>) -> Option<String> {
         let (session, msgs) = self.orphan_batches.remove(&batch_id)?;
         let sent = failed_after?;
-        let unsent: Vec<_> = msgs.into_iter().skip(sent).collect();
-        if unsent.is_empty() {
+        let tail: Vec<_> = msgs.into_iter().skip(sent).collect();
+        if tail.is_empty() {
             return None;
         }
-        let n = unsent.len();
+        let n = tail.len();
         let what = if n == 1 { "message" } else { "messages" };
         if self.current.as_deref() == Some(session.as_str()) {
-            let mut texts: Vec<String> = unsent.iter().map(|(t, ..)| t.clone()).collect();
-            if !self.composer.text().trim().is_empty() {
-                texts.push(self.composer.text().to_owned());
-            }
-            self.composer = TextInput::new(&texts.join("\n"));
-            for (_, images, _) in unsent {
-                self.images.extend(images);
-            }
-            self.focus = Focus::Composer;
+            self.give_back_to_composer(tail);
             return Some(format!(
-                "{n} {what} not sent before the reconnect: returned to the composer"
+                "{n} {what} may have been delivered before the reconnect (not sent again): returned to the composer"
             ));
         }
-        let held = unsent
-            .into_iter()
-            .map(|(text, images, when)| (session.clone(), text, images, when));
-        if self.batch_in_flight.contains(&session) {
-            // A batch is running from the front of the list: go behind it.
-            self.pending_submits.extend(held);
-        } else {
-            let rest = std::mem::take(&mut self.pending_submits);
-            self.pending_submits = held.chain(rest).collect();
-        }
         Some(format!(
-            "{n} {what} for {} not sent before the reconnect: held again",
+            "{n} {what} for {} may have been delivered before the reconnect: not sent again",
             short(&session)
         ))
+    }
+
+    /// Puts `msgs` into the composer, in order and ahead of what is typed
+    /// there, with their images.
+    fn give_back_to_composer(&mut self, msgs: Vec<HeldMessage>) {
+        let mut texts: Vec<String> = msgs.iter().map(|(t, ..)| t.clone()).collect();
+        if !self.composer.text().trim().is_empty() {
+            texts.push(self.composer.text().to_owned());
+        }
+        self.composer = TextInput::new(&texts.join("\n"));
+        for (_, images, _) in msgs {
+            self.images.extend(images);
+        }
+        self.focus = Focus::Composer;
     }
 
     /// The `attach_failed` composer path, factored out so the reconnect
@@ -820,20 +828,28 @@ impl App {
             .into_iter()
             .partition(|(s, ..)| s == session);
         self.pending_submits = rest;
-        if held.is_empty() {
-            return 0;
-        }
-        let mut texts: Vec<String> = held.iter().map(|(_, t, ..)| t.clone()).collect();
-        if !self.composer.text().trim().is_empty() {
-            texts.push(self.composer.text().to_owned());
-        }
-        self.composer = TextInput::new(&texts.join("\n"));
         let n = held.len();
-        for (_, _, images, _) in held {
-            self.images.extend(images);
+        if n > 0 {
+            self.give_back_to_composer(
+                held.into_iter()
+                    .map(|(_, text, images, when)| (text, images, when))
+                    .collect(),
+            );
         }
-        self.focus = Focus::Composer;
         n
+    }
+
+    /// Lets go of `session`'s first held message: after a live batch
+    /// failed, the one whose call failed (it may have reached the daemon,
+    /// so it is never sent again). Returns whether there was one.
+    pub fn let_go_first_held(&mut self, session: &str) -> bool {
+        match self.pending_submits.iter().position(|(s, ..)| s == session) {
+            Some(i) => {
+                self.pending_submits.remove(i);
+                true
+            }
+            None => false,
+        }
     }
 
     /// `session` could not be attached: nothing held for it is sent. The
@@ -861,6 +877,7 @@ impl App {
 
     /// `session` attached: clears its backoff.
     pub fn attach_succeeded(&mut self, session: &str) {
+        self.backed_off.remove(session);
         self.attach_fails.remove(session);
         self.attach_retry_at.remove(session);
     }
@@ -878,11 +895,22 @@ impl App {
     /// open sessions is gone. Clears `opening`, the in-flight batch gates
     /// and any attach backoff — a failure from an attach in flight when
     /// the connection dropped must not delay reopening on the new
-    /// connection. A batch in flight was handed to the old connection and
-    /// may have been delivered (its task can still be sending), so its
-    /// messages are let go rather than sent again; the return names them,
-    /// one notice per session. Other held messages stay.
+    /// connection; the sessions that were backed off are remembered in
+    /// [`App::backed_off`] so the reconnect notice can still say so. A
+    /// batch in flight was handed to the old connection and may have been
+    /// delivered (its task can still be sending), so its messages are let
+    /// go rather than sent again; the return names them, one notice per
+    /// session. Other held messages stay, and go out once their session is
+    /// attached again ([`App::attach_answered`] /
+    /// [`App::reopen_held_batches`]).
     pub fn clear_opening_state(&mut self) -> Vec<String> {
+        let now = Instant::now();
+        self.backed_off = self
+            .attach_retry_at
+            .iter()
+            .filter(|(_, deadline)| now < **deadline)
+            .map(|(s, _)| s.clone())
+            .collect();
         self.opening.clear();
         self.attach_fails.clear();
         self.attach_retry_at.clear();
@@ -941,10 +969,55 @@ impl App {
         notices
     }
 
+    /// After a reconnect: held messages for a session already attached on
+    /// the new connection go out as a fresh ordered `SubmitHeld` batch each
+    /// (no attach will answer for it, so nothing else would send them).
+    /// Sessions still opening or attaching are left to
+    /// [`App::attach_answered`] (sending here too would send twice); a
+    /// session with a batch in flight, backed off, stopped or missing from
+    /// the list keeps its messages (the reconnect notice names those). The
+    /// batch a reconnect let go is never among them: its messages left
+    /// `pending_submits` in [`App::clear_opening_state`].
+    pub fn reopen_held_batches(
+        &mut self,
+        attached: &BTreeSet<String>,
+        attaching: &BTreeSet<String>,
+        now: Instant,
+    ) -> Vec<Action> {
+        let mut ready: Vec<String> = Vec::new();
+        for (session, ..) in &self.pending_submits {
+            if ready.contains(session)
+                || !attached.contains(session)
+                || attaching.contains(session)
+                || self.opening.contains(session)
+                || self.batch_in_flight.contains(session)
+                || self.gated_till(session, now).is_some()
+                || self.backed_off.contains(session)
+                || self.is_stopped(session)
+            {
+                continue;
+            }
+            ready.push(session.clone());
+        }
+        ready
+            .iter()
+            .filter_map(|s| self.take_followup_batch(s))
+            .collect()
+    }
+
+    /// Whether `session` is stopped or not in the session list.
+    fn is_stopped(&self, session: &str) -> bool {
+        self.sessions
+            .iter()
+            .find(|s| s.session_id == session)
+            .is_none_or(|s| s.state == proto::SessionState::Stopped)
+    }
+
     /// Messages held for a session that will not reopen right now:
     /// `(session, count, reason)`, distinct per session, where `reason` is
-    /// `backing off` when the session is gated by a failure, else `stopped`
-    /// (or missing from the session list).
+    /// `backing off` when the session is gated by a failure (or was when
+    /// the last reconnect cleared the backoff), else `stopped` (or missing
+    /// from the session list).
     pub fn held_not_reopening(
         &self,
         attached: &BTreeSet<String>,
@@ -960,11 +1033,12 @@ impl App {
             {
                 continue;
             }
-            let reason = if self.gated_till(session, now).is_some() {
-                "backing off"
-            } else {
-                "stopped"
-            };
+            let reason =
+                if self.gated_till(session, now).is_some() || self.backed_off.contains(session) {
+                    "backing off"
+                } else {
+                    "stopped"
+                };
             if let Some(entry) = out.iter_mut().find(|(s, ..)| s == session) {
                 entry.1 += 1;
             } else {
