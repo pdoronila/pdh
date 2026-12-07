@@ -3736,7 +3736,10 @@ mod tests {
         let mut stored = t.clone();
         shared.store.put(&mut stored).unwrap();
         let said = shared.merge_now(&t.id, stored).await.unwrap();
-        assert!(said.contains("deploying in the background: notice"), "{said}");
+        assert!(
+            said.contains("deploying in the background: notice"),
+            "{said}"
+        );
         let mut note = String::new();
         for _ in 0..100 {
             let got = shared.store.get(&t.id).unwrap();

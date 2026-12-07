@@ -410,14 +410,20 @@ mod tests {
             std::collections::BTreeMap::new();
         // Same tree, two sessions: each logs once.
         assert!(deduped(&mut last, "s1", &a).is_some());
-        assert!(deduped(&mut last, "s2", &a).is_some(), "a per-session dedupe");
+        assert!(
+            deduped(&mut last, "s2", &a).is_some(),
+            "a per-session dedupe"
+        );
         // The same session again: nothing new.
         assert!(deduped(&mut last, "s1", &a).is_none());
         assert!(deduped(&mut last, "s2", &a).is_none());
         // A different list for one session does not change the other's.
         assert!(deduped(&mut last, "s1", &b).is_some());
         assert!(deduped(&mut last, "s1", &b).is_none());
-        assert!(deduped(&mut last, "s2", &a).is_none(), "s2's entry is still its own");
+        assert!(
+            deduped(&mut last, "s2", &a).is_none(),
+            "s2's entry is still its own"
+        );
     }
 
     #[test]

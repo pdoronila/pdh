@@ -6427,7 +6427,8 @@ mod tests {
             "loading until its view arrives"
         );
         assert!(
-            cx.debug_bounds("Connecting to the daemon's task list…").is_some(),
+            cx.debug_bounds("Connecting to the daemon's task list…")
+                .is_some(),
             "not attached yet: connecting"
         );
         assert!(cx.debug_bounds("Loading tasks…").is_none());

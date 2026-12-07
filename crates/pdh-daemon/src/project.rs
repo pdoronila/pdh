@@ -699,7 +699,13 @@ mod tests {
             step("c", vec![sh("echo broke; exit 2")]),
             step("d", vec![sh("echo never")]),
         ];
-        let d = deploy(&steps, dir.path(), &["src/x".to_owned()], &crate::runner::quiet).await;
+        let d = deploy(
+            &steps,
+            dir.path(),
+            &["src/x".to_owned()],
+            &crate::runner::quiet,
+        )
+        .await;
         assert!(!d.passed);
         assert_eq!(d.ran, ["a"]);
         assert_eq!(d.skipped, ["b"]);

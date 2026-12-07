@@ -1709,15 +1709,15 @@ mod tests {
     fn session_id_from_dir_reads_a_uuid_folder() {
         let dir = std::path::PathBuf::from("/tmp/x/sessions/123e4567-e89b-42d3-a456-426614174000");
         let id = session_id_from_dir(&dir).unwrap();
-        assert_eq!(
-            id.to_string(),
-            "123e4567-e89b-42d3-a456-426614174000"
-        );
+        assert_eq!(id.to_string(), "123e4567-e89b-42d3-a456-426614174000");
     }
 
     #[test]
     fn session_id_from_dir_rejects_a_plain_name() {
-        assert_eq!(session_id_from_dir(std::path::Path::new("/tmp/x/notes")), None);
+        assert_eq!(
+            session_id_from_dir(std::path::Path::new("/tmp/x/notes")),
+            None
+        );
     }
 
     #[test]

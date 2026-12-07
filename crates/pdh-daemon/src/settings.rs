@@ -1362,7 +1362,10 @@ config = { models = ["claude-plan/claude-opus-5-5", "commandcode/x"] }
             p
         };
         let with_review = mounted(&top_picks);
-        assert!(with_review.entry("sessions").is_some(), "top-level review queues");
+        assert!(
+            with_review.entry("sessions").is_some(),
+            "top-level review queues"
+        );
         let no_review = mounted(&child_picks);
         assert!(
             no_review.entry("sessions").is_none(),
@@ -1371,7 +1374,10 @@ config = { models = ["claude-plan/claude-opus-5-5", "commandcode/x"] }
         assert!(no_review.entry(GUARD).is_some(), "handback still mounted");
         // Safe sessions have no user settings either way.
         let safe = codemax_picks(&child, None);
-        assert!(!safe.review(), "child with no user settings: review still off");
+        assert!(
+            !safe.review(),
+            "child with no user settings: review still off"
+        );
     }
 
     #[test]
