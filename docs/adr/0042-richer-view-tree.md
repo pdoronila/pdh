@@ -259,6 +259,56 @@ result, which `model-anthropic` already supports for screenshot tools.
 The gallery (decision 8) is the test bed: its golden PNG per theme on
 macOS and its golden text render everywhere.
 
+**Scripted input.** A preview can drive the view before it is captured,
+as Rune's headless mode does. `ui.preview` and `plugin_preview` take
+`steps`, run in order, each addressing a node by its `id` (decision 1):
+
+| Step | Effect |
+| --- | --- |
+| `{click: id}` | Fires the node's action (`button`, toolbar item, table row, `entry`). |
+| `{type: {id, text}}` | Sets a form field's value. |
+| `{toggle: id}`, `{select: {id, value}}` | Sets a toggle or select field (and submits, with `submit_on: "change"`). |
+| `{submit: id}` | Submits a form with the values set so far. |
+| `{expand: id}`, `{tab: {id, index}}` | Opens a `details` or picks a tab (phase B). |
+| `{event: {topic, payload}}` | Feeds an event into the plugin, as if it came from the bus. |
+| `{capture: label}` | Records the view at this point. |
+
+- **Where steps run.** Layers 1 and 2 run them in the daemon against the
+  trial instance: a click or submit calls the plugin's `command` with the
+  node's args, then the view is rendered again. Client-side state
+  (`details`, tabs, typed but unsubmitted values) is simulated by the
+  preview itself. Layer 3 sends the same steps to the GUI with
+  `ui.capture`, which performs them through its real input handling, so
+  client behaviour (`confirm`, focus, keyed input state) is exercised too.
+- **What comes back.** A result per `capture` step, and one at the end:
+  the tree, lint problems, the text render and, with a GUI, a PNG. Each
+  step also reports what happened: the command it ran and its result or
+  error, or a step that matched no node (a lint problem, not a failure of
+  the call).
+- **Side effects stay inside the trial.** `open` actions are recorded
+  ("would open file src/lib.rs:12"), not performed. `confirm` prompts are
+  answered yes and noted. Commands run in the trial instance with the
+  trial's capability ceiling (ADR 0009), so a preview can't touch the
+  user's real sessions or files beyond what `plugin_trial` already can.
+- **Steps double as tests.** `plugin_trial`'s tests may include preview
+  steps with an expected tree fragment or text render, so a UI plugin's
+  behaviour is checked before a promote, not only its logic.
+
+**The fallback for pixels: GPUI renders to a texture.** Layer 3's window
+capture may turn out fragile: a Screen Recording prompt, windows placed
+off-screen that macOS doesn't composite, capture timing, or CI machines
+without a logged-in session. If so, the GUI renders the preview window
+into a texture instead of the screen: GPUI's Metal renderer gets an
+offscreen target (an `MTLTexture` it draws to and reads back, or
+`framebufferOnly = false` on its `CAMetalLayer` and a read of the last
+drawable). That needs no permission and no visible window, and works in
+the GPUI test harness, so previews become truly headless on macOS. It is
+a change to GPUI, so PDH carries it as a small patch on the pinned 0.2.2
+(`[patch.crates-io]` to a fork with that one change) and proposes it
+upstream. That is a deliberate exception to ADR 0008's "published crates
+only", made only if capture proves fragile, and dropped once upstream
+GPUI has it.
+
 ## Phases
 
 Every phase adds the protocol pieces, the view_model, GUI and TUI drawing,
@@ -318,6 +368,12 @@ left for it; a handoff test keeps an open `details` and a selected tab.
    skill tells Creator agents to preview before promoting a UI plugin.
 3. GUI `ui.capture`: offscreen-positioned window, own-window capture, PNG
    to the blob store; the client request in the protocol (additive).
+4. Scripted input: `steps` in the daemon (layers 1 and 2) and in the
+   GUI's `ui.capture` (layer 3); per-step results; preview steps in
+   `plugin_trial` tests.
+5. Only if step 3 proves fragile: GPUI render-to-texture as a patched
+   0.2.2, used by `ui.capture` in place of window capture; proposed
+   upstream.
 
 **Done when:**
 - a daemon test previews the gallery and a deliberately broken tree and
@@ -329,7 +385,17 @@ left for it; a handoff test keeps an open `details` and a selected tab.
 - a GUI test (macOS, ignored in Linux CI) captures the gallery and checks
   the PNG's size and that it is not blank;
 - with no GUI attached, `plugin_preview` says so and still returns layers
-  1 and 2.
+  1 and 2;
+- a daemon test scripts the gallery (type into a field, toggle, submit,
+  click a `confirm`ed button, click an `open` button) and checks each
+  capture's tree and text render, that the `open` was recorded and not
+  performed, and that a step naming a missing `id` is reported;
+- a Creator test promotes a UI plugin only after its preview-step tests
+  pass, and a broken one is refused with the failing step named;
+- the GUI test runs the same steps through `ui.capture` and gets a PNG per
+  capture.
+- (step 5, if done) the gallery capture works in the GPUI test harness
+  with no window on screen and no Screen Recording permission.
 
 ### Phase C: content nodes and patches
 
@@ -368,13 +434,9 @@ drops a patch recovers a correct tree.
 - A size cap on a rendered tree (and on cells) before patches exist.
 - Whether pdh-guest should get a small typed builder for trees, so WASM
   plugins don't hand-write JSON.
-- Capturing the GUI's own window: confirm whether ScreenCaptureKit needs
-  the Screen Recording permission for an app's own window (if it does,
-  the first capture prompts once, and the GUI should explain why). The
-  alternative is a GPUI change: render a window to a texture and read it
-  back (`framebufferOnly = false` on its `CAMetalLayer`, or an offscreen
-  target). That would also make previews headless; worth proposing
-  upstream if layer 3 turns out to be fragile.
-- Scripted input for previews (click a button, type into a field, then
-  capture), as Rune offers. Layer 1 could fake it by running the action's
-  command against the trial instance and rendering again.
+- Capturing the GUI's own window: does ScreenCaptureKit need the Screen
+  Recording permission for an app's own window? If it does, the first
+  capture prompts once and the GUI should explain why, or that alone is a
+  reason to go straight to render-to-texture (Phase P step 5).
+- Keyboard steps (`{key: "cmd-enter"}`) for layer 3, and whether layers 1
+  and 2 should model focus at all.
