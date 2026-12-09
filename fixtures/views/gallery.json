@@ -1,0 +1,62 @@
+{
+  "plugin": "pdh.ui.gallery",
+  "view": "gallery",
+  "region": "right",
+  "title": "Gallery",
+  "tree": {
+    "type": "panel",
+    "title": "View tree gallery",
+    "id": "gallery",
+    "children": [
+      { "type": "text", "text": "Every node and attribute of ADR 0042, phase A." },
+      { "type": "markdown", "text": "**Markdown** with `code` and a [link](https://example.com)." },
+      { "type": "stat", "label": "Tokens", "value": "52k", "tooltip": "a stat with a tooltip" },
+      { "type": "stat", "label": "Cost", "value": "$0.42" },
+      { "type": "badges", "items": [
+        { "label": "ok", "tone": "ok" }, { "label": "warn", "tone": "warn" }, { "label": "error", "tone": "error" } ] },
+      { "type": "gauge", "value": 52, "max": 160, "label": "context", "detail": "52k of 160k", "tone": "warn" },
+      { "type": "panel", "title": "Buttons", "id": "buttons", "children": [
+        { "type": "button", "label": "Primary", "command": "echo", "args": { "which": "primary" }, "tone": "primary", "id": "primary" },
+        { "type": "button", "label": "Delete", "command": "echo", "args": { "which": "delete" }, "tone": "danger",
+          "confirm": "Delete it?", "id": "delete" },
+        { "type": "button", "label": "Disabled", "command": "echo", "disabled": true, "tooltip": "not available here", "id": "disabled" },
+        { "type": "button", "label": "Quiet", "command": "echo", "args": { "which": "quiet" }, "tone": "quiet", "id": "quiet" }
+      ] },
+      { "type": "panel", "title": "Open", "id": "open", "children": [
+        { "type": "button", "label": "File", "open": { "kind": "file", "path": "README.md", "line": 3 }, "id": "open-file" },
+        { "type": "button", "label": "Docs", "open": { "kind": "url", "url": "https://example.com/docs" }, "id": "open-url" },
+        { "type": "button", "label": "Insert", "open": { "kind": "insert", "text": "/plan the gallery" }, "id": "open-insert" },
+        { "type": "button", "label": "Copy", "open": { "kind": "copy", "text": "copied from the gallery" }, "id": "open-copy" },
+        { "type": "button", "label": "Gallery view", "open": { "kind": "view", "plugin": "pdh.ui.gallery", "view": "gallery" }, "id": "open-view" }
+      ] },
+      { "type": "toolbar", "id": "toolbar", "items": [
+        { "label": "All", "command": "echo", "args": { "show": "all" }, "on": true },
+        { "label": "Calls", "command": "echo", "args": { "show": "calls" } } ] },
+      { "type": "form", "id": "settings-form", "submit": "echo", "submit_on": "change", "fields": [
+        { "name": "auto", "label": "Auto", "kind": "toggle", "value": "false", "help": "submits as it changes" },
+        { "name": "level", "label": "Level", "kind": "select", "value": "low",
+          "options": [ { "value": "low", "label": "Low" }, { "value": "high", "label": "High" } ] } ] },
+      { "type": "form", "id": "form", "submit": "echo", "submit_label": "Save", "fields": [
+        { "name": "name", "label": "Name", "required": true, "placeholder": "a name" },
+        { "name": "notes", "label": "Notes", "kind": "multiline", "help": "several lines" },
+        { "name": "count", "label": "Count", "kind": "number", "value": "3" },
+        { "name": "key", "label": "API key", "kind": "secret", "value": "sk-secret" },
+        { "name": "path", "label": "Folder", "kind": "path", "value": "src/", "error": "no such folder" } ] },
+      { "type": "list", "items": [ { "type": "text", "text": "a list item" }, { "type": "text", "text": "another" } ] },
+      { "type": "table", "columns": ["model", "calls", "cost"],
+        "rows": [ ["opus", "12", "$1.20"], ["haiku", "40", "$0.10"] ] },
+      { "type": "diff", "text": "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new" },
+      { "type": "terminal", "stream": "cargo test", "text": "running 3 tests\nok" },
+      { "type": "timeline", "total_ms": 1000, "lanes": [
+        { "label": "model", "spans": [ { "start_ms": 0, "end_ms": 600, "tone": "model" } ] },
+        { "label": "tools", "spans": [ { "start_ms": 600, "end_ms": 900, "tone": "tool" } ] } ] },
+      { "type": "scroll", "id": "rows", "follow": "end", "children": [
+        { "type": "entry", "tag": "tool", "tone": "tool", "text": "fs.read src/lib.rs", "detail": "200 lines", "meta": "12ms" },
+        { "type": "entry", "tag": "session", "text": "open the session", "open": { "kind": "session", "id": "s1" }, "id": "entry-open" },
+        { "type": "entry", "tag": "run", "text": "run a command", "command": "echo", "args": { "which": "entry" }, "indent": 1, "id": "entry-run" }
+      ] },
+      { "type": "sparkline", "points": [1, 3, 2], "fallback": { "type": "text", "text": "(a node this client does not know, drawn as its fallback)" } },
+      { "type": "sparkline", "points": [1, 3, 2] }
+    ]
+  }
+}

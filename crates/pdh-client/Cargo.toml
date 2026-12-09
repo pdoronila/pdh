@@ -11,12 +11,18 @@ base64 = "0.23"
 chrono.workspace = true
 pdh-protocol.workspace = true
 png = "0.18"
+ratatui = { version = "0.30", optional = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 toml.workspace = true
 tracing.workspace = true
+
+[features]
+# `view_text`: view trees drawn as styled text lines (the TUI's Panels tab,
+# and the daemon's previews, ADR 0042).
+text = ["dep:ratatui"]
 
 [dev-dependencies]
 anyhow.workspace = true

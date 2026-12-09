@@ -14,6 +14,8 @@ pub mod sessions;
 pub mod terminal;
 mod transcript;
 pub mod view_model;
+#[cfg(feature = "text")]
+pub mod view_text;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

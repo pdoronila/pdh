@@ -1,0 +1,15 @@
+[plugin]
+id = "pdh.ui.gallery"
+version = "0.1.0"
+kind = "wasm"
+artifact = "ui_gallery.wasm"
+world = "ui-plugin"
+
+[services]
+provide = ["ui@1"]
+
+# Every view-tree node and attribute (ADR 0042): the reference for plugin
+# authors, and what the clients' gallery tests draw.
+[ui.views.gallery]
+region = "right"
+title = "Gallery"

@@ -392,6 +392,10 @@ pub struct Root {
     pub(crate) shown_steps: HashMap<String, usize>,
     /// A view form's text fields, by `plugin/view/field`, kept across redraws.
     pub(crate) form_inputs: std::cell::RefCell<HashMap<String, Entity<crate::input::TextInput>>>,
+    /// Toggle and select form fields' values (ADR 0042), by `Field::key`.
+    pub(crate) form_values: std::cell::RefCell<HashMap<String, String>>,
+    /// The view action armed by a first click on a `confirm` one.
+    pub(crate) armed: Option<String>,
     pub(crate) agent: HashMap<String, String>,
     pub(crate) model: HashMap<String, String>,
     /// Each session's settings (mode, patches), from its events.
@@ -648,6 +652,8 @@ impl Root {
             expanded: BTreeSet::new(),
             shown_steps: HashMap::new(),
             form_inputs: Default::default(),
+            form_values: Default::default(),
+            armed: None,
             agent: HashMap::new(),
             model: HashMap::new(),
             settings: HashMap::new(),
@@ -2124,7 +2130,66 @@ impl Root {
         self.composer.read(cx).focus_handle(cx).focus(window);
     }
 
+    /// A view action: its command, then its client-side `open` (ADR 0042).
+    pub(crate) fn run_view_action(&mut self, action: &Action, cx: &mut Context<Self>) {
+        if !action.enabled() {
+            return;
+        }
+        self.run_action(action);
+        let Some(open) = action.open.clone() else {
+            return;
+        };
+        match open.kind.as_str() {
+            "session" if !open.id.is_empty() => {
+                self.switch_to(&open.id, cx);
+            }
+            "view" => {
+                let key = format!("{}/{}", open.plugin, open.view);
+                match self
+                    .main_views()
+                    .iter()
+                    .position(|(p, v, _)| *p == open.plugin && *v == open.view)
+                {
+                    Some(i) => self.choose_main_tab(i + 1),
+                    None => self.show_side_tab(&key),
+                }
+                self.status = format!("{} · {}", open.plugin, open.view);
+            }
+            "insert" => {
+                let text = open.text.clone();
+                self.composer.update(cx, |c, cx| c.set_text(&text, cx));
+                self.status = "inserted into the composer".into();
+            }
+            "copy" => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(open.text.clone()));
+                self.status = "copied".into();
+            }
+            "url" => match open.safe_url() {
+                Some(url) => cx.open_url(url),
+                None => self.status = "not an http(s) link".into(),
+            },
+            "file" => {
+                let mut path = PathBuf::from(&open.path);
+                if path.is_relative()
+                    && let Some(ws) = self
+                        .current
+                        .as_ref()
+                        .and_then(|id| self.sessions.iter().find(|s| s.session_id == *id))
+                        .and_then(|s| s.workspace.clone())
+                {
+                    path = ws.join(path);
+                }
+                self.status = open.describe();
+                cx.open_with_system(&path);
+            }
+            other => self.status = format!("can't open {other:?}"),
+        }
+    }
+
     pub(crate) fn run_action(&mut self, action: &Action) {
+        if action.command.is_empty() {
+            return;
+        }
         // A global view's button goes to the global host (ADR 0038).
         let session = match &self.global.id {
             Some(id) if self.global.has_view(&action.plugin, &action.view) => Some(id.clone()),
@@ -6203,6 +6268,132 @@ mod tests {
             cleared, "",
             "a field that started empty clears after submitting"
         );
+    }
+
+    /// ADR 0042: the gallery draws, and a typed value survives a redraw
+    /// that adds an `error` to its field.
+    #[gpui::test]
+    fn the_gallery_draws_and_keeps_typed_values_across_redraws(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        cx.simulate_resize(gpui::size(px(1800.), px(3000.)));
+        let golden: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../fixtures/views/gallery.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.current = Some("s".into());
+            root.apply(
+                Update::Event("s".into(), event(1, "ui.view.updated", golden.clone())),
+                cx,
+            );
+            root.show_side_tab("pdh.ui.gallery/gallery");
+        });
+        paint(cx);
+        let actions = h.root.read_with(cx, |r, _| {
+            pdh_client::view_model::actions(&r.transcript().unwrap().views)
+        });
+        let at = |label: &str| actions.iter().position(|a| a.label == label).unwrap();
+        for label in ["Primary", "Delete", "Save", "File"] {
+            assert!(
+                cx.debug_bounds(Box::leak(format!("action-{}", at(label)).into_boxed_str()))
+                    .is_some(),
+                "{label} is drawn"
+            );
+        }
+        // Type a name, then the plugin redraws with an error on it.
+        h.root.update(cx, |root, cx| {
+            let input = root
+                .form_inputs
+                .borrow()
+                .get("pdh.ui.gallery/gallery/name")
+                .cloned()
+                .unwrap();
+            input.update(cx, |t, cx| t.set_text("Ada", cx));
+            let mut again = golden.clone();
+            again["tree"]["children"][10]["fields"][0]["error"] = "taken".into();
+            assert_eq!(again["tree"]["children"][10]["id"], "form");
+            root.apply(
+                Update::Event("s".into(), event(2, "ui.view.updated", again)),
+                cx,
+            );
+        });
+        paint(cx);
+        h.sent();
+        let save = format!("action-{}", at("Save"));
+        let save = cx.debug_bounds(Box::leak(save.into_boxed_str())).unwrap();
+        cx.simulate_click(save.center(), Modifiers::none());
+        let sent = h.sent();
+        assert!(sent.iter().any(|c| matches!(c,
+            Cmd::UiCommand { command, args, .. }
+                if command == "echo" && args["name"] == "Ada" && args["count"] == 3
+                    && args["key"] == "sk-secret")));
+    }
+
+    #[gpui::test]
+    fn typed_fields_confirm_and_disabled_actions_adr_0042(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.current = Some("s".into());
+            root.apply(
+                Update::Event(
+                    "s".into(),
+                    event(
+                        1,
+                        "ui.view.updated",
+                        json!({ "plugin": "p", "view": "v", "region": "right", "title": "P",
+                                "tree": { "type": "panel", "title": "P", "children": [
+                                    { "type": "form", "submit": "set", "submit_on": "change", "fields": [
+                                        { "name": "auto", "label": "Auto", "kind": "toggle", "value": "false" },
+                                        { "name": "level", "label": "Level", "kind": "select", "value": "low",
+                                          "options": [{ "value": "low" }, { "value": "high", "label": "High" }] } ] },
+                                    { "type": "button", "label": "Delete", "command": "delete",
+                                      "confirm": "Delete it?", "tone": "danger" },
+                                    { "type": "button", "label": "Off", "command": "off", "disabled": true,
+                                      "tooltip": "not now" } ] } }),
+                    ),
+                ),
+                cx,
+            );
+            root.show_side_tab("p/v");
+        });
+        paint(cx);
+        h.sent();
+        // A toggle submits the form at once, typed.
+        let toggle = cx.debug_bounds("field-p/v/auto").expect("the toggle");
+        cx.simulate_click(toggle.center(), Modifiers::none());
+        assert!(h.sent().iter().any(|c| matches!(c,
+            Cmd::UiCommand { command, args, .. }
+                if command == "set" && args["auto"] == true && args["level"] == "low")));
+        paint(cx);
+        let high = cx
+            .debug_bounds("field-p/v/level=high")
+            .expect("the High option");
+        cx.simulate_click(high.center(), Modifiers::none());
+        assert!(h.sent().iter().any(|c| matches!(c,
+            Cmd::UiCommand { command, args, .. }
+                if command == "set" && args["auto"] == true && args["level"] == "high")));
+        // A confirm button arms first, runs on the second click.
+        paint(cx);
+        let delete = cx.debug_bounds("action-1").expect("Delete");
+        cx.simulate_click(delete.center(), Modifiers::none());
+        assert!(h.sent().is_empty(), "the first click only arms it");
+        assert!(h.root.read_with(cx, |r, _| r.armed.is_some()));
+        paint(cx);
+        let delete = cx.debug_bounds("action-1").expect("Delete?");
+        cx.simulate_click(delete.center(), Modifiers::none());
+        assert!(h.sent().iter().any(|c| matches!(c,
+            Cmd::UiCommand { command, .. } if command == "delete")));
+        // A disabled one does nothing.
+        paint(cx);
+        let off = cx.debug_bounds("action-2").expect("Off");
+        cx.simulate_click(off.center(), Modifiers::none());
+        assert!(h.sent().is_empty());
     }
 
     #[gpui::test]

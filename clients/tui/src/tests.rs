@@ -2063,3 +2063,61 @@ fn re_held_messages_go_behind_the_batch_in_flight_but_ahead_of_later_ones() {
     assert!(app.orphan_result(1, Some(0), false).is_some());
     assert_eq!(held_texts(&app), ["a", "b", "one", "c"]);
 }
+
+/// ADR 0042: the gallery draws, and its `copy` and `insert` buttons run on
+/// the client; a `confirm` one asks first.
+#[test]
+fn the_gallery_draws_and_runs_copy_insert_and_confirm() {
+    let golden: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/views/gallery.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut events = fixture();
+    let mut view = events.last().unwrap().clone();
+    view.seq += 1;
+    view.topic = "ui.view.updated".into();
+    view.payload = golden;
+    events.push(view);
+    let mut app = app_with(&events);
+    app.tab = Tab::Panels;
+    app.focus = Focus::Main;
+    let s = screen(&app, 120, 200);
+    for want in [
+        "View tree gallery",
+        "Tokens 52k",
+        "Auto",
+        "API key",
+        "no such folder",
+        "fs.read src/lib.rs",
+        "(a node this client does not know, drawn as its fallback)",
+        "[unsupported view node: sparkline]",
+    ] {
+        assert!(s.contains(want), "missing {want:?}:\n{s}");
+    }
+    assert!(!s.contains("sk-secret"), "secrets are masked:\n{s}");
+    let actions = pdh_client::view_model::actions(&app.transcript().unwrap().views);
+    let at = |label: &str| actions.iter().position(|a| a.label == label).unwrap();
+    app.panel_sel = at("Copy");
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        vec![Action::Copy("copied from the gallery".into())]
+    );
+    app.panel_sel = at("Insert");
+    assert_eq!(app.on_key(key(KeyCode::Enter)), vec![]);
+    assert_eq!(app.composer.text(), "/plan the gallery");
+    app.focus = Focus::Main;
+    app.tab = Tab::Panels;
+    app.panel_sel = at("Delete");
+    assert_eq!(app.on_key(key(KeyCode::Enter)), vec![], "asks first");
+    let ran = app.on_key(key(KeyCode::Char('y')));
+    assert!(
+        matches!(&ran[..], [Action::UiCommand { command, .. }] if command == "echo"),
+        "{ran:?}"
+    );
+    app.panel_sel = at("Disabled");
+    assert_eq!(app.on_key(key(KeyCode::Enter)), vec![]);
+}

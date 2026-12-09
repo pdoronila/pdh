@@ -366,6 +366,8 @@ pub struct App {
     pub log_sel: usize,
     /// Selected action in the Panels tab (`view_model::actions` order).
     pub panel_sel: usize,
+    /// An action waiting for its `confirm` answer (y/n).
+    pub panel_confirm: Option<pdh_client::view_model::Action>,
     pub log_filter: String,
     pub session_sel: usize,
     /// Approvals the user put off with Esc (shown again on next request).
@@ -443,6 +445,7 @@ impl App {
             plugin_sel: 0,
             log_sel: 0,
             panel_sel: 0,
+            panel_confirm: None,
             log_filter: String::new(),
             session_sel: 0,
             deferred: BTreeSet::new(),
@@ -1837,31 +1840,116 @@ impl App {
     }
 
     fn panels_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        // A pending confirmation (ADR 0042): y runs it, anything else
+        // cancels it.
+        if let Some(a) = self.panel_confirm.take() {
+            if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                return self.run_panel_action(a);
+            }
+            self.status = "cancelled".into();
+            return Vec::new();
+        }
         let actions = self
             .transcript()
             .map(|t| pdh_client::view_model::actions(&t.views))
             .unwrap_or_default();
         match key.code {
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab if !actions.is_empty() => {
-                self.panel_sel = (self.panel_sel + 1).min(actions.len() - 1)
+                self.panel_sel = (self.panel_sel + 1).min(actions.len() - 1);
+                self.panel_tooltip(&actions);
             }
-            KeyCode::Up | KeyCode::Char('k') => self.panel_sel = self.panel_sel.saturating_sub(1),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.panel_sel = self.panel_sel.saturating_sub(1);
+                self.panel_tooltip(&actions);
+            }
             KeyCode::Enter | KeyCode::Char(' ') => {
-                if let (Some(a), Some(session)) =
-                    (actions.get(self.panel_sel), self.current.clone())
-                {
-                    self.status = format!("{} → {}", a.label, a.command);
-                    return vec![Action::UiCommand {
-                        session,
-                        plugin: a.plugin.clone(),
-                        command: a.command.clone(),
-                        args: a.args.clone(),
-                    }];
+                if let Some(a) = actions.get(self.panel_sel) {
+                    if !a.enabled() {
+                        self.status = format!("{} is disabled", a.label);
+                    } else if !a.confirm.is_empty() {
+                        self.status = format!("{} (y/n)", a.confirm);
+                        self.panel_confirm = Some(a.clone());
+                    } else {
+                        return self.run_panel_action(a.clone());
+                    }
                 }
             }
             _ => {}
         }
         Vec::new()
+    }
+
+    /// Shows the selected action's tooltip on the status line.
+    fn panel_tooltip(&mut self, actions: &[pdh_client::view_model::Action]) {
+        if let Some(a) = actions.get(self.panel_sel)
+            && !a.tooltip.is_empty()
+        {
+            self.status = a.tooltip.clone();
+        }
+    }
+
+    /// Runs a view action: its command (through `ui.command`), then what
+    /// it asks the client to open (ADR 0042, decision 3).
+    fn run_panel_action(&mut self, a: pdh_client::view_model::Action) -> Vec<Action> {
+        let Some(session) = self.current.clone() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if !a.command.is_empty() {
+            self.status = format!("{} → {}", a.label, a.command);
+            out.push(Action::UiCommand {
+                session,
+                plugin: a.plugin.clone(),
+                command: a.command.clone(),
+                args: a.args.clone(),
+            });
+        }
+        let Some(open) = a.open else {
+            return out;
+        };
+        match open.kind.as_str() {
+            "session" if !open.id.is_empty() => {
+                let id = open.id.clone();
+                self.switch_to(&id);
+                self.tab = Tab::Transcript;
+                out.push(Action::Attach(id));
+            }
+            "view" => {
+                self.tab = Tab::Panels;
+                if let Some(i) = self.transcript().and_then(|t| {
+                    pdh_client::view_model::actions(&t.views)
+                        .iter()
+                        .position(|x| x.plugin == open.plugin && x.view == open.view)
+                }) {
+                    self.panel_sel = i;
+                }
+                self.status = format!("{} · {}", open.plugin, open.view);
+            }
+            "insert" => {
+                self.composer = TextInput::new(&open.text);
+                self.focus = Focus::Composer;
+                self.status = "inserted into the composer".into();
+            }
+            "copy" => out.push(Action::Copy(open.text.clone())),
+            "url" => match open.safe_url() {
+                Some(url) => {
+                    self.status = format!("{url} (copied)");
+                    out.push(Action::Copy(url.to_owned()));
+                }
+                None => self.status = "not an http(s) link".into(),
+            },
+            // The TUI has no editor: it shows the path and copies it.
+            "file" => {
+                let at = match open.line {
+                    Some(l) => format!("{}:{l}", open.path),
+                    None => open.path.clone(),
+                };
+                self.status = format!("{at} (copied)");
+                out.push(Action::Copy(at));
+            }
+            other => self.status = format!("can't open {other:?}"),
+        }
+        out
     }
 
     fn plugins_key(&mut self, key: KeyEvent) -> Vec<Action> {

@@ -10,7 +10,7 @@ test:
     # --lib: unit tests only. Building the cdylib on Linux fails to link (rust-lld
     # rejects the `[async-lift]pdh:core/...` export names), and the doctests are
     # just wit-bindgen's generated export-macro examples.
-    cd plugins && cargo test -q --lib --target "$(rustc -vV | sed -n 's/host: //p')" -p tool-fs -p tool-shell -p loop-react -p prompt-project-rules -p context -p tool-edit -p tool-search -p tool-diagnostics -p tool-git -p web-fetch -p web-fetch-jina -p web-fetch-firecrawl -p web-core -p web-search -p web-search-tavily -p web-search-exa -p web-search-firecrawl -p model-bedrock -p commands-core -p compactor -p prompt-assembler -p skills -p hooks -p session-store -p router -p budget-ledger -p otel-exporter -p pdh-guest -p tool-ui -p trajectory -p memory -p plan -p todos -p codemax-guard -p code-mode
+    cd plugins && cargo test -q --lib --target "$(rustc -vV | sed -n 's/host: //p')" -p tool-fs -p tool-shell -p loop-react -p prompt-project-rules -p context -p tool-edit -p tool-search -p tool-diagnostics -p tool-git -p web-fetch -p web-fetch-jina -p web-fetch-firecrawl -p web-core -p web-search -p web-search-tavily -p web-search-exa -p web-search-firecrawl -p model-bedrock -p commands-core -p compactor -p prompt-assembler -p skills -p hooks -p session-store -p router -p budget-ledger -p otel-exporter -p pdh-guest -p tool-ui -p trajectory -p memory -p plan -p todos -p codemax-guard -p code-mode -p ui-gallery
     @just sweep
 
 # One-time setup: checks every tool (and installs what it can). Idempotent.

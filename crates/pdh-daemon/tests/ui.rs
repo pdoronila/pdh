@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::{dist, events_hydrated, mock_profile, workspace};
-use pdh_client::pdh_protocol::view::Node;
+use pdh_client::pdh_protocol::view::{Node, NodeKind};
 use pdh_daemon::{Approvals, Session, SessionOptions};
 use serde_json::json;
 use tempfile::TempDir;
@@ -64,7 +64,7 @@ fn last_tree(log: &Path) -> Node {
 fn stat(tree: &Node, label: &str) -> String {
     let mut out = None;
     tree.walk(&mut |n| {
-        if let Node::Stat { label: l, value } = n
+        if let NodeKind::Stat { label: l, value } = &n.kind
             && l == label
         {
             out = Some(value.clone());
@@ -90,7 +90,7 @@ async fn cost_panel_counts_rebuilds_and_resets() {
     settle().await;
     session.kernel().flush_log().unwrap();
     let tree = last_tree(&log);
-    let Node::Panel { title, children } = &tree else {
+    let NodeKind::Panel { title, children } = &tree.kind else {
         panic!("{tree:?}")
     };
     assert_eq!(title, "Cost");
@@ -98,8 +98,8 @@ async fn cost_panel_counts_rebuilds_and_resets() {
     assert_eq!(stat(&tree, "Turns"), "1");
     let table = children
         .iter()
-        .find_map(|c| match c {
-            Node::Table { columns, rows } => Some((columns, rows)),
+        .find_map(|c| match &c.kind {
+            NodeKind::Table { columns, rows } => Some((columns, rows)),
             _ => None,
         })
         .unwrap();
@@ -129,7 +129,7 @@ async fn cost_panel_counts_rebuilds_and_resets() {
     assert_eq!(stat(&after, "Model calls"), "0");
     let mut texts = Vec::new();
     after.walk(&mut |n| {
-        if let Node::Text { text } = n {
+        if let NodeKind::Text { text } = &n.kind {
             texts.push(text.clone());
         }
     });
@@ -213,7 +213,7 @@ async fn trajectory_folds_a_turn_into_rows_and_a_timeline() {
     let tags = |tree: &Node| {
         let mut out = Vec::new();
         tree.walk(&mut |n| {
-            if let Node::Entry { tag, .. } = n {
+            if let NodeKind::Entry { tag, .. } = &n.kind {
                 out.push(tag.clone());
             }
         });
@@ -226,7 +226,7 @@ async fn trajectory_folds_a_turn_into_rows_and_a_timeline() {
     }
     let mut lanes = None;
     tree.walk(&mut |n| {
-        if let Node::Timeline { lanes: l, total_ms } = n {
+        if let NodeKind::Timeline { lanes: l, total_ms } = &n.kind {
             assert!(*total_ms > 0);
             lanes = Some(l.clone());
         }

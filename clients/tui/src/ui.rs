@@ -1174,7 +1174,7 @@ fn clip(s: &str, max: usize) -> String {
 /// "ctx 52k/160k" from the session's `prompt`-region gauge (ADR 0035), with
 /// its tone.
 fn context_meter(t: &pdh_client::Transcript) -> Option<(String, String)> {
-    use pdh_client::pdh_protocol::view::Node;
+    use pdh_client::pdh_protocol::view::NodeKind;
     let short = |n: u64| {
         if n >= 10_000 {
             format!("{}k", n / 1000)
@@ -1189,12 +1189,10 @@ fn context_meter(t: &pdh_client::Transcript) -> Option<(String, String)> {
             .view_meta
             .get(key)
             .is_some_and(|m| m.region == pdh_client::Region::Prompt);
-        match node {
-            Node::Gauge {
-                value, max, tone, ..
-            } if prompt && *max > 0 => Some((
+        match &node.kind {
+            NodeKind::Gauge { value, max, .. } if prompt && *max > 0 => Some((
                 format!("ctx {}/{}", short(*value), short(*max)),
-                tone.clone(),
+                node.attrs.tone.clone(),
             )),
             _ => None,
         }

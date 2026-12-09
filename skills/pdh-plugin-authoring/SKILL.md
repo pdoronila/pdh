@@ -354,7 +354,8 @@ export!(Plugin);
 
 View tree nodes: `panel {title, children}`, `text`, `markdown`, `stat {label,
 value}`, `list {items}`, `table {columns, rows}`, `diff`, `terminal {stream,
-text}`, `button {label, command, args}`, `form {fields, submit}`,
+text}`, `button {label, command, args, open}`, `form {fields, submit,
+submit_label, submit_on}`,
 `timeline {lanes: [{label, spans: [{start_ms, end_ms, tone, label}]}],
 total_ms}`, `entry {tag, tone, text, detail, indent, marker, meta}` (one
 log row; `detail` shows when it is expanded), `toolbar {items: [{label,
@@ -371,6 +372,21 @@ types render as a placeholder. Place a view with `[ui.views.<id>] region =
 "right" | "bottom" | "status" | "main" | "prompt"`; `main` views are tabs
 beside the chat that replace the transcript (`plugins/trajectory`);
 `prompt` holds one `gauge` for the prompt area.
+
+Every node also takes these attributes (ADR 0042): `id` (stable across
+renders; keys client state and preview steps), `tone`, `tooltip`,
+`disabled` (drawn dimmed, never runs), `confirm` (a question the client asks
+before running the action) and `fallback` (a node drawn by clients that
+don't know this node's type). Form fields are typed: `{name, label, value,
+kind: text|multiline|number|toggle|select|secret|path, options: [{value,
+label}], placeholder, help, required, error, id}`; the submit's args are
+typed (numbers, booleans); `submit_on: "change"` makes toggles and selects
+submit as they change (settings rows). Buttons, toolbar items and entries
+take `open: {kind, ...}` with or without a `command`: `file {path, line}`,
+`session {id}`, `view {plugin, view}`, `url {url}` (http/https),
+`insert {text}` (into the composer) and `copy {text}`. `plugins/ui-gallery`
+draws every node and attribute (`fixtures/views/gallery.json`); copy from
+it.
 
 ### command-plugin: slash commands and completions for the composer
 

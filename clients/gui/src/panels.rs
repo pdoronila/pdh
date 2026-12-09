@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use gpui::{AnyElement, Context, Hsla, SharedString, div, prelude::*, px, relative};
 use pdh_client::Region;
-use pdh_client::pdh_protocol::view::Node;
+use pdh_client::pdh_protocol::view::{Field, FieldKind, Node, NodeKind, SubmitOn};
 use pdh_client::view_model::{self, Action, Block};
 
 use crate::markdown;
@@ -85,6 +85,8 @@ impl Root {
             inputs: &self.form_inputs,
             page,
             depth: 0,
+            armed: self.armed.clone(),
+            values: &self.form_values,
         };
         Some(render_node(tree, &mut draw, cx))
     }
@@ -216,6 +218,8 @@ impl Root {
             page: plugin == PLAN_PLUGIN,
             // The split's nodes are the top-level panel's children.
             depth: 1,
+            armed: self.armed.clone(),
+            values: &self.form_values,
         };
         let key = view_scroll_key(
             self.current.as_deref().unwrap_or(""),
@@ -373,13 +377,14 @@ impl Root {
     pub(crate) fn context_gauge(&self) -> Option<RingState> {
         let t = self.transcript()?;
         let (plugin, view, _) = self.region_views(Region::Prompt).into_iter().next()?;
-        let Node::Gauge {
+        let node = t.views.get(&(plugin.clone(), view))?;
+        let tone = node.attrs.tone.clone();
+        let NodeKind::Gauge {
             value,
             max,
-            tone,
             label,
             detail,
-        } = t.views.get(&(plugin.clone(), view))?.clone()
+        } = node.kind.clone()
         else {
             return None;
         };
@@ -537,7 +542,7 @@ pub const PLAN_PLUGIN: &str = "pdh.plan";
 /// Whether a view tree has a button anywhere.
 pub fn has_button(tree: &Node) -> bool {
     let mut found = false;
-    tree.walk(&mut |n| found |= matches!(n, Node::Button { .. }));
+    tree.walk(&mut |n| found |= matches!(n.kind, NodeKind::Button { .. }));
     found
 }
 
@@ -634,24 +639,24 @@ pub struct Split<'a> {
 
 /// `tree` split around its first `scroll` child, if it is a panel with one.
 pub fn scroll_split(tree: &Node) -> Option<Split<'_>> {
-    let Node::Panel { title, children } = tree else {
+    let NodeKind::Panel { title, children } = &tree.kind else {
         return None;
     };
     let at = children
         .iter()
-        .position(|c| matches!(c, Node::Scroll { .. }))?;
-    let Node::Scroll {
-        id,
+        .position(|c| matches!(c.kind, NodeKind::Scroll { .. }))?;
+    let scroll = &children[at];
+    let NodeKind::Scroll {
         follow,
         children: inner,
-    } = &children[at]
+    } = &scroll.kind
     else {
         return None;
     };
     Some(Split {
         title,
         before: &children[..at],
-        id,
+        id: &scroll.attrs.id,
         follow: *follow == pdh_client::pdh_protocol::view::Follow::End,
         children: inner,
         after: &children[at + 1..],
@@ -682,6 +687,10 @@ pub struct Draw<'a> {
     pub page: bool,
     /// Panels entered so far (0: the view's top-level node).
     pub depth: usize,
+    /// The action key armed by a first click on a `confirm` action.
+    pub armed: Option<String>,
+    /// Toggle and select fields' chosen values (`Root::form_values`).
+    pub values: &'a std::cell::RefCell<std::collections::HashMap<String, String>>,
 }
 
 /// A panel's children, consecutive stats as one row of tiles and
@@ -719,12 +728,13 @@ pub fn render_blocks(
                 let mut el = div().flex().flex_wrap().gap_2().items_center();
                 let mut spaced = false;
                 for n in row {
-                    let quiet = matches!(n, Node::Button { tone, .. } if tone == "quiet");
-                    if quiet && !spaced {
+                    let n = n.drawable();
+                    let tone = n.attrs.tone.as_str();
+                    if tone == "quiet" && !spaced {
                         el = el.child(div().flex_1());
                         spaced = true;
                     }
-                    if let Node::Button { label, tone, .. } = n {
+                    if let NodeKind::Button { label, .. } = &n.kind {
                         el = el.child(action_button(label, tone, d, cx));
                     }
                 }
@@ -745,20 +755,64 @@ fn action_button(
 ) -> gpui::Stateful<gpui::Div> {
     let i = d.index;
     d.index += 1;
-    let action = d.actions.get(i).cloned();
-    let mut el = if d.page {
+    let armed = is_armed(d, i);
+    let (label, tone) = match d.actions.get(i) {
+        Some(a) if armed => (a.confirm.as_str(), "danger"),
+        _ => (label, tone),
+    };
+    let el = if armed {
+        button(&format!("action-{i}"), label, theme::red())
+    } else if d.page {
         toned_button(&format!("action-{i}"), label, tone)
     } else {
         button(&format!("action-{i}"), label, theme::accent())
     }
     .debug_selector(move || format!("action-{i}"));
-    if let Some(action) = action {
-        el = el.on_click(cx.listener(move |this, _e, _w, cx| {
-            this.run_action(&action);
-            cx.notify();
-        }));
+    wire(el, i, d, cx)
+}
+
+/// The key `Root::armed` holds for action `i` of `d`'s view.
+fn armed_key(d: &Draw<'_>, i: usize) -> String {
+    format!("{}#{i}", d.view)
+}
+
+fn is_armed(d: &Draw<'_>, i: usize) -> bool {
+    d.armed.as_deref() == Some(armed_key(d, i).as_str())
+}
+
+/// Wires an element to action `i` of `d` (ADR 0042): its tooltip on hover;
+/// a disabled one dims and does nothing; a `confirm` one arms on the first
+/// click (showing its question) and runs on the second.
+fn wire(
+    mut el: gpui::Stateful<gpui::Div>,
+    i: usize,
+    d: &Draw<'_>,
+    cx: &mut Context<Root>,
+) -> gpui::Stateful<gpui::Div> {
+    let Some(action) = d.actions.get(i).cloned() else {
+        return el;
+    };
+    if !action.tooltip.is_empty() {
+        let tip = crate::dialog::Tip {
+            text: action.tooltip.clone().into(),
+            detail: None,
+        };
+        el = el.tooltip(move |_, cx| cx.new(|_| tip.clone()).into());
     }
-    el
+    if !action.enabled() {
+        return el.opacity(0.45).cursor_default();
+    }
+    let key = armed_key(d, i);
+    el.on_click(cx.listener(move |this, _e, _w, cx| {
+        if !action.confirm.is_empty() && this.armed.as_deref() != Some(key.as_str()) {
+            this.armed = Some(key.clone());
+            this.status = format!("{} (click again to confirm)", action.confirm);
+        } else {
+            this.armed = None;
+            this.run_view_action(&action, cx);
+        }
+        cx.notify();
+    }))
 }
 
 /// The `Root::expanded` key of an entry row: the view and the row's tag and
@@ -769,8 +823,37 @@ pub fn entry_key(view: &str, tag: &str, text: &str) -> String {
 
 /// A view tree as GPUI elements.
 pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement {
-    match n {
-        Node::Panel { title, children } => {
+    let n = n.drawable();
+    let el = render_kind(n, d, cx);
+    // A tooltip on a non-action node (actions wire their own).
+    if n.attrs.tooltip.is_empty() || is_action(n) {
+        return el;
+    }
+    let tip = crate::dialog::Tip {
+        text: n.attrs.tooltip.clone().into(),
+        detail: None,
+    };
+    d.entries += 1;
+    div()
+        .id(SharedString::from(format!("tip-{}-{}", d.view, d.entries)))
+        .child(el)
+        .tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
+        .into_any_element()
+}
+
+/// Whether `n` is drawn as a clickable action.
+fn is_action(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Button { .. } | NodeKind::Form { .. } | NodeKind::Toolbar { .. } => true,
+        NodeKind::Entry { command, open, .. } => !command.is_empty() || open.is_some(),
+        _ => false,
+    }
+}
+
+fn render_kind(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement {
+    let tone = n.attrs.tone.as_str();
+    match &n.kind {
+        NodeKind::Panel { title, children } => {
             let depth = d.depth;
             let mut el = div().flex().flex_col();
             if !d.page {
@@ -812,17 +895,17 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
             d.depth = depth;
             el.children(kids).into_any_element()
         }
-        Node::Text { text } => div().child(text.clone()).into_any_element(),
-        Node::Markdown { text } => {
+        NodeKind::Text { text } => div().child(text.clone()).into_any_element(),
+        NodeKind::Markdown { text } => {
             markdown::render(text, &format!("view-md-{}", d.index)).into_any_element()
         }
-        Node::Stat { label, value } => div()
+        NodeKind::Stat { label, value } => div()
             .flex()
             .gap_2()
             .child(div().text_color(theme::dim()).child(label.clone()))
             .child(value.clone())
             .into_any_element(),
-        Node::List { items } => div()
+        NodeKind::List { items } => div()
             .flex()
             .flex_col()
             .children(
@@ -838,7 +921,7 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
                     .collect::<Vec<_>>(),
             )
             .into_any_element(),
-        Node::Table { columns, rows } => {
+        NodeKind::Table { columns, rows } => {
             let row = |cells: &[String], color: Hsla| {
                 div().flex().gap_2().text_color(color).children(
                     cells
@@ -854,7 +937,7 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
                 .children(rows.iter().map(|r| row(r, theme::fg())))
                 .into_any_element()
         }
-        Node::Diff { text } => div()
+        NodeKind::Diff { text } => div()
             .flex()
             .flex_col()
             .font_family("Menlo")
@@ -870,7 +953,7 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
                 div().text_color(color).child(l.to_owned())
             }))
             .into_any_element(),
-        Node::Terminal { stream, text } => div()
+        NodeKind::Terminal { stream, text } => div()
             .p_2()
             .rounded_md()
             .bg(theme::code_bg())
@@ -879,89 +962,17 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
             .child(div().text_color(theme::dim()).child(stream.clone()))
             .child(strip_ansi(text))
             .into_any_element(),
-        Node::Form {
+        NodeKind::Form {
             fields,
-            submit,
             submit_label,
-        } => {
-            let i = d.index;
-            d.index += 1;
-            let action = d.actions.get(i).cloned();
-            // One text field per form field, kept across redraws.
-            let mut inputs = Vec::new();
-            for f in fields {
-                let key = format!("{}/{}", d.view, f.name);
-                let entity = d
-                    .inputs
-                    .borrow_mut()
-                    .entry(key)
-                    .or_insert_with(|| {
-                        cx.new(|cx| {
-                            let mut t = crate::input::TextInput::new(&f.label, false, cx);
-                            t.set_text(&f.value, cx);
-                            t
-                        })
-                    })
-                    .clone();
-                inputs.push((f.clone(), entity));
-            }
-            let mut col = div().flex().flex_col().gap_2();
-            for (f, entity) in &inputs {
-                col = col.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_px()
-                        .child(div().text_xs().text_color(theme::dim()).child(
-                            if f.label.is_empty() {
-                                f.name.clone()
-                            } else {
-                                f.label.clone()
-                            },
-                        ))
-                        .child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(theme::border())
-                                .bg(theme::bg())
-                                .child(entity.clone()),
-                        ),
-                );
-            }
-            let mut el = button(&format!("action-{i}"), submit_label, theme::accent())
-                .debug_selector(move || format!("action-{i}"));
-            if let Some(mut action) = action {
-                action.command = submit.clone();
-                el = el.on_click(cx.listener(move |this, _e, _w, cx| {
-                    // What was typed, then fields that started empty clear.
-                    let mut args = serde_json::Map::new();
-                    for (f, entity) in &inputs {
-                        args.insert(
-                            f.name.clone(),
-                            serde_json::Value::String(entity.read(cx).text().to_owned()),
-                        );
-                    }
-                    let mut a = action.clone();
-                    a.args = serde_json::Value::Object(args);
-                    this.run_action(&a);
-                    for (f, entity) in &inputs {
-                        if f.value.is_empty() {
-                            entity.update(cx, |t, cx| t.set_text("", cx));
-                        }
-                    }
-                    cx.notify();
-                }));
-            }
-            col.child(div().flex().child(el)).into_any_element()
-        }
-        Node::Button { label, tone, .. } => {
+            submit_on,
+            ..
+        } => render_form(fields, submit_label, *submit_on, d, cx),
+        NodeKind::Button { label, .. } => {
             let el = action_button(label, tone, d, cx);
             div().flex().child(el).into_any_element()
         }
-        Node::Timeline { lanes, total_ms } => {
+        NodeKind::Timeline { lanes, total_ms } => {
             let total = (*total_ms).max(1) as f32;
             div()
                 .flex()
@@ -1016,15 +1027,22 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
                 )
                 .into_any_element()
         }
-        Node::Entry {
+        NodeKind::Entry {
             tag,
-            tone,
             text,
             detail,
             indent,
             marker,
             meta,
+            command,
+            open: target,
+            ..
         } => {
+            let action = (!command.is_empty() || target.is_some()).then(|| {
+                let i = d.index;
+                d.index += 1;
+                i
+            });
             let key = entry_key(&d.view, tag, text);
             let open = !detail.is_empty() && d.expanded.contains(&key);
             let color = theme::tone(tone);
@@ -1079,7 +1097,36 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
                             .child(meta.clone()),
                     )
                 });
-            if !detail.is_empty() {
+            if let Some(i) = action {
+                // The row runs its action; a chevron expands its detail.
+                if !detail.is_empty() {
+                    let chevron = div()
+                        .id(SharedString::from(format!(
+                            "entry-more-{}-{}",
+                            d.view, d.entries
+                        )))
+                        .flex_none()
+                        .px_1()
+                        .cursor_pointer()
+                        .text_color(theme::dim())
+                        .child(if open { "▾" } else { "▸" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if !this.expanded.remove(&key) {
+                                this.expanded.insert(key.clone());
+                            }
+                            cx.notify();
+                        }));
+                    row = row.child(chevron);
+                }
+                row = wire(
+                    row.cursor_pointer().hover(|s| s.bg(theme::raised())),
+                    i,
+                    d,
+                    cx,
+                )
+                .debug_selector(move || format!("action-{i}"));
+            } else if !detail.is_empty() {
                 row = row
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::raised()))
@@ -1089,6 +1136,9 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
                         }
                         cx.notify();
                     }));
+            }
+            if n.attrs.disabled {
+                row = row.opacity(0.45);
             }
             div()
                 .flex()
@@ -1110,10 +1160,9 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
                 })
                 .into_any_element()
         }
-        Node::Gauge {
+        NodeKind::Gauge {
             value,
             max,
-            tone,
             label,
             detail,
         } => {
@@ -1147,14 +1196,14 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
         }
         // Not at a view's top level (where `main_view` splits it out): the
         // rows inline.
-        Node::Scroll { children, .. } => {
+        NodeKind::Scroll { children, .. } => {
             let mut el = div().flex().flex_col().gap_2();
             for c in children {
                 el = el.child(render_node(c, d, cx));
             }
             el.into_any_element()
         }
-        Node::Badges { items } => div()
+        NodeKind::Badges { items } => div()
             .flex()
             .flex_wrap()
             .gap_1()
@@ -1171,7 +1220,7 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
                     .child(b.label.clone())
             }))
             .into_any_element(),
-        Node::Toolbar { items } => {
+        NodeKind::Toolbar { items } => {
             let mut chips = Vec::with_capacity(items.len());
             for item in items {
                 let i = d.index;
@@ -1197,13 +1246,14 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
                     .text_color(if item.on { theme::fg() } else { theme::dim() })
                     .hover(|s| s.text_color(theme::fg()))
                     .child(item.label.clone());
-                if let Some(action) = d.actions.get(i).cloned() {
-                    chip = chip.on_click(cx.listener(move |this, _e, _w, cx| {
-                        this.run_action(&action);
-                        cx.notify();
-                    }));
+                if is_armed(d, i)
+                    && let Some(a) = d.actions.get(i)
+                {
+                    chip = chip
+                        .text_color(theme::red())
+                        .child(format!(" · {}", a.confirm));
                 }
-                chips.push(chip);
+                chips.push(wire(chip, i, d, cx));
             }
             div()
                 .flex()
@@ -1212,10 +1262,278 @@ pub fn render_node(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyEle
                 .children(chips)
                 .into_any_element()
         }
-        Node::Unsupported { kind } => div()
+        NodeKind::Unsupported { kind } => div()
             .text_color(theme::dim())
             .child(format!("[unsupported view node: {kind}]"))
             .into_any_element(),
+    }
+}
+
+/// A form's input: a text input for text-like fields, else the field
+/// itself (toggles and selects keep their value in `Root::form_values`).
+type FormInput = (Field, Option<gpui::Entity<crate::input::TextInput>>);
+
+/// A form (ADR 0042): a typed input per field, its help and error, and a
+/// submit button (none when `submit_on: change` has no text field: toggles
+/// and selects submit as they change).
+fn render_form(
+    fields: &[Field],
+    submit_label: &str,
+    submit_on: SubmitOn,
+    d: &mut Draw<'_>,
+    cx: &mut Context<Root>,
+) -> AnyElement {
+    let i = d.index;
+    d.index += 1;
+    let action = d.actions.get(i).cloned();
+    let disabled = action.as_ref().is_some_and(|a| !a.enabled());
+    let mut inputs: Vec<FormInput> = Vec::new();
+    for f in fields {
+        let key = f.key(&d.view);
+        let entity = match f.kind {
+            FieldKind::Toggle | FieldKind::Select => {
+                d.values
+                    .borrow_mut()
+                    .entry(key)
+                    .or_insert_with(|| f.value.clone());
+                None
+            }
+            _ => Some(
+                d.inputs
+                    .borrow_mut()
+                    .entry(key)
+                    .or_insert_with(|| {
+                        cx.new(|cx| {
+                            let hint = if f.placeholder.is_empty() {
+                                &f.label
+                            } else {
+                                &f.placeholder
+                            };
+                            let mut t = match f.kind {
+                                FieldKind::Secret => crate::input::TextInput::secret(hint, cx),
+                                FieldKind::Multiline => {
+                                    crate::input::TextInput::new(hint, true, cx)
+                                }
+                                _ => crate::input::TextInput::new(hint, false, cx),
+                            };
+                            t.set_text(&f.value, cx);
+                            t
+                        })
+                    })
+                    .clone(),
+            ),
+        };
+        inputs.push((f.clone(), entity));
+    }
+    let live = submit_on == SubmitOn::Change;
+    let mut col = div().flex().flex_col().gap_2();
+    if disabled {
+        col = col.opacity(0.45);
+    }
+    for (n, (f, entity)) in inputs.iter().enumerate() {
+        let mut label = if f.label.is_empty() {
+            f.name.clone()
+        } else {
+            f.label.clone()
+        };
+        if f.required {
+            label.push_str(" *");
+        }
+        let key = f.key(&d.view);
+        let value = d.values.borrow().get(&key).cloned().unwrap_or_default();
+        let control: AnyElement = match (f.kind, entity) {
+            (FieldKind::Toggle, _) => {
+                let on = f.typed(&value) == serde_json::Value::Bool(true);
+                let mut chip = div()
+                    .id(SharedString::from(format!("field-{i}-{n}")))
+                    .debug_selector({
+                        let k = key.clone();
+                        move || format!("field-{k}")
+                    })
+                    .flex()
+                    .gap_2()
+                    .items_center()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(if on { theme::accent() } else { theme::border() })
+                            .bg(if on { theme::accent() } else { theme::bg() }),
+                    )
+                    .child(div().text_xs().child(if on { "on" } else { "off" }));
+                if !disabled {
+                    let (k, all, a) = (key.clone(), inputs.clone(), action.clone());
+                    chip = chip.on_click(cx.listener(move |this, _, _, cx| {
+                        let next = if on { "false" } else { "true" };
+                        this.form_values
+                            .borrow_mut()
+                            .insert(k.clone(), next.to_owned());
+                        if live && let Some(a) = &a {
+                            this.submit_form(a, &all, cx);
+                        }
+                        cx.notify();
+                    }));
+                }
+                chip.into_any_element()
+            }
+            (FieldKind::Select, _) => {
+                let mut row = div().flex().flex_wrap().gap_1();
+                for (m, o) in f.options.iter().enumerate() {
+                    let chosen = o.value == value;
+                    let mut chip = div()
+                        .id(SharedString::from(format!("field-{i}-{n}-{m}")))
+                        .debug_selector({
+                            let k = format!("{key}={}", o.value);
+                            move || format!("field-{k}")
+                        })
+                        .px_2()
+                        .py_px()
+                        .rounded_md()
+                        .text_xs()
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(if chosen {
+                            theme::accent()
+                        } else {
+                            theme::border()
+                        })
+                        .bg(if chosen { theme::raised() } else { theme::bg() })
+                        .text_color(if chosen { theme::fg() } else { theme::dim() })
+                        .child(Field::option_label(o).to_owned());
+                    if !disabled {
+                        let (k, v, all, a) =
+                            (key.clone(), o.value.clone(), inputs.clone(), action.clone());
+                        chip = chip.on_click(cx.listener(move |this, _, _, cx| {
+                            this.form_values.borrow_mut().insert(k.clone(), v.clone());
+                            if live && let Some(a) = &a {
+                                this.submit_form(a, &all, cx);
+                            }
+                            cx.notify();
+                        }));
+                    }
+                    row = row.child(chip);
+                }
+                row.into_any_element()
+            }
+            (_, Some(entity)) => div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(if f.error.is_empty() {
+                    theme::border()
+                } else {
+                    theme::red()
+                })
+                .bg(theme::bg())
+                .when(
+                    f.kind == FieldKind::Path || f.kind == FieldKind::Number,
+                    |e| e.font_family("Menlo"),
+                )
+                .child(entity.clone())
+                .into_any_element(),
+            (_, None) => div().into_any_element(),
+        };
+        col = col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_px()
+                .child(div().text_xs().text_color(theme::dim()).child(label))
+                .child(control)
+                .when(!f.help.is_empty(), |e| {
+                    e.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::dim())
+                            .child(f.help.clone()),
+                    )
+                })
+                .when(!f.error.is_empty(), |e| {
+                    e.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::red())
+                            .child(f.error.clone()),
+                    )
+                }),
+        );
+    }
+    let text_fields = inputs.iter().any(|(_, e)| e.is_some());
+    if live && !text_fields {
+        return col.into_any_element();
+    }
+    let armed = is_armed(d, i);
+    let label = match &action {
+        Some(a) if armed => a.confirm.clone(),
+        _ => submit_label.to_owned(),
+    };
+    let mut el = button(
+        &format!("action-{i}"),
+        &label,
+        if armed { theme::red() } else { theme::accent() },
+    )
+    .debug_selector(move || format!("action-{i}"));
+    if let Some(action) = action {
+        if !action.tooltip.is_empty() {
+            let tip = crate::dialog::Tip {
+                text: action.tooltip.clone().into(),
+                detail: None,
+            };
+            el = el.tooltip(move |_, cx| cx.new(|_| tip.clone()).into());
+        }
+        if disabled {
+            el = el.cursor_default();
+        } else {
+            let key = armed_key(d, i);
+            el = el.on_click(cx.listener(move |this, _e, _w, cx| {
+                if !action.confirm.is_empty() && this.armed.as_deref() != Some(key.as_str()) {
+                    this.armed = Some(key.clone());
+                    this.status = format!("{} (click again to confirm)", action.confirm);
+                } else {
+                    this.armed = None;
+                    this.submit_form(&action, &inputs, cx);
+                }
+                cx.notify();
+            }));
+        }
+    }
+    col.child(div().flex().child(el)).into_any_element()
+}
+
+impl Root {
+    /// Submits a form: each field's typed value (ADR 0042), unless a
+    /// required one is empty; then fields that started empty clear.
+    fn submit_form(&mut self, action: &Action, inputs: &[FormInput], cx: &mut Context<Self>) {
+        let current = |f: &Field| -> String {
+            match inputs.iter().find(|(g, _)| g.name == f.name) {
+                Some((_, Some(entity))) => entity.read(cx).text().to_owned(),
+                _ => self
+                    .form_values
+                    .borrow()
+                    .get(&f.key(&format!("{}/{}", action.plugin, action.view)))
+                    .cloned()
+                    .unwrap_or_else(|| f.value.clone()),
+            }
+        };
+        let fields: Vec<Field> = inputs.iter().map(|(f, _)| f.clone()).collect();
+        let missing = view_model::missing_required(&fields, current);
+        if !missing.is_empty() {
+            self.status = format!("fill in: {}", missing.join(", "));
+            return;
+        }
+        let mut a = action.clone();
+        a.args = view_model::form_args(&fields, current);
+        self.run_view_action(&a, cx);
+        for (f, entity) in inputs {
+            if let Some(entity) = entity
+                && f.value.is_empty()
+            {
+                entity.update(cx, |t, cx| t.set_text("", cx));
+            }
+        }
     }
 }
 

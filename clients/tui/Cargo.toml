@@ -24,7 +24,7 @@ chrono.workspace = true
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util.workspace = true
 notify-rust = "4.18"
-pdh-client.workspace = true
+pdh-client = { workspace = true, features = ["text"] }
 pdh-vt.workspace = true
 ratatui = "0.30"
 serde_json.workspace = true
