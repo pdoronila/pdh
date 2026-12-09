@@ -396,6 +396,8 @@ pub struct Root {
     pub(crate) form_values: std::cell::RefCell<HashMap<String, String>>,
     /// The view action armed by a first click on a `confirm` one.
     pub(crate) armed: Option<String>,
+    /// Views' open `details`, chosen tabs and table sorts (ADR 0042).
+    pub(crate) view_local: pdh_client::view_model::Local,
     pub(crate) agent: HashMap<String, String>,
     pub(crate) model: HashMap<String, String>,
     /// Each session's settings (mode, patches), from its events.
@@ -654,6 +656,7 @@ impl Root {
             form_inputs: Default::default(),
             form_values: Default::default(),
             armed: None,
+            view_local: Default::default(),
             agent: HashMap::new(),
             model: HashMap::new(),
             settings: HashMap::new(),
@@ -829,6 +832,7 @@ impl Root {
                     )
                 })
                 .collect(),
+            view_local: self.view_local.clone(),
         }
     }
 
@@ -849,6 +853,7 @@ impl Root {
     /// Puts back what a previous GUI handed over.
     pub(crate) fn restore(&mut self, h: Handoff, window: &mut Window, cx: &mut Context<Self>) {
         self.drafts = h.drafts;
+        self.view_local = h.view_local;
         self.follow = h.follow;
         *self.view_scroll.borrow_mut() = h
             .views
@@ -2133,6 +2138,10 @@ impl Root {
     /// A view action: its command, then its client-side `open` (ADR 0042).
     pub(crate) fn run_view_action(&mut self, action: &Action, cx: &mut Context<Self>) {
         if !action.enabled() {
+            return;
+        }
+        if let Some(l) = &action.local {
+            self.view_local.apply(l);
             return;
         }
         self.run_action(action);
@@ -5138,6 +5147,11 @@ mod tests {
                     follow: false,
                 },
             )]),
+            view_local: pdh_client::view_model::Local {
+                toggled: ["p/v#more".to_owned()].into(),
+                tabs: HashMap::from([("p/v#tabs".to_owned(), 1)]),
+                ..Default::default()
+            },
         }
     }
 
@@ -5156,6 +5170,8 @@ mod tests {
                 HashMap::from([("s2".to_owned(), "draft two".to_owned())])
             );
             assert!(!r.follow);
+            assert!(r.view_local.is_open("p/v#more", false), "an open details");
+            assert_eq!(r.view_local.tab("p/v#tabs", 0, 3), 1, "a chosen tab");
             assert_eq!(r.pending_scroll, Some(-120.), "applied once laid out");
             let d = r.dialog.as_ref().expect("dialog reopened");
             assert_eq!(d.workspace.read(cx).text(), "/tmp/ws");
@@ -6332,6 +6348,102 @@ mod tests {
             Cmd::UiCommand { command, args, .. }
                 if command == "echo" && args["name"] == "Ada" && args["count"] == 3
                     && args["key"] == "sk-secret")));
+    }
+
+    /// ADR 0042 phase B: details and tabs open on click, a sortable table
+    /// sorts by a clicked header, `more` runs its command, rows run theirs,
+    /// and columns stack in a narrow panel but not on a wide page.
+    #[gpui::test]
+    fn gallery_layout_and_collections_work_in_the_gui(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        cx.simulate_resize(gpui::size(px(1800.), px(4000.)));
+        let golden: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../fixtures/views/gallery.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.current = Some("s".into());
+            root.apply(
+                Update::Event("s".into(), event(1, "ui.view.updated", golden)),
+                cx,
+            );
+            root.show_side_tab("pdh.ui.gallery/gallery");
+        });
+        paint(cx);
+        let actions = h.root.read_with(cx, |r, _| {
+            pdh_client::view_model::actions(&r.transcript().unwrap().views)
+        });
+        let at = |pred: &dyn Fn(&Action) -> bool| {
+            let i = actions.iter().position(pred).unwrap();
+            &*Box::leak(format!("action-{i}").into_boxed_str())
+        };
+        let click = |cx: &mut VisualTestContext, sel: &'static str| {
+            let b = cx
+                .debug_bounds(sel)
+                .unwrap_or_else(|| panic!("{sel} is drawn"));
+            cx.simulate_click(b.center(), Modifiers::none());
+            paint(cx);
+        };
+        // A closed details doesn't draw its button; a click opens it.
+        let inside = at(&|a| a.label == "Inside");
+        assert!(cx.debug_bounds(inside).is_none());
+        click(cx, at(&|a| a.label == "More details"));
+        assert!(cx.debug_bounds(inside).is_some(), "opened");
+        let in_tab = at(&|a| a.label == "In tab");
+        assert!(cx.debug_bounds(in_tab).is_none());
+        click(cx, at(&|a| a.label == "Second"));
+        assert!(cx.debug_bounds(in_tab).is_some(), "the second tab");
+        // Buttons after them still run their own commands.
+        h.sent();
+        click(cx, inside);
+        assert!(h.sent().iter().any(|c| matches!(c,
+            Cmd::UiCommand { args, .. } if args["which"] == "inside")));
+        // Rows run their command; `more` its own.
+        click(cx, at(&|a| a.id == "r1"));
+        assert!(h.sent().iter().any(|c| matches!(c,
+            Cmd::UiCommand { args, .. } if args["row"] == "r1")));
+        click(cx, at(&|a| a.id == "runs.more"));
+        assert!(h.sent().iter().any(|c| matches!(c,
+            Cmd::UiCommand { args, .. } if args["which"] == "more")));
+        // Sorting by cost, descending on the second click.
+        let key = "pdh.ui.gallery/gallery#runs";
+        let y = |cx: &mut VisualTestContext, r: usize| {
+            cx.debug_bounds(Box::leak(format!("row-{key}-{r}").into_boxed_str()))
+                .unwrap()
+                .origin
+                .y
+        };
+        assert!(y(cx, 0) < y(cx, 1) && y(cx, 1) < y(cx, 2), "as sent");
+        let header = Box::leak(format!("sort-{key}-1").into_boxed_str());
+        click(cx, header);
+        assert!(
+            y(cx, 2) < y(cx, 0) && y(cx, 0) < y(cx, 1),
+            "by cost ascending"
+        );
+        click(cx, header);
+        assert!(
+            y(cx, 1) < y(cx, 0) && y(cx, 0) < y(cx, 2),
+            "by cost descending"
+        );
+        // The sorted row still runs its own command.
+        h.sent();
+        click(cx, at(&|a| a.id == "r1"));
+        assert!(h.sent().iter().any(|c| matches!(c,
+            Cmd::UiCommand { args, .. } if args["row"] == "r1")));
+        // The side panel is narrow: the columns stack.
+        let col = |cx: &mut VisualTestContext, i: usize| {
+            cx.debug_bounds(Box::leak(
+                format!("col-pdh.ui.gallery/gallery#columns-{i}").into_boxed_str(),
+            ))
+            .unwrap()
+        };
+        let (a, b) = (col(cx, 0), col(cx, 1));
+        assert!(b.origin.y > a.origin.y, "stacked: {a:?} {b:?}");
     }
 
     #[gpui::test]

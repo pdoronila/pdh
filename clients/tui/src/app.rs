@@ -368,6 +368,8 @@ pub struct App {
     pub panel_sel: usize,
     /// An action waiting for its `confirm` answer (y/n).
     pub panel_confirm: Option<pdh_client::view_model::Action>,
+    /// Open `details` and chosen tabs in the Panels tab (ADR 0042).
+    pub panel_local: pdh_client::view_model::Local,
     pub log_filter: String,
     pub session_sel: usize,
     /// Approvals the user put off with Esc (shown again on next request).
@@ -446,6 +448,7 @@ impl App {
             log_sel: 0,
             panel_sel: 0,
             panel_confirm: None,
+            panel_local: Default::default(),
             log_filter: String::new(),
             session_sel: 0,
             deferred: BTreeSet::new(),
@@ -1851,15 +1854,23 @@ impl App {
         }
         let actions = self
             .transcript()
-            .map(|t| pdh_client::view_model::actions(&t.views))
+            .map(|t| pdh_client::view_model::actions_local(&t.views, Some(&self.panel_local)))
             .unwrap_or_default();
         match key.code {
+            // Hidden actions (a closed `details`, another tab) are skipped.
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab if !actions.is_empty() => {
-                self.panel_sel = (self.panel_sel + 1).min(actions.len() - 1);
+                if let Some(i) = (self.panel_sel + 1..actions.len()).find(|&i| !actions[i].hidden) {
+                    self.panel_sel = i;
+                }
                 self.panel_tooltip(&actions);
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.panel_sel = self.panel_sel.saturating_sub(1);
+                if let Some(i) = (0..self.panel_sel.min(actions.len()))
+                    .rev()
+                    .find(|&i| !actions[i].hidden)
+                {
+                    self.panel_sel = i;
+                }
                 self.panel_tooltip(&actions);
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
@@ -1891,6 +1902,10 @@ impl App {
     /// Runs a view action: its command (through `ui.command`), then what
     /// it asks the client to open (ADR 0042, decision 3).
     fn run_panel_action(&mut self, a: pdh_client::view_model::Action) -> Vec<Action> {
+        if let Some(l) = &a.local {
+            self.panel_local.apply(l);
+            return Vec::new();
+        }
         let Some(session) = self.current.clone() else {
             return Vec::new();
         };

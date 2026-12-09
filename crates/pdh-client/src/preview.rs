@@ -11,7 +11,7 @@ use pdh_protocol::view::{Field, FieldKind, Node, NodeKind, Open, SubmitOn};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::view_model;
+use crate::view_model::{self, Local, LocalAction};
 use crate::view_text;
 
 /// A tree's size over which the linter warns (serialized bytes).
@@ -113,12 +113,28 @@ fn lint_node(n: &Node, parent: &str, ids: &mut BTreeSet<String>, out: &mut Vec<P
                 }
             }
         }
-        NodeKind::Entry { indent, open, .. } => {
+        NodeKind::Entry {
+            indent,
+            open,
+            actions,
+            ..
+        } => {
             if *indent > 3 {
                 problem(format!("entry indent {indent} is over 3"));
             }
             if let Some(o) = open {
                 lint_open(o, &mut problem);
+            }
+            for a in actions {
+                if a.command.is_empty() && a.open.is_none() {
+                    problem(format!(
+                        "entry action {:?} has neither `command` nor `open`",
+                        a.label
+                    ));
+                }
+                if let Some(o) = &a.open {
+                    lint_open(o, &mut problem);
+                }
             }
         }
         NodeKind::Form { fields, submit, .. } => {
@@ -157,18 +173,59 @@ fn lint_node(n: &Node, parent: &str, ids: &mut BTreeSet<String>, out: &mut Vec<P
                 }
             }
         }
-        NodeKind::Table { columns, rows } => {
+        NodeKind::Table {
+            columns,
+            rows,
+            paging,
+            ..
+        } => {
             if let Some((i, r)) = rows
                 .iter()
                 .enumerate()
-                .find(|(_, r)| r.len() != columns.len())
+                .find(|(_, r)| r.cells.len() != columns.len())
             {
                 problem(format!(
                     "row {i} has {} cells for {} columns",
-                    r.len(),
+                    r.cells.len(),
                     columns.len()
                 ));
             }
+            let mut keys = BTreeSet::new();
+            for (i, r) in rows.iter().enumerate() {
+                if !r.key.is_empty() && !keys.insert(r.key.as_str()) {
+                    problem(format!("row {i}: duplicate key {:?}", r.key));
+                }
+                if let Some(o) = &r.open {
+                    lint_open(o, &mut problem);
+                }
+            }
+            lint_paging(paging, rows.len(), &mut problem);
+        }
+        NodeKind::List { items, paging } => lint_paging(paging, items.len(), &mut problem),
+        NodeKind::Scroll {
+            children, paging, ..
+        } => lint_paging(paging, children.len(), &mut problem),
+        NodeKind::Tabs { tabs, selected } => {
+            if tabs.is_empty() {
+                problem("tabs without any tab".into());
+            } else if *selected >= tabs.len() {
+                problem(format!(
+                    "selected tab {selected} of {} (the first is 0)",
+                    tabs.len()
+                ));
+            }
+        }
+        NodeKind::Details { summary, .. } if summary.trim().is_empty() => {
+            problem("details without a summary".into());
+        }
+        NodeKind::Columns { children, weights }
+            if !weights.is_empty() && weights.len() != children.len() =>
+        {
+            problem(format!(
+                "{} weights for {} columns",
+                weights.len(),
+                children.len()
+            ));
         }
         NodeKind::Gauge { value, max, .. } => {
             if *max == 0 {
@@ -180,17 +237,48 @@ fn lint_node(n: &Node, parent: &str, ids: &mut BTreeSet<String>, out: &mut Vec<P
         _ => {}
     }
     match &n.kind {
-        NodeKind::Panel { children, .. } | NodeKind::Scroll { children, .. } => {
+        NodeKind::Panel { children, .. }
+        | NodeKind::Scroll { children, .. }
+        | NodeKind::Row { children, .. }
+        | NodeKind::Columns { children, .. }
+        | NodeKind::Details { children, .. } => {
             for c in children {
                 lint_node(c, &path, ids, out);
             }
         }
-        NodeKind::List { items } => {
+        NodeKind::List { items, .. } => {
             for c in items {
                 lint_node(c, &path, ids, out);
             }
         }
+        NodeKind::Tabs { tabs, .. } => {
+            for t in tabs {
+                for c in &t.children {
+                    lint_node(c, &format!("{path} [{}]", t.label), ids, out);
+                }
+            }
+        }
+        NodeKind::Table { rows, .. } => {
+            for c in rows.iter().flat_map(|r| &r.cells) {
+                if let pdh_protocol::view::Cell::Node(c) = c {
+                    lint_node(c, &format!("{path} cell"), ids, out);
+                }
+            }
+        }
         _ => {}
+    }
+}
+
+fn lint_paging(p: &pdh_protocol::view::Paging, shown: usize, problem: &mut impl FnMut(String)) {
+    if let Some(t) = p.total
+        && t < shown as u64
+    {
+        problem(format!("total {t} is less than the {shown} rows shown"));
+    }
+    if let Some(m) = &p.more
+        && m.command.is_empty()
+    {
+        problem("`more` without a command".into());
     }
 }
 
@@ -220,13 +308,20 @@ fn lint_open(o: &Open, problem: &mut impl FnMut(String)) {
 
 /// `tree` drawn as plain text at `width` columns, with typed but not
 /// submitted `values` (by [`Field::key`] for `view`).
-pub fn text(tree: &Node, view: &str, width: u16, values: &HashMap<String, String>) -> String {
+pub fn text(
+    tree: &Node,
+    view: &str,
+    width: u16,
+    values: &HashMap<String, String>,
+    local: &Local,
+) -> String {
     let opts = view_text::Opts {
         width,
         selected: None,
         view,
         values: Some(values),
         terminal: None,
+        local: Some(local),
     };
     view_text::plain(&view_text::tree(tree, &opts, &mut 0))
 }
@@ -354,10 +449,8 @@ impl Done {
 pub struct Driver {
     /// Typed values by [`Field::key`].
     pub values: HashMap<String, String>,
-    /// Opened `details`, by id.
-    pub expanded: BTreeSet<String>,
-    /// Chosen tabs, by the `tabs` node's id.
-    pub tabs: HashMap<String, usize>,
+    /// Open `details`, chosen tabs (ADR 0042, decision 4).
+    pub local: Local,
 }
 
 /// A form found by a step: its node and the field the step names.
@@ -464,22 +557,32 @@ impl Driver {
                 }
                 _ => Done::error(format!("no select field {id:?}")),
             },
-            Step::Expand(id) => {
-                if tree.find(id).is_none() {
-                    return Done::error(format!("no node with id {id:?}"));
+            Step::Expand(id) => match tree.find(id) {
+                Some(n) if matches!(n.kind, NodeKind::Details { .. }) => {
+                    self.local
+                        .apply(&LocalAction::Toggle(view_model::local_key(view, n)));
+                    Done::run(Run::Nothing)
                 }
-                if !self.expanded.remove(id) {
-                    self.expanded.insert(id.clone());
+                Some(_) => Done::error(format!("{id:?} is not a details")),
+                None => Done::error(format!("no node with id {id:?}")),
+            },
+            Step::Tab { id, index } => match tree.find(id) {
+                Some(
+                    n @ Node {
+                        kind: NodeKind::Tabs { tabs, .. },
+                        ..
+                    },
+                ) => {
+                    if *index >= tabs.len() {
+                        return Done::error(format!("{id:?} has {} tabs", tabs.len()));
+                    }
+                    self.local
+                        .apply(&LocalAction::Tab(view_model::local_key(view, n), *index));
+                    Done::run(Run::Nothing)
                 }
-                Done::run(Run::Nothing)
-            }
-            Step::Tab { id, index } => {
-                if tree.find(id).is_none() {
-                    return Done::error(format!("no node with id {id:?}"));
-                }
-                self.tabs.insert(id.clone(), *index);
-                Done::run(Run::Nothing)
-            }
+                Some(_) => Done::error(format!("{id:?} is not a tabs")),
+                None => Done::error(format!("no node with id {id:?}")),
+            },
         }
     }
 
@@ -531,6 +634,10 @@ impl Driver {
         };
         if a.disabled {
             return Done::error(format!("{id:?} is disabled"));
+        }
+        if let Some(l) = &a.local {
+            self.local.apply(l);
+            return Done::run(Run::Nothing);
         }
         if !a.fields.is_empty()
             && let Some(hit) = find_form(tree, id)
@@ -614,6 +721,103 @@ mod tests {
     }
 
     #[test]
+    fn layout_and_collection_steps_drive_the_gallery() {
+        let (view, tree) = gallery();
+        let mut d = Driver::default();
+        let step = |v: Value| Step::parse(&v).unwrap();
+        let text = |d: &Driver| text(&tree, &view, 100, &d.values, &d.local);
+        assert!(!text(&d).contains("hidden until opened"));
+        assert!(text(&d).contains("the first tab"));
+        let done = d.step(&view, &tree, &step(json!({ "expand": "details" })));
+        assert_eq!(done.error, None);
+        assert!(text(&d).contains("hidden until opened"));
+        d.step(
+            &view,
+            &tree,
+            &step(json!({ "tab": { "id": "tabs", "index": 1 } })),
+        );
+        assert!(text(&d).contains("the second tab") && !text(&d).contains("the first tab"));
+        // Clicking a tab by `<id>.<n>` and the details by its id works too.
+        d.step(&view, &tree, &step(json!({ "click": "tabs.0" })));
+        assert!(text(&d).contains("the first tab"));
+        d.step(&view, &tree, &step(json!({ "click": "details" })));
+        assert!(!text(&d).contains("hidden until opened"));
+        // Rows by key, paging, and an entry's ⋯ actions.
+        let done = d.step(&view, &tree, &step(json!({ "click": "r1" })));
+        assert!(
+            matches!(&done.run, Run::Command { args, .. } if args["row"] == "r1"),
+            "{done:?}"
+        );
+        let done = d.step(&view, &tree, &step(json!({ "click": "r2" })));
+        assert_eq!(done.open.as_deref(), Some("would open session s2"));
+        let done = d.step(&view, &tree, &step(json!({ "click": "runs.more" })));
+        assert!(matches!(&done.run, Run::Command { args, .. } if args["which"] == "more"));
+        let done = d.step(&view, &tree, &step(json!({ "click": "todo.Delete" })));
+        assert_eq!(
+            done.notes,
+            ["confirmed \"Delete the todo?\" (answered yes)"]
+        );
+        let done = d.step(&view, &tree, &step(json!({ "expand": "tabs" })));
+        assert_eq!(done.error.as_deref(), Some("\"tabs\" is not a details"));
+    }
+
+    #[test]
+    fn the_text_render_numbers_actions_as_view_model_does() {
+        let (view, tree) = gallery();
+        let (plugin, name) = view.split_once('/').unwrap();
+        let all = view_model::view_actions(plugin, name, &tree);
+        for local in [Local::default(), {
+            let mut l = Local::default();
+            l.apply(&LocalAction::Toggle(view_model::local_key(
+                &view,
+                tree.find("details").unwrap(),
+            )));
+            l.sort(&view_model::local_key(&view, tree.find("runs").unwrap()), 1);
+            l
+        }] {
+            for width in [60, 120] {
+                let opts = view_text::Opts {
+                    width,
+                    view: &view,
+                    local: Some(&local),
+                    ..Default::default()
+                };
+                let mut n = 0;
+                view_text::tree(&tree, &opts, &mut n);
+                assert_eq!(n, all.len(), "width {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn actions_inside_closed_details_and_other_tabs_are_hidden() {
+        let (view, tree) = gallery();
+        let (plugin, name) = view.split_once('/').unwrap();
+        let all = std::collections::BTreeMap::from([(
+            (plugin.to_owned(), name.to_owned()),
+            tree.clone(),
+        )]);
+        let hidden = |local: &Local| -> Vec<String> {
+            view_model::actions_local(&all, Some(local))
+                .into_iter()
+                .filter(|a| a.hidden)
+                .map(|a| a.label)
+                .collect()
+        };
+        let mut local = Local::default();
+        assert_eq!(hidden(&local), ["Inside", "In tab"]);
+        local.apply(&LocalAction::Toggle(view_model::local_key(
+            &view,
+            tree.find("details").unwrap(),
+        )));
+        local.apply(&LocalAction::Tab(
+            view_model::local_key(&view, tree.find("tabs").unwrap()),
+            1,
+        ));
+        assert!(hidden(&local).is_empty());
+    }
+
+    #[test]
     fn steps_drive_the_gallery() {
         let (view, tree) = gallery();
         let mut d = Driver::default();
@@ -634,7 +838,7 @@ mod tests {
             (name.as_str(), &args["name"], &args["count"]),
             ("echo", &json!("Ada"), &json!(3))
         );
-        assert!(text(&tree, &view, 80, &d.values).contains("Ada"));
+        assert!(text(&tree, &view, 80, &d.values, &d.local).contains("Ada"));
         // A toggle in a submit_on: change form submits at once.
         let done = d.step(&view, &tree, &step(json!({ "toggle": "auto" })));
         assert!(

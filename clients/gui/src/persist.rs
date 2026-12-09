@@ -128,6 +128,8 @@ pub struct Handoff {
     pub dialog: Option<DialogState>,
     /// Views' scroll regions (ADR 0033), by `session/plugin/view#id`.
     pub views: HashMap<String, ViewScrollState>,
+    /// Views' open `details`, chosen tabs and sorts (ADR 0042).
+    pub view_local: pdh_client::view_model::Local,
 }
 
 /// A scroll region's offset and whether it followed the end.
@@ -146,6 +148,7 @@ impl Default for Handoff {
             follow: true,
             dialog: None,
             views: HashMap::new(),
+            view_local: Default::default(),
         }
     }
 }
@@ -378,6 +381,11 @@ mod tests {
                     follow: false,
                 },
             )]),
+            view_local: pdh_client::view_model::Local {
+                toggled: ["p/v#more".to_owned()].into(),
+                tabs: HashMap::from([("p/v#tabs".to_owned(), 2)]),
+                sorts: HashMap::from([("p/v#t".to_owned(), (1, true))]),
+            },
         };
         h.save(&dir);
         assert!(Handoff::path(&dir).is_file());

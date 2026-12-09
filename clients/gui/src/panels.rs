@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 
 use gpui::{AnyElement, Context, Hsla, SharedString, div, prelude::*, px, relative};
 use pdh_client::Region;
-use pdh_client::pdh_protocol::view::{Field, FieldKind, Node, NodeKind, SubmitOn};
+use pdh_client::pdh_protocol::view::{
+    Cell, Field, FieldKind, Node, NodeKind, Paging, SubmitOn, sort_rows,
+};
 use pdh_client::view_model::{self, Action, Block};
 
 use crate::markdown;
@@ -87,6 +89,7 @@ impl Root {
             depth: 0,
             armed: self.armed.clone(),
             values: &self.form_values,
+            local: &self.view_local,
         };
         Some(render_node(tree, &mut draw, cx))
     }
@@ -220,6 +223,7 @@ impl Root {
             depth: 1,
             armed: self.armed.clone(),
             values: &self.form_values,
+            local: &self.view_local,
         };
         let key = view_scroll_key(
             self.current.as_deref().unwrap_or(""),
@@ -288,6 +292,12 @@ impl Root {
                 }
             }));
         region = region.children(render_blocks(split.children, &mut draw, cx));
+        region = region.children(more_button(
+            split.paging,
+            split.children.len(),
+            &mut draw,
+            cx,
+        ));
         let body =
             div()
                 .relative()
@@ -634,6 +644,7 @@ pub struct Split<'a> {
     pub id: &'a str,
     pub follow: bool,
     pub children: &'a [Node],
+    pub paging: &'a Paging,
     pub after: &'a [Node],
 }
 
@@ -649,6 +660,7 @@ pub fn scroll_split(tree: &Node) -> Option<Split<'_>> {
     let NodeKind::Scroll {
         follow,
         children: inner,
+        paging,
     } = &scroll.kind
     else {
         return None;
@@ -659,6 +671,7 @@ pub fn scroll_split(tree: &Node) -> Option<Split<'_>> {
         id: &scroll.attrs.id,
         follow: *follow == pdh_client::pdh_protocol::view::Follow::End,
         children: inner,
+        paging,
         after: &children[at + 1..],
     })
 }
@@ -691,6 +704,8 @@ pub struct Draw<'a> {
     pub armed: Option<String>,
     /// Toggle and select fields' chosen values (`Root::form_values`).
     pub values: &'a std::cell::RefCell<std::collections::HashMap<String, String>>,
+    /// Open `details`, chosen tabs, sorts (`Root::view_local`).
+    pub local: &'a view_model::Local,
 }
 
 /// A panel's children, consecutive stats as one row of tiles and
@@ -905,37 +920,146 @@ fn render_kind(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement
             .child(div().text_color(theme::dim()).child(label.clone()))
             .child(value.clone())
             .into_any_element(),
-        NodeKind::List { items } => div()
-            .flex()
-            .flex_col()
-            .children(
-                items
-                    .iter()
-                    .map(|i| {
-                        div()
-                            .flex()
-                            .gap_1()
-                            .child("•")
-                            .child(div().flex_1().min_w_0().child(render_node(i, d, cx)))
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .into_any_element(),
-        NodeKind::Table { columns, rows } => {
-            let row = |cells: &[String], color: Hsla| {
-                div().flex().gap_2().text_color(color).children(
-                    cells
-                        .iter()
-                        .map(|c| div().flex_1().min_w_0().truncate().child(c.clone())),
-                )
-            };
+        NodeKind::List { items, paging } => {
+            let rows: Vec<_> = items
+                .iter()
+                .map(|i| {
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child("•")
+                        .child(div().flex_1().min_w_0().child(render_node(i, d, cx)))
+                })
+                .collect();
             div()
                 .flex()
                 .flex_col()
-                .text_xs()
-                .child(row(columns, theme::accent()))
-                .children(rows.iter().map(|r| row(r, theme::fg())))
+                .children(rows)
+                .children(more_button(paging, items.len(), d, cx))
                 .into_any_element()
+        }
+        NodeKind::Table {
+            columns,
+            rows,
+            sortable,
+            paging,
+        } => render_table(n, columns, rows, *sortable, paging, d, cx),
+        NodeKind::Row {
+            children,
+            align,
+            wrap,
+        } => {
+            let mut el = div().flex().items_center().gap_2();
+            if *wrap {
+                el = el.flex_wrap();
+            }
+            el = match align.as_str() {
+                "center" => el.justify_center(),
+                "end" => el.justify_end(),
+                "between" => el.justify_between(),
+                _ => el,
+            };
+            for c in children {
+                el = el.child(render_node(c, d, cx));
+            }
+            el.into_any_element()
+        }
+        // Side by side, each at least 240px wide, so a narrow panel wraps
+        // them into a stack (ADR 0042: ~480px for two).
+        NodeKind::Columns { children, weights } => {
+            let key = view_model::local_key(&d.view, n);
+            let mut el = div().flex().flex_wrap().gap_3().w_full();
+            for (i, c) in children.iter().enumerate() {
+                let w = weights.get(i).copied().unwrap_or(1).max(1) as f32;
+                let sel = format!("col-{key}-{i}");
+                el = el.child(
+                    div()
+                        .debug_selector(move || sel)
+                        .flex_grow()
+                        .flex_basis(px(240. * w))
+                        .min_w(px(240.))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(render_node(c, d, cx)),
+                );
+            }
+            el.into_any_element()
+        }
+        NodeKind::Details {
+            summary,
+            open,
+            children,
+        } => {
+            let key = view_model::local_key(&d.view, n);
+            let shown = d.local.is_open(&key, *open);
+            let i = d.index;
+            d.index += 1;
+            let head = div()
+                .id(SharedString::from(format!("action-{i}")))
+                .debug_selector(move || format!("action-{i}"))
+                .flex()
+                .gap_1()
+                .items_center()
+                .cursor_pointer()
+                .text_color(theme::fg())
+                .hover(|s| s.text_color(theme::accent()))
+                .child(
+                    div()
+                        .text_color(theme::dim())
+                        .child(if shown { "▾" } else { "▸" }),
+                )
+                .child(summary.clone());
+            let mut el = div().flex().flex_col().gap_2().child(wire(head, i, d, cx));
+            for c in children {
+                if shown {
+                    el = el.child(div().pl_4().child(render_node(c, d, cx)));
+                } else {
+                    d.index += view_model::count(c);
+                }
+            }
+            el.into_any_element()
+        }
+        NodeKind::Tabs { tabs, selected } => {
+            let key = view_model::local_key(&d.view, n);
+            let chosen = d.local.tab(&key, *selected, tabs.len());
+            let mut bar = div()
+                .flex()
+                .gap_1()
+                .border_b_1()
+                .border_color(theme::border());
+            for (t, tab) in tabs.iter().enumerate() {
+                let i = d.index;
+                d.index += 1;
+                let on = t == chosen;
+                let mut label = tab.label.clone();
+                if !tab.badge.is_empty() {
+                    label.push_str(&format!(" · {}", tab.badge));
+                }
+                let chip = div()
+                    .id(SharedString::from(format!("action-{i}")))
+                    .debug_selector(move || format!("action-{i}"))
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .cursor_pointer()
+                    .when(on, |c| c.border_b_2().border_color(theme::accent()))
+                    .text_color(if on { theme::fg() } else { theme::dim() })
+                    .hover(|s| s.text_color(theme::fg()))
+                    .child(label);
+                bar = bar.child(wire(chip, i, d, cx));
+            }
+            let mut el = div().flex().flex_col().gap_2().child(bar);
+            for (t, tab) in tabs.iter().enumerate() {
+                for c in &tab.children {
+                    if t == chosen {
+                        el = el.child(render_node(c, d, cx));
+                    } else {
+                        d.index += view_model::count(c);
+                    }
+                }
+            }
+            el.into_any_element()
         }
         NodeKind::Diff { text } => div()
             .flex()
@@ -1036,6 +1160,7 @@ fn render_kind(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement
             meta,
             command,
             open: target,
+            actions,
             ..
         } => {
             let action = (!command.is_empty() || target.is_some()).then(|| {
@@ -1140,10 +1265,51 @@ fn render_kind(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement
             if n.attrs.disabled {
                 row = row.opacity(0.45);
             }
+            // The ⋯ actions (ADR 0042), small and quiet, under the row.
+            let mut menu = Vec::new();
+            for a in actions {
+                let i = d.index;
+                d.index += 1;
+                let armed = is_armed(d, i);
+                let label = if armed {
+                    a.confirm.clone()
+                } else {
+                    a.label.clone()
+                };
+                let chip = div()
+                    .id(SharedString::from(format!("action-{i}")))
+                    .debug_selector(move || format!("action-{i}"))
+                    .px_1p5()
+                    .rounded_sm()
+                    .text_xs()
+                    .cursor_pointer()
+                    .text_color(if armed {
+                        theme::red()
+                    } else if a.tone.is_empty() {
+                        theme::dim()
+                    } else {
+                        theme::tone(&a.tone)
+                    })
+                    .hover(|s| s.bg(theme::raised()).text_color(theme::fg()))
+                    .child(label);
+                menu.push(wire(chip, i, d, cx));
+            }
             div()
                 .flex()
                 .flex_col()
                 .child(row)
+                .when(!menu.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .ml(px(66.))
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .items_center()
+                            .child(div().text_xs().text_color(theme::dim()).child("⋯"))
+                            .children(menu),
+                    )
+                })
                 .when(open, |el| {
                     el.child(
                         div()
@@ -1196,12 +1362,15 @@ fn render_kind(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement
         }
         // Not at a view's top level (where `main_view` splits it out): the
         // rows inline.
-        NodeKind::Scroll { children, .. } => {
+        NodeKind::Scroll {
+            children, paging, ..
+        } => {
             let mut el = div().flex().flex_col().gap_2();
             for c in children {
                 el = el.child(render_node(c, d, cx));
             }
-            el.into_any_element()
+            el.children(more_button(paging, children.len(), d, cx))
+                .into_any_element()
         }
         NodeKind::Badges { items } => div()
             .flex()
@@ -1267,6 +1436,143 @@ fn render_kind(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement
             .child(format!("[unsupported view node: {kind}]"))
             .into_any_element(),
     }
+}
+
+/// A paged node's "N more" button (ADR 0042).
+fn more_button(
+    paging: &Paging,
+    shown: usize,
+    d: &mut Draw<'_>,
+    cx: &mut Context<Root>,
+) -> Option<AnyElement> {
+    if paging.more.is_some() {
+        let label = view_model::more_label(paging, shown);
+        let i = d.index;
+        d.index += 1;
+        let el = button(&format!("action-{i}"), &label, theme::dim())
+            .debug_selector(move || format!("action-{i}"));
+        return Some(div().flex().child(wire(el, i, d, cx)).into_any_element());
+    }
+    paging.hidden(shown).map(|n| {
+        div()
+            .text_xs()
+            .text_color(theme::dim())
+            .child(format!("… {n} more"))
+            .into_any_element()
+    })
+}
+
+/// A table (ADR 0042): object rows are clickable, cells may be nodes, a
+/// `sortable` one sorts by a clicked header, and `more` pages.
+#[allow(clippy::too_many_arguments)]
+fn render_table(
+    n: &Node,
+    columns: &[String],
+    rows: &[pdh_client::pdh_protocol::view::Row],
+    sortable: bool,
+    paging: &Paging,
+    d: &mut Draw<'_>,
+    cx: &mut Context<Root>,
+) -> AnyElement {
+    let key = view_model::local_key(&d.view, n);
+    let sort = d.local.sorts.get(&key).copied();
+    let mut head = div().flex().gap_2().text_color(theme::accent());
+    for (c, name) in columns.iter().enumerate() {
+        let mut label = name.clone();
+        if let Some((col, desc)) = sort
+            && col == c
+        {
+            label.push_str(if desc { " ▼" } else { " ▲" });
+        }
+        let mut cell = div()
+            .id(SharedString::from(format!("sort-{}-{c}", key)))
+            .debug_selector({
+                let k = format!("sort-{key}-{c}");
+                move || k
+            })
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .child(label);
+        if sortable {
+            let key = key.clone();
+            cell = cell
+                .cursor_pointer()
+                .hover(|s| s.text_color(theme::fg()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.view_local.sort(&key, c);
+                    cx.notify();
+                }));
+        }
+        head = head.child(cell);
+    }
+    // Indexes in the rows' own order, whatever the sort.
+    let mut first = Vec::with_capacity(rows.len());
+    let mut at = d.index;
+    for r in rows {
+        first.push(at);
+        at += usize::from(r.is_action())
+            + r.cells
+                .iter()
+                .map(|c| match c {
+                    Cell::Node(c) => view_model::count(c),
+                    Cell::Text(_) => 0,
+                })
+                .sum::<usize>();
+    }
+    let order = match sort.filter(|_| sortable) {
+        Some((c, desc)) => sort_rows(rows, c, desc),
+        None => (0..rows.len()).collect(),
+    };
+    let mut body = Vec::with_capacity(rows.len());
+    for r in order {
+        let row = &rows[r];
+        d.index = first[r];
+        let action = row.is_action().then(|| {
+            let i = d.index;
+            d.index += 1;
+            i
+        });
+        let sel = format!("row-{key}-{r}");
+        let mut el = div()
+            .id(SharedString::from(format!("row-{}-{r}", key)))
+            .flex()
+            .gap_2()
+            .items_center()
+            .px_1()
+            .rounded_sm()
+            .text_color(if row.tone.is_empty() {
+                theme::fg()
+            } else {
+                theme::tone(&row.tone)
+            });
+        for c in &row.cells {
+            el = el.child(div().flex_1().min_w_0().truncate().child(match c {
+                Cell::Text(t) => div().child(t.clone()).into_any_element(),
+                Cell::Node(c) => render_node(c, d, cx),
+            }));
+        }
+        if let Some(i) = action {
+            el = wire(
+                el.cursor_pointer().hover(|s| s.bg(theme::raised())),
+                i,
+                d,
+                cx,
+            )
+            .debug_selector(move || format!("action-{i}"));
+        }
+        body.push(div().debug_selector(move || sel).child(el));
+    }
+    d.index = at;
+    div()
+        .flex()
+        .flex_col()
+        .gap_px()
+        .text_xs()
+        .child(head)
+        .children(body)
+        .children(more_button(paging, rows.len(), d, cx))
+        .into_any_element()
 }
 
 /// A form's input: a text input for text-like fields, else the field

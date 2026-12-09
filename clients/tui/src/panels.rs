@@ -37,12 +37,14 @@ pub fn lines(app: &App, width: u16) -> Vec<Line<'static>> {
             format!("{} · {}", v.plugin, v.view),
             DIM,
         )));
+        let key = format!("{}/{}", v.plugin, v.view);
         let opts = Opts {
             width,
             selected: Some(app.panel_sel),
-            view: v.view,
+            view: &key,
             values: None,
             terminal: Some(&terminal),
+            local: Some(&app.panel_local),
         };
         out.extend(view_text::tree(v.tree, &opts, &mut action));
         out.push(Line::from(""));

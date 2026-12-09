@@ -2121,3 +2121,61 @@ fn the_gallery_draws_and_runs_copy_insert_and_confirm() {
     app.panel_sel = at("Disabled");
     assert_eq!(app.on_key(key(KeyCode::Enter)), vec![]);
 }
+
+/// ADR 0042 phase B: columns stack when narrow; Enter opens a `details`
+/// and picks a tab, and the selection skips what is hidden.
+#[test]
+fn gallery_layout_stacks_when_narrow_and_details_open_with_enter() {
+    let golden: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/views/gallery.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut events = fixture();
+    let mut view = events.last().unwrap().clone();
+    view.seq += 1;
+    view.topic = "ui.view.updated".into();
+    view.payload = golden;
+    events.push(view);
+    let mut app = app_with(&events);
+    app.tab = Tab::Panels;
+    app.focus = Focus::Main;
+    let line_of = |s: &str, want: &str| s.lines().position(|l| l.contains(want)).unwrap();
+    let wide = screen(&app, 140, 260);
+    assert_eq!(line_of(&wide, "Wide"), line_of(&wide, "Narrow"), "{wide}");
+    let narrow = screen(&app, 70, 260);
+    assert!(
+        line_of(&narrow, "Narrow") > line_of(&narrow, "Wide"),
+        "{narrow}"
+    );
+    assert!(!wide.contains("hidden until opened"));
+    let actions = pdh_client::view_model::actions(&app.transcript().unwrap().views);
+    let at = |label: &str| actions.iter().position(|a| a.label == label).unwrap();
+    // From the details' toggle, Down skips its hidden button.
+    app.panel_sel = at("More details");
+    app.on_key(key(KeyCode::Down));
+    assert_eq!(app.panel_sel, at("First"));
+    app.panel_sel = at("More details");
+    assert_eq!(app.on_key(key(KeyCode::Enter)), vec![]);
+    let s = screen(&app, 140, 260);
+    assert!(s.contains("hidden until opened"), "{s}");
+    app.on_key(key(KeyCode::Down));
+    assert_eq!(app.panel_sel, at("Inside"), "now shown, so selectable");
+    app.panel_sel = at("Second");
+    app.on_key(key(KeyCode::Enter));
+    let s = screen(&app, 140, 260);
+    assert!(
+        s.contains("the second tab") && !s.contains("the first tab"),
+        "{s}"
+    );
+    // A row with a command runs it.
+    app.panel_sel = actions.iter().position(|a| a.id == "r1").unwrap();
+    let ran = app.on_key(key(KeyCode::Enter));
+    assert!(
+        matches!(&ran[..], [Action::UiCommand { args, .. }] if args["row"] == "r1"),
+        "{ran:?}"
+    );
+}

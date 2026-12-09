@@ -49,5 +49,18 @@ View tree gallery
           [tool] fs.read src/lib.rs                                       12ms
           [session] open the session
             [run] run a command
+  left  [ Row action ]
+  Wide                                               Narrow
+    two parts                                          one part
+  ▸ More details
+   First │ Second (2)
+    the first tab
+  run    cost   state
+  build  $0.30  ok
+  test   $1.20  failed  ↗
+  lint   $0.05  skipped
+  [ 2 more ]
+          [todo] an entry with a ⋯ menu
+          ⋯ [Start] [Delete]
   (a node this client does not know, drawn as its fallback)
   [unsupported view node: sparkline]

@@ -3,9 +3,9 @@
 //! order a renderer draws them, so keyboard/mouse selection means the same
 //! thing everywhere. Only drawing differs between clients.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use pdh_protocol::view::{Field, FieldKind, Node, NodeKind, Open};
+use pdh_protocol::view::{Cell, Field, FieldKind, Node, NodeKind, Open, Paging};
 use serde_json::{Map, Value};
 
 /// Something the user can trigger in a view (a button, a form submit, a
@@ -30,13 +30,98 @@ pub struct Action {
     pub tooltip: String,
     /// For a form submit: its fields (the args are their values as drawn).
     pub fields: Vec<Field>,
+    /// Client-side only (ADR 0042): opens a `details` or picks a tab.
+    pub local: Option<LocalAction>,
+    /// Inside a closed `details` or an unchosen tab: not drawn now.
+    pub hidden: bool,
 }
 
 impl Action {
     /// Whether triggering it does anything.
     pub fn enabled(&self) -> bool {
-        !self.disabled && (!self.command.is_empty() || self.open.is_some())
+        !self.disabled && (!self.command.is_empty() || self.open.is_some() || self.local.is_some())
     }
+}
+
+/// An action that only changes what the client shows; keys from
+/// [`local_key`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalAction {
+    /// Open or close a `details`.
+    Toggle(String),
+    /// Choose tab `n` of a `tabs`.
+    Tab(String, usize),
+}
+
+/// The client's own view state (ADR 0042, decision 4): open `details`,
+/// chosen tabs and table sorts, by [`local_key`]. Never sent to plugins.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Local {
+    /// `details` whose open state was flipped from their `open`.
+    pub toggled: BTreeSet<String>,
+    pub tabs: HashMap<String, usize>,
+    /// Table sorts: column and descending.
+    pub sorts: HashMap<String, (usize, bool)>,
+}
+
+impl Local {
+    pub fn is_open(&self, key: &str, default: bool) -> bool {
+        default != self.toggled.contains(key)
+    }
+
+    /// The chosen tab of `n`, from `selected` until the user picks one.
+    pub fn tab(&self, key: &str, selected: usize, n: usize) -> usize {
+        self.tabs
+            .get(key)
+            .copied()
+            .unwrap_or(selected)
+            .min(n.saturating_sub(1))
+    }
+
+    pub fn apply(&mut self, a: &LocalAction) {
+        match a {
+            LocalAction::Toggle(k) => {
+                if !self.toggled.remove(k) {
+                    self.toggled.insert(k.clone());
+                }
+            }
+            LocalAction::Tab(k, i) => {
+                self.tabs.insert(k.clone(), *i);
+            }
+        }
+    }
+
+    /// Sorts by column `col`; a second time on the same column reverses.
+    pub fn sort(&mut self, key: &str, col: usize) {
+        let next = match self.sorts.get(key) {
+            Some((c, desc)) if *c == col => (col, !desc),
+            _ => (col, false),
+        };
+        self.sorts.insert(key.to_owned(), next);
+    }
+}
+
+/// The key of a `details`, `tabs` or `table` in [`Local`]: its view and its
+/// `id`, else what it shows (the summary, the tab labels, the columns).
+pub fn local_key(view: &str, n: &Node) -> String {
+    let what = if !n.attrs.id.is_empty() {
+        n.attrs.id.clone()
+    } else {
+        match &n.kind {
+            NodeKind::Details { summary, .. } => format!("details:{summary}"),
+            NodeKind::Tabs { tabs, .. } => format!(
+                "tabs:{}",
+                tabs.iter()
+                    .map(|t| t.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join("|")
+            ),
+            NodeKind::Table { columns, .. } => format!("table:{}", columns.join("|")),
+            _ => String::new(),
+        }
+    };
+    format!("{view}#{what}")
 }
 
 /// One view, ready to draw.
@@ -56,9 +141,20 @@ pub fn views(all: &BTreeMap<(String, String), Node>) -> Vec<View<'_>> {
 /// Actions of every view, in draw order (views sorted by plugin, then view;
 /// within a view, depth-first).
 pub fn actions(all: &BTreeMap<(String, String), Node>) -> Vec<Action> {
+    actions_local(all, None)
+}
+
+/// [`actions`], with `hidden` set from the client's open `details` and
+/// chosen tabs (default: as the trees say).
+pub fn actions_local(all: &BTreeMap<(String, String), Node>, local: Option<&Local>) -> Vec<Action> {
     let mut out = Vec::new();
     for ((plugin, view), tree) in all {
-        out.extend(view_actions(plugin, view, tree));
+        let c = Collect {
+            plugin,
+            view,
+            local,
+        };
+        c.node(tree, false, false, &mut out);
     }
     out
 }
@@ -67,79 +163,225 @@ pub fn actions(all: &BTreeMap<(String, String), Node>) -> Vec<Action> {
 /// `fallback`'s actions, since that is what clients draw.
 pub fn view_actions(plugin: &str, view: &str, tree: &Node) -> Vec<Action> {
     let mut out = Vec::new();
-    collect(plugin, view, tree, false, &mut out);
+    Collect {
+        plugin,
+        view,
+        local: None,
+    }
+    .node(tree, false, false, &mut out);
     out
 }
 
-fn collect(plugin: &str, view: &str, n: &Node, disabled: bool, out: &mut Vec<Action>) {
-    let n = n.drawable();
-    let disabled = disabled || n.attrs.disabled;
-    let base = || Action {
-        plugin: plugin.to_owned(),
-        view: view.to_owned(),
-        confirm: n.attrs.confirm.clone(),
-        disabled,
-        id: n.attrs.id.clone(),
-        tooltip: n.attrs.tooltip.clone(),
-        ..Default::default()
-    };
-    match &n.kind {
-        NodeKind::Button {
-            label,
-            command,
-            args,
-            open,
-        } => out.push(Action {
-            label: label.clone(),
-            command: command.clone(),
-            args: args.clone(),
-            open: open.clone(),
-            ..base()
-        }),
-        NodeKind::Toolbar { items } => out.extend(items.iter().map(|i| Action {
-            label: i.label.clone(),
-            command: i.command.clone(),
-            args: i.args.clone(),
-            open: i.open.clone(),
-            ..base()
-        })),
-        NodeKind::Entry {
-            text,
-            command,
-            args,
-            open,
-            ..
-        } if !command.is_empty() || open.is_some() => out.push(Action {
-            label: text.clone(),
-            command: command.clone(),
-            args: args.clone(),
-            open: open.clone(),
-            ..base()
-        }),
-        NodeKind::Form {
-            fields,
-            submit,
-            submit_label,
-            ..
-        } => out.push(Action {
-            label: submit_label.clone(),
-            command: submit.clone(),
-            args: form_args(fields, |f| f.value.clone()),
-            fields: fields.clone(),
-            ..base()
-        }),
-        NodeKind::Panel { children, .. } | NodeKind::Scroll { children, .. } => {
-            for c in children {
-                collect(plugin, view, c, disabled, out);
+struct Collect<'a> {
+    plugin: &'a str,
+    view: &'a str,
+    local: Option<&'a Local>,
+}
+
+impl Collect<'_> {
+    fn node(&self, n: &Node, disabled: bool, hidden: bool, out: &mut Vec<Action>) {
+        let (plugin, view) = (self.plugin, self.view);
+        let collect = |_: &str, _: &str, c: &Node, disabled: bool, out: &mut Vec<Action>| {
+            self.node(c, disabled, hidden, out)
+        };
+        let n = n.drawable();
+        let disabled = disabled || n.attrs.disabled;
+        let base = || Action {
+            plugin: plugin.to_owned(),
+            view: view.to_owned(),
+            confirm: n.attrs.confirm.clone(),
+            disabled,
+            id: n.attrs.id.clone(),
+            tooltip: n.attrs.tooltip.clone(),
+            hidden,
+            ..Default::default()
+        };
+        match &n.kind {
+            NodeKind::Button {
+                label,
+                command,
+                args,
+                open,
+            } => out.push(Action {
+                label: label.clone(),
+                command: command.clone(),
+                args: args.clone(),
+                open: open.clone(),
+                ..base()
+            }),
+            NodeKind::Toolbar { items } => out.extend(items.iter().map(|i| Action {
+                label: i.label.clone(),
+                command: i.command.clone(),
+                args: i.args.clone(),
+                open: i.open.clone(),
+                ..base()
+            })),
+            NodeKind::Entry {
+                text,
+                command,
+                args,
+                open,
+                actions,
+                ..
+            } => {
+                if !command.is_empty() || open.is_some() {
+                    out.push(Action {
+                        label: text.clone(),
+                        command: command.clone(),
+                        args: args.clone(),
+                        open: open.clone(),
+                        ..base()
+                    });
+                }
+                for a in actions {
+                    out.push(Action {
+                        label: a.label.clone(),
+                        command: a.command.clone(),
+                        args: a.args.clone(),
+                        open: a.open.clone(),
+                        confirm: a.confirm.clone(),
+                        id: if n.attrs.id.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}.{}", n.attrs.id, a.label)
+                        },
+                        ..base()
+                    });
+                }
             }
-        }
-        NodeKind::List { items } => {
-            for c in items {
-                collect(plugin, view, c, disabled, out);
+            NodeKind::Form {
+                fields,
+                submit,
+                submit_label,
+                ..
+            } => out.push(Action {
+                label: submit_label.clone(),
+                command: submit.clone(),
+                args: form_args(fields, |f| f.value.clone()),
+                fields: fields.clone(),
+                ..base()
+            }),
+            NodeKind::Panel { children, .. }
+            | NodeKind::Row { children, .. }
+            | NodeKind::Columns { children, .. } => {
+                for c in children {
+                    collect(plugin, view, c, disabled, out);
+                }
             }
+            // Its toggle, then every child's actions, open or not: a client
+            // skips a closed one's ([`count`]) so numbering stays the same.
+            NodeKind::Details {
+                summary,
+                children,
+                open,
+            } => {
+                let key = local_key(&format!("{plugin}/{view}"), n);
+                let shown = self.local.map_or(*open, |l| l.is_open(&key, *open));
+                out.push(Action {
+                    label: summary.clone(),
+                    local: Some(LocalAction::Toggle(key)),
+                    confirm: String::new(),
+                    ..base()
+                });
+                for c in children {
+                    self.node(c, disabled, hidden || !shown, out);
+                }
+            }
+            // A pick per tab, then every tab's actions.
+            NodeKind::Tabs { tabs, selected } => {
+                let key = local_key(&format!("{plugin}/{view}"), n);
+                let chosen = self
+                    .local
+                    .map_or(*selected, |l| l.tab(&key, *selected, tabs.len()));
+                for (i, t) in tabs.iter().enumerate() {
+                    out.push(Action {
+                        label: t.label.clone(),
+                        local: Some(LocalAction::Tab(key.clone(), i)),
+                        id: if n.attrs.id.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}.{i}", n.attrs.id)
+                        },
+                        confirm: String::new(),
+                        ..base()
+                    });
+                }
+                for (i, t) in tabs.iter().enumerate() {
+                    for c in &t.children {
+                        self.node(c, disabled, hidden || i != chosen, out);
+                    }
+                }
+            }
+            NodeKind::Scroll {
+                children, paging, ..
+            }
+            | NodeKind::List {
+                items: children,
+                paging,
+            } => {
+                for c in children {
+                    collect(plugin, view, c, disabled, out);
+                }
+                more(n, paging, children.len(), &base, out);
+            }
+            NodeKind::Table { rows, paging, .. } => {
+                for r in rows {
+                    if r.is_action() {
+                        out.push(Action {
+                            label: r.cells.first().map(Cell::text).unwrap_or_default(),
+                            command: r.command.clone(),
+                            args: r.args.clone(),
+                            open: r.open.clone(),
+                            id: r.key.clone(),
+                            ..base()
+                        });
+                    }
+                    for c in &r.cells {
+                        if let Cell::Node(c) = c {
+                            collect(plugin, view, c, disabled, out);
+                        }
+                    }
+                }
+                more(n, paging, rows.len(), &base, out);
+            }
+            _ => {}
         }
-        _ => {}
     }
+}
+
+/// A paged node's "more" action, last among its actions.
+fn more(n: &Node, paging: &Paging, shown: usize, base: &dyn Fn() -> Action, out: &mut Vec<Action>) {
+    if let Some(m) = &paging.more {
+        out.push(Action {
+            label: more_label(paging, shown),
+            command: m.command.clone(),
+            args: m.args.clone(),
+            id: if n.attrs.id.is_empty() {
+                String::new()
+            } else {
+                format!("{}.more", n.attrs.id)
+            },
+            confirm: String::new(),
+            ..base()
+        });
+    }
+}
+
+/// What a "more" control says: its label, "N more" or "More".
+pub fn more_label(paging: &Paging, shown: usize) -> String {
+    match &paging.more {
+        Some(m) if !m.label.is_empty() => m.label.clone(),
+        _ => match paging.hidden(shown) {
+            Some(n) => format!("{n} more"),
+            None => "More".into(),
+        },
+    }
+}
+
+/// How many actions `n` holds (what a client skips for a closed `details`
+/// or an unchosen tab, so indexes stay aligned).
+pub fn count(n: &Node) -> usize {
+    view_actions("", "", n).len()
 }
 
 /// A form submit's args: `{name: value}`, each value typed by its field's

@@ -99,7 +99,7 @@ async fn cost_panel_counts_rebuilds_and_resets() {
     let table = children
         .iter()
         .find_map(|c| match &c.kind {
-            NodeKind::Table { columns, rows } => Some((columns, rows)),
+            NodeKind::Table { columns, rows, .. } => Some((columns, rows)),
             _ => None,
         })
         .unwrap();

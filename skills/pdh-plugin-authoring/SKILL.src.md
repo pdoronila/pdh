@@ -156,7 +156,19 @@ typed (numbers, booleans); `submit_on: "change"` makes toggles and selects
 submit as they change (settings rows). Buttons, toolbar items and entries
 take `open: {kind, ...}` with or without a `command`: `file {path, line}`,
 `session {id}`, `view {plugin, view}`, `url {url}` (http/https),
-`insert {text}` (into the composer) and `copy {text}`. `plugins/ui-gallery`
+`insert {text}` (into the composer) and `copy {text}`.
+
+Layout and collections (ADR 0042 phase B): `row {children, align, wrap}`
+(one line, stacks when narrow), `columns {children, weights}` (side by side
+when there is room), `details {summary, open, children}` (collapsed
+section; the client keeps it open or shut), `tabs {tabs: [{label, badge,
+children}], selected}` (the client keeps the chosen tab; give it an `id`).
+`table` takes `sortable` (headers sort client-side, numbers as numbers) and
+rows that are either plain arrays or `{key, cells, command, args, open,
+tone}` (a cell is text or a node); `table`, `list` and `scroll` take
+`paging {total, more: {command, args, label}}` (the view shows a slice; More
+runs the command). `entry` takes `actions: [{label, command, args, open,
+tone, confirm}]`. `plugins/ui-gallery`
 draws every node and attribute (`fixtures/views/gallery.json`); copy from
 it.
 

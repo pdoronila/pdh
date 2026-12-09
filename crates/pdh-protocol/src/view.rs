@@ -147,10 +147,55 @@ pub enum NodeKind {
     },
     List {
         items: Vec<Node>,
+        #[serde(flatten)]
+        paging: Paging,
     },
+    /// Rows are arrays of cells or objects `{key, cells, command, args,
+    /// open, tone}` (ADR 0042); a cell is a string or a node. `sortable`
+    /// lets the client sort by any column.
     Table {
         columns: Vec<String>,
-        rows: Vec<Vec<String>>,
+        rows: Vec<Row>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        sortable: bool,
+        #[serde(flatten)]
+        paging: Paging,
+    },
+    /// Children left to right (ADR 0042); clients stack them when they
+    /// don't fit. `align`: start, center, end or between.
+    Row {
+        #[serde(default)]
+        children: Vec<Node>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        align: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        wrap: bool,
+    },
+    /// Side-by-side columns sized by `weights` (default equal); they stack
+    /// under a width threshold.
+    Columns {
+        #[serde(default)]
+        children: Vec<Node>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        weights: Vec<u32>,
+    },
+    /// A collapsible section; `open` is its first state, then the client
+    /// keeps it by the node's `id`.
+    Details {
+        #[serde(default)]
+        summary: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        open: bool,
+        #[serde(default)]
+        children: Vec<Node>,
+    },
+    /// Tabs; the client keeps the choice by the node's `id`, starting at
+    /// `selected`.
+    Tabs {
+        #[serde(default)]
+        tabs: Vec<Tab>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        selected: usize,
     },
     /// A unified diff.
     Diff {
@@ -217,6 +262,9 @@ pub enum NodeKind {
         args: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         open: Option<Open>,
+        /// More actions, drawn as a ⋯ menu (ADR 0042).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        actions: Vec<EntryAction>,
     },
     /// A row of toggle chips; each runs a command like a button.
     Toolbar {
@@ -253,6 +301,8 @@ pub enum NodeKind {
         follow: Follow,
         #[serde(default)]
         children: Vec<Node>,
+        #[serde(flatten)]
+        paging: Paging,
     },
     /// A node type this client doesn't know.
     Unsupported {
@@ -266,6 +316,220 @@ impl Default for NodeKind {
             text: String::new(),
         }
     }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Paging on a `table`, `list` or `scroll` (ADR 0042): `total` rows in
+/// all, and the command that renders `more`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Paging {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<More>,
+}
+
+impl Paging {
+    fn parse(v: &Value) -> Paging {
+        Paging {
+            total: v["total"].as_u64(),
+            more: v["more"]
+                .as_object()
+                .filter(|m| m.get("command").and_then(Value::as_str).is_some())
+                .map(|m| More {
+                    command: cell(&m["command"]),
+                    args: m.get("args").cloned().unwrap_or(Value::Null),
+                    label: m.get("label").map(cell).unwrap_or_default(),
+                }),
+        }
+    }
+
+    /// How many rows are not shown, when `total` says.
+    pub fn hidden(&self, shown: usize) -> Option<u64> {
+        self.total
+            .map(|t| t.saturating_sub(shown as u64))
+            .filter(|n| *n > 0)
+    }
+}
+
+/// The command a "more" control runs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct More {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub args: Value,
+    /// Default: "N more" (or "More").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
+/// A table row (ADR 0042): its cells and, when it is an action, what it
+/// runs. `key` identifies it (a preview's `click`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Row {
+    pub key: String,
+    pub cells: Vec<Cell>,
+    pub command: String,
+    pub args: Value,
+    pub open: Option<Open>,
+    pub tone: String,
+}
+
+impl Row {
+    /// A row of plain strings.
+    pub fn plain(cells: impl IntoIterator<Item = impl Into<String>>) -> Row {
+        Row {
+            cells: cells.into_iter().map(|c| Cell::Text(c.into())).collect(),
+            ..Row::default()
+        }
+    }
+
+    pub fn is_action(&self) -> bool {
+        !self.command.is_empty() || self.open.is_some()
+    }
+
+    fn parse(v: &Value) -> Row {
+        let cells = |a: &Value| -> Vec<Cell> {
+            a.as_array()
+                .map(|c| c.iter().map(Cell::parse).collect())
+                .unwrap_or_default()
+        };
+        if v.is_array() {
+            return Row {
+                cells: cells(v),
+                ..Row::default()
+            };
+        }
+        Row {
+            key: cell(&v["key"]),
+            cells: cells(&v["cells"]),
+            command: cell(&v["command"]),
+            args: v.get("args").cloned().unwrap_or(Value::Null),
+            open: Open::parse(&v["open"]),
+            tone: cell(&v["tone"]),
+        }
+    }
+}
+
+impl Serialize for Row {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if self.key.is_empty() && !self.is_action() && self.tone.is_empty() {
+            return self.cells.serialize(s);
+        }
+        let mut m = serde_json::Map::new();
+        if !self.key.is_empty() {
+            m.insert("key".into(), Value::String(self.key.clone()));
+        }
+        m.insert(
+            "cells".into(),
+            serde_json::to_value(&self.cells).unwrap_or(Value::Null),
+        );
+        if !self.command.is_empty() {
+            m.insert("command".into(), Value::String(self.command.clone()));
+        }
+        if !self.args.is_null() {
+            m.insert("args".into(), self.args.clone());
+        }
+        if let Some(o) = &self.open {
+            m.insert(
+                "open".into(),
+                serde_json::to_value(o).unwrap_or(Value::Null),
+            );
+        }
+        if !self.tone.is_empty() {
+            m.insert("tone".into(), Value::String(self.tone.clone()));
+        }
+        Value::Object(m).serialize(s)
+    }
+}
+
+/// A table cell: text, or a node (badges, a gauge, a button, toned text).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum Cell {
+    Text(String),
+    Node(Box<Node>),
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Cell::Text(String::new())
+    }
+}
+
+impl Cell {
+    fn parse(v: &Value) -> Cell {
+        if v.is_object() {
+            Cell::Node(Box::new(Node::parse(v)))
+        } else {
+            Cell::Text(cell(v))
+        }
+    }
+
+    /// The cell as plain text (a node's label or text), for sorting and
+    /// text renders.
+    pub fn text(&self) -> String {
+        match self {
+            Cell::Text(t) => t.clone(),
+            Cell::Node(n) => n.drawable().plain_text(),
+        }
+    }
+}
+
+/// One tab of a `tabs` node.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Tab {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub badge: String,
+    #[serde(default)]
+    pub children: Vec<Node>,
+}
+
+/// One action in an entry's ⋯ menu.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct EntryAction {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub args: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<Open>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tone: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub confirm: String,
+}
+
+/// Sorts `rows` by column `col` (numbers numerically, then text), for a
+/// `sortable` table; returns the rows' original indexes in the new order.
+pub fn sort_rows(rows: &[Row], col: usize, descending: bool) -> Vec<usize> {
+    let key = |r: &Row| r.cells.get(col).map(Cell::text).unwrap_or_default();
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (x, y) = (key(&rows[a]), key(&rows[b]));
+        let num = |s: &str| {
+            s.trim()
+                .trim_start_matches('$')
+                .replace(',', "")
+                .parse::<f64>()
+                .ok()
+        };
+        let o = match (num(&x), num(&y)) {
+            (Some(p), Some(q)) => p.partial_cmp(&q).unwrap_or(std::cmp::Ordering::Equal),
+            _ => x.to_lowercase().cmp(&y.to_lowercase()),
+        };
+        if descending { o.reverse() } else { o }
+    });
+    order
 }
 
 /// When a form submits (ADR 0042).
@@ -602,11 +866,47 @@ impl Node {
     pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Node)) {
         f(self);
         match &self.kind {
-            NodeKind::Panel { children, .. } | NodeKind::Scroll { children, .. } => {
-                children.iter().for_each(|c| c.walk(f))
-            }
-            NodeKind::List { items } => items.iter().for_each(|c| c.walk(f)),
+            NodeKind::Panel { children, .. }
+            | NodeKind::Scroll { children, .. }
+            | NodeKind::Row { children, .. }
+            | NodeKind::Columns { children, .. }
+            | NodeKind::Details { children, .. } => children.iter().for_each(|c| c.walk(f)),
+            NodeKind::List { items, .. } => items.iter().for_each(|c| c.walk(f)),
+            NodeKind::Tabs { tabs, .. } => tabs
+                .iter()
+                .flat_map(|t| &t.children)
+                .for_each(|c| c.walk(f)),
+            NodeKind::Table { rows, .. } => rows.iter().flat_map(|r| &r.cells).for_each(|c| {
+                if let Cell::Node(n) = c {
+                    n.walk(f)
+                }
+            }),
             _ => {}
+        }
+    }
+
+    /// The node's own words (a label, text, value), for cells and sorting.
+    pub fn plain_text(&self) -> String {
+        match &self.kind {
+            NodeKind::Text { text } | NodeKind::Markdown { text } => text.clone(),
+            NodeKind::Stat { label, value } => format!("{label} {value}"),
+            NodeKind::Button { label, .. } => label.clone(),
+            NodeKind::Gauge {
+                value, max, label, ..
+            } => {
+                if label.is_empty() {
+                    format!("{value}/{max}")
+                } else {
+                    label.clone()
+                }
+            }
+            NodeKind::Badges { items } => items
+                .iter()
+                .map(|b| b.label.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            NodeKind::Entry { text, .. } => text.clone(),
+            _ => String::new(),
         }
     }
 
@@ -658,6 +958,7 @@ impl NodeKind {
             },
             "list" => NodeKind::List {
                 items: children("items"),
+                paging: Paging::parse(value),
             },
             "table" => NodeKind::Table {
                 columns: value["columns"]
@@ -666,16 +967,45 @@ impl NodeKind {
                     .unwrap_or_default(),
                 rows: value["rows"]
                     .as_array()
-                    .map(|rows| {
-                        rows.iter()
-                            .map(|r| {
-                                r.as_array()
-                                    .map(|c| c.iter().map(cell).collect())
-                                    .unwrap_or_default()
+                    .map(|rows| rows.iter().map(Row::parse).collect())
+                    .unwrap_or_default(),
+                sortable: truthy(&value["sortable"]),
+                paging: Paging::parse(value),
+            },
+            "row" => NodeKind::Row {
+                children: children("children"),
+                align: str_of("align"),
+                wrap: truthy(&value["wrap"]),
+            },
+            "columns" => NodeKind::Columns {
+                children: children("children"),
+                weights: value["weights"]
+                    .as_array()
+                    .map(|a| a.iter().map(|w| ms(w).min(100) as u32).collect())
+                    .unwrap_or_default(),
+            },
+            "details" => NodeKind::Details {
+                summary: str_of("summary"),
+                open: truthy(&value["open"]),
+                children: children("children"),
+            },
+            "tabs" => NodeKind::Tabs {
+                tabs: value["tabs"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|t| Tab {
+                                label: cell(&t["label"]),
+                                badge: cell(&t["badge"]),
+                                children: t["children"]
+                                    .as_array()
+                                    .map(|c| c.iter().map(Node::parse).collect())
+                                    .unwrap_or_default(),
                             })
                             .collect()
                     })
                     .unwrap_or_default(),
+                selected: ms(&value["selected"]) as usize,
             },
             "diff" => NodeKind::Diff {
                 text: str_of("text"),
@@ -740,6 +1070,21 @@ impl NodeKind {
                 command: str_of("command"),
                 args: args(),
                 open: Open::parse(&value["open"]),
+                actions: value["actions"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|x| EntryAction {
+                                label: cell(&x["label"]),
+                                command: cell(&x["command"]),
+                                args: x.get("args").cloned().unwrap_or(Value::Null),
+                                open: Open::parse(&x["open"]),
+                                tone: cell(&x["tone"]),
+                                confirm: cell(&x["confirm"]),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             },
             "badges" => NodeKind::Badges {
                 items: value["items"]
@@ -766,6 +1111,7 @@ impl NodeKind {
                     _ => Follow::None,
                 },
                 children: children("children"),
+                paging: Paging::parse(value),
             },
             "toolbar" => NodeKind::Toolbar {
                 items: value["items"]
@@ -877,6 +1223,7 @@ mod tests {
                     command: String::new(),
                     args: Value::Null,
                     open: None,
+                    actions: Vec::new(),
                 })
                 .with_tone("tool"),
             ],
@@ -904,6 +1251,7 @@ mod tests {
                 Node::new(NodeKind::Scroll {
                     follow: Follow::End,
                     children: vec![button("Go", "go")],
+                    paging: Paging::default(),
                 })
                 .with_id("steps"),
             ],
@@ -922,7 +1270,8 @@ mod tests {
             Node::parse(&json!({"type": "scroll", "follow": "sideways"})).kind,
             NodeKind::Scroll {
                 follow: Follow::None,
-                children: Vec::new()
+                children: Vec::new(),
+                paging: Paging::default(),
             }
         );
         // Clients parse leniently, so a node type they lack becomes a
@@ -976,6 +1325,7 @@ mod tests {
                 command: String::new(),
                 args: Value::Null,
                 open: None,
+                actions: Vec::new(),
             }
         );
         let n = Node::parse(&json!({"type": "timeline", "total_ms": 12.7,

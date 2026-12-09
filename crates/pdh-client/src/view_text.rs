@@ -5,11 +5,11 @@
 
 use std::collections::HashMap;
 
-use pdh_protocol::view::{Field, FieldKind, Node, NodeKind};
+use pdh_protocol::view::{Cell, Field, FieldKind, Node, NodeKind, Paging, sort_rows};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::view_model::{self, Block};
+use crate::view_model::{self, Block, Local};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
 
@@ -30,7 +30,25 @@ pub struct Opts<'a> {
     pub values: Option<&'a HashMap<String, String>>,
     /// Draws `terminal` nodes; without it their text is drawn plainly.
     pub terminal: Option<TerminalFn<'a>>,
+    /// Open `details`, chosen tabs and sorts (ADR 0042).
+    pub local: Option<&'a Local>,
 }
+
+impl<'a> Opts<'a> {
+    fn narrower(&self, width: u16) -> Opts<'a> {
+        Opts {
+            width,
+            selected: self.selected,
+            view: self.view,
+            values: self.values,
+            terminal: self.terminal,
+            local: self.local,
+        }
+    }
+}
+
+/// Under this many columns `columns` stack (ADR 0042).
+pub const STACK_BELOW: u16 = 80;
 
 /// Draws `tree`, numbering actions from `*action` on.
 pub fn tree(tree: &Node, opts: &Opts<'_>, action: &mut usize) -> Vec<Line<'static>> {
@@ -114,16 +132,10 @@ fn node(
             Span::styled(format!("{pad}{label} "), DIM),
             Span::styled(value.clone(), Style::new().bold()),
         ])),
-        NodeKind::List { items } => {
+        NodeKind::List { items, paging } => {
             for item in items {
                 let mut sub = Vec::new();
-                let narrower = Opts {
-                    width: width.saturating_sub(indent as u16 + 2),
-                    selected: opts.selected,
-                    view: opts.view,
-                    values: opts.values,
-                    terminal: opts.terminal,
-                };
+                let narrower = opts.narrower(width.saturating_sub(indent as u16 + 2));
                 node(&mut sub, item, 0, &narrower, action, disabled);
                 for (i, l) in sub.into_iter().enumerate() {
                     let mut spans = vec![Span::raw(format!(
@@ -134,16 +146,26 @@ fn node(
                     out.push(Line::from(spans));
                 }
             }
+            more(out, &pad, paging, items.len(), opts, action, disabled);
         }
-        NodeKind::Table { columns, rows } => {
-            let n = columns
+        NodeKind::Table {
+            columns,
+            rows,
+            paging,
+            ..
+        } => {
+            let texts: Vec<Vec<String>> = rows
+                .iter()
+                .map(|r| r.cells.iter().map(Cell::text).collect())
+                .collect();
+            let ncols = columns
                 .len()
-                .max(rows.iter().map(Vec::len).max().unwrap_or(0));
-            let mut widths = vec![0usize; n];
+                .max(texts.iter().map(Vec::len).max().unwrap_or(0));
+            let mut widths = vec![0usize; ncols];
             for (i, c) in columns.iter().enumerate() {
                 widths[i] = widths[i].max(c.chars().count());
             }
-            for r in rows {
+            for r in &texts {
                 for (i, c) in r.iter().enumerate() {
                     widths[i] = widths[i].max(c.chars().count());
                 }
@@ -156,12 +178,201 @@ fn node(
                     .collect::<Vec<_>>()
                     .join("  ")
             };
+            let sort = opts
+                .local
+                .and_then(|l| l.sorts.get(&view_model::local_key(opts.view, n)));
+            let mut head = columns.clone();
+            if let Some((c, desc)) = sort
+                && let Some(h) = head.get_mut(*c)
+            {
+                h.push_str(if *desc { " ▼" } else { " ▲" });
+            }
             out.push(Line::from(Span::styled(
-                format!("{pad}{}", fmt(columns)),
+                format!("{pad}{}", fmt(&head)),
                 Style::new().fg(Color::Cyan),
             )));
+            // Actions are numbered in the rows' own order, whatever the sort.
+            let mut first = Vec::with_capacity(rows.len());
+            let mut at = *action;
             for r in rows {
-                out.push(Line::from(format!("{pad}{}", fmt(r))));
+                first.push(at);
+                at += usize::from(r.is_action())
+                    + r.cells
+                        .iter()
+                        .map(|c| match c {
+                            Cell::Node(c) => view_model::count(c),
+                            Cell::Text(_) => 0,
+                        })
+                        .sum::<usize>();
+            }
+            let order = match sort {
+                Some((c, desc)) => sort_rows(rows, *c, *desc),
+                None => (0..rows.len()).collect(),
+            };
+            for i in order {
+                let r = &rows[i];
+                let selected = r.is_action() && opts.selected == Some(first[i]);
+                let style = if selected {
+                    Style::new().bg(Color::Cyan).fg(Color::Black)
+                } else if !r.tone.is_empty() {
+                    Style::new().fg(tone_color(&r.tone))
+                } else {
+                    Style::new()
+                };
+                let mut line = format!("{pad}{}", fmt(&texts[i]));
+                if r.is_action() && r.command.is_empty() {
+                    line.push_str(" ↗");
+                }
+                out.push(Line::from(Span::styled(line, style)));
+            }
+            *action = at;
+            more(out, &pad, paging, rows.len(), opts, action, disabled);
+        }
+        NodeKind::Row { children, .. } => {
+            // One line when every child fits on one, else stacked.
+            let mut parts = Vec::new();
+            let mut a = *action;
+            for c in children {
+                let mut sub = Vec::new();
+                node(
+                    &mut sub,
+                    c,
+                    0,
+                    &opts.narrower(inner as u16),
+                    &mut a,
+                    disabled,
+                );
+                parts.push(sub);
+            }
+            let one = parts.iter().all(|p| p.len() <= 1)
+                && parts.iter().flatten().map(|l| l.width() + 2).sum::<usize>() <= inner;
+            if one {
+                let mut spans = vec![Span::raw(pad.clone())];
+                for (i, p) in parts.into_iter().flatten().enumerate() {
+                    if i > 0 {
+                        spans.push(Span::raw("  "));
+                    }
+                    spans.extend(p.spans);
+                }
+                out.push(Line::from(spans));
+            } else {
+                for l in parts.into_iter().flatten() {
+                    let mut spans = vec![Span::raw(pad.clone())];
+                    spans.extend(l.spans);
+                    out.push(Line::from(spans));
+                }
+            }
+            *action = a;
+        }
+        NodeKind::Columns { children, weights } => {
+            if width < STACK_BELOW || children.len() < 2 {
+                for c in children {
+                    node(out, c, indent, opts, action, disabled);
+                }
+            } else {
+                let gap = 2;
+                let room = inner.saturating_sub(gap * (children.len() - 1));
+                let total: u32 = (0..children.len())
+                    .map(|i| weights.get(i).copied().unwrap_or(1).max(1))
+                    .sum();
+                let cols: Vec<usize> = (0..children.len())
+                    .map(|i| {
+                        room * weights.get(i).copied().unwrap_or(1).max(1) as usize / total as usize
+                    })
+                    .collect();
+                let drawn: Vec<Vec<Line<'static>>> = children
+                    .iter()
+                    .zip(&cols)
+                    .map(|(c, w)| {
+                        let mut sub = Vec::new();
+                        node(
+                            &mut sub,
+                            c,
+                            0,
+                            &opts.narrower(*w as u16 + 2),
+                            action,
+                            disabled,
+                        );
+                        sub
+                    })
+                    .collect();
+                let height = drawn.iter().map(Vec::len).max().unwrap_or(0);
+                for row in 0..height {
+                    let mut spans = vec![Span::raw(pad.clone())];
+                    for (i, (col, w)) in drawn.iter().zip(&cols).enumerate() {
+                        let l = col.get(row).cloned().unwrap_or_default();
+                        let used = l.width();
+                        spans.extend(l.spans);
+                        if i + 1 < drawn.len() {
+                            spans.push(Span::raw(" ".repeat(w.saturating_sub(used) + gap)));
+                        }
+                    }
+                    out.push(Line::from(spans));
+                }
+            }
+        }
+        NodeKind::Details {
+            summary,
+            open,
+            children,
+        } => {
+            let key = view_model::local_key(opts.view, n);
+            let shown = opts.local.map_or(*open, |l| l.is_open(&key, *open));
+            let selected = take(action);
+            let style = if selected {
+                Style::new().bg(Color::Cyan).fg(Color::Black)
+            } else {
+                Style::new().bold()
+            };
+            out.push(Line::from(Span::styled(
+                format!("{pad}{} {summary}", if shown { "▾" } else { "▸" }),
+                style,
+            )));
+            for c in children {
+                if shown {
+                    node(out, c, indent + 2, opts, action, disabled);
+                } else {
+                    *action += view_model::count(c);
+                }
+            }
+        }
+        NodeKind::Tabs { tabs, selected } => {
+            let key = view_model::local_key(opts.view, n);
+            let chosen = opts
+                .local
+                .map_or(*selected, |l| l.tab(&key, *selected, tabs.len()))
+                .min(tabs.len().saturating_sub(1));
+            let mut spans = vec![Span::raw(pad.clone())];
+            for (i, t) in tabs.iter().enumerate() {
+                let sel = take(action);
+                let style = if sel {
+                    Style::new().bg(Color::Cyan).fg(Color::Black)
+                } else if i == chosen {
+                    Style::new()
+                        .fg(Color::Cyan)
+                        .bold()
+                        .add_modifier(Modifier::UNDERLINED)
+                } else {
+                    DIM
+                };
+                let badge = if t.badge.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", t.badge)
+                };
+                spans.push(Span::styled(format!(" {}{badge} ", t.label), style));
+                spans.push(Span::styled("│", DIM));
+            }
+            spans.pop();
+            out.push(Line::from(spans));
+            for (i, t) in tabs.iter().enumerate() {
+                for c in &t.children {
+                    if i == chosen {
+                        node(out, c, indent + 2, opts, action, disabled);
+                    } else {
+                        *action += view_model::count(c);
+                    }
+                }
             }
         }
         NodeKind::Diff { text } => {
@@ -277,6 +488,7 @@ fn node(
             meta,
             command,
             open,
+            actions,
             ..
         } => {
             let selected = if !command.is_empty() || open.is_some() {
@@ -315,6 +527,28 @@ fn node(
                 spans.push(Span::styled(format!("{}  {meta}", " ".repeat(fill)), DIM));
             }
             out.push(Line::from(spans));
+            if !actions.is_empty() {
+                let mut spans = vec![Span::styled(
+                    format!(
+                        "{pad}{}{nest_pad}⋯ ",
+                        " ".repeat(8),
+                        nest_pad = "  ".repeat(usize::from(*depth).min(3))
+                    ),
+                    DIM,
+                )];
+                for a in actions {
+                    let style = if take(action) {
+                        Style::new().bg(Color::Cyan).fg(Color::Black)
+                    } else if disabled {
+                        DIM
+                    } else {
+                        Style::new().fg(tone_color_or(&a.tone, Color::Cyan))
+                    };
+                    spans.push(Span::styled(format!("[{}]", a.label), style));
+                    spans.push(Span::raw(" "));
+                }
+                out.push(Line::from(spans));
+            }
         }
         NodeKind::Gauge {
             value,
@@ -339,10 +573,13 @@ fn node(
         }
         // Text scrolls as a whole; a scroll region's rows are drawn inline,
         // where they sit (ADR 0033).
-        NodeKind::Scroll { children, .. } => {
+        NodeKind::Scroll {
+            children, paging, ..
+        } => {
             for c in children {
                 node(out, c, indent, opts, action, disabled);
             }
+            more(out, &pad, paging, children.len(), opts, action, disabled);
         }
         NodeKind::Badges { items } => {
             let mut spans = vec![Span::raw(pad.clone())];
@@ -379,6 +616,32 @@ fn node(
                 DIM,
             )));
         }
+    }
+}
+
+/// A paged node's "N more" control.
+fn more(
+    out: &mut Vec<Line<'static>>,
+    pad: &str,
+    paging: &Paging,
+    shown: usize,
+    opts: &Opts<'_>,
+    action: &mut usize,
+    disabled: bool,
+) {
+    if paging.more.is_some() {
+        let selected = opts.selected == Some(*action);
+        *action += 1;
+        out.push(button(
+            pad,
+            &view_model::more_label(paging, shown),
+            selected,
+            disabled,
+            "quiet",
+            false,
+        ));
+    } else if let Some(n) = paging.hidden(shown) {
+        out.push(Line::from(Span::styled(format!("{pad}… {n} more"), DIM)));
     }
 }
 

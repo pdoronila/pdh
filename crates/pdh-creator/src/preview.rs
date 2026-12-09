@@ -164,7 +164,7 @@ async fn snapshot(
         "label": label,
         "tree": tree,
         "problems": problems,
-        "text": preview::text(tree, &key, req.width, &d.values),
+        "text": preview::text(tree, &key, req.width, &d.values, &d.local),
     });
     if req.image {
         match capture {
