@@ -480,6 +480,21 @@ impl Session {
         Err(DaemonError::NotReady(format!("no UI plugin {plugin}")))
     }
 
+    /// `ui.resync` (ADR 0042): the plugin sends its view whole again.
+    pub async fn ui_resync(&self, plugin: &str, view: &str) -> Result<Value, DaemonError> {
+        for ui in self.driver()?.inject_all(&svc("ui@1"))? {
+            // Native views (always whole) answer an unknown method: skip.
+            if let Ok(out) = ui
+                .call("resync", json!({ "plugin": plugin, "view": view }))
+                .await
+                && !out.is_null()
+            {
+                return Ok(Value::Bool(true));
+            }
+        }
+        Err(DaemonError::NotReady(format!("no UI plugin {plugin}")))
+    }
+
     /// Every composer command the session's `command@1` plugins offer
     /// (docs/adr/0014), each tagged with its plugin.
     pub async fn commands(&self) -> Result<Vec<Value>, DaemonError> {

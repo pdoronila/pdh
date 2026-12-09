@@ -7,6 +7,7 @@ license.workspace = true
 description = "Loads WASM component plugins into the PDH kernel and hot-reloads them"
 
 [dependencies]
+pdh-protocol.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 chrono.workspace = true

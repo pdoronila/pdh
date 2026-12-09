@@ -549,6 +549,14 @@ impl Connection {
                     .map_err(failed)?;
                 serde_json::json!({ "seq": seq })
             }
+            Call::UiResync(req) => {
+                let running = s.running(&req.session_id).await?;
+                running
+                    .session
+                    .ui_resync(&req.plugin, &req.view)
+                    .await
+                    .map_err(failed)?
+            }
             Call::UiState(req) => {
                 let running = s.running(&req.session_id).await?;
                 running

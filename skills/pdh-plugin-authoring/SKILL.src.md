@@ -183,6 +183,13 @@ points: [[x, y]]}], x_label, y_label, stacked}` (x may be a label, e.g.
 entries, stats, panel titles and tabs. Icons: check, x, warn, info, error,
 play, pause, stop, file, folder, session, branch, merge, clock, gear,
 search, link, plus, minus, star, bolt, bug, chart, task, archive, dot.
+
+Patches: a plugin always returns whole trees; for a big view (4 KB and
+up) the host logs a re-render as `ui.view.patched` ops against the last
+one, addressed by `id`. Give the parts of a big, growing view stable ids
+(its sections, and each row of a long list, e.g. `plugins/trajectory`'s
+`s<n>` rows) so its updates patch small; without ids a change goes out
+whole.
 `plugins/ui-gallery`
 draws every node and attribute (`fixtures/views/gallery.json`); copy from
 it.

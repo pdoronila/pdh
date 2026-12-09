@@ -47,11 +47,13 @@
             "on": false
           }
         ],
-        "type": "toolbar"
+        "type": "toolbar",
+        "id": "filters"
       },
       {
         "text": "2 turns · 1 model calls · 2 tool calls · 6.0s",
-        "type": "text"
+        "type": "text",
+        "id": "summary"
       },
       {
         "lanes": [
@@ -102,7 +104,8 @@
           }
         ],
         "total_ms": 6001,
-        "type": "timeline"
+        "type": "timeline",
+        "id": "timeline"
       },
       {
         "children": [
@@ -114,7 +117,8 @@
             "tag": "USER",
             "text": "Fix the test",
             "tone": "user",
-            "type": "entry"
+            "type": "entry",
+            "id": "s0"
           },
           {
             "detail": "System prompt · 2 sections · 315 tokens\npdh.prompt.base / persona: 15 tokens\npdh.prompt.rules / rules: 300 tokens",
@@ -124,7 +128,8 @@
             "tag": "SYSTEM",
             "text": "System prompt · 2 sections · 315 tokens",
             "tone": "context",
-            "type": "entry"
+            "type": "entry",
+            "id": "s1"
           },
           {
             "detail": "skill · pdh-self-hosting\n{\n  \"bytes\": 4096,\n  \"kind\": \"skill\",\n  \"name\": \"pdh-self-hosting\"\n}",
@@ -134,7 +139,8 @@
             "tag": "CONTEXT",
             "text": "skill · pdh-self-hosting",
             "tone": "context",
-            "type": "entry"
+            "type": "entry",
+            "id": "s2"
           },
           {
             "detail": "",
@@ -144,7 +150,8 @@
             "tag": "ASSISTANT",
             "text": "Reading it.",
             "tone": "model",
-            "type": "entry"
+            "type": "entry",
+            "id": "s3"
           },
           {
             "detail": "fs.read\ninput: {\"path\":\"a\"}\nstatus: ok\napproval requested: why · approved\n\nline one\nline two",
@@ -154,7 +161,8 @@
             "tag": "TOOL",
             "text": "fs.read {\"path\":\"a\"} → line one",
             "tone": "tool",
-            "type": "entry"
+            "type": "entry",
+            "id": "s4"
           },
           {
             "detail": "agent.run\ninput: {\"task\":\"t\"}\nstatus: error\n\n{\n  \"$blob\": \"y\",\n  \"bytes\": 20000\n}",
@@ -164,7 +172,8 @@
             "tag": "TOOL",
             "text": "agent.run {\"task\":\"t\"} → error: [19.5 KB]",
             "tone": "error",
-            "type": "entry"
+            "type": "entry",
+            "id": "s5"
           },
           {
             "detail": "Do the thing\nin detail\n\nstatus: ok\n\ndone",
@@ -174,7 +183,8 @@
             "tag": "SUBAGENT",
             "text": "Do the thing",
             "tone": "subagent",
-            "type": "entry"
+            "type": "entry",
+            "id": "s6"
           },
           {
             "detail": "",
@@ -184,7 +194,8 @@
             "tag": "USER",
             "text": "Again",
             "tone": "user",
-            "type": "entry"
+            "type": "entry",
+            "id": "s7"
           },
           {
             "detail": "",
@@ -194,7 +205,8 @@
             "tag": "ERROR",
             "text": "Turn failed: no key",
             "tone": "error",
-            "type": "entry"
+            "type": "entry",
+            "id": "s8"
           }
         ],
         "follow": "end",

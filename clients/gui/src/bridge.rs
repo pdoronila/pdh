@@ -121,6 +121,12 @@ pub enum Cmd {
         command: String,
         args: serde_json::Value,
     },
+    /// A view's patch didn't apply: ask for it whole (ADR 0042).
+    UiResync {
+        session: String,
+        plugin: String,
+        view: String,
+    },
     Create {
         profile: PathBuf,
         workspace: PathBuf,
@@ -739,6 +745,21 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
             {
                 status(format!("stop failed: {e}"));
             }
+        }
+        Cmd::UiResync {
+            session,
+            plugin,
+            view,
+        } => {
+            // A failure leaves the view as it is; the next patch that
+            // doesn't fit asks again.
+            let _ = client
+                .call(proto::UiResync {
+                    session_id: session,
+                    plugin,
+                    view,
+                })
+                .await;
         }
         Cmd::UiCommand {
             session,

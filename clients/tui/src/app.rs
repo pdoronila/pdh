@@ -380,6 +380,8 @@ pub struct App {
     /// its Panels tab holds the Settings sections (ADR 0042). It takes no
     /// turns.
     pub global: Option<String>,
+    /// Views to ask for whole (`ui.resync`): (session, plugin, view).
+    pub resync: Vec<(String, String, String)>,
     pub log_filter: String,
     pub session_sel: usize,
     /// Approvals the user put off with Esc (shown again on next request).
@@ -462,6 +464,7 @@ impl App {
             panel_values: HashMap::new(),
             panel_field: 0,
             global: None,
+            resync: Vec::new(),
             log_filter: String::new(),
             session_sel: 0,
             deferred: BTreeSet::new(),
@@ -1139,7 +1142,12 @@ impl App {
             None
         };
         let t = self.transcripts.entry(session.to_owned()).or_default();
-        if !t.apply(event) {
+        let applied = t.apply(event);
+        // A patch that didn't fit: its view is asked for whole (ADR 0042).
+        for (plugin, view) in t.take_stale_views() {
+            self.resync.push((session.to_owned(), plugin, view));
+        }
+        if !applied {
             return None;
         }
         if let Some(before) = before {

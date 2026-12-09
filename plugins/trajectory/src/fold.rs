@@ -719,10 +719,13 @@ impl Fold {
     }
 
     pub fn render(&self) -> Value {
+        // Every part has an id, rows by their number: the host sends a
+        // render as a patch on the last (ADR 0042), mostly appended rows.
         let mut children = vec![self.toolbar()];
         let total = (self.now - self.t0.unwrap_or(self.now)).max(0) as u64;
         children.push(json!({
             "type": "text",
+            "id": "summary",
             "text": format!(
                 "{} turns · {} model calls · {} tool calls · {}",
                 self.turn,
@@ -735,24 +738,28 @@ impl Fold {
         // The steps scroll on their own under the fixed toolbar, summary
         // and timeline, following the newest (ADR 0033).
         let mut steps = Vec::new();
-        let visible: Vec<&Row> = self
+        let visible: Vec<(usize, &Row)> = self
             .rows
             .iter()
-            .filter(|r| self.show.keeps(r.kind))
-            .filter(|r| !(self.collapse_context && matches!(r.kind, Kind::System | Kind::Context)))
+            .enumerate()
+            .filter(|(_, r)| self.show.keeps(r.kind))
+            .filter(|(_, r)| {
+                !(self.collapse_context && matches!(r.kind, Kind::System | Kind::Context))
+            })
             .collect();
         let skip = visible.len().saturating_sub(RENDER_ROWS);
         if skip > 0 || self.first_row > 0 {
             steps.push(json!({
                 "type": "text",
+                "id": "earlier",
                 "text": format!("{} earlier rows not shown", skip as u64 + self.first_row),
             }));
         }
         if visible.is_empty() {
-            steps.push(json!({ "type": "text", "text": "No activity yet." }));
+            steps.push(json!({ "type": "text", "id": "empty", "text": "No activity yet." }));
         }
         let mut last_turn = None;
-        for r in visible.into_iter().skip(skip) {
+        for (i, r) in visible.into_iter().skip(skip) {
             let marker = if r.turn > 0 && last_turn != Some(r.turn) {
                 format!("Turn {}", r.turn)
             } else {
@@ -761,6 +768,7 @@ impl Fold {
             last_turn = Some(r.turn);
             steps.push(json!({
                 "type": "entry",
+                "id": format!("s{}", self.first_row + i as u64),
                 "tag": r.kind.tag(),
                 "tone": if r.error { "error" } else { r.kind.tone() },
                 "text": r.text,
@@ -793,7 +801,7 @@ impl Fold {
             "args": { "on": !self.collapse_context },
             "on": self.collapse_context,
         }));
-        json!({ "type": "toolbar", "items": items })
+        json!({ "type": "toolbar", "id": "filters", "items": items })
     }
 
     fn timeline(&self) -> Value {
@@ -828,6 +836,7 @@ impl Fold {
         }
         json!({
             "type": "timeline",
+            "id": "timeline",
             "total_ms": rel(self.now).max(1),
             "lanes": lanes
                 .into_iter()
@@ -1508,6 +1517,72 @@ mod tests {
                 .filter(|r| r.0 == "CODEMAX")
                 .count(),
             3
+        );
+    }
+
+    /// ADR 0042 phase C: rendered after each of 500 steps, the view sent
+    /// as patches (the host's diff on the ids above) logs well under a
+    /// fifth of the bytes of whole trees, and folding the patches gives
+    /// the same tree.
+    #[test]
+    fn five_hundred_steps_log_a_fraction_as_patches() {
+        use pdh_protocol::view::Node;
+        use pdh_protocol::view_patch::{Emit, Patcher, apply};
+        let mut f = Fold::default();
+        let mut patcher = Patcher::default();
+        let (mut full_bytes, mut sent_bytes) = (0usize, 0usize);
+        let mut client: Option<Node> = None;
+        let mut seq = 0u64;
+        for i in 0..500u64 {
+            let id = format!("c{i}");
+            let t = i * 100;
+            if i % 10 == 0 {
+                f.apply(&ev(
+                    4 * i,
+                    t,
+                    "model.request",
+                    json!({"model": "m1", "provider": "p"}),
+                ));
+                f.apply(&ev(4 * i + 1, t + 50, "model.response",
+                    json!({"latency_ms": 50, "model": "m1", "usage": {"input_tokens": 1000, "output_tokens": 8}})));
+            }
+            f.apply(&ev(
+                4 * i + 2,
+                t + 60,
+                "tool.call.started",
+                json!({"call_id": id, "name": "fs.read"}),
+            ));
+            f.apply(&ev(
+                4 * i + 3,
+                t + 90,
+                "tool.call.finished",
+                json!({"call_id": id, "name": "fs.read", "status": "ok", "output": "fn main() {}"}),
+            ));
+            let tree = f.render();
+            let bytes = tree.to_string().len();
+            full_bytes += bytes;
+            let node = Node::parse(&tree);
+            seq += 1;
+            match patcher.next("pdh.trajectory", "trajectory", &node) {
+                Emit::Same => continue,
+                Emit::Full => {
+                    sent_bytes += bytes;
+                    patcher.sent("pdh.trajectory", "trajectory", node.clone(), seq, true);
+                    client = Some(node.clone());
+                }
+                Emit::Patch { base, ops } => {
+                    assert_eq!(base, seq - 1);
+                    sent_bytes += serde_json::to_string(&ops).unwrap().len();
+                    let c = client.as_mut().unwrap();
+                    apply(c, &ops).unwrap();
+                    patcher.sent("pdh.trajectory", "trajectory", node.clone(), seq, false);
+                }
+            }
+            assert_eq!(client.as_ref(), Some(&node), "step {i}");
+        }
+        assert!(
+            sent_bytes * 5 < full_bytes,
+            "patches {sent_bytes} bytes vs whole trees {full_bytes}"
         );
     }
 }

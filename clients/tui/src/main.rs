@@ -136,6 +136,16 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint)
                         if let Some(text) = app.apply(&session_id, &event) {
                             notifier.send("PDH", &text);
                         }
+                        if let Some(c) = &conn {
+                            for (session, plugin, view) in std::mem::take(&mut app.resync) {
+                                let client = c.client.clone();
+                                tokio::spawn(async move {
+                                    let _ = client
+                                        .call(proto::UiResync { session_id: session, plugin, view })
+                                        .await;
+                                });
+                            }
+                        }
                         if event.topic.starts_with("plugin.") && app.tab == Tab::Plugins
                             && app.current.as_deref() == Some(session_id.as_str())
                             && let Some(c) = &conn

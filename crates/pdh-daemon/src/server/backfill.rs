@@ -11,7 +11,9 @@
 //! - a run of consecutive `model.chunk` events becomes one (texts joined);
 //! - a call's `tool.call.output` events become one, at the last one's place
 //!   (each text ends in a newline, as the fold adds one);
-//! - only each view's latest `ui.view.updated` is kept;
+//! - only each view's latest tree is kept: its last `ui.view.updated` with
+//!   the `ui.view.patched` after it folded in (ADR 0042), sent as one
+//!   `ui.view.updated` at the last patch's place;
 //! - `model.request` payloads keep their blob references (clients read only
 //!   the model name; `log.read` still returns everything hydrated).
 //!
@@ -34,7 +36,7 @@ pub fn compact(events: Vec<Event>, log: &Path) -> Vec<Event> {
     let mut last_output: HashMap<String, usize> = HashMap::new();
     for (i, e) in events.iter().enumerate() {
         match e.topic.as_str() {
-            "ui.view.updated" => {
+            "ui.view.updated" | "ui.view.patched" => {
                 last_view.insert(view_key(&e.payload), i);
             }
             "tool.call.output" => {
@@ -46,11 +48,65 @@ pub fn compact(events: Vec<Event>, log: &Path) -> Vec<Event> {
         }
     }
     let keep_views: HashSet<usize> = last_view.into_values().collect();
+    // Each view's tree so far and the seq it is from, while folding.
+    let mut trees: HashMap<(String, String), (pdh_protocol::view::Node, u64)> = HashMap::new();
     let mut outputs: HashMap<String, String> = HashMap::new();
     let mut out: Vec<Event> = Vec::with_capacity(events.len() / 4);
     for (i, mut e) in events.into_iter().enumerate() {
         match e.topic.as_str() {
-            "ui.view.updated" if !keep_views.contains(&i) => continue,
+            "ui.view.updated" => {
+                hydrate(&mut e, &blobs);
+                let key = view_key(&e.payload);
+                trees.insert(
+                    key,
+                    (pdh_protocol::view::Node::parse(&e.payload["tree"]), e.seq),
+                );
+                if !keep_views.contains(&i) {
+                    continue;
+                }
+                out.push(e);
+                continue;
+            }
+            "ui.view.patched" => {
+                hydrate(&mut e, &blobs);
+                let key = view_key(&e.payload);
+                let folded = match (
+                    trees.remove(&key),
+                    pdh_protocol::view_patch::ops_of(&e.payload),
+                ) {
+                    (Some((mut tree, seq)), Some(ops))
+                        if e.payload["base"].as_u64() == Some(seq) =>
+                    {
+                        pdh_protocol::view_patch::apply(&mut tree, &ops)
+                            .is_ok()
+                            .then_some(tree)
+                    }
+                    _ => None,
+                };
+                if let Some(tree) = &folded {
+                    trees.insert(key, (tree.clone(), e.seq));
+                }
+                if !keep_views.contains(&i) {
+                    continue;
+                }
+                // The latest: the folded tree, whole. A patch that didn't
+                // fold goes as it is (the client asks for the view again).
+                if let Some(tree) = folded {
+                    e.topic = "ui.view.updated".into();
+                    let mut p = e.payload.clone();
+                    if let Some(m) = p.as_object_mut() {
+                        m.remove("base");
+                        m.remove("ops");
+                        m.insert(
+                            "tree".into(),
+                            serde_json::to_value(&tree).unwrap_or(Value::Null),
+                        );
+                    }
+                    e.payload = p;
+                }
+                out.push(e);
+                continue;
+            }
             "tool.call.output" => {
                 let Some(id) = e.payload["call_id"].as_str().map(str::to_owned) else {
                     out.push(e);
@@ -185,6 +241,63 @@ mod tests {
         let raw = sample();
         let compacted = compact(raw.clone(), Path::new("/nonexistent/session.jsonl"));
         assert!(compacted.len() < raw.len());
+        assert_eq!(
+            Transcript::from_events(&compacted),
+            Transcript::from_events(&raw)
+        );
+    }
+
+    /// ADR 0042: patches fold into the latest tree, the same a full
+    /// render gives, as one `ui.view.updated` at the last patch's seq.
+    #[test]
+    fn view_patches_fold_into_the_same_tree() {
+        use pdh_protocol::view::Node;
+        use pdh_protocol::view_patch::diff;
+        let tree = |n: usize| {
+            let rows: Vec<Value> = (0..n)
+                .map(|i| json!({ "type": "entry", "id": format!("r{i}"), "tag": "T", "text": format!("row {i}") }))
+                .collect();
+            json!({ "type": "panel", "children": [
+                { "type": "text", "id": "sum", "text": format!("{n} rows") },
+                { "type": "scroll", "id": "steps", "children": rows }] })
+        };
+        let ops = |a: usize, b: usize| {
+            serde_json::to_value(diff(&Node::parse(&tree(a)), &Node::parse(&tree(b))).unwrap())
+                .unwrap()
+        };
+        let raw = events(&[
+            (
+                "session.started",
+                json!({"profile": "p", "workspace": "/w"}),
+            ),
+            (
+                "ui.view.updated",
+                json!({"plugin": "p", "view": "v", "region": "main", "title": "T", "tree": tree(2)}),
+            ),
+            (
+                "ui.view.patched",
+                json!({"plugin": "p", "view": "v", "region": "main", "title": "T", "base": 1, "ops": ops(2, 3)}),
+            ),
+            ("session.user", json!({"text": "hi"})),
+            (
+                "ui.view.patched",
+                json!({"plugin": "p", "view": "v", "region": "main", "title": "T", "base": 2, "ops": ops(3, 5)}),
+            ),
+        ]);
+        let compacted = compact(raw.clone(), Path::new("/nonexistent/session.jsonl"));
+        let views: Vec<&Event> = compacted
+            .iter()
+            .filter(|e| e.topic.starts_with("ui.view."))
+            .collect();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].topic, "ui.view.updated");
+        assert_eq!(views[0].seq, 4);
+        assert_eq!(
+            Node::parse(&views[0].payload["tree"]),
+            Node::parse(&tree(5))
+        );
+        assert_eq!(views[0].payload["title"], "T");
+        // A client folding the raw events gets the same.
         assert_eq!(
             Transcript::from_events(&compacted),
             Transcript::from_events(&raw)

@@ -10,3 +10,7 @@ crate-type = ["cdylib"]
 [dependencies]
 serde_json.workspace = true
 wit-bindgen.workspace = true
+
+[dev-dependencies]
+# The host's view diff (ADR 0042), to measure what patches save.
+pdh-protocol = { path = "../../crates/pdh-protocol" }

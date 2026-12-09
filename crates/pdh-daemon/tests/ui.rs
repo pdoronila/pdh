@@ -197,6 +197,7 @@ async fn trajectory_folds_a_turn_into_rows_and_a_timeline() {
     session.run_turn("Fix the failing test").await.unwrap();
     settle().await;
     session.kernel().flush_log().unwrap();
+    // The view as a client folds it: whole trees and patches (ADR 0042).
     let last = |log: &Path| {
         let events = events_hydrated(log);
         let e = events
@@ -208,7 +209,11 @@ async fn trajectory_folds_a_turn_into_rows_and_a_timeline() {
         assert_eq!(e.payload["view"], "trajectory");
         assert_eq!(e.payload["region"], "main");
         assert_eq!(e.payload["title"], "Trajectory");
-        Node::parse(&e.payload["tree"])
+        let mut t = pdh_client::Transcript::from_events(&events);
+        assert!(t.take_stale_views().is_empty(), "every patch applied");
+        t.views
+            .remove(&("pdh.ui.trajectory".to_owned(), "trajectory".to_owned()))
+            .expect("the folded view")
     };
     let tags = |tree: &Node| {
         let mut out = Vec::new();
@@ -253,5 +258,22 @@ async fn trajectory_folds_a_turn_into_rows_and_a_timeline() {
         !calls.is_empty() && calls.iter().all(|t| t == "TOOL"),
         "{calls:?}"
     );
+
+    // A client that missed a patch asks again: the view comes whole.
+    let whole = |log: &Path| {
+        events_hydrated(log)
+            .iter()
+            .filter(|e| e.topic == "ui.view.updated" && e.payload["plugin"] == "pdh.ui.trajectory")
+            .count()
+    };
+    let before = whole(&log);
+    session
+        .ui_resync("pdh.ui.trajectory", "trajectory")
+        .await
+        .unwrap();
+    settle().await;
+    session.kernel().flush_log().unwrap();
+    assert_eq!(whole(&log), before + 1, "sent whole after ui.resync");
+    assert!(session.ui_resync("pdh.ui.other", "x").await.is_err());
     session.shutdown().await.unwrap();
 }

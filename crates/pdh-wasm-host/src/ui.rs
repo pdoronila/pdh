@@ -21,6 +21,8 @@ use pdh_wit::ui::UiPlugin;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
+use pdh_protocol::view_patch::Emit;
+
 use crate::load::Pre;
 use crate::plugin::Service;
 use crate::runtime::{bad_args, failed, instance, parse_or_string};
@@ -55,6 +57,28 @@ impl ServiceObj for Service<UiPlugin> {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(view, state);
+                    publish(self).await;
+                    Ok(json!({ "plugin": self.loaded.manifest.id }))
+                }
+                // A client missed a patch (ADR 0042): the next render of
+                // the view (all views without one) goes out whole.
+                "resync" => {
+                    if args["plugin"]
+                        .as_str()
+                        .is_some_and(|p| p != self.loaded.manifest.id.as_str())
+                    {
+                        return Ok(Value::Null);
+                    }
+                    {
+                        let mut patcher = self
+                            .patcher
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match args["view"].as_str().filter(|v| !v.is_empty()) {
+                            Some(view) => patcher.forget(self.loaded.manifest.id.as_str(), view),
+                            None => *patcher = Default::default(),
+                        }
+                    }
                     publish(self).await;
                     Ok(json!({ "plugin": self.loaded.manifest.id }))
                 }
@@ -160,10 +184,39 @@ async fn publish(service: &Service<UiPlugin>) {
             .unwrap_or_else(|| view.clone());
         match service.render(&view, state).await {
             Ok(tree) => {
-                let _ = service.ctx.emit(
-                    "ui.view.updated",
-                    json!({ "plugin": service.loaded.manifest.id, "view": view, "tree": tree, "region": region, "title": title }),
-                );
+                let plugin = service.loaded.manifest.id.as_str();
+                let node = pdh_protocol::view::Node::parse(&tree);
+                let next = service
+                    .patcher
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .next(plugin, &view, &node);
+                // Big trees go out as patches against the last (ADR 0042,
+                // decision 7); small or reshaped ones whole.
+                let (sent, full) = match next {
+                    Emit::Same => continue,
+                    Emit::Full => (
+                        service.ctx.emit(
+                            "ui.view.updated",
+                            json!({ "plugin": plugin, "view": view, "tree": tree, "region": region, "title": title }),
+                        ),
+                        true,
+                    ),
+                    Emit::Patch { base, ops } => (
+                        service.ctx.emit(
+                            "ui.view.patched",
+                            json!({ "plugin": plugin, "view": view, "base": base, "ops": ops, "region": region, "title": title }),
+                        ),
+                        false,
+                    ),
+                };
+                if let Ok(seq) = sent {
+                    service
+                        .patcher
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .sent(plugin, &view, node, seq, full);
+                }
             }
             Err(error) => {
                 let _ = service.ctx.emit(

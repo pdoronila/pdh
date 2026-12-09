@@ -1492,13 +1492,25 @@ impl Root {
         // The global host's events stay in its own transcript.
         if self.global.is(&session) {
             self.global.transcript.apply(event);
+            for (plugin, view) in self.global.transcript.take_stale_views() {
+                self.send(Cmd::UiResync {
+                    session: session.clone(),
+                    plugin,
+                    view,
+                });
+            }
             return;
         }
-        let applied = self
-            .transcripts
-            .entry(session.clone())
-            .or_default()
-            .apply(event);
+        let t = self.transcripts.entry(session.clone()).or_default();
+        let applied = t.apply(event);
+        let stale = t.take_stale_views();
+        for (plugin, view) in stale {
+            self.send(Cmd::UiResync {
+                session: session.clone(),
+                plugin,
+                view,
+            });
+        }
         if !applied {
             return;
         }

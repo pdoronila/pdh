@@ -4,7 +4,7 @@
 //! already seen, so feeding it a backlog and then a live stream (with
 //! overlap) gives the same result as feeding it the whole log once.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 use pdh_protocol::Event;
@@ -26,6 +26,12 @@ pub struct Transcript {
     pub views: BTreeMap<(String, String), pdh_protocol::view::Node>,
     /// Where each view goes and its title, by (plugin, view).
     pub view_meta: BTreeMap<(String, String), ViewMeta>,
+    /// The seq of the event each view's tree is from (ADR 0042: a
+    /// `ui.view.patched` applies only on top of its `base`).
+    pub view_seq: BTreeMap<(String, String), u64>,
+    /// Views whose patch didn't apply: the client asks for them whole
+    /// (`ui.resync`) and takes them from here.
+    pub stale_views: BTreeSet<(String, String)>,
     /// Messages waiting for the next turn: (queue id, text), oldest first.
     pub queued: Vec<(String, String)>,
     /// Where each call sits: (turn index, item index, index among the
@@ -319,6 +325,12 @@ fn stop_streaming(turn: &mut Turn) {
 }
 
 impl Transcript {
+    /// Views whose last patch didn't apply, now asked for whole (ADR
+    /// 0042): the caller sends `ui.resync` for each.
+    pub fn take_stale_views(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.stale_views).into_iter().collect()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -683,8 +695,39 @@ impl Transcript {
                         title: str_of(&p["title"]).unwrap_or_else(|| key.1.clone()),
                     },
                 );
+                self.view_seq.insert(key.clone(), event.seq);
+                self.stale_views.remove(&key);
                 self.views
                     .insert(key, pdh_protocol::view::Node::parse(&p["tree"]));
+            }
+            // A patch on the view's last tree (ADR 0042, decision 7). One
+            // that doesn't fit (a missed base, an unknown id) leaves the
+            // tree as it was and marks the view stale.
+            "ui.view.patched" => {
+                let key = (
+                    str_of(&p["plugin"]).unwrap_or_default(),
+                    str_of(&p["view"]).unwrap_or_default(),
+                );
+                let fits = self.view_seq.get(&key).copied() == p["base"].as_u64();
+                let applied = fits
+                    && match (
+                        self.views.get(&key).cloned(),
+                        pdh_protocol::view_patch::ops_of(p),
+                    ) {
+                        (Some(mut tree), Some(ops)) => {
+                            let ok = pdh_protocol::view_patch::apply(&mut tree, &ops).is_ok();
+                            if ok {
+                                self.views.insert(key.clone(), tree);
+                            }
+                            ok
+                        }
+                        _ => false,
+                    };
+                if applied {
+                    self.view_seq.insert(key, event.seq);
+                } else {
+                    self.stale_views.insert(key);
+                }
             }
             "plugin.reloaded" => self.plugin_log.push((
                 event.seq,
@@ -784,6 +827,61 @@ mod tests {
         e.topic = "todo.updated".into();
         e.payload = json!({ "todos": todos });
         e
+    }
+
+    /// ADR 0042: patches apply on their base; a client that missed one
+    /// leaves the view as it was, marks it stale (to `ui.resync`), and the
+    /// whole tree that follows makes it right again.
+    #[test]
+    fn a_missed_view_patch_marks_the_view_stale_until_a_whole_tree() {
+        use pdh_protocol::view::Node;
+        use pdh_protocol::view_patch::diff;
+        let tree = |n: usize| {
+            let rows: Vec<Value> = (0..n)
+                .map(|i| json!({ "type": "entry", "id": format!("r{i}"), "tag": "T", "text": format!("row {i}") }))
+                .collect();
+            json!({ "type": "scroll", "id": "steps", "children": rows })
+        };
+        let ops = |a: usize, b: usize| {
+            serde_json::to_value(diff(&Node::parse(&tree(a)), &Node::parse(&tree(b))).unwrap())
+                .unwrap()
+        };
+        let ev = |seq: u64, topic: &str, extra: Value| {
+            let mut e = todo_event(seq, json!([]));
+            e.topic = topic.into();
+            e.payload = json!({ "plugin": "p", "view": "v" });
+            if let (Some(m), Value::Object(x)) = (e.payload.as_object_mut(), extra) {
+                m.extend(x);
+            }
+            e
+        };
+        let key = ("p".to_owned(), "v".to_owned());
+        let mut t = Transcript::default();
+        t.apply(&ev(1, "ui.view.updated", json!({ "tree": tree(1) })));
+        t.apply(&ev(
+            2,
+            "ui.view.patched",
+            json!({ "base": 1, "ops": ops(1, 2) }),
+        ));
+        assert_eq!(t.views[&key], Node::parse(&tree(2)));
+        assert!(t.take_stale_views().is_empty());
+        // Seq 3 is lost; seq 4 patches on it and doesn't fit.
+        t.apply(&ev(
+            4,
+            "ui.view.patched",
+            json!({ "base": 3, "ops": ops(3, 4) }),
+        ));
+        assert_eq!(t.views[&key], Node::parse(&tree(2)), "left as it was");
+        assert_eq!(t.take_stale_views(), vec![key.clone()]);
+        // The resync's whole tree, then patches on it again.
+        t.apply(&ev(5, "ui.view.updated", json!({ "tree": tree(4) })));
+        t.apply(&ev(
+            6,
+            "ui.view.patched",
+            json!({ "base": 5, "ops": ops(4, 6) }),
+        ));
+        assert_eq!(t.views[&key], Node::parse(&tree(6)));
+        assert!(t.take_stale_views().is_empty());
     }
 
     #[test]

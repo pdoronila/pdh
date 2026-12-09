@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub mod view;
+pub mod view_patch;
 
 pub use pdh_log::Event;
 use serde::de::DeserializeOwned;
@@ -303,6 +304,8 @@ pub enum Call {
     CommandComplete(CommandComplete),
     #[serde(rename = "ui.state")]
     UiState(UiState),
+    #[serde(rename = "ui.resync")]
+    UiResync(UiResync),
     #[serde(rename = "session.settings")]
     SessionSettings(SessionSettings),
     #[serde(rename = "session.configure")]
@@ -386,6 +389,7 @@ impl Call {
             Call::CommandRun(_) => CommandRun::NAME,
             Call::CommandComplete(_) => CommandComplete::NAME,
             Call::UiState(_) => UiState::NAME,
+            Call::UiResync(_) => UiResync::NAME,
             Call::SessionSettings(_) => SessionSettings::NAME,
             Call::SessionConfigure(_) => SessionConfigure::NAME,
             Call::SessionModeSubmit(_) => SessionModeSubmit::NAME,
@@ -1111,6 +1115,17 @@ pub struct UiState {
     pub state: Value,
 }
 method!(UiState, UiState, "ui.state", Value);
+
+/// A client missed or couldn't apply a `ui.view.patched` (ADR 0042): the
+/// plugin's view (every view when empty) is rendered again and sent whole.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiResync {
+    pub session_id: SessionRef,
+    pub plugin: String,
+    #[serde(default)]
+    pub view: String,
+}
+method!(UiResync, UiResync, "ui.resync", Value);
 
 /// Agent profiles available (to a session's workspace, if given).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
