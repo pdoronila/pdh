@@ -60,6 +60,7 @@ pub fn profile(home: &Path, factory: bool) -> Result<String, String> {
         entry("pipeline", "pipeline", Some(config(None))),
         entry("automations", "automations", Some(config(None))),
         entry("settings-skills", "settings-skills", Some(config(None))),
+        entry("spend", "spend", Some(config(None))),
     ];
     let mut doc = toml::Table::new();
     doc.insert("plugin".into(), toml::Value::Array(plugins));
@@ -133,6 +134,7 @@ mod tests {
                 ("pipeline", Some("pipeline")),
                 ("automations", Some("automations")),
                 ("settings-skills", Some("settings-skills")),
+                ("spend", Some("spend")),
             ]
         );
         let tasks = p.entry("tasks").unwrap();

@@ -497,13 +497,10 @@ pub struct Root {
     pub(crate) terminal_focus: FocusHandle,
     /// The `(cols, rows)` the terminal panel fits, from its last render.
     pub(crate) terminal_grid: Option<(u16, u16)>,
-    /// `spend.summary` (ADR 0034), whether its popup is open, and the
-    /// chart's range.
+    /// `spend.summary` (ADR 0034) for the chip, and whether its popup
+    /// (the global host's `pdh.spend` view) is open.
     pub(crate) spend: Option<Result<proto::SpendSummary, String>>,
     pub(crate) spend_open: bool,
-    pub(crate) spend_range: crate::layout::SpendRange,
-    /// A bar picked in the spend chart (its index in the range), or the current period.
-    pub(crate) spend_pick: Option<usize>,
     /// The last status changes, newest first, and whether the footer's
     /// drawer shows them.
     pub(crate) status_log: std::collections::VecDeque<(String, chrono::DateTime<chrono::Local>)>,
@@ -716,8 +713,6 @@ impl Root {
             terminal_grid: None,
             spend: None,
             spend_open: false,
-            spend_range: Default::default(),
-            spend_pick: None,
             status_log: Default::default(),
             drawer_open: false,
             motions,
@@ -8178,171 +8173,56 @@ mod tests {
         }
     }
 
+    /// ADR 0042 phase C: the spend chip pops up the global host's
+    /// `pdh.spend` view, asking it to read the logs again.
     #[gpui::test]
-    fn the_spend_popup_breaks_the_period_down_by_model(cx: &mut TestAppContext) {
-        let m = |model: &str, dollars: f64| proto::SpendModel {
-            model: model.into(),
-            provider: "anthropic".into(),
-            dollars,
-            tokens: 100,
-            calls: 1,
-        };
-        let mut s = spend_summary();
-        s.today.models = vec![m("claude-opus-5-5", 1.0), m("claude-sonnet-5", 0.25)];
-        s.days[4] = s.today.clone();
-        s.days[0].models = vec![m("glm-5", 4.0)];
-        s.weeks[3].models = vec![
-            m("claude-opus-5-5", 3.0),
-            m("claude-sonnet-5", 1.5),
-            m("glm-5", 0.5),
-        ];
-        let (h, cx) = open(cx);
-        h.root.update(cx, |root, cx| {
-            root.receive(Update::Spend(Ok(s)), cx);
-            root.spend_open = true;
-            cx.notify();
-        });
-        paint(cx);
-        paint(cx);
-        let rows = |cx: &mut VisualTestContext| {
-            (0..8)
-                .filter(|i| {
-                    let id = format!("spend-model-{i}");
-                    cx.debug_bounds(Box::leak(id.into_boxed_str())).is_some()
-                })
-                .count()
-        };
-        let width = |cx: &mut VisualTestContext, i: usize| {
-            let id = format!("spend-model-seg-{i}");
-            bounds(cx, Box::leak(id.into_boxed_str())).size.width
-        };
-        // Under the chart, inside the popup: today's two models.
-        let popup = bounds(cx, "spend-popup");
-        let section = bounds(cx, "spend-models");
-        assert!(inside(section, popup), "in the popup");
-        assert!(
-            section.origin.y
-                >= bounds(cx, "spend-chart").origin.y + bounds(cx, "spend-chart").size.height
-        );
-        assert!(inside(bounds(cx, "spend-models-bar"), section));
-        assert_eq!(rows(cx), 2);
-        let bar = bounds(cx, "spend-models-bar").size.width;
-        let (w0, w1) = (width(cx, 0), width(cx, 1));
-        assert!(w0 > w1, "most dollars first: {w0:?} {w1:?}");
-        assert!(
-            (f32::from(w0) - f32::from(bar) * 0.8).abs() < 1.5,
-            "$1 of $1.25"
-        );
-        // Weekly: this week's three models.
-        click(cx, "spend-range-weekly");
-        paint(cx);
-        assert_eq!(rows(cx), 3);
-        let (w0, w1, w2) = (width(cx, 0), width(cx, 1), width(cx, 2));
-        assert!(w0 > w1 && w1 > w2, "{w0:?} {w1:?} {w2:?}");
-        // Daily again, and a click on Monday's bar: Monday's one model.
-        click(cx, "spend-range-daily");
-        paint(cx);
-        click(cx, "spend-bar-daily-0");
-        paint(cx);
-        // (GPUI keeps the debug bounds of rows no longer drawn: compare
-        // widths and heights, which each frame redraws.)
-        assert_eq!(h.root.read_with(cx, |r, _| r.spend_pick), Some(0));
-        let one_model = bounds(cx, "spend-models").size.height;
-        assert!((f32::from(width(cx, 0)) - f32::from(bar)).abs() < 1.5);
-        // Clicking it again goes back to today.
-        click(cx, "spend-bar-daily-0");
-        paint(cx);
-        assert_eq!(h.root.read_with(cx, |r, _| r.spend_pick), None);
-        assert!((f32::from(width(cx, 0)) - f32::from(bar) * 0.8).abs() < 1.5);
-        assert!(bounds(cx, "spend-models").size.height > one_model);
-        // A day without calls says so: no bar, no rows.
-        click(cx, "spend-bar-daily-2");
-        paint(cx);
-        assert_eq!(h.root.read_with(cx, |r, _| r.spend_pick), Some(2));
-        assert!(bounds(cx, "spend-models").size.height < one_model);
-        // The range switch forgets the pick.
-        click(cx, "spend-range-monthly");
-        assert_eq!(h.root.read_with(cx, |r, _| r.spend_pick), None);
-    }
-
-    #[gpui::test]
-    fn the_spend_chip_opens_averages_and_a_chart_by_day_week_and_month(cx: &mut TestAppContext) {
+    fn the_spend_chip_pops_up_the_global_hosts_spend_view(cx: &mut TestAppContext) {
         let (mut h, cx) = open(cx);
         h.root.update(cx, |root, cx| {
-            root.receive(Update::Spend(Ok(spend_summary())), cx)
+            root.receive(Update::Spend(Ok(spend_summary())), cx);
+            root.apply(Update::Global("g".into()), cx);
+            root.apply(
+                Update::Event(
+                    "g".into(),
+                    event(
+                        1,
+                        "ui.view.updated",
+                        json!({ "plugin": "pdh.spend", "view": "spend", "region": "settings", "title": "Spend",
+                                "tree": { "type": "panel", "title": "Spend", "children": [
+                                    { "type": "row", "children": [{ "type": "stat", "label": "Avg / day", "value": "$1.50" }] },
+                                    { "type": "tabs", "id": "range", "tabs": [
+                                        { "label": "Daily", "children": [{ "type": "chart", "kind": "bar", "stacked": true,
+                                            "series": [{ "label": "opus", "points": [["Mon 23", 4.0], ["Fri 27", 1.25]] }] }] },
+                                        { "label": "Weekly", "children": [] }] }] } }),
+                    ),
+                ),
+                cx,
+            );
         });
         paint(cx);
         assert!(cx.debug_bounds("spend-popup").is_none());
+        let chip = bounds(cx, "spend-chip");
+        assert!(chip.size.width > px(0.));
         h.sent();
         click(cx, "spend-chip");
         paint(cx);
-        assert!(h.sent().contains(&Cmd::Spend), "asks for fresh numbers");
+        let sent = h.sent();
+        assert!(sent.contains(&Cmd::Spend), "the chip's own numbers");
+        assert!(sent.iter().any(|c| matches!(c,
+            Cmd::UiCommand { session, plugin, command, .. }
+                if session == "g" && plugin == "pdh.spend" && command == "refresh")));
         let popup = bounds(cx, "spend-popup");
         assert!(
             popup.origin.y >= bounds(cx, "header").size.height,
             "under the header"
         );
-        for id in [
-            "spend-avg-day",
-            "spend-avg-week",
-            "spend-avg-month",
-            "spend-chart",
-        ] {
-            assert!(inside(bounds(cx, id), popup), "{id} in the popup");
-        }
-        let bars = |cx: &mut VisualTestContext, range: &str| {
-            (0..6)
-                .filter(|i| {
-                    let id = format!("spend-bar-{range}-{i}");
-                    cx.debug_bounds(Box::leak(id.into_boxed_str())).is_some()
-                })
-                .count()
-        };
-        assert_eq!(bars(cx, "daily"), 5, "five days");
-        // Today has 2 calls without a price: its bar and the popup say so;
-        // the other days have none.
-        assert!(inside(bounds(cx, "spend-unpriced-today"), popup));
-        assert!(cx.debug_bounds("spend-unpriced-daily-4").is_some());
-        assert!(cx.debug_bounds("spend-unpriced-daily-0").is_none());
-        assert_eq!(crate::layout::unpriced(2).as_deref(), Some("2 unpriced"));
-        let (mon, wed) = (
-            bounds(cx, "spend-bar-daily-0"),
-            bounds(cx, "spend-bar-daily-2"),
-        );
-        assert_eq!(
-            mon.size.height, wed.size.height,
-            "bars share the chart height"
-        );
-        for (range, name) in [
-            ("spend-range-weekly", "weekly"),
-            ("spend-range-monthly", "monthly"),
-        ] {
-            click(cx, range);
-            paint(cx);
-            assert_eq!(bars(cx, name), 4, "{range}");
-        }
-        click(cx, "spend-range-daily");
-        assert_eq!(
-            h.root.read_with(cx, |r, _| r.spend_range),
-            crate::layout::SpendRange::Daily
-        );
+        assert!(inside(bounds(cx, "chart-pdh.spend/spend"), popup));
         // A click elsewhere closes it (GPUI keeps the debug bounds of
         // elements no longer drawn: ask the state).
         click(cx, "session-area");
         paint(cx);
         assert!(!h.root.read_with(cx, |r, _| r.spend_open
             || r.motions.spend.visible(Instant::now())));
-        // A daemon without the method: the popup says so, with no chart.
-        h.root.update(cx, |root, cx| {
-            root.receive(Update::Spend(Err("method not found".into())), cx);
-            root.spend_open = true;
-            cx.notify();
-        });
-        paint(cx);
-        assert!(
-            h.root
-                .read_with(cx, |r, _| r.motions.spend.visible(Instant::now()))
-        );
     }
 
     #[gpui::test]

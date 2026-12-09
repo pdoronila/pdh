@@ -43,8 +43,17 @@ fn parts(host: &NativeHost) -> Result<Arc<SessionParts>, String> {
         .ok_or_else(|| "this plugin needs a daemon session".to_owned())
 }
 
-fn factories() -> [Factory; 11] {
+fn factories() -> [Factory; 12] {
     [
+        // The spend chart as a view (ADR 0042 phase C): global host.
+        Factory {
+            name: "spend",
+            build: |host, _, config| {
+                Ok(Arc::new(crate::spend_view::SpendPlugin::new(
+                    host.home_for(config),
+                )))
+            },
+        },
         // Settings sections as views (ADR 0042, decision 9): global host.
         Factory {
             name: "settings-skills",

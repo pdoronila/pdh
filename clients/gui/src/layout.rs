@@ -8,7 +8,6 @@ use std::time::Instant;
 
 use gpui::{AnyElement, Context, MouseButton, SharedString, Window, div, prelude::*, px};
 use pdh_client::Region;
-use pdh_client::pdh_protocol as proto;
 
 use crate::bridge::Cmd;
 use crate::motion::{self, Motion};
@@ -21,15 +20,6 @@ pub const FOOTER_H: f32 = 28.;
 pub const STATUS_KEPT: usize = 8;
 /// The side panel's tab key for the terminal.
 pub const TERMINAL_TAB: &str = "terminal";
-
-/// The spend chart's range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SpendRange {
-    #[default]
-    Daily,
-    Weekly,
-    Monthly,
-}
 
 /// Every animated area.
 #[derive(Debug, Clone, Copy)]
@@ -548,20 +538,30 @@ impl Root {
                 this.spend_open = !this.spend_open;
                 if this.spend_open {
                     this.send(Cmd::Spend);
+                    // The chart is the global host's `pdh.spend` view
+                    // (ADR 0042 phase C): read the logs again now.
+                    this.attach_global();
+                    if let Some(g) = this.global.id.clone() {
+                        this.send(Cmd::UiCommand {
+                            session: g,
+                            plugin: SPEND_PLUGIN.into(),
+                            command: "refresh".into(),
+                            args: serde_json::Value::Null,
+                        });
+                    }
                 }
                 cx.notify();
             }))
     }
 
-    /// The spend popup: averages, the range switch, one bar chart and the
-    /// picked period's spend by model.
+    /// The spend popup: the global host's `pdh.spend` view (ADR 0042
+    /// phase C): averages, a chart per range and the period's models.
     pub(crate) fn spend_popup(&self, p: f32, cx: &mut Context<Self>) -> AnyElement {
-        const WIDTH: f32 = 380.;
-        const CHART: f32 = 110.;
+        const WIDTH: f32 = 420.;
         let (opacity, scale, rise) = motion::pop(p);
         // Under the chip, right of the sidebar toggle.
         let left = 44.;
-        let mut card = div()
+        let card = div()
             .id("spend-popup")
             .debug_selector(|| "spend-popup".into())
             .absolute()
@@ -579,348 +579,30 @@ impl Root {
             .flex()
             .flex_col()
             .gap_3()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap_2()
-                    .child(div().child("Spend"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::dim())
-                            .child("at API rates · all sessions · local time"),
-                    ),
-            );
-        let s = match &self.spend {
-            None => {
-                return card
-                    .child(div().text_xs().text_color(theme::dim()).child("loading…"))
-                    .into_any_element();
-            }
-            Some(Err(e)) => {
-                return card
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::dim())
-                            .child(format!("Spend needs a newer daemon ({e}). Restart the daemon from the light in the footer.")),
-                    )
-                    .into_any_element();
-            }
-            Some(Ok(s)) => s,
-        };
-        let tile = |id: &'static str, label: &str, value: f64| {
-            div()
-                .id(id)
-                .debug_selector(move || id.into())
-                .flex_1()
-                .p_2()
-                .rounded_md()
-                .bg(theme::surface())
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::dim())
-                        .child(label.to_owned()),
-                )
-                .child(div().text_lg().child(money(value)))
-        };
-        card = card
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(tile("spend-avg-day", "Avg / day", s.avg_day))
-                    .child(tile("spend-avg-week", "Avg / week", s.avg_week))
-                    .child(tile("spend-avg-month", "Avg / month", s.avg_month)),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme::dim())
-                    .child(match &s.since {
-                        Some(d) => format!(
-                            "Averaged since {d}. Today: {} · {} tokens · {} calls.",
-                            money(s.today.dollars),
-                            tokens(s.today.tokens),
-                            s.today.calls
-                        ),
-                        None => "No priced model calls in the last 90 days.".into(),
-                    }),
-            );
-        if s.today.unpriced > 0 {
-            card = card.child(
-                div()
-                    .id("spend-unpriced-today")
-                    .debug_selector(|| "spend-unpriced-today".into())
-                    .text_xs()
-                    .text_color(theme::dim())
-                    .child(format!(
-                        "{} today: no price in the catalog (counted as $0).",
-                        unpriced(s.today.unpriced).unwrap_or_default()
-                    )),
-            );
-        }
-        let switch = div()
-            .flex()
-            .gap_1()
-            .p_px()
-            .rounded_md()
-            .bg(theme::surface())
-            .children(
-                [
-                    (SpendRange::Daily, "Daily", "spend-range-daily"),
-                    (SpendRange::Weekly, "Weekly", "spend-range-weekly"),
-                    (SpendRange::Monthly, "Monthly", "spend-range-monthly"),
-                ]
-                .into_iter()
-                .map(|(range, label, id)| {
-                    let on = self.spend_range == range;
-                    div()
-                        .id(id)
-                        .debug_selector(move || id.into())
-                        .flex_1()
-                        .flex()
-                        .justify_center()
-                        .py_0p5()
-                        .rounded_md()
-                        .text_xs()
-                        .cursor_pointer()
-                        .bg(if on {
-                            theme::raised()
-                        } else {
-                            theme::surface()
-                        })
-                        .text_color(if on { theme::fg() } else { theme::dim() })
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.spend_range = range;
-                            this.spend_pick = None;
-                            cx.notify();
-                        }))
-                }),
-            );
-        let bars: &[proto::SpendBucket] = match self.spend_range {
-            SpendRange::Daily => &s.days,
-            SpendRange::Weekly => &s.weeks,
-            SpendRange::Monthly => &s.months,
-        };
-        let max = bars.iter().map(|b| b.dollars).fold(0., f64::max);
-        let range_name = match self.spend_range {
-            SpendRange::Daily => "daily",
-            SpendRange::Weekly => "weekly",
-            SpendRange::Monthly => "monthly",
-        };
-        // The picked bar, or the current period (the last bar).
-        let picked = self
-            .spend_pick
-            .filter(|i| *i < bars.len())
-            .unwrap_or(bars.len().saturating_sub(1));
-        let chart = div()
-            .id("spend-chart")
-            .debug_selector(|| "spend-chart".into())
-            .flex()
-            .items_end()
-            .gap_2()
-            .h(px(CHART + 36.))
-            .children(bars.iter().enumerate().map(|(i, b)| {
-                let share = if max > 0. {
-                    (b.dollars / max) as f32
-                } else {
-                    0.
-                };
-                let last = i == picked;
-                let id = format!("spend-bar-{}-{i}", range_name);
-                div()
-                    .id(SharedString::from(id.clone()))
-                    .debug_selector(move || id)
-                    .cursor_pointer()
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .justify_end()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::dim())
-                            .child(money(b.dollars)),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px((CHART - 18.) * share).max(px(2.)))
-                            .rounded_sm()
-                            .bg(if last {
-                                theme::accent()
-                            } else {
-                                theme::border()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if last { theme::fg() } else { theme::dim() })
-                            .child(b.label.clone()),
-                    )
-                    .children(unpriced(b.unpriced).map(|u| {
-                        let id = format!("spend-unpriced-{}-{i}", range_name);
-                        div()
-                            .debug_selector(move || id)
-                            .text_xs()
-                            .text_color(theme::dim())
-                            .child(u)
-                    }))
-                    .tooltip({
-                        let tip = crate::dialog::Tip {
-                            text: format!("{} from {}", money(b.dollars), b.start).into(),
-                            detail: Some(
-                                format!(
-                                    "{} tokens · {} calls{}",
-                                    tokens(b.tokens),
-                                    b.calls,
-                                    unpriced(b.unpriced)
-                                        .map(|u| format!(" · {u}"))
-                                        .unwrap_or_default()
-                                )
-                                .into(),
-                            ),
-                        };
-                        move |_, cx| cx.new(|_| tip.clone()).into()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.spend_pick = if i == picked { None } else { Some(i) };
-                        cx.notify();
-                    }))
-            }));
-        let models = bars.get(picked).map(|b| {
-            let label = if self.spend_pick.is_some_and(|i| i < bars.len()) {
-                b.label.clone()
-            } else {
-                match self.spend_range {
-                    SpendRange::Daily => "today",
-                    SpendRange::Weekly => "this week",
-                    SpendRange::Monthly => "this month",
-                }
-                .to_owned()
-            };
-            model_breakdown(b, &label)
-        });
-        card.child(switch)
-            .child(chart)
-            .children(models)
-            .into_any_element()
-    }
-}
-
-/// Each model's share of `b`: by dollars, or by tokens when the period
-/// cost $0 (then evenly when it had no tokens either).
-fn model_shares(b: &proto::SpendBucket) -> Vec<f32> {
-    let dollars: f64 = b.models.iter().map(|m| m.dollars).sum();
-    let tokens: u64 = b.models.iter().map(|m| m.tokens).sum();
-    b.models
-        .iter()
-        .map(|m| {
-            if dollars > 0. {
-                (m.dollars / dollars) as f32
-            } else if tokens > 0 {
-                m.tokens as f32 / tokens as f32
-            } else {
-                1. / b.models.len() as f32
-            }
-        })
-        .collect()
-}
-
-/// The popup's section under the chart: a stacked share bar and one row
-/// per model, coloured by rank.
-fn model_breakdown(b: &proto::SpendBucket, label: &str) -> AnyElement {
-    let section = div()
-        .id("spend-models")
-        .debug_selector(|| "spend-models".into())
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(
-            div()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let body = match (
+            self.view_body_with(SPEND_PLUGIN, SPEND_VIEW, true, false, cx),
+            &self.spend,
+        ) {
+            (Some(view), _) => view,
+            (None, Some(Err(e))) => div()
                 .text_xs()
                 .text_color(theme::dim())
-                .child(format!("Models · {label}")),
-        );
-    if b.models.is_empty() {
-        return section
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme::dim())
-                    .child("No model calls in this period."),
-            )
-            .into_any_element();
-    }
-    let shares = model_shares(b);
-    let bar = div()
-        .id("spend-models-bar")
-        .debug_selector(|| "spend-models-bar".into())
-        .flex()
-        .w_full()
-        .h(px(8.))
-        .rounded_sm()
-        .overflow_hidden()
-        .bg(theme::surface())
-        .children(shares.iter().enumerate().map(|(i, s)| {
-            let id = format!("spend-model-seg-{i}");
-            div()
-                .debug_selector(move || id)
-                .flex_none()
-                .h_full()
-                .w(gpui::relative(*s))
-                .bg(theme::series(i))
-        }));
-    let rows = b.models.iter().zip(&shares).enumerate().map(|(i, (m, s))| {
-        let id = format!("spend-model-{i}");
-        let tip = crate::dialog::Tip {
-            text: m.model.clone().into(),
-            detail: Some(
-                format!(
-                    "{} · {} tokens · {} calls",
-                    m.provider,
-                    tokens(m.tokens),
-                    m.calls
-                )
-                .into(),
-            ),
+                .child(format!("Spend needs a newer daemon ({e}). Restart the daemon from the light in the footer."))
+                .into_any_element(),
+            (None, _) => div()
+                .text_xs()
+                .text_color(theme::dim())
+                .child("loading…")
+                .into_any_element(),
         };
-        div()
-            .id(SharedString::from(id.clone()))
-            .debug_selector(move || id)
-            .flex()
-            .items_center()
-            .gap_2()
-            .text_xs()
-            .child(div().size(px(8.)).rounded_full().bg(theme::series(i)))
-            .child(div().flex_1().truncate().child(m.model.clone()))
-            .child(
-                div()
-                    .text_color(theme::dim())
-                    .child(format!("{:.0}%", s * 100.)),
-            )
-            .child(
-                div()
-                    .w(px(56.))
-                    .flex()
-                    .justify_end()
-                    .child(money(m.dollars)),
-            )
-            .tooltip(move |_, cx| cx.new(|_| tip.clone()).into())
-    });
-    section.child(bar).children(rows).into_any_element()
+        card.child(body).into_any_element()
+    }
 }
+
+/// The global host's spend view (ADR 0042 phase C).
+pub(crate) const SPEND_PLUGIN: &str = "pdh.spend";
+pub(crate) const SPEND_VIEW: &str = "spend";
 
 #[cfg(test)]
 mod tests {

@@ -36,6 +36,7 @@ pub mod settings;
 pub mod settings_views;
 pub mod skills;
 pub mod spend;
+pub mod spend_view;
 pub mod subagent;
 pub mod tasks;
 pub mod tokenstats;
