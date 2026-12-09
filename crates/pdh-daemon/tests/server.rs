@@ -1383,22 +1383,24 @@ async fn settings_change_mode_patches_and_refresh_mid_session() {
     assert!(slots(client.call(list()).await.unwrap()).contains(&"cost2".to_owned()));
 
     // Every change is logged, and the settings outlive the session.
-    // The log file can trail the bus by a moment (its writer flushes in
-    // the background), so wait for the last change to reach it.
-    let want = ["ask", "plan", "auto", "auto", "auto", "auto"];
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let modes = loop {
-        let modes: Vec<String> = common::events(&h.log(&id))
-            .iter()
-            .filter(|e| e.topic == "session.settings.changed")
-            .map(|e| e.payload["mode"].as_str().unwrap().to_owned())
-            .collect();
-        if modes.len() >= want.len() || std::time::Instant::now() > deadline {
-            break modes;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    assert_eq!(modes, want);
+    // Read through `log.read`: it flushes the session's buffered log first
+    // (the file itself trails the bus until something flushes it).
+    let page = client
+        .call(proto::LogRead {
+            session_id: id.clone(),
+            from_seq: 0,
+            limit: None,
+            topics: vec!["session.settings.changed".into()],
+            compact: false,
+        })
+        .await
+        .unwrap();
+    let modes: Vec<&str> = page
+        .events
+        .iter()
+        .map(|e| e.payload["mode"].as_str().unwrap())
+        .collect();
+    assert_eq!(modes, ["ask", "plan", "auto", "auto", "auto", "auto"]);
     close(&client, &id).await;
     attach(&client, &id, None).await;
     let back = client
