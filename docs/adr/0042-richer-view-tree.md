@@ -1,6 +1,7 @@
 # 0042. A richer view tree: attributes, typed forms, client actions, layout
 
-- Status: proposed, 2026-12-09
+- Status: accepted, built 2026-12-09 (phases A, P, B, C; the GUI's
+  `ui.capture` still to do on macOS, see "As built")
 - Builds on: 0007 (view tree), 0014 (regions, view state, "commands
   describe; clients act"), 0017 (main region), 0033 (scroll regions),
   0035 (gauge), 0038 (global views)
@@ -411,6 +412,53 @@ well under (target: a fifth of) the bytes of full trees; a backfill
 test folds patches into the same tree a full render gives; a client that
 drops a patch recovers a correct tree.
 
+## As built
+
+Phases A, P, B and C are in (commits "ADR 0042 phase A/P/B/C"). Where
+the build went another way than the text above:
+
+- **Disabled actions** stay in `view_model::actions` (flagged), so action
+  numbers don't shift when a button greys out; clients refuse to run them.
+- **Previews** are a library and a CLI, not a daemon request:
+  `pdh_client::preview` (lint, text render via `pdh_client::view_text`,
+  steps), used by Creator's `plugin_preview`, `plugin_trial`'s
+  `{preview: {steps, expect_contains}}` and `pdh ui preview <dir>
+  [--steps f] [--png out.png]`. Layer 3 goes through the daemon's capture
+  hub (`pdh_daemon::capture`: a client says `ui.capture.serve`, a preview
+  sends `ui.capture` and waits for `ui.capture.done`).
+- **Still to do (macOS):** the GUI does not serve `ui.capture` yet, so
+  previews return layers 1 and 2 and say no client can capture. Next:
+  own-window capture (ScreenCaptureKit) or, if that needs the Screen
+  Recording permission, GPUI render-to-texture (Phase P step 5), then the
+  macOS-only GUI capture tests.
+- **Region `settings`** holds Settings → Skills (`pdh.settings.skills`,
+  `crates/pdh-daemon/src/settings_views.rs`) and Spend (`pdh.spend`,
+  `crates/pdh-daemon/src/spend_view.rs`), both native plugins of the
+  global host (ADR 0038). The spend popup draws the same view; the
+  header chip stays native. The TUI's `/settings` opens the global host's
+  views in the Panels tab, where ←/→ pick a field and Space switches a
+  toggle (and submits a `submit_on: change` form).
+- **Native views** (tasks, pipeline, automations) use `open {kind:
+  session}`; suggested todo cards fold context and prompt into `details`.
+  The session links stay buttons, not `entry.actions`.
+- **Content nodes:** `icon` is an attribute on every node and on tabs as
+  well as a node of its own. Code is highlighted by a small built-in
+  tokenizer (`pdh_client::highlight`), not syntect. Hunk actions get args
+  `{path, hunk, header}`.
+- **Patches:** the host keeps whole trees from plugins and diffs them
+  (`pdh_protocol::view_patch`). Ops address nodes by `id`: `replace`,
+  `append`, `remove`, plus `set` and `splice` inside a node's JSON when
+  that is smaller than a replace (so a timeline that grows a row doesn't
+  resend itself). `base` is the seq of the previous view event for that
+  view (patches chain), not of the last whole tree. Trees under 4 KB are
+  always sent whole; a patch over half the tree, or the 50th in a row,
+  goes whole. A client that sees a `base` it doesn't have marks the view
+  stale and calls `ui.resync {plugin, view}` (a new method rather than
+  `ui.state`), which sends it whole again. The compact backfill folds
+  patches into one `ui.view.updated`. Native (daemon) views send whole
+  trees only. Over 500 trajectory steps (the plugin now gives its parts
+  and rows ids) the logged bytes are about 3% of whole trees.
+
 ## Consequences
 
 - Plugins can build config screens, navigable reports and actionable
@@ -431,7 +479,7 @@ drops a patch recovers a correct tree.
   `zed`, `code -g {path}:{line}`), or a native in-app viewer later.
 - Should client-side state (open `details`, tabs, sort) also go in
   gui.json, not just the handoff?
-- A size cap on a rendered tree (and on cells) before patches exist.
+- A size cap on a rendered tree (and on cells).
 - Whether pdh-guest should get a small typed builder for trees, so WASM
   plugins don't hand-write JSON.
 - Capturing the GUI's own window: does ScreenCaptureKit need the Screen
