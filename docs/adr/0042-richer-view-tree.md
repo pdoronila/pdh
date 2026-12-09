@@ -212,6 +212,53 @@ id, node?}]}`
 a section (title from the manifest). The global host mounts these, so
 they work with no session open (ADR 0038). This is the north-star test.
 
+### 10. Previews: an agent can see what its plugin draws
+
+Rune advertises headless rendering (render a PNG, dump the element tree,
+script input). An agent building a UI plugin in Creator mode wants the
+same: today it can trial a plugin's logic (`plugin_trial`) but never sees
+the view it renders. PDH can do this without changing toolkits, and
+mostly without GPUI's help.
+
+**What GPUI offers (checked against the `gpui` 0.2.2 source):** no
+render-to-image. Its `screen-capture` feature is screen sharing (`scap`),
+and the `test-support` platform lays out and paints without producing
+pixels. An offscreen render-to-texture would need a change to GPUI's Metal
+renderer (a fork or an upstream patch). This ADR does not take that on.
+Instead it gives previews in three layers, cheapest first:
+
+1. **The tree, checked.** `ui.preview {plugin, view, events?, state?,
+   width?}` renders a view and returns the tree plus problems a linter
+   finds: unknown kinds without a `fallback`, duplicate `id`s, buttons
+   with neither `command` nor `open`, `select`s without `options`, empty
+   `form`s, trees over the size cap. Runs in the daemon, on any platform.
+2. **A text render.** The same call returns the TUI's drawing of the view
+   at `width` columns (ratatui's `TestBackend`, which the TUI tests use
+   already) as plain text. It works on Linux and in CI, and models read it
+   well. It shows layout problems (stacking, truncation, wrapped tables).
+   The TUI renderer moves into a library target so the daemon can call it.
+3. **Pixels, from the GUI (macOS).** When a GUI is attached, the daemon
+   asks it with a client request `ui.capture {plugin, view, width, height,
+   theme}`. The GUI draws the view in a borderless window of that size off
+   to the side, captures its own window (ScreenCaptureKit's
+   `SCScreenshotManager` with a filter for that one window; the window
+   comes from `raw_window_handle`, which GPUI's `Window` implements), puts
+   the PNG in the blob store and answers with its reference. No GUI
+   attached, or capture refused: the call returns layers 1 and 2 and says
+   why there is no image.
+
+**The tool.** Creator gets `plugin_preview {build_id, view, events?,
+state?, width?, image?}`. It mounts the build as `plugin_trial` does,
+replays `events` (or a fixture) into it, renders, and returns the three
+layers. The image goes back to the model as an image part after the tool
+result, which `model-anthropic` already supports for screenshot tools.
+`plugin_preview` is read-only and allowed wherever `plugin_trial` is.
+`ui.preview` is also on `pdh` as `pdh ui preview <plugin> <view>
+[--events <file>] [--width N] [--png out.png]`.
+
+The gallery (decision 8) is the test bed: its golden PNG per theme on
+macOS and its golden text render everywhere.
+
 ## Phases
 
 Every phase adds the protocol pieces, the view_model, GUI and TUI drawing,
@@ -263,6 +310,27 @@ stacking in both clients and sort and paging in the GUI; the Skills
 section works from a plugin in both clients with no native Settings code
 left for it; a handoff test keeps an open `details` and a selected tab.
 
+### Phase P: previews (can start beside phase A)
+
+1. `ui.preview` in the daemon: render with optional events and state, the
+   tree linter, the text render (TUI renderer as a library).
+2. `plugin_preview` in Creator; `pdh ui preview`; the plugin-authoring
+   skill tells Creator agents to preview before promoting a UI plugin.
+3. GUI `ui.capture`: offscreen-positioned window, own-window capture, PNG
+   to the blob store; the client request in the protocol (additive).
+
+**Done when:**
+- a daemon test previews the gallery and a deliberately broken tree and
+  gets the expected lint problems and a text render matching a golden
+  file;
+- a Creator test builds a small UI plugin, previews it, and the result
+  carries the tree and the text render (and an image part when a fake
+  client answers `ui.capture`);
+- a GUI test (macOS, ignored in Linux CI) captures the gallery and checks
+  the PNG's size and that it is not blank;
+- with no GUI attached, `plugin_preview` says so and still returns layers
+  1 and 2.
+
 ### Phase C: content nodes and patches
 
 1. `code`, `diff` with `path` and hunk actions, `chart`, `icon`.
@@ -300,3 +368,13 @@ drops a patch recovers a correct tree.
 - A size cap on a rendered tree (and on cells) before patches exist.
 - Whether pdh-guest should get a small typed builder for trees, so WASM
   plugins don't hand-write JSON.
+- Capturing the GUI's own window: confirm whether ScreenCaptureKit needs
+  the Screen Recording permission for an app's own window (if it does,
+  the first capture prompts once, and the GUI should explain why). The
+  alternative is a GPUI change: render a window to a texture and read it
+  back (`framebufferOnly = false` on its `CAMetalLayer`, or an offscreen
+  target). That would also make previews headless; worth proposing
+  upstream if layer 3 turns out to be fragile.
+- Scripted input for previews (click a button, type into a field, then
+  capture), as Rune offers. Layer 1 could fake it by running the action's
+  command against the trial instance and rendering again.
