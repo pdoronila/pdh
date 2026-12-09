@@ -8768,7 +8768,7 @@ mod tests {
         )
         .unwrap();
         let request = json!({ "plugin": "pdh.ui.gallery", "view": "gallery",
-                              "tree": golden["tree"], "width": 800, "height": 900,
+                              "tree": golden["tree"], "width": 800,
                               "steps": [{ "click": "primary" }] });
         let windows = |cx: &mut VisualTestContext| cx.update(|_, app| app.windows().len());
         let before = windows(cx);
@@ -8820,7 +8820,14 @@ mod tests {
             assert!(r["png"].as_str().unwrap().starts_with("iVBORw0KGgo"));
             assert_eq!(
                 (r["width"].as_u64(), r["steps"].as_u64()),
-                (Some(2), Some(1))
+                (Some(800), Some(1))
+            );
+            // The gallery is taller than the window: stitched from slices,
+            // cut to the content.
+            let height = r["height"].as_u64().unwrap();
+            assert!(
+                (1000..=4000).contains(&height) && height % 900 != 0,
+                "{height}"
             );
         }
         assert_eq!(windows(cx), before);

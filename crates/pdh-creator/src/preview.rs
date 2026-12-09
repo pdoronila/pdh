@@ -171,7 +171,7 @@ async fn snapshot(
             Some(c) => {
                 let width = u64::from(req.width) * 8;
                 match c(json!({ "plugin": plugin, "view": view, "tree": tree,
-                                "width": width, "height": 900, "steps": steps }))
+                                "width": width, "height": 4000, "steps": steps }))
                 .await
                 {
                     Ok(img) => v["image"] = img,

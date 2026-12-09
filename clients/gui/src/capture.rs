@@ -2,13 +2,18 @@
 //! small borderless window that draws the requested view tree, waits for
 //! it to be drawn, takes the window's image from the window server and
 //! answers `ui.capture.done` with it as a PNG. macOS lets an app capture
-//! its own windows without the Screen Recording permission.
+//! its own windows without the Screen Recording permission. A view taller
+//! than the window is captured a window-height at a time, scrolled, and
+//! the slices stitched (a window can't be taller than the screen).
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyWindowHandle, AppContext as _, Bounds, Context, IntoElement, ParentElement as _, Render,
-    Styled as _, WeakEntity, Window, WindowBounds, WindowKind, WindowOptions, div, point, px, size,
+    AppContext as _, Bounds, Context, IntoElement, ParentElement as _, Render, Styled as _,
+    WeakEntity, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, canvas, div, point,
+    px, size,
 };
 use pdh_client::pdh_protocol::view::Node;
 use serde_json::{Value, json};
@@ -20,8 +25,18 @@ use crate::window::Root;
 /// How long a capture window gets to draw before it is captured.
 const SETTLE: Duration = Duration::from_millis(400);
 
+/// How long a scrolled slice gets to draw.
+const SLICE_SETTLE: Duration = Duration::from_millis(120);
+
+/// The capture window's height, in points: a slice.
+const WINDOW_HEIGHT: f32 = 900.;
+
+/// The background behind see-through pixels (the window's rounded corners).
+const BG: [u8; 3] = [0x1e, 0x1f, 0x22];
+
 /// One `ui.capture` request: draw `tree` (the `plugin`/`view` view after
-/// the preview's steps) `width` × `height` points.
+/// the preview's steps) `width` points wide and as tall as it draws, up to
+/// `height` points.
 #[derive(Debug, Clone)]
 pub struct Job {
     pub request_id: String,
@@ -52,7 +67,7 @@ impl Job {
             view: request["view"].as_str().unwrap_or("").to_owned(),
             tree,
             width: dim("width", 800., 240., 2400.),
-            height: dim("height", 900., 160., 2400.),
+            height: dim("height", 4000., 160., 8000.),
             steps: request["steps"].as_array().map_or(0, Vec::len),
         })
     }
@@ -68,6 +83,10 @@ impl Job {
 pub struct CaptureView {
     root: WeakEntity<Root>,
     job: Job,
+    /// How far the content is scrolled up (the slice being captured).
+    offset: f32,
+    /// The content's drawn height, in points.
+    measured: Rc<Cell<f32>>,
 }
 
 impl Render for CaptureView {
@@ -79,12 +98,30 @@ impl Render for CaptureView {
                 root.capture_body(&job.plugin, &job.view, &job.tree, cx)
             })
             .ok();
+        let measured = Rc::clone(&self.measured);
+        let ruler = canvas(
+            move |b, _, _| measured.set(b.size.height.into()),
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
         div()
             .size_full()
+            .overflow_hidden()
             .bg(theme::bg())
             .text_color(theme::fg())
-            .p_4()
-            .children(body)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(-self.offset))
+                    .left_0()
+                    .w_full()
+                    .p_4()
+                    .children(body)
+                    .child(ruler),
+            )
     }
 }
 
@@ -134,11 +171,18 @@ impl Root {
     }
 }
 
-/// Opens the job's window, lets it draw, captures and closes it.
+/// Opens the job's window, lets it draw, captures it a slice at a time
+/// and closes it.
 async fn capture(root: WeakEntity<Root>, job: Job, cx: &mut gpui::AsyncApp) -> Result<Png, String> {
     let title = job.title();
-    let bounds = Bounds::new(point(px(24.), px(24.)), size(px(job.width), px(job.height)));
-    let handle: AnyWindowHandle = cx
+    let (width, max) = (job.width, job.height);
+    let bounds = Bounds::new(
+        point(px(24.), px(24.)),
+        size(px(width), px(WINDOW_HEIGHT.min(max))),
+    );
+    let measured = Rc::new(Cell::new(0.));
+    let ruler = Rc::clone(&measured);
+    let handle: WindowHandle<CaptureView> = cx
         .update(|cx| {
             cx.open_window(
                 WindowOptions {
@@ -154,31 +198,87 @@ async fn capture(root: WeakEntity<Root>, job: Job, cx: &mut gpui::AsyncApp) -> R
                 },
                 |window, cx| {
                     window.set_window_title(&title);
-                    cx.new(|_| CaptureView { root, job })
+                    cx.new(|_| CaptureView {
+                        root,
+                        job,
+                        offset: 0.,
+                        measured: ruler,
+                    })
                 },
             )
-            .map(Into::into)
         })
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("could not open a capture window: {e}"))?;
     let _ = cx.update(|_| prepare(&title));
+    let _ = handle.update(cx, |_, window, _| window.refresh());
     cx.background_executor().timer(SETTLE).await;
-    let shot = handle
-        .update(cx, |_, window, _| {
-            window.refresh();
-        })
-        .map_err(|e| e.to_string());
-    cx.background_executor()
-        .timer(Duration::from_millis(50))
-        .await;
-    let png = shot.and_then(|()| {
-        handle
-            .update(cx, |_, _, _| window_png(&title))
-            .map_err(|e| e.to_string())
-            .and_then(|r| r)
-    });
+    let shot = slices(&handle, &title, &measured, max, cx).await;
     let _ = handle.update(cx, |_, window, _| window.remove_window());
-    png
+    let (rgba, w, h) = shot?;
+    encode(&rgba, w, h)
+}
+
+/// Captures the view a window-height at a time and stitches the slices,
+/// cut to the content's height (at most `max` points).
+async fn slices(
+    handle: &WindowHandle<CaptureView>,
+    title: &str,
+    measured: &Rc<Cell<f32>>,
+    max: f32,
+    cx: &mut gpui::AsyncApp,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let viewport: f32 = handle
+        .update(cx, |_, window, _| window.viewport_size().height.into())
+        .map_err(|e| e.to_string())?;
+    let viewport = if viewport > 0. {
+        viewport
+    } else {
+        WINDOW_HEIGHT
+    };
+    let content = match measured.get() {
+        h if h > 0. => h.min(max),
+        _ => viewport,
+    };
+    let mut out = Vec::new();
+    let (mut width, mut scale) = (0_u32, 1.0_f32);
+    let mut offset = 0.;
+    while offset < content {
+        if offset > 0. {
+            handle
+                .update(cx, |view, window, cx| {
+                    view.offset = offset;
+                    cx.notify();
+                    window.refresh();
+                })
+                .map_err(|e| e.to_string())?;
+            cx.background_executor().timer(SLICE_SETTLE).await;
+        }
+        let (rgba, w, h) = handle
+            .update(cx, |_, _, _| window_rgba(title))
+            .map_err(|e| e.to_string())??;
+        if offset == 0. {
+            width = w;
+            #[allow(clippy::cast_precision_loss)]
+            let s = h as f32 / viewport;
+            scale = s;
+        } else if w != width {
+            return Err("the window changed size while it was captured".into());
+        }
+        // This slice's rows that are still content.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let rows = (((content - offset).min(viewport) * scale).round() as u32).min(h);
+        let bytes =
+            usize::try_from(u64::from(rows) * u64::from(w) * 4).map_err(|e| e.to_string())?;
+        out.extend_from_slice(
+            rgba.get(..bytes)
+                .ok_or("a slice is shorter than its size")?,
+        );
+        offset += viewport;
+    }
+    let rows =
+        u32::try_from(out.len() / (usize::try_from(width).map_err(|e| e.to_string())? * 4).max(1))
+            .map_err(|e| e.to_string())?;
+    Ok((out, width, rows))
 }
 
 /// A captured image: the PNG, base64-encoded, and its size in pixels.
@@ -207,7 +307,7 @@ fn encode(rgba: &[u8], width: u32, height: u32) -> Result<Png, String> {
 }
 
 /// Turns one row of 32-bit pixels laid out per `info` (a CGBitmapInfo)
-/// into RGBA.
+/// into opaque RGBA, see-through pixels laid on [`BG`].
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn to_rgba(row: &[u8], info: u32, out: &mut Vec<u8>) {
     let alpha = info & 0x1f;
@@ -215,6 +315,7 @@ fn to_rgba(row: &[u8], info: u32, out: &mut Vec<u8>) {
     // Alpha first (premultiplied, plain or skipped): 2, 4, 6; last: 1, 3, 5.
     let first = matches!(alpha, 2 | 4 | 6);
     let skip = matches!(alpha, 0 | 5 | 6);
+    let premultiplied = matches!(alpha, 1 | 2);
     for &[a, b, c, d] in row.as_chunks::<4>().0 {
         let (r, g, bl, al) = match (first, little) {
             (true, true) => (c, b, a, d),   // B G R A in memory
@@ -222,14 +323,25 @@ fn to_rgba(row: &[u8], info: u32, out: &mut Vec<u8>) {
             (false, true) => (d, c, b, a),  // A B G R
             (false, false) => (a, b, c, d), // R G B A
         };
-        out.extend_from_slice(&[r, g, bl, if skip { 255 } else { al }]);
+        let al = if skip { 255 } else { u32::from(al) };
+        let over = |v: u8, bg: u8| -> u8 {
+            let v = if premultiplied {
+                u32::from(v)
+            } else {
+                u32::from(v) * al / 255
+            };
+            u8::try_from((v + u32::from(bg) * (255 - al) / 255).min(255)).unwrap_or(255)
+        };
+        out.extend_from_slice(&[over(r, BG[0]), over(g, BG[1]), over(bl, BG[2]), 255]);
     }
 }
 
-/// Under test, or off macOS: a fixed 2 × 2 image.
+/// Under test, or off macOS: a solid image of the window's size at 1×.
 #[cfg(any(test, not(target_os = "macos")))]
-fn window_png(_title: &str) -> Result<Png, String> {
-    encode(&[255, 0, 0, 255].repeat(4), 2, 2)
+fn window_rgba(_title: &str) -> Result<(Vec<u8>, u32, u32), String> {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let (w, h) = (800_u32, WINDOW_HEIGHT as u32);
+    Ok(([255, 0, 0, 255].repeat((w * h) as usize), w, h))
 }
 
 #[cfg(any(test, not(target_os = "macos")))]
@@ -264,10 +376,11 @@ fn prepare(title: &str) {
 }
 /// The image of this process's window titled `title`, as the window
 /// server has it (macOS lets an app capture its own windows without the
-/// Screen Recording permission). Call on the main thread.
+/// Screen Recording permission), as opaque RGBA with its size in pixels.
+/// Call on the main thread.
 #[cfg(all(target_os = "macos", not(test)))]
 #[allow(deprecated)] // CGWindowListCreateImage: ScreenCaptureKit would need the permission
-fn window_png(title: &str) -> Result<Png, String> {
+fn window_rgba(title: &str) -> Result<(Vec<u8>, u32, u32), String> {
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSScreen;
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -322,7 +435,7 @@ fn window_png(title: &str) -> Result<Png, String> {
         u32::try_from(w).map_err(|e| e.to_string())?,
         u32::try_from(h).map_err(|e| e.to_string())?,
     );
-    encode(&rgba, w, h)
+    Ok((rgba, w, h))
 }
 
 #[cfg(test)]
@@ -331,20 +444,27 @@ mod tests {
 
     #[test]
     fn pixels_come_out_rgba_whatever_the_layout() {
-        let px = [1, 2, 3, 4];
+        let px = [10, 20, 30, 255];
         let mut out = Vec::new();
         // BGRA, premultiplied first, 32-bit little endian (Apple silicon).
         to_rgba(&px, 0x2000 | 2, &mut out);
-        assert_eq!(out, [3, 2, 1, 4]);
+        assert_eq!(out, [30, 20, 10, 255]);
         out.clear();
-        to_rgba(&px, 2, &mut out); // ARGB
-        assert_eq!(out, [2, 3, 4, 1]);
+        to_rgba(&[255, 10, 20, 30], 2, &mut out); // ARGB
+        assert_eq!(out, [10, 20, 30, 255]);
         out.clear();
         to_rgba(&px, 1, &mut out); // RGBA
-        assert_eq!(out, [1, 2, 3, 4]);
+        assert_eq!(out, [10, 20, 30, 255]);
         out.clear();
-        to_rgba(&px, 0x2000 | 6, &mut out); // BGRX: alpha skipped
-        assert_eq!(out, [3, 2, 1, 255]);
+        to_rgba(&[10, 20, 30, 0], 0x2000 | 6, &mut out); // BGRX: alpha skipped
+        assert_eq!(out, [30, 20, 10, 255]);
+        // A see-through corner shows the background.
+        out.clear();
+        to_rgba(&[0, 0, 0, 0], 0x2000 | 2, &mut out);
+        assert_eq!(out, [BG[0], BG[1], BG[2], 255]);
+        out.clear();
+        to_rgba(&[0, 0, 0, 0], 0x2000 | 4, &mut out); // straight alpha
+        assert_eq!(out, [BG[0], BG[1], BG[2], 255]);
     }
 
     #[test]
@@ -369,7 +489,7 @@ mod tests {
                      "width": 10, "steps": [{}, {}] }),
         )
         .unwrap();
-        assert_eq!((job.width, job.height, job.steps), (240., 900., 2));
+        assert_eq!((job.width, job.height, job.steps), (240., 4000., 2));
         assert!(Job::parse("cap-2".into(), &json!({ "tree": 3 })).is_err());
     }
 }

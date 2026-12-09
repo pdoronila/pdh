@@ -433,7 +433,13 @@ the build went another way than the text above:
   `CGWindowListCreateImage` for that one window (an app's own windows
   need no Screen Recording permission; through objc2's safe bindings, so
   no `unsafe`), closes it and answers `ui.capture.done {png, width,
-  height, steps}`. Requests queue and run one at a time. The window shows
+  height, steps}`. The image is as tall as the view draws (up to the
+  request's `height`, 4000 points from previews): a 900-point window is
+  captured a slice at a time, the content scrolled between slices, and
+  the slices stitched and cut to the content (a titled window can't be
+  taller than the screen); see-through pixels (the window's rounded
+  corners) are laid on the background. Requests queue and run one at a
+  time. The window shows
   for about half a second rather than off-screen, and the tree drawn is
   the one after the steps (the daemon runs them), so steps aren't
   replayed as clicks. The GUI test drives the queue, the window and the
