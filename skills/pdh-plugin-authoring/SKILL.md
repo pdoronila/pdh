@@ -758,6 +758,8 @@ memory_mb = 32
 2. `plugin_scaffold {name, world}`: creates the plugin from the template above and returns its files.
 3. `plugin_build {name, files: {"src/lib.rs": "..."}}`: writes the files and builds. On errors it returns `{file, line, message}` items; fix and build again.
 4. `plugin_trial {build_id, tests: [{tool, input}]}`: mounts the build in a throwaway child kernel with mock services, runs its health check (tool specs, prompt sections or views) and the test calls. Fix until it passes.
+   For a ui-plugin, tests may be previews: `{preview: {view?, steps, expect_contains?}}`; every step must pass and the text render must contain `expect_contains`.
+4a. A ui-plugin: `plugin_preview {build_id, view?, events?, steps?, width?}` before promoting. It returns per view the tree, lint `problems` (unknown types without a `fallback`, duplicate ids, buttons that do nothing, selects without options, …), a `text` render and, when a GUI is attached, a PNG you see as an image. `steps` drive it like a user: `{click: id}`, `{type: {id, text}}`, `{toggle: id}`, `{select: {id, value}}`, `{submit: id}`, `{event: {topic, payload}}`, `{capture: label}`; `confirm`s are answered yes and `open`s recorded, not performed. Fix every problem, then promote.
 5. `plugin_promote {build_id, slot}`: needs a passing trial and a human's approval; installs the plugin, mounts it in this session, health-checks it, and rolls back on failure. Then use it.
 6. `mode_save {name}` saves the current setup as a profile.
 
@@ -766,6 +768,7 @@ memory_mb = 32
 ```sh
 cargo pdh new-plugin <name> --world <world>   # scaffold into plugins/<name>
 just plugins                                  # build every plugin into plugins-dist/
+pdh ui preview plugins-dist/<name> [--steps steps.json] [--width 80] [--png out.png]   # a UI plugin's lint + text render
 cargo nextest run --workspace                 # host tests (they build plugins themselves)
 ```
 

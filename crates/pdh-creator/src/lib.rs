@@ -11,6 +11,7 @@
 //! provenance, and rolled back automatically when they fail to come up.
 
 mod build;
+pub mod preview;
 mod trial;
 
 use std::collections::BTreeMap;
@@ -59,6 +60,12 @@ pub trait CreatorHost: Send + Sync {
     /// (`passed`, `regressions`, `summary`).
     fn eval_gate(&self, _entry: Value) -> BoxFuture<'_, Result<Option<Value>, String>> {
         Box::pin(async { Ok(None) })
+    }
+    /// Asks an attached GUI to draw a view and capture it (ADR 0042,
+    /// layer 3): `{tree, plugin, view, width, height, steps}` → `{png}`
+    /// (base64) or an error saying why there is no image.
+    fn capture(&self, _request: Value) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async { Err("no GUI is attached".to_owned()) })
     }
 }
 
@@ -126,7 +133,7 @@ struct Service {
 const SECTION: &str = "You are in Creator mode: you can extend PDH itself by writing plugins. \
 Before writing one, call load_skill with \"pdh-plugin-authoring\". The loop: pdh_inspect to see \
 what exists → plugin_scaffold {name, world} → plugin_build {name, files} and fix every compiler \
-error → plugin_trial {build_id, tests} and fix every failure → plugin_promote {build_id, slot}, \
+error → plugin_trial {build_id, tests} and fix every failure (for a ui-plugin, plugin_preview {build_id, steps} to see what it draws and fix every lint problem) → plugin_promote {build_id, slot}, \
 which asks the human for approval → then use the new capability right away. Created plugins are \
 WASM only and limited to reading or writing the workspace; if one needs more (network, env, \
 exec, reading the session log or its events), say why and pass it as `widen` to plugin_promote so the human sees it. If a promoted plugin \
@@ -178,9 +185,18 @@ fn specs() -> Value {
         ),
         tool(
             "plugin_trial",
-            "Mount a build (build_id, or a plugin name for its latest build) in a throwaway kernel with mock services, health-check it and run test tool calls ({tool, input, expect_contains?}). Nothing touches the live session.",
+            "Mount a build (build_id, or a plugin name for its latest build) in a throwaway kernel with mock services, health-check it and run tests: tool calls ({tool, input, expect_contains?}) or, for a ui-plugin, previews ({preview: {view?, steps, expect_contains?}}; every step must pass). Nothing touches the live session.",
             obj(
                 json!({ "build_id": {"type":"string"}, "tests": {"type":"array", "items": {"type":"object"}} }),
+                &["build_id"]
+            ),
+            false
+        ),
+        tool(
+            "plugin_preview",
+            "See what a UI plugin build draws (ADR 0042): mounts it as plugin_trial does, feeds `events` ({topic, payload}), runs `steps` ({click: id}, {type: {id, text}}, {toggle: id}, {select: {id, value}}, {submit: id}, {event: {topic, payload}}, {capture: label}) and returns per view the tree, lint problems, a text render `width` columns wide and, when a GUI is attached, a PNG. Read-only.",
+            obj(
+                json!({ "build_id": {"type":"string"}, "view": {"type":"string"}, "events": {"type":"array", "items": {"type":"object"}}, "state": {"type":"object"}, "steps": {"type":"array", "items": {"type":"object"}}, "width": {"type":"integer"}, "image": {"type":"boolean"} }),
                 &["build_id"]
             ),
             false
@@ -289,6 +305,23 @@ impl Service {
                     );
                 }
                 Ok(report.report)
+            }
+            "plugin_preview" => {
+                let build = self.tree.build_record(&s("build_id")?)?;
+                let req = preview::Request::parse(input);
+                let host: &dyn CreatorHost = &*self.host;
+                let capture = move |r: Value| host.capture(r);
+                let out =
+                    preview::run(&build.package, &self.host.workspace(), &req, Some(&capture))
+                        .await?;
+                let mut out = out;
+                preview::images_to_parts(&mut out);
+                self.emit(
+                    "creator.previewed",
+                    json!({ "build_id": build.build_id, "ok": out["ok"], "images": out["images"].as_array().map_or(0, Vec::len) }),
+                    cause,
+                );
+                Ok(out)
             }
             "plugin_promote" => {
                 self.promote(&s("build_id")?, &s("slot")?, input, cause)

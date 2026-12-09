@@ -30,7 +30,11 @@ pub struct Connection {
     pub closed: CancellationToken,
     ready: AtomicBool,
     attached: Mutex<HashMap<String, JoinHandle<()>>>,
+    /// Keys this connection in the capture hub (ADR 0042).
+    id: u64,
 }
+
+static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Connection {
     pub fn new(sessions: Arc<Sessions>, out: mpsc::Sender<String>) -> Arc<Self> {
@@ -40,6 +44,7 @@ impl Connection {
             closed: CancellationToken::new(),
             ready: AtomicBool::new(false),
             attached: Mutex::new(HashMap::new()),
+            id: NEXT_CONN.fetch_add(1, Ordering::SeqCst),
         })
     }
 
@@ -109,6 +114,7 @@ impl Connection {
             });
         }
         self.closed.cancel();
+        crate::capture::hub().serve(self.id, self.out.clone(), false);
         for (_, task) in self
             .attached
             .lock()
@@ -170,6 +176,21 @@ impl Connection {
             }
             Call::DaemonInfo(_) => to_value(s.info().await),
             Call::SpendSummary(_) => to_value(s.spend_summary().await.map_err(failed)?),
+            Call::UiCaptureServe(req) => {
+                crate::capture::hub().serve(self.id, self.out.clone(), req.on);
+                Value::Bool(true)
+            }
+            Call::UiCaptureRequest(req) => crate::capture::hub()
+                .capture(req.request, crate::capture::TIMEOUT)
+                .await
+                .map_err(|e| RpcError::new(code::INTERNAL, e))?,
+            Call::UiCaptureDone(req) => Value::Bool(crate::capture::hub().done(
+                &req.request_id,
+                match req.error {
+                    Some(e) => Err(e),
+                    None => Ok(req.result),
+                },
+            )),
             Call::DaemonUpgrade(req) => to_value(s.upgrade(req).await.map_err(failed)?),
             Call::SessionCreate(_)
             | Call::SessionMain(_)

@@ -323,6 +323,12 @@ pub enum Call {
     TerminalList(TerminalList),
     #[serde(rename = "spend.summary")]
     SpendSummary(SpendSummaryParams),
+    #[serde(rename = "ui.capture.serve")]
+    UiCaptureServe(UiCaptureServe),
+    #[serde(rename = "ui.capture.done")]
+    UiCaptureDone(UiCaptureDone),
+    #[serde(rename = "ui.capture.request")]
+    UiCaptureRequest(UiCaptureRequest),
 }
 
 impl Call {
@@ -390,6 +396,9 @@ impl Call {
             Call::TerminalClose(_) => TerminalClose::NAME,
             Call::TerminalList(_) => TerminalList::NAME,
             Call::SpendSummary(_) => SpendSummaryParams::NAME,
+            Call::UiCaptureServe(_) => UiCaptureServe::NAME,
+            Call::UiCaptureDone(_) => UiCaptureDone::NAME,
+            Call::UiCaptureRequest(_) => UiCaptureRequest::NAME,
         }
     }
 }
@@ -1510,6 +1519,39 @@ pub struct TerminalList {
 }
 method!(TerminalList, TerminalList, "terminal.list", Value);
 
+/// A client offers to capture views as images (ADR 0042, previews layer
+/// 3): while `on`, the daemon sends it `ui.capture` notices.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UiCaptureServe {
+    pub on: bool,
+}
+method!(UiCaptureServe, UiCaptureServe, "ui.capture.serve", bool);
+
+/// A client's answer to a `ui.capture` notice: `result` (`{png}`, the PNG
+/// base64-encoded, `width`, `height`, `steps`) or `error`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UiCaptureDone {
+    pub request_id: String,
+    #[serde(default)]
+    pub result: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+method!(UiCaptureDone, UiCaptureDone, "ui.capture.done", bool);
+
+/// Asks a capturing client (the GUI) to draw and capture a view, as a
+/// preview does (`pdh ui preview --png`): the client's `result`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UiCaptureRequest {
+    pub request: Value,
+}
+method!(
+    UiCaptureRequest,
+    UiCaptureRequest,
+    "ui.capture.request",
+    Value
+);
+
 /// Spend across every session (ADR 0034): today, the last 5 days, 4 weeks
 /// and 4 months, from the logs' `model.cost` events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1593,6 +1635,11 @@ pub enum Notice {
         view_id: String,
         tree: Value,
     },
+    /// Draw `request` (`{plugin, view, tree, width, height, steps}`) and
+    /// capture it; answer with `ui.capture.done`. Only sent to a client that
+    /// asked with `ui.capture.serve` (ADR 0042).
+    #[serde(rename = "ui.capture")]
+    UiCapture { request_id: String, request: Value },
     /// The client fell behind; the daemon closes the connection after this.
     /// Reconnect and attach with `from_seq = last_seq + 1`.
     #[serde(rename = "lagged")]

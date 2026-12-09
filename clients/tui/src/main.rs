@@ -149,7 +149,7 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint)
                     }
                     // Views also arrive as `ui.view.updated` events, which
                     // the transcript folds; nothing more to do.
-                    Some(Notice::ViewUpdate { .. }) => {}
+                    Some(Notice::ViewUpdate { .. } | Notice::UiCapture { .. }) => {}
                 }
             }
             outcome = results.recv() => {

@@ -10,6 +10,8 @@
 
 pub mod agents;
 pub mod attach;
+#[cfg(feature = "text")]
+pub mod preview;
 pub mod sessions;
 pub mod terminal;
 mod transcript;

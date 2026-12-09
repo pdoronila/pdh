@@ -665,3 +665,163 @@ fn safe_mode_drops_self_created_plugins_and_home_patches() {
     assert!(fresh.profile.entry("extra").is_none(), "home patch skipped");
     assert!(fresh.layers.last().unwrap().source.starts_with("--safe"));
 }
+
+const TALLY_LIB: &str = r##"wit_bindgen::generate!({ path: "../../wit", world: "ui-plugin" });
+
+use std::cell::Cell;
+
+use exports::pdh::core::ui_contribution::Guest;
+use serde_json::json;
+
+thread_local! {
+    static COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+struct Plugin;
+
+impl Guest for Plugin {
+    fn views() -> Vec<String> {
+        vec!["main".into()]
+    }
+    fn subscriptions() -> Vec<String> {
+        vec!["tally.bump".into()]
+    }
+    fn on_event(_event: String) -> bool {
+        COUNT.with(|c| c.set(c.get() + 10));
+        true
+    }
+    fn render(_view: String, _state: String) -> String {
+        let n = COUNT.with(Cell::get);
+        json!({ "type": "panel", "title": "Tally", "children": [
+            { "type": "stat", "label": "Count", "value": n.to_string() },
+            { "type": "button", "id": "add", "label": "Add", "command": "add" },
+            { "type": "button", "id": "reset", "label": "Reset", "command": "reset", "confirm": "Reset the tally?" }
+        ] }).to_string()
+    }
+    fn command(name: String, _args: String) -> Result<String, String> {
+        match name.as_str() {
+            "add" => COUNT.with(|c| c.set(c.get() + 1)),
+            "reset" => COUNT.with(|c| c.set(0)),
+            other => return Err(format!("unknown command {other}")),
+        }
+        Ok("{}".into())
+    }
+}
+
+export!(Plugin);
+"##;
+
+/// Answers the daemon's capture requests like a GUI would (ADR 0042), until
+/// the returned handle is aborted.
+fn fake_gui() -> tokio::task::JoinHandle<()> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(8);
+    pdh_daemon::capture::hub().serve(u64::MAX, tx, true);
+    tokio::spawn(async move {
+        while let Some(text) = rx.recv().await {
+            let v: Value = serde_json::from_str(&text).unwrap();
+            if v["method"] == "ui.capture" {
+                let p = &v["params"];
+                pdh_daemon::capture::hub().done(
+                    p["request_id"].as_str().unwrap(),
+                    Ok(json!({ "png": "iVBORw0KGgo=", "width": p["request"]["width"] })),
+                );
+            }
+        }
+    })
+}
+
+/// ADR 0042, previews: Creator builds a UI plugin, previews it (steps, an
+/// event, a capture with an image from the GUI), a trial whose preview step
+/// fails blocks the promote, and one that passes lets it through.
+#[tokio::test(flavor = "multi_thread")]
+async fn creator_previews_a_ui_plugin_and_promotes_it_after_its_steps_pass() {
+    let rig = Rig::new();
+    let steps = json!([
+        { "click": "add" },
+        { "click": "add" },
+        { "event": { "topic": "tally.bump", "payload": {} } },
+        { "capture": "after" },
+        { "click": "reset" },
+    ]);
+    let profile = rig.profile(
+        json!([
+            call("plugin_scaffold", json!({ "name": "tally", "world": "ui-plugin" })),
+            call("plugin_build", json!({ "name": "tally", "files": { "src/lib.rs": TALLY_LIB } })),
+            call("plugin_preview", json!({ "build_id": "tally", "steps": steps, "width": 60 })),
+            call("plugin_trial", json!({ "build_id": "tally", "tests": [
+                { "preview": { "steps": [{ "click": "add" }, { "click": "nope" }] } }] })),
+            call("plugin_promote", json!({ "build_id": "tally", "slot": "tally" })),
+            call("plugin_trial", json!({ "build_id": "tally", "tests": [
+                { "preview": { "steps": [{ "click": "add" }, { "click": "add" }], "expect_contains": "Count 2" } }] })),
+            call("plugin_promote", json!({ "build_id": "tally", "slot": "tally" })),
+            { "text": "Done." }
+        ]),
+        r#"{ tool = "plugin_preview", action = "allow" }, "#,
+    );
+    let gui = fake_gui();
+    let session = rig.start(&profile, Approvals::External).await;
+    let human = approver(&session, true);
+    session.run_turn("Make a tally panel").await.unwrap();
+    human.abort();
+    gui.abort();
+    pdh_daemon::capture::hub().serve(u64::MAX, tokio::sync::mpsc::channel(1).0, false);
+    session.close().await.unwrap();
+    let events = events_hydrated(&rig.log);
+
+    let build = finished(&events, "plugin_build")[0];
+    assert_eq!(build.payload["output"]["ok"], true, "{}", build.payload);
+    let preview = &finished(&events, "plugin_preview")[0].payload["output"];
+    let view = &preview["views"][0];
+    assert_eq!(view["view"], "main", "{preview:#}");
+    let capture = &view["captures"][0];
+    assert!(
+        capture["text"].as_str().unwrap().contains("Count 12"),
+        "two adds and one event: {capture:#}"
+    );
+    assert_eq!(
+        view["steps"][4]["notes"][0],
+        "confirmed \"Reset the tally?\" (answered yes)"
+    );
+    assert!(
+        view["text"].as_str().unwrap().contains("Count 0"),
+        "{view:#}"
+    );
+    assert_eq!(view["problems"], json!([]));
+    let previewed = events
+        .iter()
+        .find(|e| e.topic == "creator.previewed")
+        .unwrap();
+    assert_eq!(previewed.payload["images"], 2, "a capture and the end");
+
+    let trials = finished(&events, "plugin_trial");
+    let failed = &trials[0].payload["output"];
+    assert_eq!(failed["passed"], false, "{failed:#}");
+    let check = failed["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "preview")
+        .unwrap();
+    assert_eq!(check["failed_step"]["step"]["click"], "nope");
+    let promotes = finished(&events, "plugin_promote");
+    assert_eq!(
+        promotes[0].payload["status"], "error",
+        "{}",
+        promotes[0].payload
+    );
+    assert!(
+        promotes[0].payload.to_string().contains("no passing trial"),
+        "{}",
+        promotes[0].payload
+    );
+    assert_eq!(
+        trials[1].payload["output"]["passed"], true,
+        "{}",
+        trials[1].payload
+    );
+    assert_eq!(
+        promotes[1].payload["status"], "ok",
+        "{}",
+        promotes[1].payload
+    );
+}

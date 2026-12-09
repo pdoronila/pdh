@@ -1,0 +1,53 @@
+View tree gallery
+  Last action none yet
+  Every node and attribute of ADR 0042, phase A.
+  **Markdown** with `code` and a [link](https://example.com).
+  Tokens 52k  │  Cost $0.42
+  [ok] [warn] [error]
+  ███████░░░░░░░░░░░░░ context  52k of 160k
+  Buttons
+    [ Primary ]
+    [ Delete ]
+    [ Disabled ]
+    [ Quiet ]
+  Open
+    [ File ↗ ]
+    [ Docs ↗ ]
+    [ Insert ↗ ]
+    [ Copy ↗ ]
+    [ Gallery view ↗ ]
+  [● All] [○ Calls]
+  Auto: [ ]
+    submits as it changes
+  Level: Low ▾
+  [ Submit ]
+  Name*: a name
+  Notes:
+
+    several lines
+  Count: 3
+  API key: •••••••••
+  Folder: src/
+    no such folder
+  [ Save ]
+  • a list item
+  • another
+  model  calls  cost
+  opus   12     $1.20
+  haiku  40     $0.10
+  --- a/x
+  +++ b/x
+  @@ -1 +1 @@
+  -old
+  +new
+  ┌ cargo test
+  │ running 3 tests
+  │ ok
+  model   █████████████████████████████████████████···························
+  tools   ········································██████████████████████······
+          0                                                               1.0s
+          [tool] fs.read src/lib.rs                                       12ms
+          [session] open the session
+            [run] run a command
+  (a node this client does not know, drawn as its fallback)
+  [unsupported view node: sparkline]

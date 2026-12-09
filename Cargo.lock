@@ -5474,6 +5474,7 @@ name = "pdh-creator"
 version = "0.3.0"
 dependencies = [
  "blake3",
+ "pdh-client",
  "pdh-index",
  "pdh-kernel",
  "pdh-log",
@@ -5507,6 +5508,7 @@ name = "pdh-daemon"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "blake3",
  "chrono",
  "futures-util",

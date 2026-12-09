@@ -1405,6 +1405,10 @@ impl pdh_creator::CreatorHost for CreatorBridge {
             Ok(Some(v))
         })
     }
+
+    fn capture(&self, request: Value) -> pdh_kernel::BoxFuture<'_, Result<Value, String>> {
+        Box::pin(crate::capture::hub().capture(request, crate::capture::TIMEOUT))
+    }
 }
 
 /// The model a session's log says it picked (`model.selected`), unless

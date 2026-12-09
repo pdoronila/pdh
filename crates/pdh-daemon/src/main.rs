@@ -31,7 +31,8 @@ const USAGE: &str = "usage:
   pdh eval gate --report <report.json> [--suite <evals dir>] [--baseline <file>] [--json]
   pdh codemax stats [--since <YYYY-MM-DD>] [--implement <provider/model>] [--json]   (handbacks per implement model)
   pdh upgrade --from <worktree> [--repo <dir>] [--skip-tests] [--yes]   (build, test, gate, hand the daemon over)
-  pdh main new [--yes]        (a fresh main session; the current one is archived with a handoff)";
+  pdh main new [--yes]        (a fresh main session; the current one is archived with a handoff)
+  pdh ui preview <plugin dir | name> [--view <v>] [--events <file>] [--steps <file>] [--state <json>] [--width <n>] [--png <out.png>] [--json]";
 
 const LOG_USAGE: &str = "usage (<session>, anywhere among the arguments, is a session dir, an id or unique id prefix under $PDH_HOME/sessions, or `last`, the default):
   pdh log tail   [<session>] [-f]
@@ -69,6 +70,7 @@ async fn main() -> Result<()> {
         Some("codemax") => codemax(&args[1..]),
         Some("upgrade") => upgrade(&args[1..]).await,
         Some("main") => main_session(&args[1..]).await,
+        Some("ui") => ui(&args[1..]).await,
         Some("version") => {
             let v = serde_json::json!({
                 "version": env!("CARGO_PKG_VERSION"),
@@ -1533,6 +1535,111 @@ async fn auth(args: &[String]) -> Result<()> {
 /// `pdh codemax stats`: the handback ledger (ADR 0029 decision 9) summed
 /// per implement model. Reads `$PDH_HOME/data/pdh.codemax-guard` directly,
 /// so it needs no daemon.
+const UI_USAGE: &str = "usage: pdh ui preview <plugin dir | name> [--view <v>] [--events <file>] [--steps <file>] [--state <json>] [--width <n>] [--png <out.png>] [--json]
+  A UI plugin's views (ADR 0042): lint problems and a text render; --steps runs scripted input
+  ([{\"click\": \"id\"}, {\"type\": {\"id\", \"text\"}}, …]); --png asks an attached GUI for an image.";
+
+/// `pdh ui preview`: a UI plugin's views, linted and drawn as text.
+async fn ui(args: &[String]) -> Result<()> {
+    if args.first().map(String::as_str) != Some("preview") {
+        bail!(UI_USAGE);
+    }
+    let mut it = args[1..].iter();
+    let mut plugin = None;
+    let mut req = pdh_creator::preview::Request {
+        width: 80,
+        state: serde_json::json!({}),
+        ..Default::default()
+    };
+    let (mut png, mut json) = (None::<PathBuf>, false);
+    let read_list = |path: &str| -> Result<Vec<serde_json::Value>> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
+        let v: serde_json::Value =
+            serde_json::from_str(&text).with_context(|| format!("parsing {path}"))?;
+        v.as_array()
+            .cloned()
+            .with_context(|| format!("{path} is not a JSON array"))
+    };
+    while let Some(a) = it.next() {
+        let mut value = |what: &str| {
+            it.next()
+                .cloned()
+                .with_context(|| format!("{a} needs {what}"))
+        };
+        match a.as_str() {
+            "--view" => req.view = value("a view")?,
+            "--events" => req.events = read_list(&value("a file")?)?,
+            "--steps" => req.steps = read_list(&value("a file")?)?,
+            "--state" => req.state = serde_json::from_str(&value("JSON")?).context("--state")?,
+            "--width" => req.width = value("columns")?.parse().context("--width")?,
+            "--png" => png = Some(PathBuf::from(value("a file")?)),
+            "--json" => json = true,
+            other if !other.starts_with('-') && plugin.is_none() => plugin = Some(other.to_owned()),
+            other => bail!("unknown argument {other:?}\n{UI_USAGE}"),
+        }
+    }
+    let plugin = plugin.context(UI_USAGE)?;
+    let package = [
+        PathBuf::from(&plugin),
+        PathBuf::from("plugins-dist").join(&plugin),
+        pdh_home().join("plugins").join(&plugin),
+    ]
+    .into_iter()
+    .find(|p| p.join("pdh-plugin.toml").is_file())
+    .with_context(|| {
+        format!("no plugin {plugin:?}: give its folder (with pdh-plugin.toml and its .wasm)")
+    })?;
+    req.image = png.is_some();
+    let workspace = std::env::current_dir()?;
+    let client = if png.is_some() {
+        let mut endpoint = pdh_client::Endpoint::new(pdh_home(), "pdh-ui-preview");
+        endpoint.pdh_bin = std::env::current_exe().ok();
+        Some(pdh_client::connect_or_start(&endpoint).await?.0)
+    } else {
+        None
+    };
+    let capture =
+        |r: serde_json::Value| -> pdh_kernel::BoxFuture<'_, Result<serde_json::Value, String>> {
+            let client = client.as_ref();
+            Box::pin(async move {
+                match client {
+                    Some(c) => c
+                        .call(pdh_client::pdh_protocol::UiCaptureRequest { request: r })
+                        .await
+                        .map_err(|e| e.to_string()),
+                    None => Err("no GUI is attached".into()),
+                }
+            })
+        };
+    let out = pdh_creator::preview::run(&package, &workspace, &req, Some(&capture))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some(path) = &png {
+        let b64 = out["views"][0]["image"]["png"].as_str();
+        match b64 {
+            Some(b64) => {
+                use base64::Engine as _;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .context("the GUI's PNG")?;
+                std::fs::write(path, bytes)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                eprintln!("wrote {}", path.display());
+            }
+            None => eprintln!("{}", out["image"].as_str().unwrap_or("no image")),
+        }
+    }
+    if json {
+        println!("{out}");
+    } else {
+        print!("{}", pdh_creator::preview::summary(&out));
+    }
+    if out["ok"] != true {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn codemax(args: &[String]) -> Result<()> {
     if args.first().map(String::as_str) != Some("stats") {
         bail!(

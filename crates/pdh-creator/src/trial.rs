@@ -88,11 +88,68 @@ fn svc(name: &str) -> Result<ServiceName, CreatorError> {
     ServiceName::new(name).map_err(|e| CreatorError::Invalid(e.to_string()))
 }
 
-pub async fn run(
-    build: &Build,
-    workspace: &Path,
-    tests: &[Value],
-) -> Result<TrialReport, CreatorError> {
+/// A build mounted in a throwaway kernel, with a probe that can call it.
+pub(crate) struct Mount {
+    pub kernel: pdh_kernel::Kernel,
+    /// The probe's context; `None` when the build failed to load or mount
+    /// (`checks` says why).
+    pub ctx: Option<Context>,
+    pub world: String,
+    pub checks: Vec<Value>,
+    pub calls: Arc<Mutex<Vec<String>>>,
+    pub log: std::path::PathBuf,
+    _tmp: tempfile::TempDir,
+}
+
+impl Mount {
+    /// Calls the first provider of `service` (the build).
+    pub async fn call(&self, service: &str, method: &str, args: Value) -> Result<Value, String> {
+        let ctx = self.ctx.as_ref().ok_or("the build is not mounted")?;
+        let name = ServiceName::new(service).map_err(|e| e.to_string())?;
+        let all = ctx.inject_all(&name).map_err(|e| e.to_string())?;
+        let target = match all.into_iter().next() {
+            Some(t) => t,
+            None => ctx
+                .inject(&name)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("{service} not provided"))?,
+        };
+        target.call(method, args).await.map_err(|e| e.to_string())
+    }
+
+    /// Emits an event on the trial bus and waits for it to be handled.
+    pub async fn emit(&self, topic: &str, payload: Value) -> Result<(), String> {
+        let ctx = self.ctx.as_ref().ok_or("the build is not mounted")?;
+        ctx.emit(topic, payload).map_err(|e| e.to_string())?;
+        let _ = self.kernel.settle().await;
+        Ok(())
+    }
+
+    fn calls_now(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub async fn shutdown(self) -> Vec<Value> {
+        let _ = self.kernel.shutdown().await;
+        pdh_log::Reader::open(&self.log)
+            .map(|r| {
+                r.filter_map(Result::ok)
+                    .filter(|e| {
+                        !e.topic.starts_with("service.") && e.topic != "plugin.capabilities"
+                    })
+                    .map(|e| json!({ "seq": e.seq, "topic": e.topic, "payload": e.payload }))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Mounts `package` read-only in a throwaway kernel with a mock for every
+/// service it requires.
+pub(crate) async fn mount(package_dir: &Path, workspace: &Path) -> Result<Mount, CreatorError> {
     let tmp = tempfile::TempDir::new().map_err(|e| CreatorError::Io(e.to_string()))?;
     let log = tmp.path().join("trial.jsonl");
     let mut builder = KernelBuilder::new(&log);
@@ -110,36 +167,115 @@ pub async fn run(
     // downgraded to read-only.
     let package = tmp.path().join("package");
     std::fs::create_dir_all(&package).map_err(|e| CreatorError::Io(e.to_string()))?;
-    for entry in std::fs::read_dir(&build.package)
+    for entry in std::fs::read_dir(package_dir)
         .map_err(|e| CreatorError::Io(e.to_string()))?
         .flatten()
     {
-        std::fs::copy(entry.path(), package.join(entry.file_name()))
-            .map_err(|e| CreatorError::Io(e.to_string()))?;
+        if entry.path().is_file() {
+            std::fs::copy(entry.path(), package.join(entry.file_name()))
+                .map_err(|e| CreatorError::Io(e.to_string()))?;
+        }
     }
     let manifest_path = package.join("pdh-plugin.toml");
     let text =
         std::fs::read_to_string(&manifest_path).map_err(|e| CreatorError::Io(e.to_string()))?;
     std::fs::write(&manifest_path, text.replace("workspace:rw", "workspace:ro"))
         .map_err(|e| CreatorError::Io(e.to_string()))?;
-    let mut checks: Vec<Value> = Vec::new();
-    let finish = |kernel: pdh_kernel::Kernel,
-                  passed: bool,
-                  checks: Vec<Value>,
-                  world: String,
-                  tools: Vec<String>,
-                  calls: Vec<String>| async move {
-        let _ = kernel.shutdown().await;
-        let events: Vec<Value> = pdh_log::Reader::open(&log)
-            .map(|r| {
-                r.filter_map(Result::ok)
-                    .filter(|e| {
-                        !e.topic.starts_with("service.") && e.topic != "plugin.capabilities"
-                    })
-                    .map(|e| json!({ "seq": e.seq, "topic": e.topic, "payload": e.payload }))
-                    .collect()
-            })
-            .unwrap_or_default();
+    let world = loaded_world(package_dir)?;
+    let mut m = Mount {
+        kernel,
+        ctx: None,
+        world,
+        checks: Vec::new(),
+        calls: Arc::default(),
+        log,
+        _tmp: tmp,
+    };
+    let loaded = match tokio::task::spawn_blocking(move || {
+        host.load(&package, LoadOptions::from(json!({})))
+    })
+    .await
+    {
+        Ok(Ok(l)) => l,
+        Ok(Err(e)) => {
+            m.checks
+                .push(json!({ "check": "load", "ok": false, "error": e.to_string() }));
+            return Ok(m);
+        }
+        Err(e) => return Err(CreatorError::Io(e.to_string())),
+    };
+    m.checks.push(json!({ "check": "load", "ok": true }));
+    let manifest = loaded.manifest().clone();
+
+    // Mock everything it depends on.
+    let mut mocked = Manifest::new("trial.mocks", "0");
+    for s in manifest.require.iter().chain(&manifest.optional) {
+        mocked = mocked.provides(s.clone());
+    }
+    if !mocked.provide.is_empty() {
+        let _ = m
+            .kernel
+            .mount(Arc::new(MockPlugin {
+                manifest: mocked,
+                calls: Arc::clone(&m.calls),
+            }))
+            .await;
+    }
+    let id = manifest.id.clone();
+    let mounted = m.kernel.mount(loaded.into_plugin()).await;
+    let _ = m.kernel.settle().await;
+    let state = m
+        .kernel
+        .snapshot()
+        .await
+        .ok()
+        .and_then(|s| s.state(id.as_str()));
+    let active = matches!(state, Some(PluginState::Active));
+    m.checks.push(json!({
+        "check": "mount",
+        "ok": active,
+        "state": format!("{state:?}"),
+        "error": mounted.err().map(|e| e.to_string()),
+    }));
+    if !active {
+        return Ok(m);
+    }
+
+    // A probe that can call what the plugin provides.
+    let ctx_slot: Arc<Mutex<Option<Context>>> = Arc::default();
+    let mut probe = Manifest::new("trial.probe", "0");
+    for s in &manifest.provide {
+        probe = probe.optionally(s.clone());
+    }
+    let _ = m
+        .kernel
+        .mount(Arc::new(Probe {
+            manifest: probe,
+            ctx: Arc::clone(&ctx_slot),
+        }))
+        .await;
+    m.ctx = ctx_slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if m.ctx.is_none() {
+        return Err(CreatorError::Io("trial probe did not mount".into()));
+    }
+    Ok(m)
+}
+
+pub async fn run(
+    build: &Build,
+    workspace: &Path,
+    tests: &[Value],
+) -> Result<TrialReport, CreatorError> {
+    let m = mount(&build.package, workspace).await?;
+    let world = m.world.clone();
+    let mut checks = m.checks.clone();
+    let finish = |m: Mount, passed: bool, checks: Vec<Value>, tools: Vec<String>| async move {
+        let world = m.world.clone();
+        let calls = m.calls_now();
+        let events = m.shutdown().await;
         TrialReport {
             passed,
             report: json!({
@@ -152,94 +288,16 @@ pub async fn run(
             world,
         }
     };
-    let loaded = match tokio::task::spawn_blocking(move || {
-        host.load(&package, LoadOptions::from(json!({})))
-    })
-    .await
-    {
-        Ok(Ok(l)) => l,
-        Ok(Err(e)) => {
-            checks.push(json!({ "check": "load", "ok": false, "error": e.to_string() }));
-            return Ok(finish(kernel, false, checks, String::new(), Vec::new(), Vec::new()).await);
-        }
-        Err(e) => return Err(CreatorError::Io(e.to_string())),
-    };
-    checks.push(json!({ "check": "load", "ok": true }));
-    let world = loaded_world(&build.package)?;
-    let manifest = loaded.manifest().clone();
-
-    // Mock everything it depends on.
-    let calls: Arc<Mutex<Vec<String>>> = Arc::default();
-    let mut mocked = Manifest::new("trial.mocks", "0");
-    for s in manifest.require.iter().chain(&manifest.optional) {
-        mocked = mocked.provides(s.clone());
+    if m.ctx.is_none() {
+        return Ok(finish(m, false, checks, Vec::new()).await);
     }
-    if !mocked.provide.is_empty() {
-        let _ = kernel
-            .mount(Arc::new(MockPlugin {
-                manifest: mocked,
-                calls: Arc::clone(&calls),
-            }))
-            .await;
-    }
-    let id = manifest.id.clone();
-    let mounted = kernel.mount(loaded.into_plugin()).await;
-    let _ = kernel.settle().await;
-    let state = kernel
-        .snapshot()
-        .await
-        .ok()
-        .and_then(|s| s.state(id.as_str()));
-    let active = matches!(state, Some(PluginState::Active));
-    checks.push(json!({
-        "check": "mount",
-        "ok": active,
-        "state": format!("{state:?}"),
-        "error": mounted.err().map(|e| e.to_string()),
-    }));
-    let calls_now = || calls.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    if !active {
-        return Ok(finish(kernel, false, checks, world, Vec::new(), calls_now()).await);
-    }
-
-    // A probe that can call what the plugin provides.
-    let ctx_slot: Arc<Mutex<Option<Context>>> = Arc::default();
-    let mut probe = Manifest::new("trial.probe", "0");
-    for s in &manifest.provide {
-        probe = probe.optionally(s.clone());
-    }
-    let _ = kernel
-        .mount(Arc::new(Probe {
-            manifest: probe,
-            ctx: Arc::clone(&ctx_slot),
-        }))
-        .await;
-    let Some(ctx) = ctx_slot
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-    else {
-        return Err(CreatorError::Io("trial probe did not mount".into()));
+    let call = |service: &str, method: &str, args: Value| {
+        let (service, method) = (service.to_owned(), method.to_owned());
+        let m = &m;
+        async move { m.call(&service, &method, args).await }
     };
     let mut passed = true;
     let mut tools = Vec::new();
-    let call = |service: &str, method: &str, args: Value| {
-        let ctx = ctx.clone();
-        let service = service.to_owned();
-        let method = method.to_owned();
-        async move {
-            let name = ServiceName::new(&service).map_err(|e| e.to_string())?;
-            let all = ctx.inject_all(&name).map_err(|e| e.to_string())?;
-            let target = match all.into_iter().next() {
-                Some(t) => t,
-                None => ctx
-                    .inject(&name)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("{service} not provided"))?,
-            };
-            target.call(&method, args).await.map_err(|e| e.to_string())
-        }
-    };
     match world.as_str() {
         "tool-plugin" => match call("tool@1", "specs", json!({})).await {
             Ok(specs) => {
@@ -313,6 +371,51 @@ pub async fn run(
         }
     }
     for (i, t) in tests.iter().enumerate() {
+        // A ui-plugin's preview test (ADR 0042): steps must all pass, and
+        // the end's text render must contain `expect_contains`.
+        if let Some(p) = t.get("preview") {
+            let req = crate::preview::Request {
+                image: false,
+                ..crate::preview::Request::parse(p)
+            };
+            let plugin = crate::preview::plugin_id(&build.package)?;
+            let view = if req.view.is_empty() {
+                match m.call("ui@1", "views", json!({})).await {
+                    Ok(v) => v[0].as_str().unwrap_or_default().to_owned(),
+                    Err(_) => String::new(),
+                }
+            } else {
+                req.view.clone()
+            };
+            let mut note = None;
+            let r =
+                crate::preview::preview_view(&m, &plugin, &view, &req, &req.steps, None, &mut note)
+                    .await;
+            let mut ok = r["ok"].as_bool().unwrap_or(false);
+            let failed: Vec<&Value> = r["steps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|s| s["ok"] != true)
+                .collect();
+            let mut check =
+                json!({ "check": "preview", "view": view, "ok": ok, "steps": r["steps"] });
+            if let Some(f) = failed.first() {
+                check["failed_step"] = (*f).clone();
+            }
+            if let Some(want) = p["expect_contains"].as_str() {
+                let found = r["text"].as_str().is_some_and(|t| t.contains(want));
+                if !found {
+                    ok = false;
+                    check["ok"] = json!(false);
+                    check["text"] = r["text"].clone();
+                    check["error"] = json!(format!("the text render has no {want:?}"));
+                }
+            }
+            passed &= ok;
+            checks.push(check);
+            continue;
+        }
         let tool = t["tool"].as_str().unwrap_or_default();
         let r = call(
             "tool@1",
@@ -334,7 +437,7 @@ pub async fn run(
         passed &= ok;
         checks.push(json!({ "check": "test", "tool": tool, "ok": ok, "result": detail }));
     }
-    Ok(finish(kernel, passed, checks, world, tools, calls_now()).await)
+    Ok(finish(m, passed, checks, tools).await)
 }
 
 fn loaded_world(package: &Path) -> Result<String, CreatorError> {

@@ -8,6 +8,7 @@ description = "pdh.creator: tools for PDH to scaffold, build, trial and promote 
 
 [dependencies]
 blake3.workspace = true
+pdh-client = { workspace = true, features = ["text"] }
 pdh-index.workspace = true
 pdh-kernel.workspace = true
 pdh-log.workspace = true

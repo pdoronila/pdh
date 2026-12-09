@@ -17,6 +17,7 @@ no-web = ["pdh-native/no-web"]
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.23"
 blake3.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
