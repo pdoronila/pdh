@@ -396,6 +396,9 @@ pub struct Root {
     pub(crate) form_values: std::cell::RefCell<HashMap<String, String>>,
     /// The view action armed by a first click on a `confirm` one.
     pub(crate) armed: Option<String>,
+    /// `ui.capture` requests waiting for the one being drawn (ADR 0042).
+    pub(crate) captures: std::collections::VecDeque<crate::capture::Job>,
+    pub(crate) capturing: bool,
     /// Views' open `details`, chosen tabs and table sorts (ADR 0042).
     pub(crate) view_local: pdh_client::view_model::Local,
     pub(crate) agent: HashMap<String, String>,
@@ -653,6 +656,8 @@ impl Root {
             form_inputs: Default::default(),
             form_values: Default::default(),
             armed: None,
+            captures: std::collections::VecDeque::new(),
+            capturing: false,
             view_local: Default::default(),
             agent: HashMap::new(),
             model: HashMap::new(),
@@ -1191,6 +1196,12 @@ impl Root {
                 self.switch_to(&id, cx);
             }
             Update::Global(id) => self.global_found(id),
+            Update::Capture {
+                request_id,
+                request,
+            } => {
+                self.capture_requested(request_id, &request, cx);
+            }
             Update::GlobalFailed(error) => self.global_not_found(error),
             Update::GlobalAttached { session, result } => self.global_attached(session, result),
             Update::Created(id) => {
@@ -8740,5 +8751,82 @@ mod tests {
         paint(cx);
         assert_eq!(below(cx), open_y);
         h.sent();
+    }
+
+    /// Previews' layer 3 (ADR 0042): a `ui.capture` request draws its tree
+    /// in a window of its own, answers with the image and closes the
+    /// window; requests queue; a bad tree answers an error.
+    #[gpui::test]
+    fn a_capture_request_draws_its_view_and_answers_with_a_png(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        let golden: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../fixtures/views/gallery.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let request = json!({ "plugin": "pdh.ui.gallery", "view": "gallery",
+                              "tree": golden["tree"], "width": 800, "height": 900,
+                              "steps": [{ "click": "primary" }] });
+        let windows = |cx: &mut VisualTestContext| cx.update(|_, app| app.windows().len());
+        let before = windows(cx);
+        h.sent();
+        h.root.update(cx, |root, cx| {
+            for id in ["cap-1", "cap-2"] {
+                root.apply(
+                    Update::Capture {
+                        request_id: id.into(),
+                        request: request.clone(),
+                    },
+                    cx,
+                );
+            }
+            root.apply(
+                Update::Capture {
+                    request_id: "cap-bad".into(),
+                    request: json!({ "tree": 3 }),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        // The bad one answers at once; the first capture's window is open.
+        let done = |sent: Vec<Cmd>| -> Vec<(String, Result<serde_json::Value, String>)> {
+            sent.into_iter()
+                .filter_map(|c| match c {
+                    Cmd::UiCaptureDone { request_id, result } => Some((request_id, result)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let first = done(h.sent());
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, "cap-bad");
+        assert!(first[0].1.as_ref().unwrap_err().contains("not a view tree"));
+        assert_eq!(windows(cx), before + 1);
+        let mut answered = Vec::new();
+        for _ in 0..4 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+            answered.extend(done(h.sent()));
+        }
+        let ids: Vec<&str> = answered.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["cap-1", "cap-2"]);
+        for (_, r) in &answered {
+            let r = r.as_ref().unwrap();
+            assert!(r["png"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+            assert_eq!(
+                (r["width"].as_u64(), r["steps"].as_u64()),
+                (Some(2), Some(1))
+            );
+        }
+        assert_eq!(windows(cx), before);
+        assert!(
+            h.root
+                .read_with(cx, |r, _| !r.capturing && r.captures.is_empty())
+        );
     }
 }

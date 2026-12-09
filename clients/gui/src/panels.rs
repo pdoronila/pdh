@@ -95,6 +95,38 @@ impl Root {
         Some(render_node(tree, &mut draw, cx))
     }
 
+    /// A capture's tree (ADR 0042, previews layer 3), drawn as a view on
+    /// its own: its actions are its own, its form values and open parts
+    /// keyed apart from any live view.
+    pub(crate) fn capture_body(
+        &self,
+        plugin: &str,
+        view: &str,
+        tree: &Node,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let views = std::collections::BTreeMap::from([(
+            (plugin.to_owned(), view.to_owned()),
+            tree.clone(),
+        )]);
+        let actions = view_model::actions(&views);
+        let mut draw = Draw {
+            actions: &actions,
+            index: 0,
+            expanded: &self.expanded,
+            view: format!("capture:{plugin}/{view}"),
+            entries: 0,
+            wrap: true,
+            inputs: &self.form_inputs,
+            page: false,
+            depth: 0,
+            armed: None,
+            values: &self.form_values,
+            local: &self.view_local,
+        };
+        render_node(tree, &mut draw, cx)
+    }
+
     /// The session area's views after Chat (ADR 0034 decision 3): Trajectory
     /// and the rest, then Plan, which shows only when there is a plan (its
     /// tree has buttons; the "No plan yet" note has none).

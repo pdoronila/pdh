@@ -1,7 +1,6 @@
 # 0042. A richer view tree: attributes, typed forms, client actions, layout
 
-- Status: accepted, built 2026-12-09 (phases A, P, B, C; the GUI's
-  `ui.capture` still to do on macOS, see "As built")
+- Status: accepted, built 2026-12-09 (phases A, P, B, C)
 - Builds on: 0007 (view tree), 0014 (regions, view state, "commands
   describe; clients act"), 0017 (main region), 0033 (scroll regions),
   0035 (gauge), 0038 (global views)
@@ -426,11 +425,23 @@ the build went another way than the text above:
   [--steps f] [--png out.png]`. Layer 3 goes through the daemon's capture
   hub (`pdh_daemon::capture`: a client says `ui.capture.serve`, a preview
   sends `ui.capture` and waits for `ui.capture.done`).
-- **Still to do (macOS):** the GUI does not serve `ui.capture` yet, so
-  previews return layers 1 and 2 and say no client can capture. Next:
-  own-window capture (ScreenCaptureKit) or, if that needs the Screen
-  Recording permission, GPUI render-to-texture (Phase P step 5), then the
-  macOS-only GUI capture tests.
+- **The GUI's capture** (`clients/gui/src/capture.rs`): the GUI says
+  `ui.capture.serve` when it connects; each `ui.capture` opens a small
+  borderless window (a non-activating panel near the top-left of the
+  screen, title-bar buttons hidden) that draws the request's tree with
+  the GUI's own renderer, waits 400 ms, takes the window's image with
+  `CGWindowListCreateImage` for that one window (an app's own windows
+  need no Screen Recording permission; through objc2's safe bindings, so
+  no `unsafe`), closes it and answers `ui.capture.done {png, width,
+  height, steps}`. Requests queue and run one at a time. The window shows
+  for about half a second rather than off-screen, and the tree drawn is
+  the one after the steps (the daemon runs them), so steps aren't
+  replayed as clicks. The GUI test drives the queue, the window and the
+  answer with a stand-in image; the real capture is checked by hand on
+  a Mac (`pdh gui`, then `pdh ui preview <dir> --png out.png`).
+  `CGWindowListCreateImage` is deprecated: if a later macOS refuses it,
+  ScreenCaptureKit (with the permission) or GPUI render-to-texture
+  (Phase P step 5) takes its place.
 - **Region `settings`** holds Settings → Skills (`pdh.settings.skills`,
   `crates/pdh-daemon/src/settings_views.rs`) and Spend (`pdh.spend`,
   `crates/pdh-daemon/src/spend_view.rs`), both native plugins of the

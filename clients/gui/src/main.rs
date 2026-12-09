@@ -20,6 +20,8 @@ mod boot;
 #[cfg(target_os = "macos")]
 mod bridge;
 #[cfg(target_os = "macos")]
+mod capture;
+#[cfg(target_os = "macos")]
 mod chat;
 #[cfg(target_os = "macos")]
 mod commands;

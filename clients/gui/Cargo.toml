@@ -19,6 +19,7 @@ no-web = []
 
 [dependencies]
 anyhow.workspace = true
+base64 = "0.23"
 futures-util.workspace = true
 pdh-client.workspace = true
 serde_json.workspace = true
@@ -28,7 +29,14 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "ti
 chrono.workspace = true
 gpui = "=0.2.2"
 notify-rust = "4.18"
+# Previews' window capture (ADR 0042): own windows, no Screen Recording.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSButton", "NSControl", "NSGraphics", "NSResponder", "NSScreen", "NSView", "NSWindow"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFData"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGDataProvider", "CGImage", "CGWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSGeometry", "NSString"] }
 pdh-vt.workspace = true
+png = "0.18"
 pulldown-cmark = { version = "0.13", default-features = false }
 serde.workspace = true
 unicode-segmentation = "1.12"

@@ -121,6 +121,12 @@ pub enum Cmd {
         command: String,
         args: serde_json::Value,
     },
+    /// A capture drawn (`result`: `{png, width, height, steps}`) or why
+    /// not (ADR 0042, previews layer 3).
+    UiCaptureDone {
+        request_id: String,
+        result: Result<Value, String>,
+    },
     /// A view's patch didn't apply: ask for it whole (ADR 0042).
     UiResync {
         session: String,
@@ -362,6 +368,11 @@ pub enum Update {
     },
     /// `session.attach` answered for `session`.
     Attached(String),
+    /// The daemon asks for a view drawn and captured (`ui.capture`).
+    Capture {
+        request_id: String,
+        request: Value,
+    },
 }
 
 pub fn start(endpoint: Endpoint) -> (mpsc::UnboundedSender<Cmd>, mpsc::UnboundedReceiver<Update>) {
@@ -405,6 +416,13 @@ async fn run(
         };
         let client = Arc::new(client);
         let _ = up.send(Update::Connected(client.info.daemon_version.clone()));
+        // Previews may ask this window to draw and capture views (ADR 0042).
+        {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                let _ = client.call(proto::UiCaptureServe { on: true }).await;
+            });
+        }
         // On its own: the first session list must not wait for it.
         let info_task = {
             let (client, up) = (Arc::clone(&client), up.clone());
@@ -502,6 +520,9 @@ async fn run(
                 notice = notices.recv() => match notice {
                     Some(Notice::Event { session_id, event }) => {
                         let _ = up.send(Update::Event(session_id, event));
+                    }
+                    Some(Notice::UiCapture { request_id, request }) => {
+                        let _ = up.send(Update::Capture { request_id, request });
                     }
                     Some(_) => {}
                     None => break,
@@ -758,6 +779,19 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                     session_id: session,
                     plugin,
                     view,
+                })
+                .await;
+        }
+        Cmd::UiCaptureDone { request_id, result } => {
+            let (result, error) = match result {
+                Ok(v) => (v, None),
+                Err(e) => (Value::Null, Some(e)),
+            };
+            let _ = client
+                .call(proto::UiCaptureDone {
+                    request_id,
+                    result,
+                    error,
                 })
                 .await;
         }
