@@ -2189,7 +2189,11 @@ impl Root {
                     path = ws.join(path);
                 }
                 self.status = open.describe();
+                // The test platform can't open files.
+                #[cfg(not(test))]
                 cx.open_with_system(&path);
+                #[cfg(test)]
+                let _ = path;
             }
             other => self.status = format!("can't open {other:?}"),
         }
@@ -6444,6 +6448,59 @@ mod tests {
         };
         let (a, b) = (col(cx, 0), col(cx, 1));
         assert!(b.origin.y > a.origin.y, "stacked: {a:?} {b:?}");
+    }
+
+    /// ADR 0042 phase C: the gallery's content nodes in the GUI: a diff's
+    /// hunk actions send their hunk, a code line opens its file there, the
+    /// charts draw, an icon button runs its command.
+    #[gpui::test]
+    fn gallery_content_nodes_work_in_the_gui(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        cx.simulate_resize(gpui::size(px(1800.), px(5000.)));
+        let golden: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../fixtures/views/gallery.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.current = Some("s".into());
+            root.apply(
+                Update::Event("s".into(), event(1, "ui.view.updated", golden)),
+                cx,
+            );
+            root.show_side_tab("pdh.ui.gallery/gallery");
+        });
+        paint(cx);
+        let actions = h.root.read_with(cx, |r, _| {
+            pdh_client::view_model::actions(&r.transcript().unwrap().views)
+        });
+        let at = |pred: &dyn Fn(&Action) -> bool| {
+            let i = actions.iter().position(pred).unwrap();
+            &*Box::leak(format!("action-{i}").into_boxed_str())
+        };
+        let click = |cx: &mut VisualTestContext, sel: &'static str| {
+            let b = cx
+                .debug_bounds(sel)
+                .unwrap_or_else(|| panic!("{sel} is drawn"));
+            cx.simulate_click(b.center(), Modifiers::none());
+            paint(cx);
+        };
+        h.sent();
+        click(cx, at(&|a| a.id == "patch.1.Accept"));
+        assert!(h.sent().iter().any(|c| matches!(c,
+            Cmd::UiCommand { command, args, .. } if command == "echo"
+                && args["path"] == "src/x.rs" && args["hunk"] == 1 && args["header"] == "@@ -9,2 +9,2 @@")));
+        click(cx, "code-line-10");
+        let status = h.root.read_with(cx, |r, _| r.status.clone());
+        assert_eq!(status, "open file src/x.rs:10");
+        assert!(cx.debug_bounds("chart-pdh.ui.gallery/gallery").is_some());
+        click(cx, at(&|a| a.id == "icon-button"));
+        assert!(h.sent().iter().any(|c| matches!(c,
+            Cmd::UiCommand { args, .. } if args["which"] == "icon")));
     }
 
     #[gpui::test]

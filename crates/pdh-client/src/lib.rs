@@ -10,6 +10,7 @@
 
 pub mod agents;
 pub mod attach;
+pub mod highlight;
 #[cfg(feature = "text")]
 pub mod preview;
 pub mod sessions;

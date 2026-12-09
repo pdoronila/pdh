@@ -171,7 +171,19 @@ rows that are either plain arrays or `{key, cells, command, args, open,
 tone}` (a cell is text or a node); `table`, `list` and `scroll` take
 `paging {total, more: {command, args, label}}` (the view shows a slice; More
 runs the command). `entry` takes `actions: [{label, command, args, open,
-tone, confirm}]`. `plugins/ui-gallery`
+tone, confirm}]`.
+
+Content (ADR 0042 phase C): `code {lang, text, path, start_line}`
+(highlighted; with `path` a line opens the file there; `lang` defaults to
+the path's extension), `diff {text, path, hunk_actions: [{label, command,
+tone, confirm}]}` (each hunk gets the actions; the command receives `{path,
+hunk, header}`), `chart {kind: bar|line|sparkline, series: [{label, tone,
+points: [[x, y]]}], x_label, y_label, stacked}` (x may be a label, e.g.
+`["Mon", 3]`) and `icon {name}`. `icon` is also an attribute on buttons,
+entries, stats, panel titles and tabs. Icons: check, x, warn, info, error,
+play, pause, stop, file, folder, session, branch, merge, clock, gear,
+search, link, plus, minus, star, bolt, bug, chart, task, archive, dot.
+`plugins/ui-gallery`
 draws every node and attribute (`fixtures/views/gallery.json`); copy from
 it.
 

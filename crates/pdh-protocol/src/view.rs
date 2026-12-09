@@ -39,6 +39,9 @@ pub struct Attrs {
     pub confirm: String,
     /// What a client that doesn't know this node's kind draws instead.
     pub fallback: Option<Box<Node>>,
+    /// An icon from [`ICONS`] drawn before the label of a button, entry,
+    /// stat or panel title (ADR 0042, decision 6).
+    pub icon: String,
 }
 
 impl Attrs {
@@ -50,6 +53,7 @@ impl Attrs {
             tooltip: str_of("tooltip"),
             disabled: truthy(&value["disabled"]),
             confirm: str_of("confirm"),
+            icon: str_of("icon"),
             fallback: value
                 .get("fallback")
                 .filter(|f| !f.is_null())
@@ -63,6 +67,7 @@ impl Attrs {
             ("tone", &self.tone),
             ("tooltip", &self.tooltip),
             ("confirm", &self.confirm),
+            ("icon", &self.icon),
         ] {
             if !v.is_empty() {
                 m.insert(k.into(), Value::String(v.clone()));
@@ -197,9 +202,42 @@ pub enum NodeKind {
         #[serde(default, skip_serializing_if = "is_zero")]
         selected: usize,
     },
-    /// A unified diff.
+    /// A unified diff (ADR 0042). With `path`, its file; each hunk gets
+    /// `hunk_actions`, whose command receives `{path, hunk, header}`.
     Diff {
         text: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        path: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hunk_actions: Vec<HunkAction>,
+    },
+    /// Source code, highlighted for `lang` (ADR 0042). With `path`, a line
+    /// opens the file there (`start_line` is the first line's number).
+    Code {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        lang: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        path: String,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        start_line: u32,
+    },
+    /// A small chart (ADR 0042): bars, lines or a sparkline.
+    Chart {
+        #[serde(default)]
+        kind: ChartKind,
+        #[serde(default)]
+        series: Vec<Series>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        x_label: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        y_label: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        stacked: bool,
+    },
+    /// An icon from [`ICONS`] on its own.
+    Icon {
+        name: String,
     },
     /// A terminal stream: `stream` names it; `text` is its output so far.
     Terminal {
@@ -320,6 +358,10 @@ impl Default for NodeKind {
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -489,8 +531,141 @@ pub struct Tab {
     pub label: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub badge: String,
+    /// An icon from [`ICONS`] before the label.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
     #[serde(default)]
     pub children: Vec<Node>,
+}
+
+/// One action offered on each hunk of a [`NodeKind::Diff`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct HunkAction {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tone: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub confirm: String,
+}
+
+/// One hunk of a unified diff: its index, `@@` header and lines.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hunk<'a> {
+    pub index: usize,
+    pub header: &'a str,
+    pub lines: Vec<&'a str>,
+}
+
+/// The lines before the first hunk (file headers), then each hunk.
+pub fn diff_hunks(text: &str) -> (Vec<&str>, Vec<Hunk<'_>>) {
+    let mut head = Vec::new();
+    let mut hunks: Vec<Hunk<'_>> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("@@") {
+            hunks.push(Hunk {
+                index: hunks.len(),
+                header: line,
+                lines: Vec::new(),
+            });
+        } else if let Some(h) = hunks.last_mut() {
+            h.lines.push(line);
+        } else {
+            head.push(line);
+        }
+    }
+    (head, hunks)
+}
+
+/// What a [`NodeKind::Chart`] draws.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChartKind {
+    #[default]
+    Bar,
+    Line,
+    Sparkline,
+}
+
+/// One series of a chart.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Series {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tone: String,
+    pub points: Vec<Point>,
+}
+
+/// One point: `[x, y]` on the wire; `x` may be a label (`["Mon", 3]`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Point {
+    /// The x label as given (a number's text, or a string).
+    pub x: String,
+    pub y: f64,
+}
+
+impl Point {
+    fn parse(v: &Value) -> Option<Point> {
+        let a = v.as_array()?;
+        let x = match a.first()? {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        };
+        let y = a.get(1)?.as_f64()?;
+        y.is_finite().then_some(Point { x, y })
+    }
+}
+
+impl Serialize for Point {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let x = match self.x.parse::<f64>() {
+            Ok(n) if n.is_finite() => serde_json::json!(n),
+            _ => Value::String(self.x.clone()),
+        };
+        serde_json::json!([x, self.y]).serialize(s)
+    }
+}
+
+/// The icons a view may name (ADR 0042, decision 6): name and the glyph
+/// clients draw. Unknown names draw nothing.
+pub const ICONS: &[(&str, &str)] = &[
+    ("check", "✓"),
+    ("x", "✗"),
+    ("warn", "⚠"),
+    ("info", "ℹ"),
+    ("error", "⛔"),
+    ("play", "▶"),
+    ("pause", "⏸"),
+    ("stop", "■"),
+    ("file", "🗎"),
+    ("folder", "🗀"),
+    ("session", "◆"),
+    ("branch", "⑂"),
+    ("merge", "⤵"),
+    ("clock", "⏱"),
+    ("gear", "⚙"),
+    ("search", "⌕"),
+    ("link", "↗"),
+    ("plus", "+"),
+    ("minus", "−"),
+    ("star", "★"),
+    ("bolt", "⚡"),
+    ("bug", "🐞"),
+    ("chart", "▤"),
+    ("task", "☑"),
+    ("archive", "⊟"),
+    ("dot", "•"),
+];
+
+/// The glyph for an icon name, or "" for an unknown one.
+pub fn icon(name: &str) -> &'static str {
+    ICONS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or("", |(_, g)| g)
 }
 
 /// One action in an entry's ⋯ menu.
@@ -997,6 +1172,7 @@ impl NodeKind {
                             .map(|t| Tab {
                                 label: cell(&t["label"]),
                                 badge: cell(&t["badge"]),
+                                icon: cell(&t["icon"]),
                                 children: t["children"]
                                     .as_array()
                                     .map(|c| c.iter().map(Node::parse).collect())
@@ -1009,6 +1185,54 @@ impl NodeKind {
             },
             "diff" => NodeKind::Diff {
                 text: str_of("text"),
+                path: str_of("path"),
+                hunk_actions: value["hunk_actions"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|x| HunkAction {
+                                label: cell(&x["label"]),
+                                command: cell(&x["command"]),
+                                tone: cell(&x["tone"]),
+                                confirm: cell(&x["confirm"]),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
+            "code" => NodeKind::Code {
+                lang: str_of("lang"),
+                text: str_of("text"),
+                path: str_of("path"),
+                start_line: ms(&value["start_line"]).min(u32::MAX as u64) as u32,
+            },
+            "chart" => NodeKind::Chart {
+                kind: match value["kind"].as_str() {
+                    Some("line") => ChartKind::Line,
+                    Some("sparkline") => ChartKind::Sparkline,
+                    _ => ChartKind::Bar,
+                },
+                series: value["series"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|x| Series {
+                                label: cell(&x["label"]),
+                                tone: cell(&x["tone"]),
+                                points: x["points"]
+                                    .as_array()
+                                    .map(|p| p.iter().filter_map(Point::parse).collect())
+                                    .unwrap_or_default(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                x_label: str_of("x_label"),
+                y_label: str_of("y_label"),
+                stacked: truthy(&value["stacked"]),
+            },
+            "icon" => NodeKind::Icon {
+                name: str_of("name"),
             },
             "terminal" => NodeKind::Terminal {
                 stream: str_of("stream"),

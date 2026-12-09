@@ -77,6 +77,9 @@ fn lint_node(n: &Node, parent: &str, ids: &mut BTreeSet<String>, out: &mut Vec<P
     if !n.attrs.confirm.is_empty() && !action {
         problem("`confirm` on a node that runs nothing".into());
     }
+    if !n.attrs.icon.is_empty() && pdh_protocol::view::icon(&n.attrs.icon).is_empty() {
+        problem(format!("unknown icon {:?}", n.attrs.icon));
+    }
     match &n.kind {
         NodeKind::Unsupported { kind } => match &n.attrs.fallback {
             Some(f) => lint_node(f, &format!("{path} (fallback)"), ids, out),
@@ -226,6 +229,29 @@ fn lint_node(n: &Node, parent: &str, ids: &mut BTreeSet<String>, out: &mut Vec<P
                 weights.len(),
                 children.len()
             ));
+        }
+        NodeKind::Icon { name } if pdh_protocol::view::icon(name).is_empty() => {
+            problem(format!("unknown icon {name:?}"));
+        }
+        NodeKind::Chart { series, .. } => {
+            if series.iter().all(|s| s.points.is_empty()) {
+                problem("chart with no points draws nothing".into());
+            }
+        }
+        NodeKind::Diff {
+            text,
+            path,
+            hunk_actions,
+        } if !hunk_actions.is_empty() => {
+            if path.is_empty() {
+                problem("`hunk_actions` without a `path`: the command can't tell the file".into());
+            }
+            if pdh_protocol::view::diff_hunks(text).1.is_empty() {
+                problem("`hunk_actions` on a diff with no `@@` hunks".into());
+            }
+            for a in hunk_actions.iter().filter(|a| a.command.is_empty()) {
+                problem(format!("hunk action {:?} has no command", a.label));
+            }
         }
         NodeKind::Gauge { value, max, .. } => {
             if *max == 0 {

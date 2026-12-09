@@ -875,7 +875,11 @@ fn render_kind(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement
             if !d.page {
                 el = el.gap_2().p_3().rounded_md().bg(theme::surface());
                 if !title.is_empty() {
-                    el = el.child(div().text_color(theme::accent()).child(title.clone()));
+                    el = el.child(
+                        div()
+                            .text_color(theme::accent())
+                            .child(with_icon(&n.attrs.icon, title)),
+                    );
                 }
             } else if depth == 0 {
                 // The page itself: no box, no title (the page names it).
@@ -918,7 +922,11 @@ fn render_kind(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement
         NodeKind::Stat { label, value } => div()
             .flex()
             .gap_2()
-            .child(div().text_color(theme::dim()).child(label.clone()))
+            .child(
+                div()
+                    .text_color(theme::dim())
+                    .child(with_icon(&n.attrs.icon, label)),
+            )
             .child(value.clone())
             .into_any_element(),
         NodeKind::List { items, paging } => {
@@ -1062,21 +1070,31 @@ fn render_kind(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement
             }
             el.into_any_element()
         }
-        NodeKind::Diff { text } => div()
-            .flex()
-            .flex_col()
-            .font_family("Menlo")
-            .text_xs()
-            .children(text.lines().map(|l| {
-                let color = if l.starts_with('+') {
-                    theme::green()
-                } else if l.starts_with('-') {
-                    theme::red()
-                } else {
-                    theme::fg()
-                };
-                div().text_color(color).child(l.to_owned())
-            }))
+        NodeKind::Diff {
+            text,
+            path,
+            hunk_actions,
+        } => render_diff(text, path, hunk_actions, d, cx),
+        NodeKind::Code {
+            lang,
+            text,
+            path,
+            start_line,
+        } => render_code(lang, text, path, *start_line, d, cx),
+        NodeKind::Chart {
+            kind,
+            series,
+            x_label,
+            y_label,
+            stacked,
+        } => render_chart(*kind, series, *stacked, x_label, y_label, d),
+        NodeKind::Icon { name } => div()
+            .text_color(if tone.is_empty() {
+                theme::fg()
+            } else {
+                theme::tone(tone)
+            })
+            .child(pdh_client::pdh_protocol::view::icon(name))
             .into_any_element(),
         NodeKind::Terminal { stream, text } => div()
             .p_2()
@@ -1094,7 +1112,7 @@ fn render_kind(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement
             ..
         } => render_form(fields, submit_label, *submit_on, d, cx),
         NodeKind::Button { label, .. } => {
-            let el = action_button(label, tone, d, cx);
+            let el = action_button(&with_icon(&n.attrs.icon, label), tone, d, cx);
             div().flex().child(el).into_any_element()
         }
         NodeKind::Timeline { lanes, total_ms } => {
@@ -1213,7 +1231,7 @@ fn render_kind(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement
                         .flex_1()
                         .min_w_0()
                         .when(!wrap, |t| t.truncate())
-                        .child(text.clone()),
+                        .child(with_icon(&n.attrs.icon, text)),
                 )
                 .when(!meta.is_empty(), |r| {
                     r.child(
@@ -1461,6 +1479,279 @@ fn more_button(
             .child(format!("… {n} more"))
             .into_any_element()
     })
+}
+
+/// `label` with its icon's glyph before it (ADR 0042), if it names one.
+fn with_icon(icon: &str, label: &str) -> String {
+    match pdh_client::pdh_protocol::view::icon(icon) {
+        "" => label.to_owned(),
+        g => format!("{g} {label}"),
+    }
+}
+
+fn diff_color(l: &str) -> Hsla {
+    if l.starts_with('+') && !l.starts_with("+++") {
+        theme::green()
+    } else if l.starts_with('-') && !l.starts_with("---") {
+        theme::red()
+    } else if l.starts_with("@@") {
+        theme::accent()
+    } else {
+        theme::fg()
+    }
+}
+
+/// A unified diff (ADR 0042): its path, then each hunk with its actions
+/// (numbered hunk by hunk, as `view_model` numbers them).
+fn render_diff(
+    text: &str,
+    path: &str,
+    hunk_actions: &[pdh_client::pdh_protocol::view::HunkAction],
+    d: &mut Draw<'_>,
+    cx: &mut Context<Root>,
+) -> AnyElement {
+    let (head, hunks) = pdh_client::pdh_protocol::view::diff_hunks(text);
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .p_2()
+        .rounded_md()
+        .bg(theme::code_bg())
+        .font_family("Menlo")
+        .text_xs();
+    if !path.is_empty() {
+        col = col.child(div().text_color(theme::fg()).child(path.to_owned()));
+    }
+    for l in head {
+        col = col.child(div().text_color(diff_color(l)).child(l.to_owned()));
+    }
+    for h in hunks {
+        col = col.child(
+            div()
+                .text_color(diff_color(h.header))
+                .child(h.header.to_owned()),
+        );
+        for l in h.lines {
+            col = col.child(div().text_color(diff_color(l)).child(l.to_owned()));
+        }
+        if !hunk_actions.is_empty() {
+            let mut row = div().flex().gap_1().py_1();
+            for a in hunk_actions {
+                row = row.child(action_button(&a.label, &a.tone, d, cx));
+            }
+            col = col.child(row);
+        }
+    }
+    col.into_any_element()
+}
+
+/// Source code (ADR 0042), highlighted; with a `path`, its header opens
+/// the file and each line opens it at that line.
+fn render_code(
+    lang: &str,
+    text: &str,
+    path: &str,
+    start_line: u32,
+    d: &mut Draw<'_>,
+    cx: &mut Context<Root>,
+) -> AnyElement {
+    use pdh_client::highlight::{self, Kind};
+    let lang = if lang.is_empty() {
+        highlight::lang_of_path(path)
+    } else {
+        lang
+    };
+    let action = (!path.is_empty()).then(|| {
+        let i = d.index;
+        d.index += 1;
+        i
+    });
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .p_2()
+        .rounded_md()
+        .bg(theme::code_bg())
+        .font_family("Menlo")
+        .text_xs();
+    if let Some(i) = action {
+        let label = if start_line > 1 {
+            format!("{path}:{start_line} ↗")
+        } else {
+            format!("{path} ↗")
+        };
+        let el = div()
+            .id(SharedString::from(format!("action-{i}")))
+            .debug_selector(move || format!("action-{i}"))
+            .cursor_pointer()
+            .text_color(theme::accent())
+            .child(label);
+        col = col.child(wire(el, i, d, cx));
+    }
+    let first = start_line.max(1) as usize;
+    let lines: Vec<&str> = text.lines().collect();
+    let digits = (first + lines.len()).to_string().len();
+    for (n, l) in lines.iter().enumerate() {
+        let number = first + n;
+        let mut row = div()
+            .id(SharedString::from(format!(
+                "code-{}-{}-{n}",
+                d.view, d.index
+            )))
+            .flex()
+            .child(
+                div()
+                    .text_color(theme::dim())
+                    .child(format!("{number:>digits$}  ")),
+            );
+        for (kind, s) in highlight::line(lang, l) {
+            let color = match kind {
+                Kind::Plain => theme::fg(),
+                Kind::Keyword => theme::purple(),
+                Kind::String => theme::green(),
+                Kind::Number => theme::yellow(),
+                Kind::Comment => theme::dim(),
+            };
+            row = row.child(div().text_color(color).child(s.to_owned()));
+        }
+        if let Some(a) = action
+            .and_then(|i| d.actions.get(i))
+            .filter(|a| a.enabled())
+        {
+            let mut a = a.clone();
+            if let Some(o) = a.open.as_mut() {
+                o.line = Some(number as u64);
+            }
+            row = row
+                .debug_selector(move || format!("code-line-{number}"))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::raised()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.run_view_action(&a, cx);
+                    cx.notify();
+                }));
+        }
+        col = col.child(row);
+    }
+    col.into_any_element()
+}
+
+/// A chart (ADR 0042): bars (stacked or side by side) or lines, drawn as
+/// boxes; a sparkline is a row of thin bars. No axes beyond the labels.
+fn render_chart(
+    kind: pdh_client::pdh_protocol::view::ChartKind,
+    series: &[pdh_client::pdh_protocol::view::Series],
+    stacked: bool,
+    x_label: &str,
+    y_label: &str,
+    d: &Draw<'_>,
+) -> AnyElement {
+    use pdh_client::pdh_protocol::view::ChartKind;
+    let color = |i: usize, tone: &str| {
+        if tone.is_empty() {
+            theme::series(i)
+        } else {
+            theme::tone(tone)
+        }
+    };
+    let mut xs: Vec<&str> = Vec::new();
+    for s in series {
+        for p in &s.points {
+            if !xs.contains(&p.x.as_str()) {
+                xs.push(&p.x);
+            }
+        }
+    }
+    let y = |s: &pdh_client::pdh_protocol::view::Series, x: &str| {
+        s.points
+            .iter()
+            .filter(|p| p.x == x)
+            .map(|p| p.y.max(0.0))
+            .sum::<f64>()
+    };
+    let height = if kind == ChartKind::Sparkline {
+        24.
+    } else {
+        90.
+    };
+    let together = stacked || kind != ChartKind::Bar;
+    let max = xs
+        .iter()
+        .map(|x| {
+            if stacked {
+                series.iter().map(|s| y(s, x)).sum::<f64>()
+            } else {
+                series.iter().map(|s| y(s, x)).fold(0.0, f64::max)
+            }
+        })
+        .fold(0.0, f64::max);
+    let scale = |v: f64| {
+        if max > 0.0 {
+            (v / max * height) as f32
+        } else {
+            0.
+        }
+    };
+    let mut bars = div().flex().items_end().gap_1().h(px(height as f32));
+    for x in &xs {
+        let mut group = div().flex().items_end().gap_px().h_full();
+        if together && kind == ChartKind::Bar {
+            // One stacked column: the first series at the bottom.
+            let mut column = div().flex().flex_col_reverse().w(px(14.));
+            for (i, s) in series.iter().enumerate() {
+                column = column.child(div().w_full().h(px(scale(y(s, x)))).bg(color(i, &s.tone)));
+            }
+            group = group.child(column);
+        } else {
+            for (i, s) in series.iter().enumerate() {
+                let w = if kind == ChartKind::Bar { 10. } else { 4. };
+                group = group.child(
+                    div()
+                        .w(px(w))
+                        .h(px(scale(y(s, x)).max(1.)))
+                        .bg(color(i, &s.tone)),
+                );
+            }
+        }
+        bars = bars.child(group);
+    }
+    let mut col = div()
+        .debug_selector({
+            let v = d.view.clone();
+            move || format!("chart-{v}")
+        })
+        .flex()
+        .flex_col()
+        .gap_1()
+        .text_xs();
+    if !y_label.is_empty() {
+        col = col.child(div().text_color(theme::dim()).child(y_label.to_owned()));
+    }
+    col = col.child(bars);
+    if kind != ChartKind::Sparkline {
+        col = col.child(
+            div().flex().gap_1().text_color(theme::dim()).children(
+                xs.iter()
+                    .map(|x| div().w(px(14.)).truncate().child((*x).to_owned())),
+            ),
+        );
+        if series.len() > 1 || series.iter().any(|s| !s.label.is_empty()) {
+            col = col.child(div().flex().gap_3().children(series.iter().enumerate().map(
+                |(i, s)| {
+                    div()
+                        .flex()
+                        .gap_1()
+                        .items_center()
+                        .child(div().size(px(8.)).bg(color(i, &s.tone)))
+                        .child(s.label.clone())
+                },
+            )));
+        }
+    }
+    if !x_label.is_empty() {
+        col = col.child(div().text_color(theme::dim()).child(x_label.to_owned()));
+    }
+    col.into_any_element()
 }
 
 /// A table (ADR 0042): object rows are clickable, cells may be nodes, a

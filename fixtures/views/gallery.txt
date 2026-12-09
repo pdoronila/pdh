@@ -35,11 +35,18 @@ View tree gallery
   model  calls  cost
   opus   12     $1.20
   haiku  40     $0.10
-  --- a/x
-  +++ b/x
+  src/x.rs
+  --- a/src/x.rs
+  +++ b/src/x.rs
   @@ -1 +1 @@
   -old
   +new
+    [Accept] [Revert]
+  @@ -9,2 +9,2 @@
+   fn keep() {}
+  -let a = 1;
+  +let a = 2;
+    [Accept] [Revert]
   ┌ cargo test
   │ running 3 tests
   │ ok
@@ -62,5 +69,17 @@ View tree gallery
   [ 2 more ]
           [todo] an entry with a ⋯ menu
           ⋯ [Start] [Delete]
+  src/x.rs:9 ↗
+   9 │ fn keep() {}
+  10 │ let a = 2; // the answer
+  11 │ let s = "text";
+  USD
+  Mon ███████████████████████████████ 2
+  Tue █████████████████████████████████████████████████████████████ 4
+  Wed ████████████ 0.75
+  ms  ▃▂▅▄▂▁█▂  60 – 300
+  last 8 calls
+  ▁▅▃█▆
+  ✓  ⚠  [ ▶ Run ]  ⑂ Branch main
   (a node this client does not know, drawn as its fallback)
   [unsupported view node: sparkline]

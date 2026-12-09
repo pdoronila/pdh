@@ -278,7 +278,22 @@
       },
       {
         "type": "diff",
-        "text": "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new"
+        "id": "patch",
+        "path": "src/x.rs",
+        "text": "--- a/src/x.rs\n+++ b/src/x.rs\n@@ -1 +1 @@\n-old\n+new\n@@ -9,2 +9,2 @@\n fn keep() {}\n-let a = 1;\n+let a = 2;",
+        "hunk_actions": [
+          {
+            "label": "Accept",
+            "command": "echo",
+            "tone": "primary"
+          },
+          {
+            "label": "Revert",
+            "command": "echo",
+            "tone": "danger",
+            "confirm": "Revert this hunk?"
+          }
+        ]
       },
       {
         "type": "terminal",
@@ -537,6 +552,167 @@
             },
             "tone": "danger",
             "confirm": "Delete the todo?"
+          }
+        ]
+      },
+      {
+        "type": "code",
+        "id": "code",
+        "lang": "rust",
+        "path": "src/x.rs",
+        "start_line": 9,
+        "text": "fn keep() {}\nlet a = 2; // the answer\nlet s = \"text\";"
+      },
+      {
+        "type": "chart",
+        "id": "spend",
+        "kind": "bar",
+        "stacked": true,
+        "y_label": "USD",
+        "series": [
+          {
+            "label": "opus",
+            "tone": "model",
+            "points": [
+              [
+                "Mon",
+                1.5
+              ],
+              [
+                "Tue",
+                3
+              ],
+              [
+                "Wed",
+                0.5
+              ]
+            ]
+          },
+          {
+            "label": "haiku",
+            "tone": "tool",
+            "points": [
+              [
+                "Mon",
+                0.5
+              ],
+              [
+                "Tue",
+                1
+              ],
+              [
+                "Wed",
+                0.25
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "type": "chart",
+        "id": "latency",
+        "kind": "line",
+        "x_label": "last 8 calls",
+        "series": [
+          {
+            "label": "ms",
+            "points": [
+              [
+                1,
+                120
+              ],
+              [
+                2,
+                80
+              ],
+              [
+                3,
+                200
+              ],
+              [
+                4,
+                150
+              ],
+              [
+                5,
+                90
+              ],
+              [
+                6,
+                60
+              ],
+              [
+                7,
+                300
+              ],
+              [
+                8,
+                110
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "type": "chart",
+        "id": "spark",
+        "kind": "sparkline",
+        "series": [
+          {
+            "points": [
+              [
+                1,
+                1
+              ],
+              [
+                2,
+                3
+              ],
+              [
+                3,
+                2
+              ],
+              [
+                4,
+                5
+              ],
+              [
+                5,
+                4
+              ]
+            ]
+          }
+        ]
+      },
+      {
+        "type": "row",
+        "id": "icons",
+        "children": [
+          {
+            "type": "icon",
+            "name": "check",
+            "tone": "ok"
+          },
+          {
+            "type": "icon",
+            "name": "warn",
+            "tone": "warn"
+          },
+          {
+            "type": "button",
+            "id": "icon-button",
+            "label": "Run",
+            "icon": "play",
+            "command": "echo",
+            "args": {
+              "which": "icon"
+            }
+          },
+          {
+            "type": "stat",
+            "label": "Branch",
+            "value": "main",
+            "icon": "branch"
           }
         ]
       },

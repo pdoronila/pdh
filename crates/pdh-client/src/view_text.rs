@@ -91,7 +91,7 @@ fn node(
         NodeKind::Panel { title, children } => {
             if !title.is_empty() {
                 out.push(Line::from(Span::styled(
-                    format!("{pad}{title}"),
+                    format!("{pad}{}", with_icon(&n.attrs.icon, title)),
                     Style::new()
                         .fg(tone_color_or(tone, Color::Cyan))
                         .add_modifier(Modifier::BOLD),
@@ -129,7 +129,7 @@ fn node(
             }
         }
         NodeKind::Stat { label, value } => out.push(Line::from(vec![
-            Span::styled(format!("{pad}{label} "), DIM),
+            Span::styled(format!("{pad}{} ", with_icon(&n.attrs.icon, label)), DIM),
             Span::styled(value.clone(), Style::new().bold()),
         ])),
         NodeKind::List { items, paging } => {
@@ -375,20 +375,93 @@ fn node(
                 }
             }
         }
-        NodeKind::Diff { text } => {
-            for l in text.lines() {
-                let style = if l.starts_with('+') && !l.starts_with("+++") {
-                    Style::new().fg(Color::Green)
-                } else if l.starts_with('-') && !l.starts_with("---") {
-                    Style::new().fg(Color::Red)
-                } else if l.starts_with("@@") {
-                    Style::new().fg(Color::Cyan)
-                } else {
-                    Style::new()
-                };
-                out.push(Line::from(Span::styled(format!("{pad}{l}"), style)));
+        NodeKind::Diff {
+            text,
+            path,
+            hunk_actions,
+        } => {
+            if !path.is_empty() {
+                out.push(Line::from(Span::styled(
+                    format!("{pad}{path}"),
+                    Style::new().bold(),
+                )));
+            }
+            let (head, hunks) = pdh_protocol::view::diff_hunks(text);
+            for l in head {
+                out.push(diff_line(&pad, l));
+            }
+            for h in hunks {
+                out.push(diff_line(&pad, h.header));
+                for l in h.lines {
+                    out.push(diff_line(&pad, l));
+                }
+                if !hunk_actions.is_empty() {
+                    let mut spans = vec![Span::raw(format!("{pad}  "))];
+                    for a in hunk_actions {
+                        let style = if take(action) {
+                            Style::new().bg(Color::Cyan).fg(Color::Black)
+                        } else if disabled {
+                            DIM
+                        } else {
+                            Style::new().fg(tone_color_or(&a.tone, Color::Cyan))
+                        };
+                        spans.push(Span::styled(format!("[{}]", a.label), style));
+                        spans.push(Span::raw(" "));
+                    }
+                    out.push(Line::from(spans));
+                }
             }
         }
+        NodeKind::Code {
+            lang,
+            text,
+            path,
+            start_line,
+        } => {
+            let lang = if lang.is_empty() {
+                crate::highlight::lang_of_path(path)
+            } else {
+                lang.as_str()
+            };
+            if !path.is_empty() {
+                let selected = take(action);
+                let style = if selected {
+                    Style::new().bg(Color::Cyan).fg(Color::Black)
+                } else {
+                    Style::new().fg(Color::Cyan)
+                };
+                let at = if *start_line > 1 {
+                    format!("{path}:{start_line}")
+                } else {
+                    path.clone()
+                };
+                out.push(Line::from(vec![
+                    Span::raw(pad.clone()),
+                    Span::styled(format!("{at} ↗"), style),
+                ]));
+            }
+            let first = (*start_line).max(1) as usize;
+            let lines: Vec<&str> = text.lines().collect();
+            let digits = (first + lines.len()).to_string().len();
+            for (i, l) in lines.iter().enumerate() {
+                let mut spans = vec![Span::styled(format!("{pad}{:>digits$} │ ", first + i), DIM)];
+                for (kind, s) in crate::highlight::line(lang, l) {
+                    spans.push(Span::styled(s.to_owned(), code_style(kind)));
+                }
+                out.push(Line::from(spans));
+            }
+        }
+        NodeKind::Chart {
+            kind,
+            series,
+            x_label,
+            y_label,
+            stacked,
+        } => chart(out, &pad, inner, *kind, series, *stacked, x_label, y_label),
+        NodeKind::Icon { name } => out.push(Line::from(Span::styled(
+            format!("{pad}{}", pdh_protocol::view::icon(name)),
+            Style::new().fg(tone_color_or(tone, Color::Reset)),
+        ))),
         NodeKind::Terminal { stream, text } => {
             out.push(Line::from(Span::styled(format!("{pad}┌ {stream}"), DIM)));
             let body = match opts.terminal {
@@ -417,7 +490,14 @@ fn node(
         } => {
             let link = command.is_empty() && open.is_some();
             let selected = take(action);
-            out.push(button(&pad, label, selected, disabled, tone, link));
+            out.push(button(
+                &pad,
+                &with_icon(&n.attrs.icon, label),
+                selected,
+                disabled,
+                tone,
+                link,
+            ));
         }
         NodeKind::Form {
             fields,
@@ -507,7 +587,7 @@ fn node(
                     meta.chars().count() + 2
                 })
                 .max(8);
-            let text = truncate(text, room);
+            let text = truncate(&with_icon(&n.attrs.icon, text), room);
             let fill = room.saturating_sub(text.chars().count());
             let text_style = if selected {
                 Style::new().bg(Color::Cyan).fg(Color::Black)
@@ -758,6 +838,179 @@ fn duration(ms: u64) -> String {
         0..1_000 => format!("{ms}ms"),
         1_000..60_000 => format!("{:.1}s", ms as f64 / 1_000.0),
         _ => format!("{}m {:02}s", ms / 60_000, (ms % 60_000) / 1_000),
+    }
+}
+
+/// `label` with its icon's glyph before it, if it names one.
+fn with_icon(icon: &str, label: &str) -> String {
+    match pdh_protocol::view::icon(icon) {
+        "" => label.to_owned(),
+        g => format!("{g} {label}"),
+    }
+}
+
+fn diff_line(pad: &str, l: &str) -> Line<'static> {
+    let style = if l.starts_with('+') && !l.starts_with("+++") {
+        Style::new().fg(Color::Green)
+    } else if l.starts_with('-') && !l.starts_with("---") {
+        Style::new().fg(Color::Red)
+    } else if l.starts_with("@@") {
+        Style::new().fg(Color::Cyan)
+    } else {
+        Style::new()
+    };
+    Line::from(Span::styled(format!("{pad}{l}"), style))
+}
+
+fn code_style(kind: crate::highlight::Kind) -> Style {
+    use crate::highlight::Kind;
+    match kind {
+        Kind::Plain => Style::new(),
+        Kind::Keyword => Style::new().fg(Color::Magenta),
+        Kind::String => Style::new().fg(Color::Green),
+        Kind::Number => Style::new().fg(Color::Yellow),
+        Kind::Comment => DIM,
+    }
+}
+
+const BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// A chart in block characters (ADR 0042): a sparkline per series for
+/// `line` and `sparkline`; for `bar`, a row per x with a bar per series
+/// (segments of one bar when `stacked`).
+#[allow(clippy::too_many_arguments)]
+fn chart(
+    out: &mut Vec<Line<'static>>,
+    pad: &str,
+    inner: usize,
+    kind: pdh_protocol::view::ChartKind,
+    series: &[pdh_protocol::view::Series],
+    stacked: bool,
+    x_label: &str,
+    y_label: &str,
+) {
+    use pdh_protocol::view::ChartKind;
+    if !y_label.is_empty() {
+        out.push(Line::from(Span::styled(format!("{pad}{y_label}"), DIM)));
+    }
+    let label_w = series
+        .iter()
+        .map(|s| s.label.chars().count())
+        .max()
+        .unwrap_or(0);
+    match kind {
+        ChartKind::Line | ChartKind::Sparkline => {
+            for s in series {
+                let (lo, hi) = s.points.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
+                    (lo.min(p.y), hi.max(p.y))
+                });
+                let room = inner.saturating_sub(label_w + 2).max(4);
+                // The newest points when there are more than columns.
+                let pts = &s.points[s.points.len().saturating_sub(room)..];
+                let spark: String = pts
+                    .iter()
+                    .map(|p| {
+                        let share = if hi > lo { (p.y - lo) / (hi - lo) } else { 0.5 };
+                        BLOCKS[((share * 7.0).round() as usize).min(7)]
+                    })
+                    .collect();
+                let mut spans = vec![Span::raw(pad.to_owned())];
+                if !s.label.is_empty() || label_w > 0 {
+                    spans.push(Span::styled(format!("{:<label_w$}  ", s.label), DIM));
+                }
+                spans.push(Span::styled(
+                    spark,
+                    Style::new().fg(tone_color_or(&s.tone, Color::Cyan)),
+                ));
+                if kind == ChartKind::Line && !s.points.is_empty() {
+                    spans.push(Span::styled(format!("  {} – {}", num(lo), num(hi)), DIM));
+                }
+                out.push(Line::from(spans));
+            }
+        }
+        ChartKind::Bar => {
+            // Every x in first-seen order.
+            let mut xs: Vec<&str> = Vec::new();
+            for s in series {
+                for p in &s.points {
+                    if !xs.contains(&p.x.as_str()) {
+                        xs.push(&p.x);
+                    }
+                }
+            }
+            let y = |s: &pdh_protocol::view::Series, x: &str| {
+                s.points
+                    .iter()
+                    .filter(|p| p.x == x)
+                    .map(|p| p.y.max(0.0))
+                    .sum::<f64>()
+            };
+            let max = xs
+                .iter()
+                .map(|x| {
+                    if stacked {
+                        series.iter().map(|s| y(s, x)).sum::<f64>()
+                    } else {
+                        series.iter().map(|s| y(s, x)).fold(0.0, f64::max)
+                    }
+                })
+                .fold(0.0, f64::max);
+            let x_w = xs.iter().map(|x| x.chars().count()).max().unwrap_or(0);
+            let room = inner.saturating_sub(x_w + 12).max(4);
+            let cols = |v: f64| {
+                if max > 0.0 {
+                    (v / max * room as f64).round() as usize
+                } else {
+                    0
+                }
+            };
+            for x in &xs {
+                if stacked || series.len() == 1 {
+                    let mut spans = vec![Span::styled(format!("{pad}{x:<x_w$} "), DIM)];
+                    let mut total = 0.0;
+                    for s in series {
+                        let v = y(s, x);
+                        total += v;
+                        spans.push(Span::styled(
+                            "█".repeat(cols(v)),
+                            Style::new().fg(tone_color_or(&s.tone, Color::Cyan)),
+                        ));
+                    }
+                    spans.push(Span::raw(format!(" {}", num(total))));
+                    out.push(Line::from(spans));
+                } else {
+                    for (i, s) in series.iter().enumerate() {
+                        let v = y(s, x);
+                        let head = if i == 0 {
+                            (*x).to_owned()
+                        } else {
+                            String::new()
+                        };
+                        out.push(Line::from(vec![
+                            Span::styled(format!("{pad}{head:<x_w$} "), DIM),
+                            Span::styled(
+                                "█".repeat(cols(v)),
+                                Style::new().fg(tone_color_or(&s.tone, Color::Cyan)),
+                            ),
+                            Span::raw(format!(" {} {}", num(v), s.label)),
+                        ]));
+                    }
+                }
+            }
+        }
+    }
+    if !x_label.is_empty() {
+        out.push(Line::from(Span::styled(format!("{pad}{x_label}"), DIM)));
+    }
+}
+
+/// A number without a needless fraction: `3`, `2.5`, `0.12`.
+fn num(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 {
+        format!("{}", v.round() as i64)
+    } else {
+        let s = format!("{v:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
     }
 }
 

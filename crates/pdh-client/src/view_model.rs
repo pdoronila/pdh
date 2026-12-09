@@ -211,6 +211,44 @@ impl Collect<'_> {
                 open: open.clone(),
                 ..base()
             }),
+            // Each hunk's actions, hunk by hunk (ADR 0042).
+            NodeKind::Diff {
+                text,
+                path,
+                hunk_actions,
+            } if !hunk_actions.is_empty() => {
+                let (_, hunks) = pdh_protocol::view::diff_hunks(text);
+                for h in &hunks {
+                    for a in hunk_actions {
+                        out.push(Action {
+                            label: a.label.clone(),
+                            command: a.command.clone(),
+                            args: serde_json::json!({ "path": path, "hunk": h.index, "header": h.header }),
+                            confirm: a.confirm.clone(),
+                            id: if n.attrs.id.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{}.{}.{}", n.attrs.id, h.index, a.label)
+                            },
+                            ..base()
+                        });
+                    }
+                }
+            }
+            // Code from a file opens it (at the first line; the GUI opens
+            // at the clicked line).
+            NodeKind::Code {
+                path, start_line, ..
+            } if !path.is_empty() => out.push(Action {
+                label: format!("Open {path}"),
+                open: Some(Open {
+                    kind: "file".into(),
+                    path: path.clone(),
+                    line: Some(u64::from((*start_line).max(1))),
+                    ..Default::default()
+                }),
+                ..base()
+            }),
             NodeKind::Toolbar { items } => out.extend(items.iter().map(|i| Action {
                 label: i.label.clone(),
                 command: i.command.clone(),
