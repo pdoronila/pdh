@@ -33,6 +33,7 @@ pub mod selfhost;
 pub mod server;
 mod session;
 pub mod settings;
+pub mod settings_views;
 pub mod skills;
 pub mod spend;
 pub mod subagent;

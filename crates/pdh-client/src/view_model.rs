@@ -30,6 +30,8 @@ pub struct Action {
     pub tooltip: String,
     /// For a form submit: its fields (the args are their values as drawn).
     pub fields: Vec<Field>,
+    /// A form with `submit_on: "change"`: a toggle or select submits it.
+    pub live: bool,
     /// Client-side only (ADR 0042): opens a `details` or picks a tab.
     pub local: Option<LocalAction>,
     /// Inside a closed `details` or an unchosen tab: not drawn now.
@@ -253,12 +255,13 @@ impl Collect<'_> {
                 fields,
                 submit,
                 submit_label,
-                ..
+                submit_on,
             } => out.push(Action {
                 label: submit_label.clone(),
                 command: submit.clone(),
                 args: form_args(fields, |f| f.value.clone()),
                 fields: fields.clone(),
+                live: *submit_on == pdh_protocol::view::SubmitOn::Change,
                 ..base()
             }),
             NodeKind::Panel { children, .. }

@@ -5740,7 +5740,7 @@ mod tests {
         h.root.update(cx, |root, cx| {
             root.open_settings(cx);
             root.apply(Update::SettingsPage(page), cx);
-            root.prefs.section = 6;
+            root.prefs.section = 5;
         });
         paint(cx);
         assert!(cx.debug_bounds("save-archive-after-days").is_some());
@@ -7671,7 +7671,7 @@ mod tests {
         h.root.update(cx, |root, cx| {
             root.open_settings(cx);
             root.apply(Update::SettingsPage(page), cx);
-            root.prefs.section = 6;
+            root.prefs.section = 5;
         });
         paint(cx);
         h.sent();
@@ -7738,36 +7738,50 @@ mod tests {
         assert!(h.sent().contains(&configure(true)));
     }
 
-    /// ADR 0035: Settings → Skills lists every skill with its cost; PDH's
-    /// own can't be unticked, and ticking another saves it.
+    /// ADR 0035 and ADR 0042 decision 9: Settings → Skills is the global
+    /// host's `settings`-region view, a section after the page's own; a
+    /// toggle submits as it changes, to the global host.
     #[gpui::test]
-    fn the_skills_section_ticks_skills_into_the_index(cx: &mut TestAppContext) {
+    fn the_skills_section_is_the_global_hosts_settings_view(cx: &mut TestAppContext) {
         let (mut h, cx) = open(cx);
-        let mut page = settings_page();
-        page["skills"] = json!({ "listed_tokens": 40, "all_tokens": 90, "skills": [
-            { "name": "pdh-self-hosting", "description": "the loop", "folder": "/repo/skills", "builtin": true, "on": true, "tokens": 40 },
-            { "name": "grilling", "description": "stress-test a plan", "folder": "/Users/me/.claude/skills", "builtin": false, "on": false, "tokens": 50 },
-        ] });
         h.root.update(cx, |root, cx| {
+            root.apply(Update::Global("g".into()), cx);
+            root.apply(
+                Update::Event(
+                    "g".into(),
+                    event(
+                        1,
+                        "ui.view.updated",
+                        json!({ "plugin": "pdh.settings.skills", "view": "skills", "region": "settings", "title": "Skills",
+                                "tree": { "type": "panel", "title": "Skills in the prompt", "children": [
+                                    { "type": "text", "id": "skills-total", "text": "about 40 tokens per request now · 90 with every skill listed" },
+                                    { "type": "form", "id": "skills", "submit": "set", "submit_on": "change", "fields": [
+                                        { "name": "grilling", "label": "grilling", "kind": "toggle", "value": "false", "id": "skill-grilling" }] },
+                                    { "type": "details", "id": "skills-own", "summary": "PDH's own skills (1, always listed)", "children": [] }] } }),
+                    ),
+                ),
+                cx,
+            );
             root.open_settings(cx);
-            root.apply(Update::SettingsPage(page), cx);
-            root.prefs.section = 4;
+            root.apply(Update::SettingsPage(settings_page()), cx);
         });
         paint(cx);
-        assert!(cx.debug_bounds("skills-total").is_some());
+        let nav_id = format!("settings-nav-{}", crate::settings::SECTIONS.len());
+        let nav = cx
+            .debug_bounds(Box::leak(nav_id.into_boxed_str()))
+            .expect("the plugin section in the nav");
+        cx.simulate_click(nav.center(), Modifiers::none());
+        paint(cx);
+        assert!(cx.debug_bounds("settings-plugin-section").is_some());
         h.sent();
-        let own = cx
-            .debug_bounds("toggle-skill-pdh-self-hosting")
-            .expect("PDH's skill");
-        cx.simulate_click(own.center(), Modifiers::none());
-        assert!(h.sent().is_empty(), "PDH's own skills stay listed");
-        let other = cx
-            .debug_bounds("toggle-skill-grilling")
-            .expect("a home skill");
-        cx.simulate_click(other.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::SettingsGeneral(
-            json!({ "skills": { "grilling": true } })
-        )));
+        let toggle = cx
+            .debug_bounds("field-pdh.settings.skills/skills#skill-grilling")
+            .expect("the skill's toggle");
+        cx.simulate_click(toggle.center(), Modifiers::none());
+        assert!(h.sent().iter().any(|c| matches!(c,
+            Cmd::UiCommand { session, plugin, command, args }
+                if session == "g" && plugin == "pdh.settings.skills" && command == "set" && args["grilling"] == true)),
+            "a toggle submits to the global host");
     }
 
     /// ADR 0031 decision 3: each ticked model's compaction limit is shown

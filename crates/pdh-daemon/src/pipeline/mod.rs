@@ -672,7 +672,7 @@ impl Engine {
                 "children": [
                     { "type": "markdown", "text": format!("`{}` · {}", o["run"].as_str().unwrap_or_default(), o["input"].as_str().unwrap_or_default()) },
                     { "type": "badges", "items": o["badges"] },
-                    { "type": "button", "label": "Open the session running it", "command": "open", "args": { "session": o["session"] } },
+                    { "type": "button", "label": "Open the session running it", "open": { "kind": "session", "id": o["session"] } },
                 ] }));
             let button = match o["status"].as_str() {
                 Some("failed" | "cancelled") => Some("Retry"),
@@ -775,7 +775,7 @@ fn run_card(r: &RunView) -> Value {
                     json!({ "type": "button", "label": format!("Open {}", match s.item {
                     Some(n) => format!("{} #{}", st.id, n + 1),
                     None => st.id.clone(),
-                }), "command": "open", "args": { "session": session } }),
+                }), "open": { "kind": "session", "id": session } }),
                 );
             }
         }

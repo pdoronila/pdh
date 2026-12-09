@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use pdh_client::pdh_protocol::view::{Field, FieldKind};
 use pdh_client::pdh_protocol::{self as proto, Event};
 use pdh_client::sessions::{self, Label};
 use pdh_client::{Transcript, Turn};
@@ -370,6 +371,15 @@ pub struct App {
     pub panel_confirm: Option<pdh_client::view_model::Action>,
     /// Open `details` and chosen tabs in the Panels tab (ADR 0042).
     pub panel_local: pdh_client::view_model::Local,
+    /// Form values changed in the Panels tab, by `Field::key`, until the
+    /// form is submitted.
+    pub panel_values: HashMap<String, String>,
+    /// The field of the selected form that Space changes (←/→ move it).
+    pub panel_field: usize,
+    /// The daemon's global host (ADR 0038), once `/settings` opened it:
+    /// its Panels tab holds the Settings sections (ADR 0042). It takes no
+    /// turns.
+    pub global: Option<String>,
     pub log_filter: String,
     pub session_sel: usize,
     /// Approvals the user put off with Esc (shown again on next request).
@@ -449,6 +459,9 @@ impl App {
             panel_sel: 0,
             panel_confirm: None,
             panel_local: Default::default(),
+            panel_values: HashMap::new(),
+            panel_field: 0,
+            global: None,
             log_filter: String::new(),
             session_sel: 0,
             deferred: BTreeSet::new(),
@@ -663,6 +676,10 @@ impl App {
         images: Vec<proto::Image>,
         when: Option<proto::When>,
     ) -> Vec<Action> {
+        if self.global.as_deref() == Some(session.as_str()) {
+            self.status = "the Settings host takes no turns: pick a session".into();
+            return Vec::new();
+        }
         if self.opening.contains(&session) || self.batch_in_flight.contains(&session) {
             self.pending_submits.push((session, text, images, when));
             self.status = "sending when the session is ready…".into();
@@ -1856,11 +1873,16 @@ impl App {
             .transcript()
             .map(|t| pdh_client::view_model::actions_local(&t.views, Some(&self.panel_local)))
             .unwrap_or_default();
+        let form = actions
+            .get(self.panel_sel)
+            .filter(|a| !a.fields.is_empty())
+            .cloned();
         match key.code {
             // Hidden actions (a closed `details`, another tab) are skipped.
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab if !actions.is_empty() => {
                 if let Some(i) = (self.panel_sel + 1..actions.len()).find(|&i| !actions[i].hidden) {
                     self.panel_sel = i;
+                    self.panel_field = 0;
                 }
                 self.panel_tooltip(&actions);
             }
@@ -1870,8 +1892,34 @@ impl App {
                     .find(|&i| !actions[i].hidden)
                 {
                     self.panel_sel = i;
+                    self.panel_field = 0;
                 }
                 self.panel_tooltip(&actions);
+            }
+            // A form's fields (ADR 0042): ←/→ pick one, Space changes a
+            // toggle or select; a live form submits as it changes.
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('h') | KeyCode::Char('l')
+                if form.is_some() =>
+            {
+                let n = form.as_ref().map_or(1, |a| a.fields.len()).max(1);
+                self.panel_field = match key.code {
+                    KeyCode::Left | KeyCode::Char('h') => (self.panel_field + n - 1) % n,
+                    _ => (self.panel_field + 1) % n,
+                };
+                if let Some(a) = &form {
+                    self.describe_field(a);
+                }
+            }
+            KeyCode::Char(' ')
+                if form.as_ref().is_some_and(|a| {
+                    a.fields
+                        .get(self.panel_field)
+                        .is_some_and(|f| matches!(f.kind, FieldKind::Toggle | FieldKind::Select))
+                }) =>
+            {
+                if let Some(a) = form {
+                    return self.change_field(a);
+                }
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 if let Some(a) = actions.get(self.panel_sel) {
@@ -1886,6 +1934,75 @@ impl App {
                 }
             }
             _ => {}
+        }
+        Vec::new()
+    }
+
+    /// A form field's value in the Panels tab: changed here, else drawn.
+    fn field_value(&self, a: &pdh_client::view_model::Action, f: &Field) -> String {
+        let key = f.key(&format!("{}/{}", a.plugin, a.view));
+        self.panel_values
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| f.value.clone())
+    }
+
+    /// Names the form's chosen field on the status line.
+    fn describe_field(&mut self, a: &pdh_client::view_model::Action) {
+        if let Some(f) = a.fields.get(self.panel_field) {
+            let label = if f.label.is_empty() {
+                &f.name
+            } else {
+                &f.label
+            };
+            let value = self.field_value(a, f);
+            self.status = match f.kind {
+                FieldKind::Toggle => format!(
+                    "{label}: {} (Space switches, ←/→ fields)",
+                    if f.typed(&value) == serde_json::Value::Bool(true) {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ),
+                FieldKind::Select => format!("{label}: {value} (Space: next, ←/→ fields)"),
+                _ => format!("{label}: {value} (edit it in the GUI; Enter submits)"),
+            };
+        }
+    }
+
+    /// Space on a toggle or select: the next value; a live form
+    /// (`submit_on: "change"`) is submitted with it.
+    fn change_field(&mut self, a: pdh_client::view_model::Action) -> Vec<Action> {
+        let Some(f) = a.fields.get(self.panel_field).cloned() else {
+            return Vec::new();
+        };
+        if !a.enabled() {
+            self.status = format!("{} is disabled", a.label);
+            return Vec::new();
+        }
+        let value = self.field_value(&a, &f);
+        let next = match f.kind {
+            FieldKind::Toggle => {
+                if f.typed(&value) == serde_json::Value::Bool(true) {
+                    "false".to_owned()
+                } else {
+                    "true".to_owned()
+                }
+            }
+            _ => {
+                let at = f.options.iter().position(|o| o.value == value);
+                let i = at.map_or(0, |i| (i + 1) % f.options.len().max(1));
+                f.options
+                    .get(i)
+                    .map_or_else(|| value.clone(), |o| o.value.clone())
+            }
+        };
+        let key = f.key(&format!("{}/{}", a.plugin, a.view));
+        self.panel_values.insert(key, next);
+        self.describe_field(&a);
+        if a.live {
+            return self.run_panel_action(a);
         }
         Vec::new()
     }
@@ -1911,12 +2028,27 @@ impl App {
         };
         let mut out = Vec::new();
         if !a.command.is_empty() {
-            self.status = format!("{} → {}", a.label, a.command);
+            // A form sends its values as changed here (then forgets them:
+            // the plugin's next render draws what it kept).
+            let args = if a.fields.is_empty() {
+                a.args.clone()
+            } else {
+                let args =
+                    pdh_client::view_model::form_args(&a.fields, |f| self.field_value(&a, f));
+                let view = format!("{}/{}", a.plugin, a.view);
+                for f in &a.fields {
+                    self.panel_values.remove(&f.key(&view));
+                }
+                args
+            };
+            if !a.live {
+                self.status = format!("{} → {}", a.label, a.command);
+            }
             out.push(Action::UiCommand {
                 session,
                 plugin: a.plugin.clone(),
                 command: a.command.clone(),
-                args: a.args.clone(),
+                args,
             });
         }
         let Some(open) = a.open else {

@@ -43,8 +43,17 @@ fn parts(host: &NativeHost) -> Result<Arc<SessionParts>, String> {
         .ok_or_else(|| "this plugin needs a daemon session".to_owned())
 }
 
-fn factories() -> [Factory; 10] {
+fn factories() -> [Factory; 11] {
     [
+        // Settings sections as views (ADR 0042, decision 9): global host.
+        Factory {
+            name: "settings-skills",
+            build: |host, _, config| {
+                Ok(Arc::new(crate::settings_views::SkillsPlugin::new(
+                    host.home_for(config),
+                )))
+            },
+        },
         // The global host's loop (ADR 0038): takes no turns.
         Factory {
             name: "global-host",

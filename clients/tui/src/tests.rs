@@ -2179,3 +2179,54 @@ fn gallery_layout_stacks_when_narrow_and_details_open_with_enter() {
         "{ran:?}"
     );
 }
+
+/// ADR 0042 decision 9: a `settings`-region view (Skills) in the global
+/// host's Panels tab: ←/→ pick a toggle, Space switches it and the live
+/// form submits; the host takes no turns.
+#[test]
+fn settings_view_toggles_submit_as_they_change() {
+    let mut events = fixture();
+    let mut view = events.last().unwrap().clone();
+    view.seq += 1;
+    view.topic = "ui.view.updated".into();
+    view.payload = serde_json::json!({
+        "plugin": "pdh.settings.skills", "view": "skills", "region": "settings", "title": "Skills",
+        "tree": { "type": "form", "id": "skills", "submit": "set", "submit_on": "change", "fields": [
+            { "name": "grilling", "label": "grilling", "kind": "toggle", "value": "false", "id": "skill-grilling" },
+            { "name": "tdd", "label": "tdd", "kind": "toggle", "value": "true", "id": "skill-tdd" }] }
+    });
+    events.push(view);
+    let mut app = app_with(&events);
+    app.global = app.current.clone();
+    let session = app.current.clone().unwrap();
+    app.tab = Tab::Panels;
+    app.focus = Focus::Main;
+    let actions = pdh_client::view_model::actions(&app.transcript().unwrap().views);
+    app.panel_sel = actions
+        .iter()
+        .position(|a| a.plugin == "pdh.settings.skills")
+        .unwrap();
+    // Space on the first toggle submits the form with it switched on.
+    let sent = app.on_key(key(KeyCode::Char(' ')));
+    assert_eq!(
+        sent,
+        vec![Action::UiCommand {
+            session: session.clone(),
+            plugin: "pdh.settings.skills".into(),
+            command: "set".into(),
+            args: serde_json::json!({ "grilling": true, "tdd": true }),
+        }]
+    );
+    // → then Space: the second one, switched off.
+    app.on_key(key(KeyCode::Right));
+    assert!(app.status.starts_with("tdd: on"), "{}", app.status);
+    let sent = app.on_key(key(KeyCode::Char(' ')));
+    assert!(
+        matches!(&sent[..], [Action::UiCommand { args, .. }]
+            if args["tdd"] == false && args["grilling"] == false),
+        "{sent:?}"
+    );
+    // The global host takes no turns.
+    assert!(app.submit(session, "hi".into(), vec![], None).is_empty());
+    assert!(app.status.contains("takes no turns"), "{}", app.status);
+}

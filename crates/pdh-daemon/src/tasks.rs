@@ -654,14 +654,14 @@ fn todo_card(t: &Task, forms: &Forms, now: DateTime<Utc>) -> Value {
         badges.push(json!({ "label": about.join(" · "), "tone": "" }));
     }
     lines.push(json!({ "type": "badges", "items": badges }));
+    // Its context and prompt, collapsed under the first line (ADR 0042).
     let first = t.context.lines().next().unwrap_or_default();
-    lines.push(json!({ "type": "entry", "tag": "CONTEXT", "tone": "context", "text": first, "detail": t.context }));
+    let mut more = vec![json!({ "type": "markdown", "text": t.context })];
     if let Some(p) = t.prompt.as_deref().filter(|p| !p.trim().is_empty()) {
-        let first = p.lines().next().unwrap_or_default();
-        lines.push(
-            json!({ "type": "entry", "tag": "PROMPT", "tone": "", "text": first, "detail": p }),
-        );
+        more.push(json!({ "type": "markdown", "text": format!("**Prompt:** {p}") }));
     }
+    lines.push(json!({ "type": "details", "id": t.id, "tone": "context",
+        "summary": first, "children": more }));
     match forms.get(&t.id).map(String::as_str) {
         Some("edit") => {
             lines.push(json!({ "type": "form", "submit": format!("edit:{}", t.id), "submit_label": "Save",
@@ -698,10 +698,10 @@ fn todo_card(t: &Task, forms: &Forms, now: DateTime<Utc>) -> Value {
         }
     }
     if let Some(child) = &t.child_session {
-        lines.push(json!({ "type": "button", "label": "Open session", "command": "open", "args": { "session": child }, "tone": "quiet" }));
+        lines.push(json!({ "type": "button", "label": "Open session", "open": { "kind": "session", "id": child }, "tone": "quiet" }));
     }
     if !t.session.is_empty() {
-        lines.push(json!({ "type": "button", "label": "Open source session", "command": "open", "args": { "session": t.session }, "tone": "quiet" }));
+        lines.push(json!({ "type": "button", "label": "Open source session", "open": { "kind": "session", "id": t.session }, "tone": "quiet" }));
     }
     json!({ "type": "panel", "title": t.title, "children": lines })
 }
@@ -948,10 +948,10 @@ fn task_card(t: &Task, factory: bool) -> Value {
         lines.push(button("Dismiss", "dismiss", ""));
     }
     if t.kind == Kind::Subagent {
-        lines.push(json!({ "type": "button", "label": "Open session", "command": "open", "args": { "session": t.child_session.clone().unwrap_or_else(|| t.session.clone()) }, "tone": "quiet" }));
+        lines.push(json!({ "type": "button", "label": "Open session", "open": { "kind": "session", "id": t.child_session.clone().unwrap_or_else(|| t.session.clone()) }, "tone": "quiet" }));
     }
     if let Some(session) = t.review.as_ref().and_then(|r| r["session"].as_str()) {
-        lines.push(json!({ "type": "button", "label": "Open review", "command": "open", "args": { "session": session }, "tone": "quiet" }));
+        lines.push(json!({ "type": "button", "label": "Open review", "open": { "kind": "session", "id": session }, "tone": "quiet" }));
     }
     json!({ "type": "panel", "title": t.title, "children": lines })
 }
@@ -3115,7 +3115,8 @@ mod tests {
             "regression",
             "seen 2 times",
             "pdh · from session 01aaaaaa · 3h ago",
-            "\"tag\":\"PROMPT\"",
+            "**Prompt:** Find why",
+            "\"type\":\"details\"",
             "\"tone\":\"primary\"",
         ] {
             assert!(card.contains(want), "{want}: {card}");

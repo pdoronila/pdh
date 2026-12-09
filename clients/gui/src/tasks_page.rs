@@ -46,7 +46,7 @@ impl GlobalHost {
     }
 
     /// Whether the global host draws `plugin`'s `view` (in region
-    /// `global`): its buttons go there.
+    /// `global` or `settings`): its buttons go there.
     pub(crate) fn has_view(&self, plugin: &str, view: &str) -> bool {
         let key = (plugin.to_owned(), view.to_owned());
         self.id.is_some()
@@ -55,9 +55,7 @@ impl GlobalHost {
                 .transcript
                 .view_meta
                 .get(&key)
-                .map(|m| m.region)
-                .unwrap_or_default()
-                == Region::Global
+                .is_some_and(|m| matches!(m.region, Region::Global | Region::Settings))
     }
 }
 

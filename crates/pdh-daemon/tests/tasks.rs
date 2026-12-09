@@ -1209,6 +1209,29 @@ async fn the_global_host_shows_and_merges_tasks_without_a_session() {
     assert_eq!(view.payload["title"], "Tasks 1");
     assert!(view.payload["tree"].to_string().contains("add g"));
 
+    // Settings → Skills is its `settings`-region view (ADR 0042, decision
+    // 9), and saves the allow list.
+    let skills = |e: &Event| {
+        e.topic == "ui.view.updated"
+            && e.payload["plugin"] == "pdh.settings.skills"
+            && e.payload["region"] == "settings"
+    };
+    if !events.iter().any(skills) {
+        until(&mut notices, skills).await;
+    }
+    let out = client
+        .call(proto::UiCommand {
+            session_id: id.clone(),
+            plugin: "pdh.settings.skills".into(),
+            command: "set".into(),
+            args: json!({ "grilling": true }),
+        })
+        .await
+        .unwrap();
+    assert!(out["note"].is_null(), "{out}");
+    let settings = std::fs::read_to_string(home.path().join("settings.toml")).unwrap();
+    assert!(settings.contains("grilling"), "{settings}");
+
     // Not a session of yours: not listed, no turns, not archived or deleted.
     assert!(client.call(proto::SessionList {}).await.unwrap().is_empty());
     let refused = client

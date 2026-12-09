@@ -16,9 +16,10 @@ use crate::window::{Root, button, toned_button};
 
 impl Root {
     /// The views of `region`, in draw order: (plugin, view, title). The
-    /// `global` ones are the global host's (ADR 0038), never a session's.
+    /// `global` and `settings` ones are the global host's (ADR 0038, ADR
+    /// 0042 decision 9), never a session's.
     pub(crate) fn region_views(&self, region: Region) -> Vec<(String, String, String)> {
-        let t = if region == Region::Global {
+        let t = if matches!(region, Region::Global | Region::Settings) {
             if self.global.id.is_none() {
                 return Vec::new();
             }

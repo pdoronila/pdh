@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 
 use gpui::{AnyElement, Context, Entity, SharedString, div, prelude::*, px};
+use pdh_client::Region;
 use pdh_client::pdh_protocol as proto;
 use serde_json::{Value, json};
 
@@ -22,13 +23,13 @@ use crate::window::{Root, button};
 
 mod codemax;
 
-/// The page's sections, in order.
-pub const SECTIONS: [&str; 7] = [
+/// The page's own sections, in order. The global host's `settings`-region
+/// views (ADR 0042, decision 9; Skills first) follow them in the nav.
+pub const SECTIONS: [&str; 6] = [
     "Agent CLIs",
     "Providers & keys",
     "Models",
     "Plugins",
-    "Skills",
     "Budgets",
     "General",
 ];
@@ -133,6 +134,8 @@ impl Root {
         self.archive.open = false;
         self.tasks.open = false;
         self.automations.open = false;
+        // Its plugin sections are the global host's views (ADR 0042).
+        self.attach_global();
         self.send(Cmd::SettingsGet);
         cx.notify();
     }
@@ -428,6 +431,13 @@ impl Root {
 
     pub(crate) fn settings_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let section = self.prefs.section;
+        // The page's own sections, then the global host's `settings` views.
+        let plugin_sections = self.region_views(Region::Settings);
+        let names: Vec<String> = SECTIONS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .chain(plugin_sections.iter().map(|(_, _, t)| t.clone()))
+            .collect();
         let nav = div()
             .w(px(190.))
             .flex_none()
@@ -437,7 +447,8 @@ impl Root {
             .p_3()
             .border_r_1()
             .border_color(theme::border())
-            .children(SECTIONS.iter().enumerate().map(|(i, name)| {
+            .children(names.iter().enumerate().map(|(i, name)| {
+                let name = name.clone();
                 div()
                     .id(SharedString::from(format!("settings-nav-{i}")))
                     .debug_selector(move || format!("settings-nav-{i}"))
@@ -450,7 +461,7 @@ impl Root {
                     })
                     .when(i != section, |d| d.text_color(theme::dim()))
                     .hover(|s| s.bg(theme::raised()))
-                    .child(*name)
+                    .child(name)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.prefs.section = i;
                         cx.notify();
@@ -466,9 +477,24 @@ impl Root {
                 1 => self.providers_section(&page, cx),
                 2 => self.models_section(&page, cx),
                 3 => self.plugins_section(&page, cx),
-                4 => self.skills_section(&page, cx),
-                5 => self.budgets_section(&page, cx),
-                _ => self.general_section(&page, cx),
+                4 => self.budgets_section(&page, cx),
+                5 => self.general_section(&page, cx),
+                i => match plugin_sections.get(i - SECTIONS.len()) {
+                    Some((plugin, view, title)) => {
+                        let body = self
+                            .view_body_with(plugin, view, true, true, cx)
+                            .unwrap_or_else(|| div().into_any_element());
+                        div()
+                            .debug_selector(|| "settings-plugin-section".into())
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(heading(title, ""))
+                            .child(body)
+                            .into_any_element()
+                    }
+                    None => self.general_section(&page, cx),
+                },
             },
         };
         let sessions: Vec<String> = self
@@ -1132,75 +1158,6 @@ impl Root {
             .child(list)
             .child(codemax)
             .into_any_element()
-    }
-
-    /// Settings → Skills (ADR 0035): which skills the prompt's index lists.
-    /// The profile's own are always listed; others only when ticked.
-    /// `load_skill` still loads any skill by name.
-    fn skills_section(&mut self, page: &Value, cx: &mut Context<Self>) -> AnyElement {
-        let skills = &page["skills"];
-        let listed = skills["listed_tokens"].as_u64().unwrap_or(0);
-        let all = skills["all_tokens"].as_u64().unwrap_or(0);
-        let mut col = div().flex().flex_col().gap_3().child(heading(
-            "Skills",
-            "Which skills the prompt lists by name and description. PDH's own are always listed; tick others to list them too. An agent can still load any skill by name.",
-        ));
-        let mut list = card("Skills in the prompt").child(
-            div()
-                .debug_selector(|| "skills-total".into())
-                .text_xs()
-                .text_color(theme::dim())
-                .child(format!(
-                    "about {listed} tokens per request now · {all} with every skill listed"
-                )),
-        );
-        for s in skills["skills"].as_array().cloned().unwrap_or_default() {
-            let name = s["name"].as_str().unwrap_or_default().to_owned();
-            let on = s["on"] == true;
-            let builtin = s["builtin"] == true;
-            let folder = s["folder"].as_str().unwrap_or_default();
-            let where_ = if builtin {
-                "PDH".to_owned()
-            } else {
-                folder
-                    .rsplit('/')
-                    .nth(1)
-                    .map_or_else(|| folder.to_owned(), |p| format!("~/{p}/skills"))
-            };
-            let n = name.clone();
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().w(px(200.)).truncate().child(name.clone()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme::dim())
-                            .child(format!(
-                                "{where_} · {} tokens · {}",
-                                s["tokens"].as_u64().unwrap_or(0),
-                                s["description"].as_str().unwrap_or_default()
-                            )),
-                    )
-                    .child(
-                        toggle(&format!("skill-{name}"), on, !builtin).when(!builtin, |d| {
-                            d.on_click(cx.listener(move |this, _, _, cx| {
-                                this.send(Cmd::SettingsGeneral(
-                                    json!({ "skills": { n.clone(): !on } }),
-                                ));
-                                cx.notify();
-                            }))
-                        }),
-                    ),
-            );
-        }
-        col = col.child(list);
-        col.into_any_element()
     }
 
     fn plugins_section(&mut self, page: &Value, cx: &mut Context<Self>) -> AnyElement {

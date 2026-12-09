@@ -26,18 +26,20 @@
                 "type": "badges"
               },
               {
-                "detail": "apple_containers_meet_the_contract_and_isolate fails: network when granted.\nAlone too.",
-                "tag": "CONTEXT",
-                "text": "apple_containers_meet_the_contract_and_isolate fails: network when granted.",
+                "children": [
+                  {
+                    "text": "apple_containers_meet_the_contract_and_isolate fails: network when granted.\nAlone too.",
+                    "type": "markdown"
+                  },
+                  {
+                    "text": "**Prompt:** Find why the container gets no network.",
+                    "type": "markdown"
+                  }
+                ],
+                "id": "todo-here",
+                "summary": "apple_containers_meet_the_contract_and_isolate fails: network when granted.",
                 "tone": "context",
-                "type": "entry"
-              },
-              {
-                "detail": "Find why the container gets no network.",
-                "tag": "PROMPT",
-                "text": "Find why the container gets no network.",
-                "tone": "",
-                "type": "entry"
+                "type": "details"
               },
               {
                 "args": {
@@ -103,11 +105,11 @@
                 "type": "button"
               },
               {
-                "args": {
-                  "session": "01aaaaaa-session"
-                },
-                "command": "open",
                 "label": "Open source session",
+                "open": {
+                  "id": "01aaaaaa-session",
+                  "kind": "session"
+                },
                 "tone": "quiet",
                 "type": "button"
               }
@@ -135,11 +137,16 @@
                 "type": "badges"
               },
               {
-                "detail": "seen in test.sh",
-                "tag": "CONTEXT",
-                "text": "seen in test.sh",
+                "children": [
+                  {
+                    "text": "seen in test.sh",
+                    "type": "markdown"
+                  }
+                ],
+                "id": "todo-there",
+                "summary": "seen in test.sh",
                 "tone": "context",
-                "type": "entry"
+                "type": "details"
               },
               {
                 "args": {
@@ -178,20 +185,20 @@
                 "type": "button"
               },
               {
-                "args": {
-                  "session": "01bbbbbb-child"
-                },
-                "command": "open",
                 "label": "Open session",
+                "open": {
+                  "id": "01bbbbbb-child",
+                  "kind": "session"
+                },
                 "tone": "quiet",
                 "type": "button"
               },
               {
-                "args": {
-                  "session": "s1"
-                },
-                "command": "open",
                 "label": "Open source session",
+                "open": {
+                  "id": "s1",
+                  "kind": "session"
+                },
                 "tone": "quiet",
                 "type": "button"
               }

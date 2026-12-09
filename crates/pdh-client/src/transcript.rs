@@ -113,6 +113,9 @@ pub enum Region {
     /// In the prompt area, beside the model picker: a compact `gauge`
     /// (the context ring, ADR 0035).
     Prompt,
+    /// A section of the Settings page (ADR 0042, decision 9): the global
+    /// host's, drawn with no session open.
+    Settings,
 }
 
 impl Region {
@@ -124,6 +127,7 @@ impl Region {
             Some("main") => Self::Main,
             Some("global") => Self::Global,
             Some("prompt") => Self::Prompt,
+            Some("settings") => Self::Settings,
             _ => Self::Right,
         }
     }

@@ -599,7 +599,7 @@ fn card(a: &Automation, forms: &Forms, home: &Path, setting: bool) -> Value {
             "text": format!("{} · {}", run.target, run.note),
             "meta": local(run.at).format("%a %d %b %H:%M").to_string() }));
         if let Some(session) = &run.session {
-            lines.push(json!({ "type": "button", "label": "Open", "command": "open", "args": { "session": session }, "tone": "quiet" }));
+            lines.push(json!({ "type": "button", "label": "Open", "open": { "kind": "session", "id": session }, "tone": "quiet" }));
         }
     }
     json!({ "type": "panel", "title": a.name, "children": lines })

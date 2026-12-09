@@ -369,9 +369,12 @@ region the GUI draws it as a ring beside the model picker, `detail` as its
 tooltip, e.g. `plugins/context`). Tones
 are `user`, `context`, `model`, `tool`, `subagent` and `error`. Unknown
 types render as a placeholder. Place a view with `[ui.views.<id>] region =
-"right" | "bottom" | "status" | "main" | "prompt"`; `main` views are tabs
+"right" | "bottom" | "status" | "main" | "prompt" | "settings"`; `main` views are tabs
 beside the chat that replace the transcript (`plugins/trajectory`);
-`prompt` holds one `gauge` for the prompt area.
+`prompt` holds one `gauge` for the prompt area; `settings` views are
+sections of the Settings page, drawn from the daemon's global host (the
+Skills section, `pdh.settings.skills`, is one; a form with `submit_on:
+"change"` saves as it changes).
 
 Every node also takes these attributes (ADR 0042): `id` (stable across
 renders; keys client state and preview steps), `tone`, `tooltip`,

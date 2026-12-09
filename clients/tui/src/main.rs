@@ -484,10 +484,26 @@ async fn perform(
             }
             Err(e) => app.status = format!("not restored: {e}"),
         },
-        Action::ShowSettings => match client.call(proto::SettingsGet {}).await {
-            Ok(page) => app.status = crate::app::settings_summary(&page),
-            Err(e) => app.status = format!("settings: {e}"),
-        },
+        Action::ShowSettings => {
+            let summary = match client.call(proto::SettingsGet {}).await {
+                Ok(page) => crate::app::settings_summary(&page),
+                Err(e) => format!("settings: {e}"),
+            };
+            // The Settings sections drawn as views (Skills, ADR 0042) are
+            // the global host's: open it in the Panels tab.
+            match client.call(proto::SessionGlobal {}).await {
+                Ok(global) => {
+                    let id = global.session_id;
+                    app.global = Some(id.clone());
+                    open_now(c, app, &id, &tx);
+                    app.switch_to(&id);
+                    app.tab = crate::app::Tab::Panels;
+                    app.panel_sel = 0;
+                    app.status = format!("{summary} · Panels: Settings sections (Skills)");
+                }
+                Err(_) => app.status = summary,
+            }
+        }
         Action::OpenMain => match client.call(proto::SessionMain { profile: None }).await {
             Ok(main) => {
                 let id = main.session_id;

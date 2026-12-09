@@ -42,7 +42,7 @@ pub fn lines(app: &App, width: u16) -> Vec<Line<'static>> {
             width,
             selected: Some(app.panel_sel),
             view: &key,
-            values: None,
+            values: Some(&app.panel_values),
             terminal: Some(&terminal),
             local: Some(&app.panel_local),
         };

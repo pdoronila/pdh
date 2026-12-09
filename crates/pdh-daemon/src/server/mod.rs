@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use conn::Connection;
 pub use sessions::{DaemonConfig, Running, Sessions, read_events};
+pub(crate) use settings_page::default_profile_path;
 
 use crate::DaemonError;
 

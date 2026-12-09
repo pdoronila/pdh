@@ -50,21 +50,6 @@ impl Sessions {
         UserSettings::load(&self.config.home)
     }
 
-    /// The default profile's file: Settings' choice, else `coding`.
-    fn default_profile_path(&self, s: &UserSettings) -> Option<PathBuf> {
-        let home = &self.config.home;
-        let mut name = s.default_profile.clone().unwrap_or_else(|| "coding".into());
-        if let Some((to, _)) = crate::profile::alias(&name) {
-            name = to.into();
-        }
-        crate::profile::locate(&name, home).ok().or_else(|| {
-            crate::profile::list(home, None)
-                .into_iter()
-                .find(|p| p.name == name)
-                .map(|p| p.path)
-        })
-    }
-
     /// A key's value from the keychain, else the daemon's env (for tests
     /// and the Test button; never sent to a client).
     pub(crate) fn key(&self, name: &str) -> Option<String> {
@@ -117,7 +102,7 @@ impl Sessions {
                         "stored": stored.contains(*env) || self.key(env).is_some() })
             })
             .collect();
-        let profile = self.default_profile_path(&s);
+        let profile = default_profile_path(home, &s);
         let plugins = match &profile {
             Some(p) => plugins_of(p, home, &s),
             None => Vec::new(),
@@ -140,7 +125,6 @@ impl Sessions {
             "budgets": s.budgets(),
             "models": s.models,
             "context_limits": s.context_limits,
-            "skills": skills_of(profile.as_deref(), home, &s),
             // plugins/compactor MAX_CONTEXT_TOKENS
             "context_limit_default": 512_000,
             "codemax": s.codemax.page(),
@@ -247,12 +231,6 @@ impl Sessions {
             }
             if let Some(p) = aws.get("profile") {
                 s.aws.profile = text(p);
-            }
-        }
-        // Settings → Skills (ADR 0035): `{name: true | false}`.
-        if let Some(skills) = general.get("skills").and_then(Value::as_object) {
-            for (name, on) in skills {
-                s.skills.set(name, on.as_bool() == Some(true));
             }
         }
         if let Some(limits) = general.get("context_limits") {
@@ -571,33 +549,18 @@ pub fn picked(
     out
 }
 
-/// The default profile's slots, with the ones switched off in Settings.
-/// Settings → Skills (ADR 0035): every skill new sessions can see, whether
-/// the index lists it, and what the index costs listed and in full.
-fn skills_of(profile: Option<&Path>, home: &Path, s: &UserSettings) -> Value {
-    let profile_dirs: Vec<PathBuf> = profile
-        .and_then(|p| crate::profile::compose(p, home, &[]).ok())
-        .and_then(|c| c.profile.plugins.into_iter().find(|e| e.slot == "skills"))
-        .map(|e| e.dirs)
-        .unwrap_or_default();
-    let user_home = std::env::var_os("HOME").map(PathBuf::from);
-    let found = crate::skills::found(&profile_dirs, user_home.as_deref());
-    let mut listed = 0;
-    let mut all = 0;
-    let rows: Vec<Value> = found
-        .iter()
-        .map(|f| {
-            let on = f.builtin || s.skills.allow.contains(&f.name);
-            let tokens = f.tokens();
-            all += tokens;
-            if on {
-                listed += tokens;
-            }
-            json!({ "name": f.name, "description": f.description, "folder": f.folder,
-                    "builtin": f.builtin, "on": on, "tokens": tokens })
-        })
-        .collect();
-    json!({ "skills": rows, "listed_tokens": listed, "all_tokens": all })
+/// The default profile's file: Settings' choice, else `coding`.
+pub(crate) fn default_profile_path(home: &Path, s: &UserSettings) -> Option<PathBuf> {
+    let mut name = s.default_profile.clone().unwrap_or_else(|| "coding".into());
+    if let Some((to, _)) = crate::profile::alias(&name) {
+        name = to.into();
+    }
+    crate::profile::locate(&name, home).ok().or_else(|| {
+        crate::profile::list(home, None)
+            .into_iter()
+            .find(|p| p.name == name)
+            .map(|p| p.path)
+    })
 }
 
 fn plugins_of(profile: &Path, home: &Path, s: &UserSettings) -> Vec<Value> {
