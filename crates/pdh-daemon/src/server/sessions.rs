@@ -938,16 +938,10 @@ fn watch_auto_merge(r: &Arc<Running>, home: PathBuf) {
                 tracing::warn!(%error, "logging an automation's merge approval");
                 continue;
             }
-            // The pending approval is recorded by another subscriber: it may
-            // not be there yet.
-            let mut tries = 0;
-            while let Err(error) = running.session.respond(call_id, true) {
-                tries += 1;
-                if tries > 20 {
-                    tracing::warn!(%error, call_id, "approving an automation's merge");
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            // `respond` waits for the request to be recorded (another
+            // subscriber records it).
+            if let Err(error) = running.session.respond(call_id, true).await {
+                tracing::warn!(%error, call_id, "approving an automation's merge");
             }
         }
     });

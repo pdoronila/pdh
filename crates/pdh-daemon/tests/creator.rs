@@ -229,7 +229,9 @@ fn approver(session: &Arc<Session>, answer: bool) -> tokio::task::JoinHandle<()>
     tokio::spawn(async move {
         loop {
             for e in s.pending_approvals() {
-                let _ = s.respond(e.payload["call_id"].as_str().unwrap_or_default(), answer);
+                let _ = s
+                    .respond(e.payload["call_id"].as_str().unwrap_or_default(), answer)
+                    .await;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

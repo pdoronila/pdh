@@ -203,6 +203,7 @@ async fn an_ask_pauses_the_script_and_an_approval_resumes_it() {
     );
     rig.session
         .respond(ask.payload["call_id"].as_str().unwrap(), true)
+        .await
         .unwrap();
     let out = done(turn).await;
     assert_eq!(out["text"], "done");
@@ -248,9 +249,9 @@ async fn a_deny_is_caught_and_deny_and_stop_ends_the_script() {
         let ask = rig.pending(1).await.remove(0);
         let id = ask.payload["call_id"].as_str().unwrap();
         if stop {
-            rig.session.respond_and_stop(id).unwrap();
+            rig.session.respond_and_stop(id).await.unwrap();
         } else {
-            rig.session.respond(id, false).unwrap();
+            rig.session.respond(id, false).await.unwrap();
         }
         done(turn).await;
         let events = rig.finish().await;
@@ -287,7 +288,7 @@ async fn cancelling_the_turn_closes_every_nested_call() {
         .find(|e| e.payload["input"]["cmd"] == "sleep 10")
         .unwrap();
     let sleep_id = sleep.payload["call_id"].as_str().unwrap().to_owned();
-    rig.session.respond(&sleep_id, true).unwrap();
+    rig.session.respond(&sleep_id, true).await.unwrap();
     // Wait until the approved call is running.
     tokio::time::timeout(Duration::from_secs(30), async {
         while find(&rig.events(), "tool.call.started", &sleep_id).is_none() {

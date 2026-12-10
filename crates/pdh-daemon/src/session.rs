@@ -571,6 +571,7 @@ impl Session {
     pub fn pending_approvals(&self) -> Vec<pdh_kernel::Event> {
         let mut pending: Vec<_> = self
             .pending
+            .map
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
@@ -581,17 +582,20 @@ impl Session {
     }
 
     /// Answers a pending approval (recorded as `tool.call.approval.resolved`,
-    /// caused by the request). Fails if `call_id` is not waiting.
-    pub fn respond(&self, call_id: &str, approved: bool) -> Result<u64, DaemonError> {
-        self.resolve(call_id, json!({ "call_id": call_id, "approved": approved }))
+    /// caused by the request). A request a client already saw may not be
+    /// recorded yet (another subscriber records it): this waits up to
+    /// [`APPROVAL_CATCH_UP`] for it, then fails if `call_id` is not waiting.
+    pub async fn respond(&self, call_id: &str, approved: bool) -> Result<u64, DaemonError> {
+        let answer = json!({ "call_id": call_id, "approved": approved });
+        self.resolve_waiting(call_id, answer).await
     }
 
     /// Denies a pending approval and stops: `{approved: false, stop: true}`.
     /// A call made by a `code.run` script ends the script (ADR 0030); any
     /// other call is denied as by [`Session::respond`].
-    pub fn respond_and_stop(&self, call_id: &str) -> Result<u64, DaemonError> {
+    pub async fn respond_and_stop(&self, call_id: &str) -> Result<u64, DaemonError> {
         let answer = json!({ "call_id": call_id, "approved": false, "stop": true });
-        self.resolve(call_id, answer)
+        self.resolve_waiting(call_id, answer).await
     }
 
     /// Refuses a pending approval nobody needs any more (a paused turn's
@@ -606,20 +610,32 @@ impl Session {
     /// session's open question: the bus never saw it in this process).
     pub fn restore_pending(&self, request: pdh_kernel::Event) {
         if let Some(call_id) = request.payload["call_id"].as_str().map(str::to_owned) {
-            self.pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(call_id, request);
+            self.pending.insert(call_id, request);
         }
     }
 
     fn resolve(&self, call_id: &str, answer: Value) -> Result<u64, DaemonError> {
         let request = self
             .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(call_id)
+            .take(call_id)
             .ok_or_else(|| DaemonError::NotReady(format!("no approval pending for {call_id}")))?;
+        self.emit_resolved(answer, &request)
+    }
+
+    async fn resolve_waiting(&self, call_id: &str, answer: Value) -> Result<u64, DaemonError> {
+        let request = self
+            .pending
+            .take_waiting(call_id, APPROVAL_CATCH_UP)
+            .await
+            .ok_or_else(|| DaemonError::NotReady(format!("no approval pending for {call_id}")))?;
+        self.emit_resolved(answer, &request)
+    }
+
+    fn emit_resolved(
+        &self,
+        answer: Value,
+        request: &pdh_kernel::Event,
+    ) -> Result<u64, DaemonError> {
         Ok(self
             .inner
             .kernel
@@ -1135,8 +1151,59 @@ fn driver(slot: Arc<Mutex<Option<Context>>>) -> Arc<dyn Plugin> {
     Arc::new(Driver(manifest, slot))
 }
 
+/// How long an answer waits for its request to be recorded: the tracker
+/// and a client's connection subscribe to the bus separately, so a quick
+/// client can answer before the tracker has taken the request in.
+const APPROVAL_CATCH_UP: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Approval requests waiting for an answer, by call id.
-type Pending = Arc<Mutex<BTreeMap<String, pdh_kernel::Event>>>;
+#[derive(Default)]
+struct PendingApprovals {
+    map: Mutex<BTreeMap<String, pdh_kernel::Event>>,
+    /// Woken each time a request is recorded.
+    added: tokio::sync::Notify,
+}
+
+type Pending = Arc<PendingApprovals>;
+
+impl PendingApprovals {
+    fn insert(&self, call_id: String, request: pdh_kernel::Event) {
+        self.map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(call_id, request);
+        self.added.notify_waiters();
+    }
+
+    fn take(&self, call_id: &str) -> Option<pdh_kernel::Event> {
+        self.map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(call_id)
+    }
+
+    /// Takes `call_id`'s request, waiting up to `wait` for it to be
+    /// recorded.
+    async fn take_waiting(
+        &self,
+        call_id: &str,
+        wait: std::time::Duration,
+    ) -> Option<pdh_kernel::Event> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            // Registered before looking, so an insert in between still wakes us.
+            let added = self.added.notified();
+            tokio::pin!(added);
+            added.as_mut().enable();
+            if let Some(request) = self.take(call_id) {
+                return Some(request);
+            }
+            if tokio::time::timeout_at(deadline, added).await.is_err() {
+                return self.take(call_id);
+            }
+        }
+    }
+}
 
 /// Keeps [`Pending`] in step with the bus: a request is added, and removed
 /// when it is resolved or its call finishes another way (cancelled, reload).
@@ -1150,13 +1217,12 @@ fn track_approvals(
             let Some(call_id) = event.payload["call_id"].as_str().map(str::to_owned) else {
                 continue;
             };
-            let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
             match event.topic.as_str() {
                 "tool.call.approval.requested" => {
                     pending.insert(call_id, (*event).clone());
                 }
                 "tool.call.approval.resolved" | "tool.call.finished" => {
-                    pending.remove(&call_id);
+                    pending.take(&call_id);
                 }
                 _ => {}
             }
@@ -1484,5 +1550,41 @@ mod selected_model_tests {
             super::selected_model(&log),
             Some(("anthropic".to_owned(), Some("haiku".to_owned())))
         );
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// A client sees an approval request on its own subscription and can
+    /// answer before the tracker has recorded it: the answer waits for it.
+    /// (A current-thread runtime: the tracker runs only when the test awaits.)
+    #[tokio::test]
+    async fn an_answer_waits_for_its_request_to_be_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = pdh_kernel::KernelBuilder::new(dir.path().join("session.jsonl"))
+            .start()
+            .unwrap();
+        let pending: Pending = Arc::default();
+        let tracker = tokio::spawn(track_approvals(kernel.clone(), Arc::clone(&pending)).unwrap());
+        let seq = kernel
+            .emit("tool.call.approval.requested", json!({ "call_id": "c1" }))
+            .unwrap();
+        // The tracker hasn't run yet: looking straight away misses it.
+        assert!(pending.take("c1").is_none());
+        let request = pending
+            .take_waiting("c1", std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(request.seq, seq);
+        // An id nobody asked for is given up on after the wait.
+        let started = std::time::Instant::now();
+        let wait = std::time::Duration::from_millis(50);
+        assert!(pending.take_waiting("nope", wait).await.is_none());
+        assert!(started.elapsed() >= wait);
+        tracker.abort();
     }
 }

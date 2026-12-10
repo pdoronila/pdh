@@ -332,9 +332,9 @@ impl Connection {
                 let running = s.running(&req.session_id).await?;
                 let session = &running.session;
                 let seq = if req.stop {
-                    session.respond_and_stop(&req.call_id)
+                    session.respond_and_stop(&req.call_id).await
                 } else {
-                    session.respond(&req.call_id, req.approved)
+                    session.respond(&req.call_id, req.approved).await
                 }
                 .map_err(failed)?;
                 serde_json::json!({ "seq": seq })
