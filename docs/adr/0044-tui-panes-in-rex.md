@@ -1,6 +1,6 @@
 # 0044. The TUI as Rex panes: one view per pane, the daemon as the bus
 
-- Status: accepted, 2026-12-11; phase A built
+- Status: accepted, 2026-12-11; phases A and B built
 - Builds on: 0014 (regions, "commands describe; clients act"), 0034 (GUI
   layout), 0037 (centre pages), 0038 (global host), 0042 (view trees,
   `open` actions, `pdh_client::view_text`)
@@ -321,8 +321,8 @@ change gets its own ADR.
   lists the ones the session has.
 - `view_model::view_id` and `find_view` (pdh-client) define view ids for
   both the panes and `pdh views`.
-- OSC 7501 (`clients/tui/src/rex_osc.rs`): the whole TUI reports; panes
-  don't yet (the chat pane will, phase B). The mapping is decision 5's
+- OSC 7501 (`clients/tui/src/rex_osc.rs`): the whole TUI reports; view
+  and log panes don't. The mapping is decision 5's
   table, with two readings of it: `kind=auth` is a failed turn whose
   error names a key or a login (401, "not logged in", "API key"), since
   nothing else says so; `done` is a turn that ended while the terminal
@@ -332,7 +332,35 @@ change gets its own ADR.
   `main.rs`). `pdh views` with no session takes the newest one in
   `session.list` rather than `pdh log`'s newest folder, which can be the
   global host; naming the global host by id gives its views as global.
-  `--group` waits for phase B.
+  `--group` came in phase B.
+
+### Phase B
+
+- Protocol: `ui.group.join`, `ui.group.select`, `ui.group.get` → `UiGroup
+  {session_id?}`, notice `ui.group.selected {group, session_id}`. The
+  daemon's hub (`crates/pdh-daemon/src/ui_group.rs`, like the capture
+  hub) keeps groups by name with their members' outbound channels;
+  `select` may come from a connection that never joined (a script), and
+  such a group lasts until a member joins and the last one leaves.
+- `--pane sidebar` (the sessions list and the agents; Enter picks) and
+  `--pane chat` (transcript, approvals, composer; Tab moves between the
+  two; no session list or other tabs). `--group <g>` goes with any pane,
+  not with `--session` (a pin). The sidebar and the chat announce a
+  session they choose that the group hasn't heard of (`App::to_announce`),
+  so a notice never echoes back; view and log panes only follow; global
+  and pinned panes stay put. A pane joins again on every reconnect and
+  takes the group's session.
+- Who does what: the whole TUI and the sidebar open every live session
+  and send desktop notifications; the chat and the whole TUI take turns,
+  answer approvals and cancel. Status scopes (`rex_osc::Scope`): whole
+  TUI all records, chat the root only, sidebar the children only (every
+  busy session, the shown one included), view and log none.
+- `pdh ui group select <g> <session>` (a prefix resolves as for `pdh
+  log`; an ambiguous one is refused) and `pdh ui group show <g>`;
+  `pdh views --group <g>` lists the group's session's views.
+- Checked in Rex: a sidebar, a chat and a log pane in one group follow
+  `pdh ui group select` and the sidebar's Enter; the chat's
+  `program_status` moves with it.
 
 ## Consequences
 

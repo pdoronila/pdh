@@ -102,6 +102,10 @@ pub enum Pane {
     View { id: String, global: bool },
     /// The session's events (the Log tab).
     Log,
+    /// Main, the sessions and the agents: picks the group's session.
+    Sidebar,
+    /// The session's transcript, approvals and composer.
+    Chat,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -449,6 +453,12 @@ pub struct App {
     /// `--session`: the session a pane shows (id or unique prefix/suffix),
     /// resolved against the session list.
     pub pin: Option<String>,
+    /// `--group`: the client group a pane follows (ADR 0044, decision 3).
+    pub group: Option<String>,
+    /// The session the group last heard of (from joining, a
+    /// `ui.group.selected`, or this pane's own `ui.group.select`): a
+    /// different `current` is announced, this one is not.
+    pub announced: Option<String>,
     ctrl_c: Option<Instant>,
 }
 
@@ -507,6 +517,8 @@ impl App {
             attach_retry_at: BTreeMap::new(),
             pane: None,
             pin: None,
+            group: None,
+            announced: None,
             ctrl_c: None,
         }
     }
@@ -1158,6 +1170,42 @@ impl App {
         }
     }
 
+    /// Whether this TUI opens every live session (the whole TUI and the
+    /// sidebar, which show them all), or only its own.
+    pub fn attaches_all(&self) -> bool {
+        matches!(self.pane, None | Some(Pane::Sidebar))
+    }
+
+    /// Whether this TUI takes turns, answers approvals and cancels turns:
+    /// the whole TUI and the chat pane.
+    pub fn takes_turns(&self) -> bool {
+        matches!(self.pane, None | Some(Pane::Chat))
+    }
+
+    /// Whether the group's choice moves this pane: not when `--session`
+    /// pins it or it shows the global host.
+    pub fn follows_group(&self) -> bool {
+        self.group.is_some() && self.pin.is_none() && !self.pane_global()
+    }
+
+    /// The session to tell the group about, when this pane chose one it
+    /// hasn't heard of: only the sidebar and the chat choose.
+    pub fn to_announce(&self) -> Option<String> {
+        if !self.follows_group() || !matches!(self.pane, Some(Pane::Sidebar | Pane::Chat)) {
+            return None;
+        }
+        let cur = self.current.clone()?;
+        (self.announced.as_deref() != Some(cur.as_str())).then_some(cur)
+    }
+
+    /// The group chose `session`.
+    pub fn group_selected(&mut self, session: &str) {
+        self.announced = Some(session.to_owned());
+        if self.follows_group() {
+            self.switch_to(session);
+        }
+    }
+
     /// Whether this is a pane of the global host's views.
     pub fn pane_global(&self) -> bool {
         matches!(&self.pane, Some(Pane::View { global: true, .. }))
@@ -1487,12 +1535,30 @@ impl App {
             return self.modal_key(key);
         }
         if let Some(pane) = &self.pane {
-            // A pane takes no turns and answers no approvals: those are the
-            // chat's (ADR 0044).
-            return match pane {
-                Pane::View { .. } => self.panels_key(key),
-                Pane::Log => self.log_key(key),
-            };
+            // Only the chat takes turns and answers approvals (ADR 0044).
+            match pane {
+                Pane::View { .. } => return self.panels_key(key),
+                Pane::Log => return self.log_key(key),
+                Pane::Sidebar => {
+                    let out = self.sessions_key(key);
+                    self.focus = Focus::Sessions;
+                    return out;
+                }
+                Pane::Chat => {
+                    // The transcript and the composer; no session list and
+                    // no other tabs.
+                    if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+                        self.focus = match self.focus {
+                            Focus::Composer => Focus::Main,
+                            _ => Focus::Composer,
+                        };
+                        return Vec::new();
+                    }
+                    if key.code == KeyCode::Char('t') && ctrl {
+                        return Vec::new();
+                    }
+                }
+            }
         }
         if let Some((session, approval)) =
             self.approval_in().map(|(s, a)| (s.to_owned(), a.clone()))
@@ -1598,8 +1664,8 @@ impl App {
             &self.current,
             self.transcript().is_some_and(Transcript::running),
         ) {
-            // A pane cancels nothing: the turn is the chat's.
-            (Some(id), true) if self.pane.is_none() => {
+            // Only the chat (or the whole TUI) cancels: the turn is its.
+            (Some(id), true) if self.takes_turns() => {
                 self.status = "cancelling the turn (Ctrl-C again to quit)".into();
                 vec![Action::Cancel(id.clone())]
             }

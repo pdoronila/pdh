@@ -115,6 +115,7 @@ impl Connection {
         }
         self.closed.cancel();
         crate::capture::hub().serve(self.id, self.out.clone(), false);
+        crate::ui_group::hub().leave_all(self.id);
         for (_, task) in self
             .attached
             .lock()
@@ -176,6 +177,13 @@ impl Connection {
             }
             Call::DaemonInfo(_) => to_value(s.info().await),
             Call::SpendSummary(_) => to_value(s.spend_summary().await.map_err(failed)?),
+            Call::UiGroupJoin(req) => {
+                to_value(crate::ui_group::hub().join(&req.group, self.id, self.out.clone()))
+            }
+            Call::UiGroupSelect(req) => {
+                to_value(crate::ui_group::hub().select(&req.group, &req.session_id))
+            }
+            Call::UiGroupGet(req) => to_value(crate::ui_group::hub().get(&req.group)),
             Call::UiCaptureServe(req) => {
                 crate::capture::hub().serve(self.id, self.out.clone(), req.on);
                 Value::Bool(true)

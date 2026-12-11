@@ -33,7 +33,8 @@ const USAGE: &str = "usage:
   pdh upgrade --from <worktree> [--repo <dir>] [--skip-tests] [--yes]   (build, test, gate, hand the daemon over)
   pdh main new [--yes]        (a fresh main session; the current one is archived with a handoff)
   pdh sessions [--all] [--json]   (top-level sessions; --all adds subagents)
-  pdh views [<session>] [--global] [--json]   (a session's views, default `last`; --global: the global host's, too or alone)
+  pdh views [<session> | --group <g>] [--global] [--json]   (a session's views, default `last`; --global: the global host's, too or alone)
+  pdh ui group select <group> <session> | show <group> [--json]   (the session a group of TUI panes follows)
   pdh ui preview <plugin dir | name> [--view <v>] [--events <file>] [--steps <file>] [--state <json>] [--width <n>] [--png <out.png>] [--json]";
 
 const LOG_USAGE: &str = "usage (<session>, anywhere among the arguments, is a session dir, an id or unique id prefix under $PDH_HOME/sessions, or `last`, the default):
@@ -314,29 +315,100 @@ async fn sessions_cmd(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `pdh ui group select <group> <session>` and `pdh ui group show <group>
+/// [--json]` (ADR 0044): steer or read a client group.
+async fn ui_group(args: &[String]) -> Result<()> {
+    use pdh_client::pdh_protocol as proto;
+    const USAGE: &str =
+        "usage: pdh ui group select <group> <session> | pdh ui group show <group> [--json]";
+    let json = args.iter().any(|a| a == "--json");
+    let words: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--json")
+        .collect();
+    let client = connect("pdh-ui-group").await?;
+    match words.as_slice() {
+        ["select", group, session] => {
+            // Resolve a prefix the way `pdh log` does, so scripts can pass
+            // a short id; an unknown one is refused, not stored.
+            let id = session_id_of(session)?;
+            let g = client
+                .call(proto::UiGroupSelect {
+                    group: (*group).to_owned(),
+                    session_id: id,
+                })
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string(&g)?);
+            }
+        }
+        ["show", group] => {
+            let g = client
+                .call(proto::UiGroupGet {
+                    group: (*group).to_owned(),
+                })
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string(&g)?);
+            } else {
+                println!("{}", g.session_id.as_deref().unwrap_or("(none)"));
+            }
+        }
+        _ => bail!(USAGE),
+    }
+    Ok(())
+}
+
+/// A session id from an id, a unique prefix or a session folder.
+fn session_id_of(arg: &str) -> Result<String> {
+    let log = logcli::resolve_session(arg, &pdh_home())?;
+    log.parent()
+        .and_then(|d| d.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .context("a session folder")
+}
+
 /// `pdh views [<session>] [--global] [--json]` (ADR 0044): read from the
 /// log (`log.read` compact), so nothing attaches.
 async fn views_cmd(args: &[String]) -> Result<()> {
     use pdh_client::pdh_protocol as proto;
     use pdh_daemon::listcli;
-    const USAGE: &str = "usage: pdh views [<session>] [--global] [--json]";
+    const USAGE: &str = "usage: pdh views [<session> | --group <g>] [--global] [--json]";
     let (mut global, mut json, mut session) = (false, false, None);
-    for arg in args {
+    let mut group = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
         match arg.as_str() {
             "--global" => global = true,
             "--json" => json = true,
+            "--group" => group = Some(it.next().context(USAGE)?.clone()),
             other if other.starts_with('-') => bail!("unknown argument {other}; {USAGE}"),
             other if session.is_none() => session = Some(other.to_owned()),
             other => bail!("one session only (got {other}); {USAGE}"),
         }
     }
+    let client = connect("pdh-views").await?;
+    if group.is_some() && session.is_some() {
+        bail!("a session or --group, not both; {USAGE}");
+    }
+    // --group: its session, if it has one (else none, as with --global
+    // alone).
+    let session = match group {
+        Some(group) => client
+            .call(proto::UiGroupGet { group })
+            .await?
+            .session_id
+            .or(session),
+        None => session,
+    };
+    let grouped = args.iter().any(|a| a == "--group");
     // A session: the one named, or `last` unless --global stands alone.
-    let session = match (session, global) {
+    let session = match (session, global || grouped) {
         (Some(s), _) => Some(s),
         (None, false) => Some("last".to_owned()),
         (None, true) => None,
     };
-    let client = connect("pdh-views").await?;
     async fn read(client: &pdh_client::Client, id: &str) -> Result<pdh_client::Transcript> {
         let mut events = Vec::new();
         let mut from_seq = 0;
@@ -370,11 +442,7 @@ async fn views_cmd(args: &[String]) -> Result<()> {
                 .map(|s| s.session_id.clone())
                 .context("no sessions")?
         } else {
-            let log = logcli::resolve_session(&arg, &pdh_home())?;
-            log.parent()
-                .and_then(|d| d.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .context("a session folder")?
+            session_id_of(&arg)?
         };
         // The global host named by id is still the global host: its views
         // open with --global.
@@ -1662,10 +1730,15 @@ async fn auth(args: &[String]) -> Result<()> {
 /// so it needs no daemon.
 const UI_USAGE: &str = "usage: pdh ui preview <plugin dir | name> [--view <v>] [--events <file>] [--steps <file>] [--state <json>] [--width <n>] [--png <out.png>] [--json]
   A UI plugin's views (ADR 0042): lint problems and a text render; --steps runs scripted input
-  ([{\"click\": \"id\"}, {\"type\": {\"id\", \"text\"}}, …]); --png asks an attached GUI for an image.";
+  ([{\"click\": \"id\"}, {\"type\": {\"id\", \"text\"}}, …]); --png asks an attached GUI for an image.
+usage: pdh ui group select <group> <session> | pdh ui group show <group> [--json]
+  A client group's session (ADR 0044): the TUI panes started with --group <group> follow it.";
 
 /// `pdh ui preview`: a UI plugin's views, linted and drawn as text.
 async fn ui(args: &[String]) -> Result<()> {
+    if args.first().map(String::as_str) == Some("group") {
+        return ui_group(&args[1..]).await;
+    }
     if args.first().map(String::as_str) != Some("preview") {
         bail!(UI_USAGE);
     }

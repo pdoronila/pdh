@@ -332,6 +332,12 @@ pub enum Call {
     UiCaptureDone(UiCaptureDone),
     #[serde(rename = "ui.capture.request")]
     UiCaptureRequest(UiCaptureRequest),
+    #[serde(rename = "ui.group.join")]
+    UiGroupJoin(UiGroupJoin),
+    #[serde(rename = "ui.group.select")]
+    UiGroupSelect(UiGroupSelect),
+    #[serde(rename = "ui.group.get")]
+    UiGroupGet(UiGroupGet),
 }
 
 impl Call {
@@ -403,6 +409,9 @@ impl Call {
             Call::UiCaptureServe(_) => UiCaptureServe::NAME,
             Call::UiCaptureDone(_) => UiCaptureDone::NAME,
             Call::UiCaptureRequest(_) => UiCaptureRequest::NAME,
+            Call::UiGroupJoin(_) => UiGroupJoin::NAME,
+            Call::UiGroupSelect(_) => UiGroupSelect::NAME,
+            Call::UiGroupGet(_) => UiGroupGet::NAME,
         }
     }
 }
@@ -1534,6 +1543,41 @@ pub struct TerminalList {
 }
 method!(TerminalList, TerminalList, "terminal.list", Value);
 
+/// Joins a client group (ADR 0044): the panes of one layout, which follow
+/// one session. Created on the first join; it ends when its last member
+/// disconnects. Nothing is persisted or logged. A connection may join
+/// several groups.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiGroupJoin {
+    pub group: String,
+}
+
+/// A group's state: its session, if one was chosen.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UiGroup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionRef>,
+}
+method!(UiGroupJoin, UiGroupJoin, "ui.group.join", UiGroup);
+
+/// Chooses a group's session; every member gets `ui.group.selected`. The
+/// caller need not be a member (a script steering a layout). A group no
+/// one has joined is created and kept until the daemon stops or a member
+/// joins and leaves.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiGroupSelect {
+    pub group: String,
+    pub session_id: SessionRef,
+}
+method!(UiGroupSelect, UiGroupSelect, "ui.group.select", UiGroup);
+
+/// A group's session, without joining it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiGroupGet {
+    pub group: String,
+}
+method!(UiGroupGet, UiGroupGet, "ui.group.get", UiGroup);
+
 /// A client offers to capture views as images (ADR 0042, previews layer
 /// 3): while `on`, the daemon sends it `ui.capture` notices.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1655,6 +1699,13 @@ pub enum Notice {
     /// asked with `ui.capture.serve` (ADR 0042).
     #[serde(rename = "ui.capture")]
     UiCapture { request_id: String, request: Value },
+    /// A client group's session changed (ADR 0044): sent to every member,
+    /// the one that chose it included.
+    #[serde(rename = "ui.group.selected")]
+    UiGroupSelected {
+        group: String,
+        session_id: SessionRef,
+    },
     /// The client fell behind; the daemon closes the connection after this.
     /// Reconnect and attach with `from_seq = last_seq + 1`.
     #[serde(rename = "lagged")]

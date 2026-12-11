@@ -57,6 +57,11 @@ pub fn draw(f: &mut Frame, app: &App) {
 /// `--pane` (ADR 0044): one view or the log, full-screen, over one status
 /// line. No composer, no session list, no approval prompts.
 fn draw_pane(f: &mut Frame, app: &App, pane: &Pane) {
+    match pane {
+        Pane::Sidebar => return draw_sidebar(f, app),
+        Pane::Chat => return draw_chat(f, app),
+        Pane::View { .. } | Pane::Log => {}
+    }
     let area = f.area();
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -72,7 +77,7 @@ fn draw_pane(f: &mut Frame, app: &App, pane: &Pane) {
     };
     let what = match pane {
         Pane::View { id, .. } => id.clone(),
-        Pane::Log => "log".into(),
+        _ => "log".into(),
     };
     let outer = block(&format!("{what} · {session}"), true);
     let body = outer.inner(rows[0]);
@@ -91,7 +96,7 @@ fn draw_pane(f: &mut Frame, app: &App, pane: &Pane) {
             let lines = crate::panels::lines(app, body.width);
             f.render_widget(Paragraph::new(Text::from(lines)), body);
         }
-        (Pane::Log, Some(_)) => log(f, app, body),
+        (_, Some(_)) => log(f, app, body),
     }
     let conn = if app.connected {
         Span::styled(" ● ", Style::new().fg(Color::Green))
@@ -100,7 +105,7 @@ fn draw_pane(f: &mut Frame, app: &App, pane: &Pane) {
     };
     let keys = match pane {
         Pane::View { .. } => " ↑↓ select · Enter run · Ctrl-Q quit ",
-        Pane::Log => " ↑↓ move · / filter · Ctrl-Q quit ",
+        _ => " ↑↓ move · / filter · Ctrl-Q quit ",
     };
     f.render_widget(
         Paragraph::new(Line::from(vec![
@@ -113,6 +118,88 @@ fn draw_pane(f: &mut Frame, app: &App, pane: &Pane) {
     if let Some(modal) = &app.modal {
         draw_modal(f, app, modal, area);
     }
+}
+
+/// `--pane sidebar` (ADR 0044): the sessions and the agents; Enter picks
+/// the group's session.
+fn draw_sidebar(f: &mut Frame, app: &App) {
+    let area = f.area();
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(area);
+    let agent_rows =
+        pdh_client::agents::agents(&app.sessions, &app.transcripts, chrono::Utc::now());
+    let agents_height = (agent_rows.len() as u16 * 2 + 2).clamp(3, rows[0].height / 2);
+    let side = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(6), Constraint::Length(agents_height)])
+        .split(rows[0]);
+    sessions(f, app, side[0]);
+    agents(f, app, &agent_rows, side[1]);
+    pane_status(f, app, rows[1], " ↑↓ · Enter open · n new · Ctrl-Q quit ");
+    if let Some(modal) = &app.modal {
+        draw_modal(f, app, modal, area);
+    }
+}
+
+/// `--pane chat` (ADR 0044): the transcript, approvals and the composer.
+fn draw_chat(f: &mut Frame, app: &App) {
+    let area = f.area();
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(5),
+            Constraint::Length(composer_height(app)),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    let outer = block(
+        &app.current
+            .as_deref()
+            .map(|id| app.title_of(id))
+            .unwrap_or_else(|| "PDH".into()),
+        app.focus == Focus::Main,
+    );
+    let body = outer.inner(rows[0]);
+    f.render_widget(outer, rows[0]);
+    match app.transcript() {
+        Some(t) => transcript(f, app, t, body),
+        None => f.render_widget(
+            Paragraph::new(if app.connected {
+                "No session yet: pick one in the sidebar, or Ctrl-N."
+            } else {
+                "Connecting to the daemon…"
+            })
+            .style(DIM),
+            body,
+        ),
+    }
+    composer(f, app, rows[1]);
+    status(f, app, rows[2]);
+    if let Some(modal) = &app.modal {
+        draw_modal(f, app, modal, area);
+    } else if let Some((session, approval)) = app.approval_in() {
+        let from = (app.current.as_deref() != Some(session)).then(|| app.title_of(session));
+        approval_modal(f, approval, from.as_deref(), area);
+    }
+}
+
+/// A pane's one-line status: the connection, the message, its keys.
+fn pane_status(f: &mut Frame, app: &App, area: Rect, keys: &'static str) {
+    let conn = if app.connected {
+        Span::styled(" ● ", Style::new().fg(Color::Green))
+    } else {
+        Span::styled(" ○ ", Style::new().fg(Color::Red))
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            conn,
+            Span::styled(app.status.clone(), Style::new().fg(Color::Yellow)),
+            Span::styled(keys, DIM),
+        ])),
+        area,
+    );
 }
 
 fn block(title: &str, focused: bool) -> Block<'static> {

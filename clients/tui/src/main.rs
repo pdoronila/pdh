@@ -36,10 +36,13 @@ use ratatui::DefaultTerminal;
 
 use crate::app::{Action, App, Pane, Tab};
 
-const USAGE: &str = "usage: pdh tui [--pane view <id> [--global] | --pane log] [--session <id>] [--home <dir>] [--no-status]
+const USAGE: &str = "usage: pdh tui [--pane sidebar|chat|log | --pane view <id> [--global]] [--group <g> | --session <id>] [--home <dir>] [--no-status]
+  --pane sidebar     the sessions and agents; Enter picks the group's session
+  --pane chat        the session's transcript, approvals and composer
   --pane view <id>   one view full-screen: <plugin>/<view>, a plugin or a view name (`pdh views`)
   --global           the view is the daemon's global host's (tasks, pipelines, automations, settings)
   --pane log         the session's events
+  --group <g>        follow (and, sidebar and chat, choose) one session with the other panes of group <g>
   --session <id>     the session a pane shows (id, or a unique prefix or suffix); default: the first live one
   --home <dir>       instead of $PDH_HOME
   --no-status        don't report status to the terminal (OSC 7501)";
@@ -49,6 +52,7 @@ const USAGE: &str = "usage: pdh tui [--pane view <id> [--global] | --pane log] [
 struct Opts {
     pane: Option<Pane>,
     session: Option<String>,
+    group: Option<String>,
     home: Option<PathBuf>,
     no_status: bool,
 }
@@ -71,11 +75,16 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
                         global: false,
                     },
                     "log" => Pane::Log,
-                    other => return Err(format!("unknown pane `{other}` (view, log)")),
+                    "sidebar" => Pane::Sidebar,
+                    "chat" => Pane::Chat,
+                    other => {
+                        return Err(format!("unknown pane `{other}` (sidebar, chat, view, log)"));
+                    }
                 })
             }
             "--global" => global = true,
             "--session" => opts.session = Some(value(&mut it, "--session")?),
+            "--group" => opts.group = Some(value(&mut it, "--group")?),
             "--home" => opts.home = Some(PathBuf::from(value(&mut it, "--home")?)),
             "--no-status" => opts.no_status = true,
             "-h" | "--help" => return Err(String::new()),
@@ -89,6 +98,12 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
     }
     if opts.session.is_some() && opts.pane.is_none() {
         return Err("--session goes with --pane".into());
+    }
+    if opts.group.is_some() && opts.pane.is_none() {
+        return Err("--group goes with --pane".into());
+    }
+    if opts.group.is_some() && opts.session.is_some() {
+        return Err("--session pins a pane; --group makes it follow: pick one".into());
     }
     if global && opts.session.is_some() {
         return Err("--global shows the global host; leave out --session".into());
@@ -128,13 +143,22 @@ async fn main() -> Result<()> {
             app.tab = Tab::Log;
             app.focus = app::Focus::Main;
         }
-        None => {}
+        Some(Pane::Sidebar) => app.focus = app::Focus::Sessions,
+        Some(Pane::Chat) | None => {}
     }
     app.pane = opts.pane.clone();
     app.pin = opts.session.clone();
-    // Status goes to the terminal from the whole TUI; panes leave it to
-    // the chat (ADR 0044).
-    let mut reporter = rex_osc::Reporter::new(!opts.no_status && opts.pane.is_none());
+    app.group = opts.group.clone();
+    // Status (ADR 0044, decision 5): the whole TUI reports everything; in
+    // a layout the chat reports its session and the sidebar the others.
+    let scope = match (&opts.pane, opts.no_status) {
+        (_, true) => rex_osc::Scope::Off,
+        (None, false) => rex_osc::Scope::All,
+        (Some(Pane::Chat), false) => rex_osc::Scope::Root,
+        (Some(Pane::Sidebar), false) => rex_osc::Scope::Children,
+        (Some(Pane::View { .. } | Pane::Log), false) => rex_osc::Scope::Off,
+    };
+    let mut reporter = rex_osc::Reporter::new(scope);
 
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableFocusChange);
@@ -202,6 +226,19 @@ async fn run(
             connecting = true;
             spawn_connect(endpoint.clone(), result_tx.clone());
         }
+        // This pane chose a session the group hasn't heard of: tell it.
+        if let (Some(id), Some(group), Some(c)) = (app.to_announce(), app.group.clone(), &conn) {
+            app.announced = Some(id.clone());
+            let client = c.client.clone();
+            tokio::spawn(async move {
+                let _ = client
+                    .call(proto::UiGroupSelect {
+                        group,
+                        session_id: id,
+                    })
+                    .await;
+            });
+        }
         terminal.draw(|f| ui::draw(f, app))?;
         if let Some(bytes) = reporter.update(app, Instant::now()) {
             write_raw(&bytes);
@@ -245,7 +282,7 @@ async fn run(
                         // Desktop notifications come from the whole TUI, not
                         // from each pane.
                         if let Some(text) = app.apply(&session_id, &event)
-                            && app.pane.is_none()
+                            && app.attaches_all()
                         {
                             notifier.send("PDH", &text);
                         }
@@ -272,6 +309,16 @@ async fn run(
                     }
                     // Views also arrive as `ui.view.updated` events, which
                     // the transcript folds; nothing more to do.
+                    Some(Notice::UiGroupSelected { group, session_id }) => {
+                        if app.group.as_deref() == Some(group.as_str()) {
+                            app.group_selected(&session_id);
+                            if let Some(c) = &conn
+                                && app.current.as_deref() == Some(session_id.as_str())
+                            {
+                                open_now(c, app, &session_id, &result_tx);
+                            }
+                        }
+                    }
                     Some(Notice::ViewUpdate { .. } | Notice::UiCapture { .. }) => {}
                 }
             }
@@ -288,6 +335,17 @@ async fn run(
                         // dropped as stale), and backoff from the old one
                         // does not delay them.
                         let mut notices = app.clear_opening_state();
+                        // A pane in a group follows its session (ADR 0044).
+                        if let (Some(group), Some(c)) = (app.group.clone(), conn.as_ref()) {
+                            match c.client.call(proto::UiGroupJoin { group }).await {
+                                Ok(joined) => {
+                                    if let Some(id) = joined.session_id {
+                                        app.group_selected(&id);
+                                    }
+                                }
+                                Err(e) => app.status = format!("group: {e}"),
+                            }
+                        }
                         // A global view pane shows the daemon's global host
                         // (ADR 0038), whatever the session list holds.
                         if app.pane_global()
@@ -431,7 +489,7 @@ async fn refresh(conn: &mut Option<Conn>, app: &mut App, tx: &Results) {
     for s in app
         .sessions
         .iter()
-        .filter(|s| s.state != proto::SessionState::Stopped && app.pane.is_none())
+        .filter(|s| s.state != proto::SessionState::Stopped && app.attaches_all())
     {
         let id = s.session_id.clone();
         if rest.iter().any(|(r, ..)| *r == id) {

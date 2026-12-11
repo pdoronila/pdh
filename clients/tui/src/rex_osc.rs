@@ -215,12 +215,32 @@ fn record_of(app: &App, session: &str) -> Record {
     }
 }
 
-/// Every record the TUI shows now. `done` turns an idle root into `done`
+/// Which records a TUI reports (ADR 0044, decision 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// None (`--no-status`, view and log panes).
+    Off,
+    /// The session shown and the others busy: the whole TUI.
+    All,
+    /// The session shown: the chat pane.
+    Root,
+    /// The others busy: the sidebar pane.
+    Children,
+}
+
+/// Every record `scope` reports now. `done` turns an idle root into `done`
 /// (its turn finished while the terminal was not focused).
-pub fn records(app: &App, done: bool) -> Vec<Record> {
+pub fn records(app: &App, done: bool, scope: Scope) -> Vec<Record> {
     let mut out = Vec::new();
     let current = app.current.as_deref();
+    let (root, children) = match scope {
+        Scope::Off => return out,
+        Scope::All => (true, true),
+        Scope::Root => (true, false),
+        Scope::Children => (false, true),
+    };
     match current {
+        _ if !root => {}
         Some(cur) => {
             let mut root = record_of(app, cur);
             if done && root.state == State::Idle {
@@ -236,9 +256,10 @@ pub fn records(app: &App, done: bool) -> Vec<Record> {
             msg: None,
         }),
     }
-    for s in &app.sessions {
+    for s in app.sessions.iter().filter(|_| children) {
         let id = s.session_id.as_str();
-        if Some(id) == current || Some(id) == app.global.as_deref() {
+        // The sidebar's children cover every session, the shown one too.
+        if (root && Some(id) == current) || Some(id) == app.global.as_deref() {
             continue;
         }
         if !matches!(app.activity(id), Activity::Running | Activity::Waiting) {
@@ -256,7 +277,7 @@ pub fn records(app: &App, done: bool) -> Vec<Record> {
 
 /// Sends records as they change.
 pub struct Reporter {
-    enabled: bool,
+    scope: Scope,
     sent: BTreeMap<Option<String>, Record>,
     last: Option<Instant>,
     /// The session the root followed, and whether its turn was running.
@@ -265,9 +286,9 @@ pub struct Reporter {
 }
 
 impl Reporter {
-    pub fn new(enabled: bool) -> Self {
+    pub fn new(scope: Scope) -> Self {
         Self {
-            enabled,
+            scope,
             sent: BTreeMap::new(),
             last: None,
             root: None,
@@ -278,14 +299,14 @@ impl Reporter {
     /// The bytes to write now, if anything changed (and the last report
     /// is at least `MIN_GAP` old).
     pub fn update(&mut self, app: &App, now: Instant) -> Option<String> {
-        if !self.enabled {
+        if self.scope == Scope::Off {
             return None;
         }
         self.track_done(app);
         if self.last.is_some_and(|t| now.duration_since(t) < MIN_GAP) {
             return None;
         }
-        let want: BTreeMap<Option<String>, Record> = records(app, self.done)
+        let want: BTreeMap<Option<String>, Record> = records(app, self.done, self.scope)
             .into_iter()
             .map(|r| (r.id.clone(), r))
             .collect();
@@ -312,7 +333,7 @@ impl Reporter {
 
     /// The bytes that remove every record (on exit).
     pub fn finish(&mut self) -> Option<String> {
-        if !self.enabled || self.sent.is_empty() {
+        if self.scope == Scope::Off || self.sent.is_empty() {
             return None;
         }
         self.sent.clear();

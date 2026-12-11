@@ -2340,8 +2340,10 @@ fn pane_arguments_parse() {
     for bad in [
         "--pane",
         "--pane view",
-        "--pane chat",
+        "--pane nope",
         "--global",
+        "--group g",
+        "--pane chat --group g --session s",
         "--pane log --global",
         "--session x",
         "--pane view a --global --session x",
@@ -2367,14 +2369,14 @@ fn a_pinned_session_resolves_by_unique_prefix_or_suffix() {
 /// fixture's finished turn is idle, and `done` once it ended unseen.
 #[test]
 fn status_records_follow_the_session_on_screen() {
-    use crate::rex_osc::{State, records};
+    use crate::rex_osc::{Scope, State, records};
     let app = app_with(&fixture());
-    let r = records(&app, false);
+    let r = records(&app, false, Scope::All);
     assert_eq!(r.len(), 1);
     assert_eq!(r[0].id, None);
     assert_eq!(r[0].state, State::Idle);
     assert_eq!(r[0].title.as_deref(), Some("Fix the failing test"));
-    let r = records(&app, true);
+    let r = records(&app, true, Scope::All);
     assert_eq!(r[0].state, State::Done);
     assert!(r[0].msg.is_some());
 }
@@ -2384,7 +2386,7 @@ fn status_records_follow_the_session_on_screen() {
 /// its target.
 #[test]
 fn status_records_report_working_and_blocked() {
-    use crate::rex_osc::{Kind, State, records};
+    use crate::rex_osc::{Kind, Scope, State, records};
     let events = fixture();
     // Cut the fixture where the first tool call has been requested, so the
     // turn is still running.
@@ -2393,7 +2395,7 @@ fn status_records_report_working_and_blocked() {
         .position(|e| e.topic == "tool.call.requested")
         .unwrap();
     let app = app_with(&events[..=cut]);
-    let r = records(&app, false);
+    let r = records(&app, false, Scope::All);
     assert_eq!(r[0].state, State::Working, "{r:?}");
     let mut app = app_with(&events[..=cut]);
     let t = app.transcripts.get_mut(ID).unwrap();
@@ -2411,7 +2413,147 @@ fn status_records_report_working_and_blocked() {
             script: None,
         },
     );
-    let r = records(&app, false);
+    let r = records(&app, false, Scope::All);
     assert_eq!(r[0].state, State::Blocked(Kind::Permission), "{r:?}");
     assert_eq!(r[0].msg.as_deref(), Some("shell.exec: rm -rf build"));
+}
+
+#[test]
+fn sidebar_and_chat_panes_parse_with_a_group() {
+    use crate::app::Pane;
+    let args = |s: &str| -> Vec<String> { s.split_whitespace().map(String::from).collect() };
+    let o = crate::parse_args(&args("--pane sidebar --group rex-1")).unwrap();
+    assert_eq!(o.pane, Some(Pane::Sidebar));
+    assert_eq!(o.group.as_deref(), Some("rex-1"));
+    let o = crate::parse_args(&args("--pane chat --group rex-1")).unwrap();
+    assert_eq!(o.pane, Some(Pane::Chat));
+}
+
+fn second_session(app: &mut App, id: &str, title: &str) {
+    let mut other = app.sessions[0].clone();
+    other.session_id = id.into();
+    other.title = Some(title.into());
+    app.sessions.push(other);
+}
+
+/// ADR 0044, decision 3: the sidebar picks a session and the group hears
+/// of it once; a pane following the group switches when told; a pinned
+/// or global pane doesn't move.
+#[test]
+fn panes_choose_and_follow_the_groups_session() {
+    use crate::app::Pane;
+    let mut side = app_with(&[]);
+    side.pane = Some(Pane::Sidebar);
+    side.group = Some("g".into());
+    side.focus = Focus::Sessions;
+    second_session(&mut side, "other-session", "Other");
+    // It shows the fixture's session, which the group hasn't heard of.
+    assert_eq!(side.to_announce().as_deref(), Some(ID));
+    side.announced = Some(ID.into());
+    assert_eq!(side.to_announce(), None);
+    // Down, Enter: the other session, announced next.
+    side.on_key(key(KeyCode::Down));
+    let actions = side.on_key(key(KeyCode::Enter));
+    assert_eq!(actions, vec![Action::Attach("other-session".into())]);
+    assert_eq!(side.focus, Focus::Sessions);
+    assert_eq!(side.to_announce().as_deref(), Some("other-session"));
+
+    let mut chat = app_with(&[]);
+    chat.pane = Some(Pane::Chat);
+    chat.group = Some("g".into());
+    second_session(&mut chat, "other-session", "Other");
+    chat.group_selected("other-session");
+    assert_eq!(chat.current.as_deref(), Some("other-session"));
+    assert_eq!(chat.to_announce(), None);
+
+    // A view pane follows but never announces.
+    let mut view = app_with(&[]);
+    view.pane = Some(Pane::View {
+        id: "x".into(),
+        global: false,
+    });
+    view.group = Some("g".into());
+    assert_eq!(view.to_announce(), None);
+    view.group_selected("other-session");
+    assert_eq!(view.current.as_deref(), Some("other-session"));
+
+    // Global and pinned panes stay put.
+    let mut global = app_with(&[]);
+    global.pane = Some(Pane::View {
+        id: "pdh.tasks".into(),
+        global: true,
+    });
+    global.group = Some("g".into());
+    global.group_selected("other-session");
+    assert_eq!(global.current.as_deref(), Some(ID));
+    let mut pinned = app_with(&[]);
+    pinned.pane = Some(Pane::Chat);
+    pinned.pin = Some(ID.into());
+    pinned.group = Some("g".into());
+    pinned.group_selected("other-session");
+    assert_eq!(pinned.current.as_deref(), Some(ID));
+}
+
+#[test]
+fn the_sidebar_pane_draws_sessions_and_agents_only() {
+    let mut app = app_with(&fixture());
+    app.pane = Some(crate::app::Pane::Sidebar);
+    app.focus = Focus::Sessions;
+    let s = screen(&app, 50, 20);
+    assert!(s.contains("Fix the failing test"), "{s}");
+    assert!(s.contains("Enter open"), "{s}");
+    assert!(!s.contains("› Fix the failing test"), "no transcript: {s}");
+}
+
+/// The chat pane is the transcript and the composer; Tab moves between
+/// them only, and it takes turns.
+#[test]
+fn the_chat_pane_draws_the_transcript_and_takes_turns() {
+    let mut app = app_with(&fixture());
+    app.pane = Some(crate::app::Pane::Chat);
+    let s = screen(&app, 100, 30);
+    assert!(s.contains("› Fix the failing test"), "{s}");
+    assert!(!s.contains("Sessions"), "{s}");
+    app.focus = Focus::Composer;
+    app.on_key(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::Main);
+    app.on_key(key(KeyCode::Tab));
+    assert_eq!(app.focus, Focus::Composer);
+    for c in "again".chars() {
+        app.on_key(key(KeyCode::Char(c)));
+    }
+    let actions = app.on_key(key(KeyCode::Enter));
+    assert!(
+        actions.iter().any(|a| matches!(a, Action::Submit { .. })),
+        "{actions:?}"
+    );
+}
+
+/// The chat reports the session shown, the sidebar the others busy.
+#[test]
+fn status_scopes_split_the_records_between_chat_and_sidebar() {
+    use crate::rex_osc::{Scope, State, records};
+    let events = fixture();
+    let cut = events
+        .iter()
+        .position(|e| e.topic == "tool.call.requested")
+        .unwrap();
+    let mut app = app_with(&events);
+    // A second session, running, by the session list.
+    second_session(&mut app, "busy-session-0001", "Busy");
+    app.sessions[1].state = proto::SessionState::Running;
+    let all = records(&app, false, Scope::All);
+    assert_eq!(all.len(), 2, "{all:?}");
+    let root = records(&app, false, Scope::Root);
+    assert_eq!(root.len(), 1);
+    assert_eq!(root[0].id, None);
+    let children = records(&app, false, Scope::Children);
+    assert!(children.iter().all(|r| r.id.is_some()), "{children:?}");
+    assert_eq!(children.len(), 1, "{children:?}");
+    assert_eq!(children[0].state, State::Working);
+    // The sidebar covers the shown session too when it is busy.
+    let app = app_with(&events[..=cut]);
+    let children = records(&app, false, Scope::Children);
+    assert_eq!(children.len(), 1, "{children:?}");
+    assert!(records(&app, false, Scope::Off).is_empty());
 }

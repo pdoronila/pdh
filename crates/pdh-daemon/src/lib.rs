@@ -41,6 +41,7 @@ pub mod spend_view;
 pub mod subagent;
 pub mod tasks;
 pub mod tokenstats;
+pub mod ui_group;
 pub mod user_settings;
 pub mod workspaces;
 
