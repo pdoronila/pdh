@@ -406,8 +406,8 @@ change gets its own ADR.
   `$XDG_CONFIG_HOME/rex`, `~/.config/rex`), then prints the
   `require("pdh")` line to add. It never edits `init.lua`; running it
   again rewrites `pdh.lua`.
-- The trust rule `resume.trust.pdh`: command `pdh-tui` by name (any
-  build's path), flags `--pane` (many), `--global`, `--session`,
+- The trust rule `resume.trust.pdh`: command `pdh-tui` by its absolute
+  path (the installer's), flags `--pane` (many), `--global`, `--session`,
   `--group`, `--home`, `--no-status`, `--no-steal-focus`. `rex config
   check` lists it with 7 flags kept.
 - Actions (category PDH, each with optional arguments so `rex do` can
@@ -428,8 +428,28 @@ change gets its own ADR.
   rule, no warnings), and each action run with `rex do <file> --action
   …` against a throwaway layout: the chat followed Switch Session, Open
   View split once then focused the same block, Open Panes added a tab.
-  Not checked: a real restore, which needs the rule loaded into the
-  running server's config and a server restart.
+- A real restore, checked on the Mac mini with `pdh.lua` in the user's
+  Rex config: a `pdh tui --rex` layout, `rex server stop`, the server
+  started again: Rex logged `resuming saved program … program=pdh-tui
+  rule=pdh` for each pane, and the four panes came back in the same
+  session with their titles, rejoined their group and showed the same
+  PDH session; the shell came back in the workspace. Three fixes it
+  took:
+  - The rule names the path, not `pdh-tui`: by bare name Rex matched
+    nothing (`no_rule`), as it looks a name up on PATH, where a build's
+    `pdh-tui` isn't.
+  - Layout blocks set `login: false` with `shell: "none"`: `login`
+    defaults on and runs the program under `/usr/bin/login`, a program
+    Rex doesn't trust a pane under (`program_differs`). `rex split
+    --shell=none` sets both.
+  - `--group rex` asks for the pane's session for up to 5 s: panes that
+    `session.create` starts run before the session is listed. With
+    `login` in front this race had been hidden.
+  - Also: `rex` is looked for in `$REX_BIN_DIR` (set in every Rex
+    terminal) before PATH.
+  A rebuilt `pdh-tui` under running panes makes their records
+  `program_differs` until they start again: Rex refuses a binary that
+  changed, as it should.
 
 ## Consequences
 

@@ -12,9 +12,12 @@ local PDH_HOME = @PDH_HOME@   -- $PDH_HOME for the panes, or nil
 
 -- Session restore: Rex restarts PDH's panes after a server restart only
 -- for a command a trust rule names (Resume Rules). Panes report
--- `<path>/pdh-tui --pane … --group rex [--home …]` (OSC 7577).
+-- `<path>/pdh-tui --pane … --group rex [--home …]` (OSC 7577). The rule
+-- names that path: by bare name Rex only matches a program it finds on
+-- PATH, and a build's pdh-tui usually isn't. Moved the binary? Run the
+-- installer again.
 rex.set("resume.trust.pdh", {
-  command = { "pdh-tui" },
+  command = { PDH_TUI },
   flags = {
     ["--pane"] = { "keep", values = "many" },
     ["--global"] = "keep",
@@ -159,7 +162,8 @@ rex.action{
       layout = rex.layout.block{
         flavor = SHELL,
         label = label,
-        options = { command = command, shell = "none" },
+        -- Not under a shell or `login`: Rex trusts the pane for restore.
+        options = { command = command, shell = "none", login = false },
       },
     }
     if err ~= nil then

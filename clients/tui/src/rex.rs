@@ -21,10 +21,17 @@ pub const METHODS: [&str; 4] = [
 
 const SHELL: &str = "com.superlogical.terminal.shell";
 
-/// The `rex` CLI: `$PDH_REX`, then `rex` on `PATH`, then Rex.app's.
+/// The `rex` CLI: `$PDH_REX`, then the one beside the Rex server that runs
+/// this terminal (`$REX_BIN_DIR`), then `rex` on `PATH`, then Rex.app's.
 pub fn find() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("PDH_REX").map(PathBuf::from) {
         return p.is_file().then_some(p);
+    }
+    if let Some(dir) = std::env::var_os("REX_BIN_DIR").map(PathBuf::from) {
+        let p = dir.join("rex");
+        if p.is_file() {
+            return Some(p);
+        }
     }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
@@ -109,6 +116,19 @@ impl Rex {
             .ok_or_else(|| "this terminal isn't in a Rex session".into())
     }
 
+    /// [`Rex::own_session`], asked again for up to `wait`: a pane that
+    /// `session.create` starts runs before its session is listed.
+    pub fn own_session_within(&self, wait: std::time::Duration) -> Result<String, String> {
+        let until = std::time::Instant::now() + wait;
+        loop {
+            match self.own_session() {
+                Ok(id) => return Ok(id),
+                Err(e) if std::time::Instant::now() >= until => return Err(e),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
+            }
+        }
+    }
+
     /// Which of `METHODS` the server lacks (an older Rex).
     pub fn missing_methods(&self) -> Result<Vec<&'static str>, String> {
         let out = Command::new(&self.bin)
@@ -178,8 +198,11 @@ pub fn block(command: Vec<String>, cwd: Option<&str>, label: &str) -> Value {
     let mut options = serde_json::Map::new();
     if !command.is_empty() {
         options.insert("command".into(), json!(command));
-        // No shell around it: no startup files, the path is absolute.
+        // No shell and no `login` around it (both default on): the pane is
+        // the terminal's own program, which Rex's resume check needs (a
+        // program under another isn't trusted), and the path is absolute.
         options.insert("shell".into(), json!("none"));
+        options.insert("login".into(), json!(false));
     }
     if let Some(cwd) = cwd {
         options.insert("cwd".into(), json!(cwd));
@@ -193,6 +216,7 @@ pub fn shell_block(command: Vec<String>, cwd: Option<&str>, label: &str) -> Valu
     let mut leaf = block(command, cwd, label);
     if let Some(options) = leaf["block"]["options"].as_object_mut() {
         options.remove("shell");
+        options.remove("login");
     }
     leaf
 }
@@ -355,6 +379,7 @@ mod tests {
             ])
         );
         assert_eq!(sidebar["options"]["shell"], "none");
+        assert_eq!(sidebar["options"]["login"], false);
     }
 
     #[test]
@@ -374,6 +399,10 @@ mod tests {
         let lua = pdh_lua(Path::new("/b/pdh"), Path::new("/b/pdh-tui"), None);
         assert!(lua.contains("local PDH_HOME = nil"), "{lua}");
         assert!(lua.contains("rex.set(\"resume.trust.pdh\""));
+        assert!(
+            lua.contains("command = { PDH_TUI }"),
+            "the rule names the path"
+        );
         assert_eq!(lua_string("a\\b"), r#""a\\b""#);
     }
 

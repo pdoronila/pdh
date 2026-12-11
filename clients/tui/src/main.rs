@@ -170,7 +170,9 @@ async fn main() -> Result<()> {
     if group.as_deref() == Some("rex") {
         // The Rex session this terminal is in: the key `pdh tui --rex` and
         // pdh.lua use (ADR 0044, decision 3).
-        match rex::Rex::locate().and_then(|r| r.own_session()) {
+        match rex::Rex::locate()
+            .and_then(|r| r.own_session_within(std::time::Duration::from_secs(5)))
+        {
             Ok(id) => group = Some(id),
             Err(e) => {
                 eprintln!("pdh tui: --group rex: {e}");
