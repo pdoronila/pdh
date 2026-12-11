@@ -134,6 +134,42 @@ pub struct View<'a> {
     pub tree: &'a Node,
 }
 
+/// A view's short id (ADR 0044): the plugin alone when it shows one view,
+/// else `<plugin>/<view>`. `keys` are every view a session shows.
+pub fn view_id<'a>(
+    keys: impl IntoIterator<Item = &'a (String, String)>,
+    plugin: &str,
+    view: &str,
+) -> String {
+    let same_plugin = keys.into_iter().filter(|(p, _)| p == plugin).count();
+    if same_plugin <= 1 {
+        plugin.to_owned()
+    } else {
+        format!("{plugin}/{view}")
+    }
+}
+
+/// The view `id` names among `keys`: `<plugin>/<view>` exactly, else a
+/// plugin with that name (its first view), else a view with that name.
+pub fn find_view<'a>(
+    keys: impl IntoIterator<Item = &'a (String, String)> + Clone,
+    id: &str,
+) -> Option<(String, String)> {
+    if let Some((plugin, view)) = id.split_once('/')
+        && let Some(k) = keys
+            .clone()
+            .into_iter()
+            .find(|(p, v)| p == plugin && v == view)
+    {
+        return Some(k.clone());
+    }
+    keys.clone()
+        .into_iter()
+        .find(|(p, _)| p == id)
+        .or_else(|| keys.into_iter().find(|(_, v)| v == id))
+        .cloned()
+}
+
 pub fn views(all: &BTreeMap<(String, String), Node>) -> Vec<View<'_>> {
     all.iter()
         .map(|((plugin, view), tree)| View { plugin, view, tree })
@@ -488,6 +524,40 @@ pub fn blocks(children: &[Node]) -> Vec<Block<'_>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn keys(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(p, v)| ((*p).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn view_ids_are_the_plugin_unless_it_shows_several() {
+        let k = keys(&[
+            ("trajectory", "main"),
+            ("pdh.tasks", "a"),
+            ("pdh.tasks", "b"),
+        ]);
+        assert_eq!(view_id(&k, "trajectory", "main"), "trajectory");
+        assert_eq!(view_id(&k, "pdh.tasks", "b"), "pdh.tasks/b");
+    }
+
+    #[test]
+    fn find_view_takes_a_full_id_a_plugin_or_a_view_name() {
+        let k = keys(&[
+            ("trajectory", "main"),
+            ("pdh.tasks", "a"),
+            ("pdh.tasks", "b"),
+        ]);
+        let pair = |p: &str, v: &str| Some((p.to_owned(), v.to_owned()));
+        assert_eq!(find_view(&k, "pdh.tasks/b"), pair("pdh.tasks", "b"));
+        assert_eq!(find_view(&k, "pdh.tasks"), pair("pdh.tasks", "a"));
+        assert_eq!(find_view(&k, "trajectory"), pair("trajectory", "main"));
+        assert_eq!(find_view(&k, "b"), pair("pdh.tasks", "b"));
+        assert_eq!(find_view(&k, "nope"), None);
+        // An id with a slash that names no view still falls back.
+        assert_eq!(find_view(&k, "x/y"), None);
+    }
 
     #[test]
     fn consecutive_buttons_form_one_row() {

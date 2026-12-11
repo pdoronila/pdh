@@ -137,6 +137,19 @@ impl Region {
             _ => Self::Right,
         }
     }
+
+    /// The wire name, as `parse` reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+            Self::Status => "status",
+            Self::Main => "main",
+            Self::Global => "global",
+            Self::Prompt => "prompt",
+            Self::Settings => "settings",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

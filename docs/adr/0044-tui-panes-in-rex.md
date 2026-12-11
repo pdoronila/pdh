@@ -1,6 +1,6 @@
 # 0044. The TUI as Rex panes: one view per pane, the daemon as the bus
 
-- Status: proposed, 2026-12-11
+- Status: accepted, 2026-12-11; phase A built
 - Builds on: 0014 (regions, "commands describe; clients act"), 0034 (GUI
   layout), 0037 (centre pages), 0038 (global host), 0042 (view trees,
   `open` actions, `pdh_client::view_text`)
@@ -306,6 +306,33 @@ change gets its own ADR.
 - **C. Rex.** `pdh tui --rex`, finding Rex, the default layout, OSC 7577,
   title, focus on approval, the shell block, `open` to Rex.
 - **D. `pdh.lua`**: the trust rule, actions and palette.
+
+## As built
+
+### Phase A
+
+- `pdh-tui` parses `--pane view <id> [--global]`, `--pane log`,
+  `--session <id>` (an id, or a unique prefix or suffix), `--home <dir>`
+  and `--no-status` (`clients/tui/src/main.rs`, `parse_args`). A pane is
+  the whole TUI's machinery with one thing drawn (`ui::draw_pane`): it
+  opens only its own session, sends no desktop notifications, answers no
+  approvals and cancels no turn (Ctrl-C only arms quitting). A view pane
+  acts on its view's actions only (`App::shown_views`); a missing view
+  lists the ones the session has.
+- `view_model::view_id` and `find_view` (pdh-client) define view ids for
+  both the panes and `pdh views`.
+- OSC 7501 (`clients/tui/src/rex_osc.rs`): the whole TUI reports; panes
+  don't yet (the chat pane will, phase B). The mapping is decision 5's
+  table, with two readings of it: `kind=auth` is a failed turn whose
+  error names a key or a login (401, "not logged in", "API key"), since
+  nothing else says so; `done` is a turn that ended while the terminal
+  was unfocused (crossterm focus events), cleared on focus. Checked in
+  Rex: `program_status` shows the record with the session title.
+- `pdh sessions` and `pdh views` (`crates/pdh-daemon/src/listcli.rs`,
+  `main.rs`). `pdh views` with no session takes the newest one in
+  `session.list` rather than `pdh log`'s newest folder, which can be the
+  global host; naming the global host by id gives its views as global.
+  `--group` waits for phase B.
 
 ## Consequences
 

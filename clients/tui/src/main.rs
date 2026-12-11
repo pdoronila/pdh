@@ -12,6 +12,7 @@ mod app;
 mod input;
 mod notify;
 mod panels;
+mod rex_osc;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -33,25 +34,125 @@ use pdh_client::pdh_protocol::{self as proto, Notice};
 use pdh_client::{Client, Endpoint, Notices, attach};
 use ratatui::DefaultTerminal;
 
-use crate::app::{Action, App, Tab};
+use crate::app::{Action, App, Pane, Tab};
+
+const USAGE: &str = "usage: pdh tui [--pane view <id> [--global] | --pane log] [--session <id>] [--home <dir>] [--no-status]
+  --pane view <id>   one view full-screen: <plugin>/<view>, a plugin or a view name (`pdh views`)
+  --global           the view is the daemon's global host's (tasks, pipelines, automations, settings)
+  --pane log         the session's events
+  --session <id>     the session a pane shows (id, or a unique prefix or suffix); default: the first live one
+  --home <dir>       instead of $PDH_HOME
+  --no-status        don't report status to the terminal (OSC 7501)";
+
+/// Command-line options (ADR 0044).
+#[derive(Debug, Default, PartialEq)]
+struct Opts {
+    pane: Option<Pane>,
+    session: Option<String>,
+    home: Option<PathBuf>,
+    no_status: bool,
+}
+
+fn parse_args(args: &[String]) -> Result<Opts, String> {
+    let mut opts = Opts::default();
+    let mut global = false;
+    let mut it = args.iter();
+    let value = |it: &mut std::slice::Iter<'_, String>, flag: &str| {
+        it.next()
+            .cloned()
+            .ok_or_else(|| format!("{flag} needs a value"))
+    };
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--pane" => {
+                opts.pane = Some(match value(&mut it, "--pane")?.as_str() {
+                    "view" => Pane::View {
+                        id: value(&mut it, "--pane view")?,
+                        global: false,
+                    },
+                    "log" => Pane::Log,
+                    other => return Err(format!("unknown pane `{other}` (view, log)")),
+                })
+            }
+            "--global" => global = true,
+            "--session" => opts.session = Some(value(&mut it, "--session")?),
+            "--home" => opts.home = Some(PathBuf::from(value(&mut it, "--home")?)),
+            "--no-status" => opts.no_status = true,
+            "-h" | "--help" => return Err(String::new()),
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+    }
+    match (&mut opts.pane, global) {
+        (Some(Pane::View { global: g, .. }), true) => *g = true,
+        (_, true) => return Err("--global goes with --pane view".into()),
+        _ => {}
+    }
+    if opts.session.is_some() && opts.pane.is_none() {
+        return Err("--session goes with --pane".into());
+    }
+    if global && opts.session.is_some() {
+        return Err("--global shows the global host; leave out --session".into());
+    }
+    Ok(opts)
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let home = std::env::var_os("PDH_HOME")
-        .map(PathBuf::from)
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let opts = match parse_args(&args) {
+        Ok(o) => o,
+        Err(e) => {
+            if !e.is_empty() {
+                eprintln!("pdh tui: {e}");
+            }
+            eprintln!("{USAGE}");
+            std::process::exit(if e.is_empty() { 0 } else { 2 });
+        }
+    };
+    let home = opts
+        .home
+        .clone()
+        .or_else(|| std::env::var_os("PDH_HOME").map(PathBuf::from))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pdh")))
         .context("set PDH_HOME or HOME")?;
     let mut endpoint = Endpoint::new(home.clone(), "pdh-tui");
     endpoint.pdh_bin = std::env::var_os("PDH_BIN").map(PathBuf::from);
     let cwd = std::env::current_dir()?.display().to_string();
     let mut app = App::new("minimal", &cwd);
+    match &opts.pane {
+        Some(Pane::View { .. }) => {
+            app.tab = Tab::Panels;
+            app.focus = app::Focus::Main;
+        }
+        Some(Pane::Log) => {
+            app.tab = Tab::Log;
+            app.focus = app::Focus::Main;
+        }
+        None => {}
+    }
+    app.pane = opts.pane.clone();
+    app.pin = opts.session.clone();
+    // Status goes to the terminal from the whole TUI; panes leave it to
+    // the chat (ADR 0044).
+    let mut reporter = rex_osc::Reporter::new(!opts.no_status && opts.pane.is_none());
 
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableFocusChange);
-    let result = run(&mut terminal, &mut app, &endpoint).await;
+    let result = run(&mut terminal, &mut app, &endpoint, &mut reporter).await;
+    if let Some(bytes) = reporter.finish() {
+        write_raw(&bytes);
+    }
     let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableFocusChange);
     ratatui::restore();
     result
+}
+
+/// Writes escape sequences straight to the terminal, between draws.
+fn write_raw(bytes: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = out.write_all(bytes.as_bytes());
+    let _ = out.flush();
 }
 
 struct Conn {
@@ -80,7 +181,12 @@ fn spawn_connect(endpoint: Endpoint, tx: tokio::sync::mpsc::UnboundedSender<Outc
     });
 }
 
-async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint) -> Result<()> {
+async fn run(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    endpoint: &Endpoint,
+    reporter: &mut rex_osc::Reporter,
+) -> Result<()> {
     let mut keys = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(1500));
     let mut conn: Option<Conn> = None;
@@ -97,6 +203,9 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint)
             spawn_connect(endpoint.clone(), result_tx.clone());
         }
         terminal.draw(|f| ui::draw(f, app))?;
+        if let Some(bytes) = reporter.update(app, Instant::now()) {
+            write_raw(&bytes);
+        }
         tokio::select! {
             event = keys.next() => {
                 let Some(Ok(event)) = event else { break };
@@ -133,7 +242,11 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint)
             } => {
                 match notice {
                     Some(Notice::Event { session_id, event }) => {
-                        if let Some(text) = app.apply(&session_id, &event) {
+                        // Desktop notifications come from the whole TUI, not
+                        // from each pane.
+                        if let Some(text) = app.apply(&session_id, &event)
+                            && app.pane.is_none()
+                        {
                             notifier.send("PDH", &text);
                         }
                         if let Some(c) = &conn {
@@ -175,6 +288,19 @@ async fn run(terminal: &mut DefaultTerminal, app: &mut App, endpoint: &Endpoint)
                         // dropped as stale), and backoff from the old one
                         // does not delay them.
                         let mut notices = app.clear_opening_state();
+                        // A global view pane shows the daemon's global host
+                        // (ADR 0038), whatever the session list holds.
+                        if app.pane_global()
+                            && let Some(c) = conn.as_ref()
+                        {
+                            match c.client.call(proto::SessionGlobal {}).await {
+                                Ok(global) => {
+                                    app.global = Some(global.session_id.clone());
+                                    app.switch_to(&global.session_id);
+                                }
+                                Err(e) => app.status = format!("no global host: {e}"),
+                            }
+                        }
                         refresh(&mut conn, app, &result_tx).await;
                         // Messages held for a session this connection does
                         // not reopen get a word instead of waiting silently;
@@ -265,7 +391,21 @@ async fn refresh(conn: &mut Option<Conn>, app: &mut App, tx: &Results) {
             return;
         }
     }
+    // A pane keeps to its session: `--session`, the global host, or the
+    // first live one once it has none.
+    if let Some(pinned) = app.pinned()
+        && app.current.as_deref() != Some(pinned.as_str())
+    {
+        app.switch_to(&pinned);
+    } else if app.pin.is_some() && app.pinned().is_none() {
+        app.status = format!(
+            "no session {} (or more than one)",
+            app.pin.as_deref().unwrap_or_default()
+        );
+    }
     if app.current.is_none()
+        && !app.pane_global()
+        && app.pin.is_none()
         && let Some(first) = app
             .sessions
             .iter()
@@ -286,10 +426,12 @@ async fn refresh(conn: &mut Option<Conn>, app: &mut App, tx: &Results) {
         let env = session_env(app, &current);
         rest.push((current, peek, env));
     }
+    // The whole TUI opens every live session (for notifications); a pane
+    // only its own.
     for s in app
         .sessions
         .iter()
-        .filter(|s| s.state != proto::SessionState::Stopped)
+        .filter(|s| s.state != proto::SessionState::Stopped && app.pane.is_none())
     {
         let id = s.session_id.clone();
         if rest.iter().any(|(r, ..)| *r == id) {

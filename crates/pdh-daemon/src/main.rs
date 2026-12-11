@@ -32,6 +32,8 @@ const USAGE: &str = "usage:
   pdh codemax stats [--since <YYYY-MM-DD>] [--implement <provider/model>] [--json]   (handbacks per implement model)
   pdh upgrade --from <worktree> [--repo <dir>] [--skip-tests] [--yes]   (build, test, gate, hand the daemon over)
   pdh main new [--yes]        (a fresh main session; the current one is archived with a handoff)
+  pdh sessions [--all] [--json]   (top-level sessions; --all adds subagents)
+  pdh views [<session>] [--global] [--json]   (a session's views, default `last`; --global: the global host's, too or alone)
   pdh ui preview <plugin dir | name> [--view <v>] [--events <file>] [--steps <file>] [--state <json>] [--width <n>] [--png <out.png>] [--json]";
 
 const LOG_USAGE: &str = "usage (<session>, anywhere among the arguments, is a session dir, an id or unique id prefix under $PDH_HOME/sessions, or `last`, the default):
@@ -70,6 +72,8 @@ async fn main() -> Result<()> {
         Some("codemax") => codemax(&args[1..]),
         Some("upgrade") => upgrade(&args[1..]).await,
         Some("main") => main_session(&args[1..]).await,
+        Some("sessions") => sessions_cmd(&args[1..]).await,
+        Some("views") => views_cmd(&args[1..]).await,
         Some("ui") => ui(&args[1..]).await,
         Some("version") => {
             let v = serde_json::json!({
@@ -278,6 +282,124 @@ async fn run_in_process(args: RunArgs) -> Result<()> {
 
 /// `pdh main new [--yes]`: starts a fresh main session (ADR 0023); the
 /// current one moves to the Archive and the new one starts with a handoff.
+/// A connection to the daemon, starting it when needed.
+async fn connect(name: &str) -> Result<pdh_client::Client> {
+    let mut endpoint = pdh_client::Endpoint::new(pdh_home(), name);
+    endpoint.pdh_bin = std::env::current_exe().ok();
+    let (client, _notices) = pdh_client::connect_or_start(&endpoint).await?;
+    Ok(client)
+}
+
+/// `pdh sessions [--all] [--json]` (ADR 0044).
+async fn sessions_cmd(args: &[String]) -> Result<()> {
+    use pdh_client::pdh_protocol as proto;
+    use pdh_daemon::listcli;
+    let (mut all, mut json) = (false, false);
+    for arg in args {
+        match arg.as_str() {
+            "--all" => all = true,
+            "--json" => json = true,
+            other => bail!("unknown argument {other}; usage: pdh sessions [--all] [--json]"),
+        }
+    }
+    let client = connect("pdh-sessions").await?;
+    let list = client.call(proto::SessionList {}).await?;
+    let workspaces = client.call(proto::WorkspaceList {}).await?;
+    let rows = listcli::session_rows(&list, &workspaces, all);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        println!("{}", listcli::table(&rows, &listcli::SESSION_COLUMNS));
+    }
+    Ok(())
+}
+
+/// `pdh views [<session>] [--global] [--json]` (ADR 0044): read from the
+/// log (`log.read` compact), so nothing attaches.
+async fn views_cmd(args: &[String]) -> Result<()> {
+    use pdh_client::pdh_protocol as proto;
+    use pdh_daemon::listcli;
+    const USAGE: &str = "usage: pdh views [<session>] [--global] [--json]";
+    let (mut global, mut json, mut session) = (false, false, None);
+    for arg in args {
+        match arg.as_str() {
+            "--global" => global = true,
+            "--json" => json = true,
+            other if other.starts_with('-') => bail!("unknown argument {other}; {USAGE}"),
+            other if session.is_none() => session = Some(other.to_owned()),
+            other => bail!("one session only (got {other}); {USAGE}"),
+        }
+    }
+    // A session: the one named, or `last` unless --global stands alone.
+    let session = match (session, global) {
+        (Some(s), _) => Some(s),
+        (None, false) => Some("last".to_owned()),
+        (None, true) => None,
+    };
+    let client = connect("pdh-views").await?;
+    async fn read(client: &pdh_client::Client, id: &str) -> Result<pdh_client::Transcript> {
+        let mut events = Vec::new();
+        let mut from_seq = 0;
+        loop {
+            let page = client
+                .call(proto::LogRead {
+                    session_id: id.to_owned(),
+                    from_seq,
+                    limit: None,
+                    topics: vec!["ui.view.*".into()],
+                    compact: true,
+                })
+                .await
+                .with_context(|| format!("reading session {id}"))?;
+            events.extend(page.events);
+            match page.next {
+                Some(next) if next > from_seq => from_seq = next,
+                _ => break,
+            }
+        }
+        Ok(pdh_client::Transcript::from_events(&events))
+    }
+    let mut rows = Vec::new();
+    if let Some(arg) = session {
+        // `last` is the newest session the daemon lists, never the hidden
+        // global host (whose log is written often).
+        let id = if arg == "last" {
+            let list = client.call(proto::SessionList {}).await?;
+            list.iter()
+                .max_by(|a, b| a.updated.cmp(&b.updated))
+                .map(|s| s.session_id.clone())
+                .context("no sessions")?
+        } else {
+            let log = logcli::resolve_session(&arg, &pdh_home())?;
+            log.parent()
+                .and_then(|d| d.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .context("a session folder")?
+        };
+        // The global host named by id is still the global host: its views
+        // open with --global.
+        let host = client.call(proto::SessionGlobal {}).await?.session_id;
+        if id == host {
+            global = true;
+        } else {
+            rows.extend(listcli::view_rows(&read(&client, &id).await?, false));
+        }
+    }
+    if global {
+        let host = client.call(proto::SessionGlobal {}).await?;
+        rows.extend(listcli::view_rows(
+            &read(&client, &host.session_id).await?,
+            true,
+        ));
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        println!("{}", listcli::table(&rows, &listcli::VIEW_COLUMNS));
+    }
+    Ok(())
+}
+
 async fn main_session(args: &[String]) -> Result<()> {
     use pdh_client::pdh_protocol as proto;
     let mut yes = false;

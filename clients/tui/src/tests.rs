@@ -2230,3 +2230,188 @@ fn settings_view_toggles_submit_as_they_change() {
     assert!(app.submit(session, "hi".into(), vec![], None).is_empty());
     assert!(app.status.contains("takes no turns"), "{}", app.status);
 }
+
+/// A view event for `plugin`/`view` with `tree`.
+fn view_event(after: &Event, plugin: &str, view: &str, tree: serde_json::Value) -> Event {
+    let mut e = after.clone();
+    e.seq += 1;
+    e.topic = "ui.view.updated".into();
+    e.payload = serde_json::json!({"plugin": plugin, "view": view, "tree": tree});
+    e
+}
+
+fn with_two_views() -> Vec<Event> {
+    let mut events = fixture();
+    let last = events.last().unwrap().clone();
+    let a = view_event(
+        &last,
+        "pdh.alpha",
+        "main",
+        serde_json::json!({"type": "panel", "title": "Alpha", "children": [
+            {"type": "text", "text": "alpha body"},
+            {"type": "button", "label": "Go", "command": "go"}
+        ]}),
+    );
+    let b = view_event(
+        &a,
+        "pdh.beta",
+        "main",
+        serde_json::json!({"type": "panel", "title": "Beta", "children": [
+            {"type": "text", "text": "beta body"},
+            {"type": "button", "label": "Stop", "command": "stop"}
+        ]}),
+    );
+    events.push(a);
+    events.push(b);
+    events
+}
+
+/// ADR 0044: `--pane view <id>` draws that one view full-screen, and its
+/// keys act on that view's actions only.
+#[test]
+fn a_view_pane_draws_and_acts_on_one_view() {
+    let mut app = app_with(&with_two_views());
+    app.pane = Some(crate::app::Pane::View {
+        id: "pdh.beta".into(),
+        global: false,
+    });
+    let s = screen(&app, 80, 20);
+    assert!(s.contains("pdh.beta · Fix the failing test"), "{s}");
+    assert!(s.contains("beta body"), "{s}");
+    assert!(!s.contains("alpha body"), "{s}");
+    // No composer or session list.
+    assert!(!s.contains("Sessions"), "{s}");
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        vec![Action::UiCommand {
+            session: ID.into(),
+            plugin: "pdh.beta".into(),
+            command: "stop".into(),
+            args: serde_json::Value::Null,
+        }]
+    );
+}
+
+#[test]
+fn a_view_pane_names_the_views_there_when_its_view_is_missing() {
+    let mut app = app_with(&with_two_views());
+    app.pane = Some(crate::app::Pane::View {
+        id: "nope".into(),
+        global: false,
+    });
+    let s = screen(&app, 80, 20);
+    assert!(s.contains("No view nope here."), "{s}");
+    assert!(s.contains("Views: pdh.alpha, pdh.beta"), "{s}");
+}
+
+/// A pane answers no approvals and cancels no turn: typing y in it is a
+/// key for the view, and Ctrl-C only arms quitting.
+#[test]
+fn a_pane_leaves_turns_and_approvals_to_the_chat() {
+    let mut app = app_with(&with_two_views());
+    app.pane = Some(crate::app::Pane::Log);
+    assert_eq!(app.on_key(key(KeyCode::Char('y'))), Vec::<Action>::new());
+    assert!(
+        !app.on_key(ctrl('c'))
+            .iter()
+            .any(|a| matches!(a, Action::Cancel(_)))
+    );
+    assert_eq!(app.on_key(ctrl('c')), vec![Action::Quit]);
+}
+
+#[test]
+fn pane_arguments_parse() {
+    use crate::app::Pane;
+    let args = |s: &str| -> Vec<String> { s.split_whitespace().map(String::from).collect() };
+    let ok = crate::parse_args(&args("--pane view pdh.tasks --global --no-status")).unwrap();
+    assert_eq!(
+        ok.pane,
+        Some(Pane::View {
+            id: "pdh.tasks".into(),
+            global: true
+        })
+    );
+    assert!(ok.no_status);
+    let ok = crate::parse_args(&args("--pane log --session abc --home /h")).unwrap();
+    assert_eq!(ok.pane, Some(Pane::Log));
+    assert_eq!(ok.session.as_deref(), Some("abc"));
+    assert_eq!(ok.home, Some(std::path::PathBuf::from("/h")));
+    assert_eq!(crate::parse_args(&[]).unwrap(), crate::Opts::default());
+    for bad in [
+        "--pane",
+        "--pane view",
+        "--pane chat",
+        "--global",
+        "--pane log --global",
+        "--session x",
+        "--pane view a --global --session x",
+        "--bogus",
+    ] {
+        assert!(crate::parse_args(&args(bad)).is_err(), "{bad}");
+    }
+}
+
+/// `--session` finds a session by id, prefix or suffix, and only one.
+#[test]
+fn a_pinned_session_resolves_by_unique_prefix_or_suffix() {
+    let mut app = app_with(&[]);
+    app.pin = Some("0199aaaa".into());
+    assert_eq!(app.pinned().as_deref(), Some(ID));
+    app.pin = Some("00000001".into());
+    assert_eq!(app.pinned().as_deref(), Some(ID));
+    app.pin = Some("zzz".into());
+    assert_eq!(app.pinned(), None);
+}
+
+/// OSC 7501 (ADR 0044): the session on screen is the root record; the
+/// fixture's finished turn is idle, and `done` once it ended unseen.
+#[test]
+fn status_records_follow_the_session_on_screen() {
+    use crate::rex_osc::{State, records};
+    let app = app_with(&fixture());
+    let r = records(&app, false);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].id, None);
+    assert_eq!(r[0].state, State::Idle);
+    assert_eq!(r[0].title.as_deref(), Some("Fix the failing test"));
+    let r = records(&app, true);
+    assert_eq!(r[0].state, State::Done);
+    assert!(r[0].msg.is_some());
+}
+
+/// A turn still running reports `working` with the running call's tool;
+/// an approval waiting reports `blocked: permission` with the tool and
+/// its target.
+#[test]
+fn status_records_report_working_and_blocked() {
+    use crate::rex_osc::{Kind, State, records};
+    let events = fixture();
+    // Cut the fixture where the first tool call has been requested, so the
+    // turn is still running.
+    let cut = events
+        .iter()
+        .position(|e| e.topic == "tool.call.requested")
+        .unwrap();
+    let app = app_with(&events[..=cut]);
+    let r = records(&app, false);
+    assert_eq!(r[0].state, State::Working, "{r:?}");
+    let mut app = app_with(&events[..=cut]);
+    let t = app.transcripts.get_mut(ID).unwrap();
+    t.pending.insert(
+        "c1".into(),
+        pdh_client::Approval {
+            call_id: "c1".into(),
+            name: "shell.exec".into(),
+            input: serde_json::json!({"command": "rm -rf build\nmore"}),
+            reason: None,
+            seq: 1,
+            approved: None,
+            guarded: false,
+            parent: None,
+            script: None,
+        },
+    );
+    let r = records(&app, false);
+    assert_eq!(r[0].state, State::Blocked(Kind::Permission), "{r:?}");
+    assert_eq!(r[0].msg.as_deref(), Some("shell.exec: rm -rf build"));
+}

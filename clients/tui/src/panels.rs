@@ -8,7 +8,7 @@ use pdh_client::view_text::{self, Opts};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
-use crate::app::App;
+use crate::app::{App, Pane};
 use crate::vt;
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -18,7 +18,33 @@ pub fn lines(app: &App, width: u16) -> Vec<Line<'static>> {
     let Some(t) = app.transcript() else {
         return Vec::new();
     };
-    let views = view_model::views(&t.views);
+    let Some(shown) = app.shown_views() else {
+        // A view pane whose view this session doesn't show (yet).
+        let id = match &app.pane {
+            Some(Pane::View { id, .. }) => id.as_str(),
+            _ => "",
+        };
+        let mut have: Vec<String> = t
+            .views
+            .keys()
+            .map(|(p, v)| view_model::view_id(t.views.keys(), p, v))
+            .collect();
+        have.dedup();
+        let have = if have.is_empty() {
+            "none yet".to_owned()
+        } else {
+            have.join(", ")
+        };
+        return vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                format!("No view {id} here."),
+                Style::new().bold(),
+            )),
+            Line::from(Span::styled(format!("Views: {have}"), DIM)),
+        ];
+    };
+    let views = view_model::views(&shown);
     if views.is_empty() {
         return vec![
             Line::from(""),

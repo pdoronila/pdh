@@ -16,6 +16,7 @@ pub mod export;
 pub mod git;
 pub mod global;
 pub mod keys;
+pub mod listcli;
 mod log_tail;
 pub mod logcli;
 pub mod mode;

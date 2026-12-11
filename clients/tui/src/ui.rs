@@ -10,13 +10,16 @@ use ratatui::widgets::{
     TableState, Tabs, Wrap,
 };
 
-use crate::app::{Activity, App, Focus, Modal, Pick, Tab, WINDOW, short};
+use crate::app::{Activity, App, Focus, Modal, Pane, Pick, Tab, WINDOW, short};
 use crate::vt;
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
 const ACCENT: Color = Color::Cyan;
 
 pub fn draw(f: &mut Frame, app: &App) {
+    if let Some(pane) = &app.pane {
+        return draw_pane(f, app, pane);
+    }
     let area = f.area();
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -48,6 +51,67 @@ pub fn draw(f: &mut Frame, app: &App) {
     } else if let Some((session, approval)) = app.approval_in() {
         let from = (app.current.as_deref() != Some(session)).then(|| app.title_of(session));
         approval_modal(f, approval, from.as_deref(), area);
+    }
+}
+
+/// `--pane` (ADR 0044): one view or the log, full-screen, over one status
+/// line. No composer, no session list, no approval prompts.
+fn draw_pane(f: &mut Frame, app: &App, pane: &Pane) {
+    let area = f.area();
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(area);
+    let session = if app.pane_global() {
+        "global".to_owned()
+    } else {
+        app.current
+            .as_deref()
+            .map(|id| app.title_of(id))
+            .unwrap_or_else(|| "no session".into())
+    };
+    let what = match pane {
+        Pane::View { id, .. } => id.clone(),
+        Pane::Log => "log".into(),
+    };
+    let outer = block(&format!("{what} · {session}"), true);
+    let body = outer.inner(rows[0]);
+    f.render_widget(outer, rows[0]);
+    match (pane, app.transcript()) {
+        (_, None) => f.render_widget(
+            Paragraph::new(if app.connected {
+                "Waiting for the session…"
+            } else {
+                "Connecting to the daemon…"
+            })
+            .style(DIM),
+            body,
+        ),
+        (Pane::View { .. }, Some(_)) => {
+            let lines = crate::panels::lines(app, body.width);
+            f.render_widget(Paragraph::new(Text::from(lines)), body);
+        }
+        (Pane::Log, Some(_)) => log(f, app, body),
+    }
+    let conn = if app.connected {
+        Span::styled(" ● ", Style::new().fg(Color::Green))
+    } else {
+        Span::styled(" ○ ", Style::new().fg(Color::Red))
+    };
+    let keys = match pane {
+        Pane::View { .. } => " ↑↓ select · Enter run · Ctrl-Q quit ",
+        Pane::Log => " ↑↓ move · / filter · Ctrl-Q quit ",
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            conn,
+            Span::styled(app.status.clone(), Style::new().fg(Color::Yellow)),
+            Span::styled(keys, DIM),
+        ])),
+        rows[1],
+    );
+    if let Some(modal) = &app.modal {
+        draw_modal(f, app, modal, area);
     }
 }
 

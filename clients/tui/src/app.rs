@@ -93,6 +93,17 @@ pub enum Focus {
     Composer,
 }
 
+/// `pdh tui --pane …` (ADR 0044): one thing full-screen instead of the
+/// whole TUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pane {
+    /// One view: `id` as `view_model::find_view` reads it; `global`: the
+    /// daemon's global host's (ADR 0038), not a session's.
+    View { id: String, global: bool },
+    /// The session's events (the Log tab).
+    Log,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Modal {
     NewSession {
@@ -433,6 +444,11 @@ pub struct App {
     pub attach_fails: BTreeMap<String, u32>,
     /// Session -> when it may be opened again (the failure's retry deadline).
     pub attach_retry_at: BTreeMap<String, Instant>,
+    /// `--pane` (ADR 0044); `None` is the whole TUI.
+    pub pane: Option<Pane>,
+    /// `--session`: the session a pane shows (id or unique prefix/suffix),
+    /// resolved against the session list.
+    pub pin: Option<String>,
     ctrl_c: Option<Instant>,
 }
 
@@ -489,6 +505,8 @@ impl App {
             batch_seq: 0,
             attach_fails: BTreeMap::new(),
             attach_retry_at: BTreeMap::new(),
+            pane: None,
+            pin: None,
             ctrl_c: None,
         }
     }
@@ -1124,6 +1142,42 @@ impl App {
         self.transcripts.get(self.current.as_deref()?)
     }
 
+    /// The views the Panels tab (or a view pane) draws: every view of the
+    /// current session, or only the pane's.
+    pub fn shown_views(
+        &self,
+    ) -> Option<std::borrow::Cow<'_, BTreeMap<(String, String), proto::view::Node>>> {
+        let t = self.transcript()?;
+        match &self.pane {
+            Some(Pane::View { id, .. }) => {
+                let key = pdh_client::view_model::find_view(t.views.keys(), id)?;
+                let node = t.views.get(&key)?.clone();
+                Some(std::borrow::Cow::Owned(BTreeMap::from([(key, node)])))
+            }
+            _ => Some(std::borrow::Cow::Borrowed(&t.views)),
+        }
+    }
+
+    /// Whether this is a pane of the global host's views.
+    pub fn pane_global(&self) -> bool {
+        matches!(&self.pane, Some(Pane::View { global: true, .. }))
+    }
+
+    /// The session `--session` names: an exact id, else the one id that
+    /// starts or ends with it.
+    pub fn pinned(&self) -> Option<String> {
+        let pin = self.pin.as_deref()?;
+        let ids = self.sessions.iter().map(|s| s.session_id.as_str());
+        if let Some(id) = ids.clone().find(|id| *id == pin) {
+            return Some(id.to_owned());
+        }
+        let mut hits = ids.filter(|id| id.starts_with(pin) || id.ends_with(pin));
+        match (hits.next(), hits.next()) {
+            (Some(id), None) => Some(id.to_owned()),
+            _ => None,
+        }
+    }
+
     /// Applies a daemon event. Returns a notification to raise, if any.
     pub fn apply(&mut self, session: &str, event: &Event) -> Option<String> {
         // Capture the identity of the selected row before the event shifts
@@ -1432,6 +1486,14 @@ impl App {
         if self.modal.is_some() {
             return self.modal_key(key);
         }
+        if let Some(pane) = &self.pane {
+            // A pane takes no turns and answers no approvals: those are the
+            // chat's (ADR 0044).
+            return match pane {
+                Pane::View { .. } => self.panels_key(key),
+                Pane::Log => self.log_key(key),
+            };
+        }
         if let Some((session, approval)) =
             self.approval_in().map(|(s, a)| (s.to_owned(), a.clone()))
         {
@@ -1536,7 +1598,8 @@ impl App {
             &self.current,
             self.transcript().is_some_and(Transcript::running),
         ) {
-            (Some(id), true) => {
+            // A pane cancels nothing: the turn is the chat's.
+            (Some(id), true) if self.pane.is_none() => {
                 self.status = "cancelling the turn (Ctrl-C again to quit)".into();
                 vec![Action::Cancel(id.clone())]
             }
@@ -1878,8 +1941,8 @@ impl App {
             return Vec::new();
         }
         let actions = self
-            .transcript()
-            .map(|t| pdh_client::view_model::actions_local(&t.views, Some(&self.panel_local)))
+            .shown_views()
+            .map(|v| pdh_client::view_model::actions_local(&v, Some(&self.panel_local)))
             .unwrap_or_default();
         let form = actions
             .get(self.panel_sel)
@@ -2071,8 +2134,8 @@ impl App {
             }
             "view" => {
                 self.tab = Tab::Panels;
-                if let Some(i) = self.transcript().and_then(|t| {
-                    pdh_client::view_model::actions(&t.views)
+                if let Some(i) = self.shown_views().and_then(|v| {
+                    pdh_client::view_model::actions(&v)
                         .iter()
                         .position(|x| x.plugin == open.plugin && x.view == open.view)
                 }) {
