@@ -1,0 +1,329 @@
+//! Rex (ADR 0044, phase C): finding the `rex` CLI, the default layout as a
+//! Rex layout tree, and the few calls the panes make (split, focus, open).
+//! PDH drives Rex through its CLI with JSON, the surface Rex documents for
+//! scripts, never its socket protocol.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+/// Where Rex.app keeps the CLI when it isn't on `PATH`.
+const BUNDLED: &str = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex";
+
+/// The server methods the launcher and the panes use.
+pub const METHODS: [&str; 4] = [
+    "session.create",
+    "session.new_window",
+    "session.new_split",
+    "session.focus_block",
+];
+
+const SHELL: &str = "com.superlogical.terminal.shell";
+
+/// The `rex` CLI: `$PDH_REX`, then `rex` on `PATH`, then Rex.app's.
+pub fn find() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("PDH_REX").map(PathBuf::from) {
+        return p.is_file().then_some(p);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let p = dir.join("rex");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let bundled = PathBuf::from(BUNDLED);
+    bundled.is_file().then_some(bundled)
+}
+
+/// This process runs in a Rex terminal.
+pub fn inside() -> bool {
+    std::env::var_os("REX_BLOCK").is_some_and(|b| !b.is_empty())
+}
+
+/// The block this process runs in.
+pub fn own_block() -> Option<String> {
+    std::env::var("REX_BLOCK").ok().filter(|b| !b.is_empty())
+}
+
+#[derive(Debug, Clone)]
+pub struct Rex {
+    pub bin: PathBuf,
+}
+
+impl Rex {
+    pub fn locate() -> Result<Self, String> {
+        find().map(|bin| Self { bin }).ok_or_else(|| {
+            format!("no `rex` CLI: not on PATH, not at {BUNDLED}; set PDH_REX to it")
+        })
+    }
+
+    /// Runs `rex args…` and parses its output as JSON (null when empty).
+    pub fn run(&self, args: &[&str]) -> Result<Value, String> {
+        let out = Command::new(&self.bin)
+            .args(args)
+            .output()
+            .map_err(|e| format!("running {}: {e}", self.bin.display()))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("rex {}: {}", args.join(" "), err.trim()));
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|e| format!("rex {}: {e}", args.join(" ")))
+    }
+
+    /// `rex api call [-s session] method params`.
+    pub fn call(
+        &self,
+        method: &str,
+        session: Option<&str>,
+        params: &Value,
+    ) -> Result<Value, String> {
+        let params = params.to_string();
+        let mut args = vec!["api", "call"];
+        if let Some(s) = session {
+            args.extend(["-s", s]);
+        }
+        args.extend([method, params.as_str()]);
+        self.run(&args)
+    }
+
+    /// Who the CLI is talking to, and where this process is (`session_id`
+    /// when it runs in a Rex terminal).
+    pub fn whoami(&self) -> Result<Value, String> {
+        self.run(&["whoami", "--json"])
+    }
+
+    /// The Rex session this process's block is in.
+    pub fn own_session(&self) -> Result<String, String> {
+        let me = self.whoami()?;
+        me["session_id"]
+            .as_str()
+            .or_else(|| me["location"]["session_id"].as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| "this terminal isn't in a Rex session".into())
+    }
+
+    /// Which of `METHODS` the server lacks (an older Rex).
+    pub fn missing_methods(&self) -> Result<Vec<&'static str>, String> {
+        let out = Command::new(&self.bin)
+            .args(["api", "list", "-q"])
+            .output()
+            .map_err(|e| format!("running {}: {e}", self.bin.display()))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+        }
+        let have = String::from_utf8_lossy(&out.stdout);
+        let have: Vec<&str> = have.lines().map(str::trim).collect();
+        Ok(METHODS.into_iter().filter(|m| !have.contains(m)).collect())
+    }
+
+    /// `leaf` (a [`block`] or [`shell_block`]) in a new split after
+    /// `anchor`, focused. Returns the new block's id.
+    pub fn split(&self, anchor: &str, direction: &str, leaf: Value) -> Result<String, String> {
+        let params = json!({
+            "anchor_id": anchor,
+            "direction": direction,
+            "side": "after",
+            "focus": true,
+            "layout": leaf,
+        });
+        let out = self.call("session.new_split", Some(anchor), &params)?;
+        out["block_ids"][0]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "rex made no block".into())
+    }
+
+    /// The block labelled `label` in the session that holds `anchor`.
+    pub fn find_block(&self, anchor: &str, label: &str) -> Option<String> {
+        let blocks = self
+            .call("session.list_blocks", Some(anchor), &json!({}))
+            .ok()?;
+        blocks_with_label(&blocks, label)
+    }
+
+    pub fn focus(&self, block: &str) -> Result<(), String> {
+        self.call(
+            "session.focus_block",
+            Some(block),
+            &json!({"block_id": block}),
+        )
+        .map(|_| ())
+    }
+
+    /// `rex open` on the computer running the Rex app.
+    pub fn open(&self, target: &str) -> Result<(), String> {
+        self.run(&["open", target]).map(|_| ())
+    }
+}
+
+/// A block id with `label` in a `session.list_blocks` answer.
+pub fn blocks_with_label(answer: &Value, label: &str) -> Option<String> {
+    let list = answer["blocks"].as_array().or_else(|| answer.as_array())?;
+    list.iter()
+        .find(|b| b["label"].as_str() == Some(label))
+        .and_then(|b| b["block_id"].as_str().or_else(|| b["id"].as_str()))
+        .map(str::to_owned)
+}
+
+/// A layout leaf: a terminal running `command` (a shell when empty) in
+/// `cwd`, labelled.
+pub fn block(command: Vec<String>, cwd: Option<&str>, label: &str) -> Value {
+    let mut options = serde_json::Map::new();
+    if !command.is_empty() {
+        options.insert("command".into(), json!(command));
+        // No shell around it: no startup files, the path is absolute.
+        options.insert("shell".into(), json!("none"));
+    }
+    if let Some(cwd) = cwd {
+        options.insert("cwd".into(), json!(cwd));
+    }
+    json!({"block": {"flavor": SHELL, "options": options, "label": label}})
+}
+
+/// A layout leaf running `command` through the user's shell (its PATH and
+/// startup files), e.g. `$EDITOR`.
+pub fn shell_block(command: Vec<String>, cwd: Option<&str>, label: &str) -> Value {
+    let mut leaf = block(command, cwd, label);
+    if let Some(options) = leaf["block"]["options"].as_object_mut() {
+        options.remove("shell");
+    }
+    leaf
+}
+
+/// The `rex` CLI found once, for the panes' calls.
+pub fn cli() -> Option<&'static Rex> {
+    static CLI: std::sync::OnceLock<Option<Rex>> = std::sync::OnceLock::new();
+    CLI.get_or_init(|| Rex::locate().ok()).as_ref()
+}
+
+/// `--home` as the panes pass it on (set once at start).
+pub static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// A layout split: `before` left (horizontal) or above (vertical),
+/// taking `ratio` of the space.
+pub fn split(direction: &str, ratio: f64, before: Value, after: Value) -> Value {
+    json!({"split": {"direction": direction, "ratio": ratio, "before": before, "after": after}})
+}
+
+/// The `pdh-tui` command for a pane: its arguments, the group, `--home`.
+pub fn pane_command(tui: &Path, pane: &[&str], home: Option<&Path>) -> Vec<String> {
+    let mut cmd = vec![tui.display().to_string()];
+    cmd.extend(pane.iter().map(|s| (*s).to_owned()));
+    cmd.extend(["--group".to_owned(), "rex".to_owned()]);
+    if let Some(home) = home {
+        cmd.extend(["--home".to_owned(), home.display().to_string()]);
+    }
+    cmd
+}
+
+/// The default layout (ADR 0044, decision 4):
+///
+/// ```text
+/// sidebar | chat | trajectory
+///         |      | pipelines (global)
+/// ------------------------------
+/// shell (the workspace)
+/// ```
+pub fn default_layout(tui: &Path, home: Option<&Path>, workspace: &Path) -> Value {
+    let cwd = workspace.display().to_string();
+    let pane = |args: &[&str], label: &str| block(pane_command(tui, args, home), Some(&cwd), label);
+    let right = split(
+        "vertical",
+        0.6,
+        pane(&["--pane", "view", "trajectory"], "pdh:view:trajectory"),
+        pane(
+            &["--pane", "view", "pdh.pipeline", "--global"],
+            "pdh:view:pdh.pipeline",
+        ),
+    );
+    let middle = split(
+        "horizontal",
+        0.68,
+        pane(&["--pane", "chat"], "pdh:chat"),
+        right,
+    );
+    let top = split(
+        "horizontal",
+        0.18,
+        pane(&["--pane", "sidebar"], "pdh:sidebar"),
+        middle,
+    );
+    split(
+        "vertical",
+        0.75,
+        top,
+        block(Vec::new(), Some(&cwd), "shell"),
+    )
+}
+
+/// A label for a view pane.
+pub fn view_label(id: &str) -> String {
+    format!("pdh:view:{id}")
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn the_default_layout_has_the_four_panes_and_a_shell() {
+        let tree = default_layout(
+            Path::new("/b/pdh-tui"),
+            Some(Path::new("/h")),
+            Path::new("/w"),
+        );
+        let text = tree.to_string();
+        for label in [
+            "pdh:sidebar",
+            "pdh:chat",
+            "pdh:view:trajectory",
+            "pdh:view:pdh.pipeline",
+            "shell",
+        ] {
+            assert!(
+                text.contains(&format!("\"label\":\"{label}\"")),
+                "{label}: {text}"
+            );
+        }
+        // Sidebar first, the shell below everything.
+        assert_eq!(tree["split"]["direction"], "vertical");
+        assert_eq!(tree["split"]["after"]["block"]["label"], "shell");
+        assert_eq!(tree["split"]["after"]["block"]["options"]["cwd"], "/w");
+        assert!(tree["split"]["after"]["block"]["options"]["command"].is_null());
+        let sidebar = &tree["split"]["before"]["split"]["before"]["block"];
+        assert_eq!(
+            sidebar["options"]["command"],
+            json!([
+                "/b/pdh-tui",
+                "--pane",
+                "sidebar",
+                "--group",
+                "rex",
+                "--home",
+                "/h"
+            ])
+        );
+        assert_eq!(sidebar["options"]["shell"], "none");
+    }
+
+    #[test]
+    fn blocks_are_found_by_label() {
+        let answer = json!({"blocks": [
+            {"block_id": "block:1", "label": "pdh:chat"},
+            {"block_id": "block:2", "label": "pdh:view:trajectory"}
+        ]});
+        assert_eq!(
+            blocks_with_label(&answer, "pdh:view:trajectory").as_deref(),
+            Some("block:2")
+        );
+        assert_eq!(blocks_with_label(&answer, "nope"), None);
+    }
+}

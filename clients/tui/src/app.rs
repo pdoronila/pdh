@@ -146,6 +146,20 @@ pub enum Action {
         title: String,
     },
     Copy(String),
+    /// In a Rex pane (ADR 0044, decision 6): a split beside this pane
+    /// showing view `id` (`global`: the global host's), or that pane
+    /// focused when it is open already.
+    RexView {
+        id: String,
+        global: bool,
+    },
+    /// In a Rex pane: `$EDITOR` on `path` in a split beside this pane.
+    RexEdit {
+        path: String,
+        line: Option<u64>,
+    },
+    /// In a Rex pane: `rex open` (the browser on the Rex app's computer).
+    RexOpen(String),
     Submit {
         session: String,
         text: String,
@@ -455,6 +469,8 @@ pub struct App {
     pub pin: Option<String>,
     /// `--group`: the client group a pane follows (ADR 0044, decision 3).
     pub group: Option<String>,
+    /// A pane running in a Rex terminal: `open` actions go to Rex.
+    pub rex: bool,
     /// The session the group last heard of (from joining, a
     /// `ui.group.selected`, or this pane's own `ui.group.select`): a
     /// different `current` is announced, this one is not.
@@ -518,6 +534,7 @@ impl App {
             pane: None,
             pin: None,
             group: None,
+            rex: false,
             announced: None,
             ctrl_c: None,
         }
@@ -2198,6 +2215,22 @@ impl App {
                 self.tab = Tab::Transcript;
                 out.push(Action::Attach(id));
             }
+            "view" if self.rex => {
+                let id = self.transcript().map(|t| {
+                    pdh_client::view_model::view_id(t.views.keys(), &open.plugin, &open.view)
+                });
+                // A view pane asked for its own view: it is here already.
+                let key = (open.plugin.clone(), open.view.clone());
+                let own = matches!(self.pane, Some(Pane::View { .. }))
+                    && self.shown_views().is_some_and(|v| v.contains_key(&key));
+                match id {
+                    Some(id) if !own => out.push(Action::RexView {
+                        id,
+                        global: self.pane_global(),
+                    }),
+                    _ => self.status = format!("{} · {}", open.plugin, open.view),
+                }
+            }
             "view" => {
                 self.tab = Tab::Panels;
                 if let Some(i) = self.shown_views().and_then(|v| {
@@ -2215,6 +2248,14 @@ impl App {
                 self.status = "inserted into the composer".into();
             }
             "copy" => out.push(Action::Copy(open.text.clone())),
+            "url" if self.rex => match open.safe_url() {
+                Some(url) => out.push(Action::RexOpen(url.to_owned())),
+                None => self.status = "not an http(s) link".into(),
+            },
+            "file" if self.rex && !open.path.is_empty() => out.push(Action::RexEdit {
+                path: open.path.clone(),
+                line: open.line,
+            }),
             "url" => match open.safe_url() {
                 Some(url) => {
                     self.status = format!("{url} (copied)");

@@ -12,6 +12,7 @@ mod app;
 mod input;
 mod notify;
 mod panels;
+mod rex;
 mod rex_osc;
 #[cfg(test)]
 mod tests;
@@ -36,16 +37,20 @@ use ratatui::DefaultTerminal;
 
 use crate::app::{Action, App, Pane, Tab};
 
-const USAGE: &str = "usage: pdh tui [--pane sidebar|chat|log | --pane view <id> [--global]] [--group <g> | --session <id>] [--home <dir>] [--no-status]
+const USAGE: &str = "usage: pdh tui [--pane sidebar|chat|log | --pane view <id> [--global]] [--group <g> | --session <id>] [--home <dir>] [--no-status] [--no-steal-focus]
+       pdh tui --rex [--workspace <dir>] [--home <dir>]
+  --rex              build PDH's panes in Rex (this Rex session, or a new one) and exit
   --pane sidebar     the sessions and agents; Enter picks the group's session
   --pane chat        the session's transcript, approvals and composer
   --pane view <id>   one view full-screen: <plugin>/<view>, a plugin or a view name (`pdh views`)
   --global           the view is the daemon's global host's (tasks, pipelines, automations, settings)
   --pane log         the session's events
-  --group <g>        follow (and, sidebar and chat, choose) one session with the other panes of group <g>
+  --group <g>        follow (and, sidebar and chat, choose) one session with the other panes of group <g>;
+                     `rex`: the Rex session this terminal is in
   --session <id>     the session a pane shows (id, or a unique prefix or suffix); default: the first live one
   --home <dir>       instead of $PDH_HOME
-  --no-status        don't report status to the terminal (OSC 7501)";
+  --no-status        don't report status to the terminal (OSC 7501)
+  --no-steal-focus   in Rex, the chat pane doesn't take focus when an approval arrives";
 
 /// Command-line options (ADR 0044).
 #[derive(Debug, Default, PartialEq)]
@@ -55,6 +60,9 @@ struct Opts {
     group: Option<String>,
     home: Option<PathBuf>,
     no_status: bool,
+    no_steal_focus: bool,
+    rex: bool,
+    workspace: Option<PathBuf>,
 }
 
 fn parse_args(args: &[String]) -> Result<Opts, String> {
@@ -87,6 +95,9 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
             "--group" => opts.group = Some(value(&mut it, "--group")?),
             "--home" => opts.home = Some(PathBuf::from(value(&mut it, "--home")?)),
             "--no-status" => opts.no_status = true,
+            "--no-steal-focus" => opts.no_steal_focus = true,
+            "--rex" => opts.rex = true,
+            "--workspace" => opts.workspace = Some(PathBuf::from(value(&mut it, "--workspace")?)),
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument `{other}`")),
         }
@@ -101,6 +112,12 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
     }
     if opts.group.is_some() && opts.pane.is_none() {
         return Err("--group goes with --pane".into());
+    }
+    if opts.rex && (opts.pane.is_some() || opts.session.is_some() || opts.group.is_some()) {
+        return Err("--rex builds the panes itself: leave out --pane, --session, --group".into());
+    }
+    if opts.workspace.is_some() && !opts.rex {
+        return Err("--workspace goes with --rex".into());
     }
     if opts.group.is_some() && opts.session.is_some() {
         return Err("--session pins a pane; --group makes it follow: pick one".into());
@@ -130,6 +147,27 @@ async fn main() -> Result<()> {
         .or_else(|| std::env::var_os("PDH_HOME").map(PathBuf::from))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pdh")))
         .context("set PDH_HOME or HOME")?;
+    // `--home` given or `PDH_HOME` set: panes and restarts pass it on.
+    let home_flag = opts
+        .home
+        .clone()
+        .or_else(|| std::env::var_os("PDH_HOME").map(PathBuf::from));
+    let _ = rex::HOME.set(home_flag.clone());
+    if opts.rex {
+        return launch_rex(&opts, home_flag.as_deref());
+    }
+    let mut group = opts.group.clone();
+    if group.as_deref() == Some("rex") {
+        // The Rex session this terminal is in: the key `pdh tui --rex` and
+        // pdh.lua use (ADR 0044, decision 3).
+        match rex::Rex::locate().and_then(|r| r.own_session()) {
+            Ok(id) => group = Some(id),
+            Err(e) => {
+                eprintln!("pdh tui: --group rex: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     let mut endpoint = Endpoint::new(home.clone(), "pdh-tui");
     endpoint.pdh_bin = std::env::var_os("PDH_BIN").map(PathBuf::from);
     let cwd = std::env::current_dir()?.display().to_string();
@@ -148,7 +186,8 @@ async fn main() -> Result<()> {
     }
     app.pane = opts.pane.clone();
     app.pin = opts.session.clone();
-    app.group = opts.group.clone();
+    app.group = group;
+    app.rex = rex::inside() && opts.pane.is_some() && rex::cli().is_some();
     // Status (ADR 0044, decision 5): the whole TUI reports everything; in
     // a layout the chat reports its session and the sidebar the others.
     let scope = match (&opts.pane, opts.no_status) {
@@ -162,13 +201,126 @@ async fn main() -> Result<()> {
 
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableFocusChange);
-    let result = run(&mut terminal, &mut app, &endpoint, &mut reporter).await;
+    // Tell the terminal how to start this again (OSC 7577; Rex restores
+    // it after a restart when a trust rule allows, pdh.lua's).
+    let token = std::env::var("OSC7577_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty());
+    if let Some(token) = &token
+        && let Some(bytes) = resume_report(&args, home_flag.as_deref(), token)
+    {
+        write_raw(&bytes);
+    }
+    let steal_focus = !opts.no_steal_focus && matches!(opts.pane, Some(Pane::Chat));
+    let result = run(
+        &mut terminal,
+        &mut app,
+        &endpoint,
+        &mut reporter,
+        steal_focus,
+    )
+    .await;
     if let Some(bytes) = reporter.finish() {
         write_raw(&bytes);
+    }
+    if let Some(token) = &token {
+        write_raw(&rex_osc::resume_clear(
+            std::process::id(),
+            now_secs(),
+            token,
+        ));
     }
     let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableFocusChange);
     ratatui::restore();
     result
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The OSC 7577 report for this process: `pdh-tui`'s absolute path, the
+/// arguments it was started with, and `--home` when only `PDH_HOME` gave it
+/// (a restart gets a fresh environment). `None` when an argument can't be
+/// reported.
+fn resume_report(args: &[String], home: Option<&Path>, token: &str) -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let mut argv = vec![exe.display().to_string()];
+    argv.extend(args.iter().cloned());
+    if let Some(home) = home
+        && !args.iter().any(|a| a == "--home")
+    {
+        argv.extend(["--home".into(), home.display().to_string()]);
+    }
+    if !argv.iter().all(|a| rex_osc::reportable(a)) {
+        return None;
+    }
+    let cwd = std::env::current_dir().ok()?.display().to_string();
+    Some(rex_osc::resume(
+        &argv,
+        &cwd,
+        std::process::id(),
+        now_secs(),
+        token,
+    ))
+}
+
+/// `pdh tui --rex` (ADR 0044, decision 4): PDH's panes in one Rex window,
+/// in this Rex session or a new one. Then it exits; the panes run on.
+fn launch_rex(opts: &Opts, home: Option<&Path>) -> Result<()> {
+    let rex = rex::Rex::locate().map_err(anyhow::Error::msg)?;
+    rex.whoami()
+        .map_err(|e| anyhow::anyhow!("no Rex server answers: {e}"))?;
+    let missing = rex.missing_methods().map_err(anyhow::Error::msg)?;
+    if !missing.is_empty() {
+        anyhow::bail!("this Rex is too old: no {}", missing.join(", "));
+    }
+    let tui = std::env::current_exe()?;
+    let workspace = match &opts.workspace {
+        Some(w) => std::fs::canonicalize(w).with_context(|| format!("{}", w.display()))?,
+        None => std::env::current_dir()?,
+    };
+    let layout = rex::default_layout(&tui, home, &workspace);
+    let key = format!("pdh-tui-rex-{}-{}", std::process::id(), now_secs());
+    if rex::inside() {
+        let session = rex.own_session().map_err(anyhow::Error::msg)?;
+        rex.call(
+            "session.new_window",
+            Some(&session),
+            &serde_json::json!({"window_label": "PDH", "layout": layout, "idempotency_key": key}),
+        )
+        .map_err(anyhow::Error::msg)?;
+        println!("PDH's panes are in a new tab of this Rex session.");
+    } else {
+        let name = workspace
+            .file_name()
+            .map_or("PDH".into(), |n| format!("PDH {}", n.to_string_lossy()));
+        let created = rex
+            .call(
+                "session.create",
+                None,
+                &serde_json::json!({
+                    "label": name,
+                    "initial_windows": [{"window_label": "PDH", "layout": layout}],
+                    "idempotency_key": key,
+                }),
+            )
+            .map_err(anyhow::Error::msg)?;
+        let session = created["session_id"].as_str().unwrap_or_default();
+        // Show it in the Rex app, if one is connected and lets us.
+        let shown = rex
+            .run(&["do", "session.select", &format!("session_id={session}")])
+            .is_ok();
+        println!("PDH's panes are in the Rex session \"{name}\" ({session}).");
+        if !shown {
+            println!(
+                "Open it in Rex (its session picker), or: rex do session.select session_id={session}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Writes escape sequences straight to the terminal, between draws.
@@ -210,7 +362,10 @@ async fn run(
     app: &mut App,
     endpoint: &Endpoint,
     reporter: &mut rex_osc::Reporter,
+    steal_focus: bool,
 ) -> Result<()> {
+    let mut shown_title = String::new();
+    let mut last_approval: Option<String> = None;
     let mut keys = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(1500));
     let mut conn: Option<Conn> = None;
@@ -240,6 +395,25 @@ async fn run(
             });
         }
         terminal.draw(|f| ui::draw(f, app))?;
+        // The terminal's title: what this TUI shows.
+        let title = pane_title(app);
+        if title != shown_title {
+            write_raw(&rex_osc::title(&title));
+            shown_title = title;
+        }
+        // In Rex, a new approval in the chat's session brings the chat
+        // forward (ADR 0044, decision 5).
+        let approval = app.approval_in().map(|(_, a)| a.call_id.clone());
+        if steal_focus
+            && approval.is_some()
+            && approval != last_approval
+            && let (Some(cli), Some(block)) = (rex::cli(), rex::own_block())
+        {
+            tokio::task::spawn_blocking(move || {
+                let _ = cli.focus(&block);
+            });
+        }
+        last_approval = approval;
         if let Some(bytes) = reporter.update(app, Instant::now()) {
             write_raw(&bytes);
         }
@@ -391,6 +565,49 @@ async fn run(
         }
     }
     Ok(())
+}
+
+/// Runs `f` with the `rex` CLI and this pane's block, off the UI thread;
+/// its answer (or error) becomes the status line.
+fn rex_action(
+    app: &mut App,
+    tx: &Results,
+    f: impl FnOnce(&'static rex::Rex, String) -> Result<String, String> + Send + 'static,
+) {
+    let (Some(cli), Some(anchor)) = (rex::cli(), rex::own_block()) else {
+        app.status = "not in a Rex terminal".into();
+        return;
+    };
+    let tx = tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let status = f(cli, anchor).unwrap_or_else(|e| format!("rex: {e}"));
+        let _ = tx.send(Outcome::Status(status));
+    });
+}
+
+/// `PDH · <pane> · <session>` (the whole TUI: `PDH · <session>`).
+fn pane_title(app: &App) -> String {
+    let session = if app.pane_global() {
+        "global".to_owned()
+    } else {
+        app.current
+            .as_deref()
+            .map(|id| app.title_of(id))
+            .unwrap_or_default()
+    };
+    let pane = match &app.pane {
+        None => None,
+        Some(Pane::Sidebar) => Some("sessions".to_owned()),
+        Some(Pane::Chat) => Some("chat".to_owned()),
+        Some(Pane::Log) => Some("log".to_owned()),
+        Some(Pane::View { id, .. }) => Some(id.clone()),
+    };
+    match (pane, session.is_empty()) {
+        (Some(p), false) => format!("PDH · {p} · {session}"),
+        (Some(p), true) => format!("PDH · {p}"),
+        (None, false) => format!("PDH · {session}"),
+        (None, true) => "PDH".into(),
+    }
 }
 
 /// Results of requests run in the background.
@@ -1002,6 +1219,44 @@ async fn perform(
                 }));
             });
         }
+        Action::RexView { id, global } => rex_action(app, &tx, move |cli, anchor| {
+            let label = rex::view_label(&id);
+            if let Some(block) = cli.find_block(&anchor, &label) {
+                cli.focus(&block)?;
+                return Ok(format!("{id} is open"));
+            }
+            let tui = std::env::current_exe().map_err(|e| e.to_string())?;
+            let mut args = vec!["--pane", "view", id.as_str()];
+            if global {
+                args.push("--global");
+            }
+            let home = rex::HOME.get().cloned().flatten();
+            let leaf = rex::block(
+                rex::pane_command(&tui, &args, home.as_deref()),
+                None,
+                &label,
+            );
+            cli.split(&anchor, "vertical", leaf)?;
+            Ok(format!("opened {id}"))
+        }),
+        Action::RexEdit { path, line } => rex_action(app, &tx, move |cli, anchor| {
+            let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
+            let mut cmd = vec![editor];
+            if let Some(l) = line {
+                cmd.push(format!("+{l}"));
+            }
+            cmd.push(path.clone());
+            cli.split(
+                &anchor,
+                "horizontal",
+                rex::shell_block(cmd, None, &format!("edit:{path}")),
+            )?;
+            Ok(format!("editing {path}"))
+        }),
+        Action::RexOpen(url) => rex_action(app, &tx, move |cli, _| {
+            cli.open(&url)?;
+            Ok(format!("opened {url}"))
+        }),
         Action::Copy(text) => {
             app.status = match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
                 Ok(()) => "copied".into(),

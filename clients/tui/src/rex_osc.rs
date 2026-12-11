@@ -364,6 +364,55 @@ impl Reporter {
     }
 }
 
+// ---- OSC 7577: the Program Resume Protocol ---------------------------
+
+/// The OSC 7577 sequence that tells the terminal how to start this program
+/// again: `argv` (the program first, an absolute path), `cwd`, signed with
+/// the terminal's `OSC7577_TOKEN`. `time` is seconds since the epoch.
+pub fn resume(argv: &[String], cwd: &str, pid: u32, time: u64, token: &str) -> String {
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let argv: Vec<String> = argv.iter().map(|a| b64(a)).collect();
+    signed(
+        &format!(
+            "pid={pid}:time={time}:argv={}:cwd={}",
+            argv.join(","),
+            b64(cwd)
+        ),
+        token,
+    )
+}
+
+/// The OSC 7577 sequence that removes this program's record.
+pub fn resume_clear(pid: u32, time: u64, token: &str) -> String {
+    signed(&format!("pid={pid}:time={time}:clear=1"), token)
+}
+
+/// `body:mac=<sha256(body + ":" + token)>` in an OSC 7577.
+fn signed(body: &str, token: &str) -> String {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(body.as_bytes());
+    h.update(b":");
+    h.update(token.as_bytes());
+    let mac: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("\x1b]7577;{body}:mac={mac}\x1b\\")
+}
+
+/// Whether an argument can be reported: no control characters.
+pub fn reportable(arg: &str) -> bool {
+    !arg.chars().any(char::is_control)
+}
+
+/// A title for the terminal (OSC 2), one clean line.
+pub fn title(text: &str) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(120)
+        .collect();
+    format!("\x1b]2;{clean}\x1b\\")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,6 +465,35 @@ mod tests {
         ));
         assert!(needs_auth("missing API key ANTHROPIC_API_KEY"));
         assert!(!needs_auth("shell.exec failed: exit 1"));
+    }
+
+    #[test]
+    fn resume_reports_are_signed_as_the_spec_says() {
+        // The spec's example: the mac of `pid=74877:time=1795543200:clear=1`
+        // with the token `dummy-token-replace-me`.
+        assert_eq!(
+            resume_clear(74877, 1_795_543_200, "dummy-token-replace-me"),
+            "\x1b]7577;pid=74877:time=1795543200:clear=1:mac=\
+             c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93\x1b\\"
+        );
+        // The spec's argv: "nvim", "-S", "/home/user/.local/state/nvim/sessions/8f2c1d.vim".
+        let r = resume(
+            &[
+                "nvim".into(),
+                "-S".into(),
+                "/home/user/.local/state/nvim/sessions/8f2c1d.vim".into(),
+            ],
+            "/w",
+            1,
+            2,
+            "t",
+        );
+        assert!(
+            r.contains(":argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:cwd=L3c=:mac="),
+            "{r}"
+        );
+        assert!(!reportable("a\nb"));
+        assert_eq!(title("a\nb"), "\x1b]2;a b\x1b\\");
     }
 
     #[test]

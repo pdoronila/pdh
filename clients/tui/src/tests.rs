@@ -2557,3 +2557,93 @@ fn status_scopes_split_the_records_between_chat_and_sidebar() {
     assert_eq!(children.len(), 1, "{children:?}");
     assert!(records(&app, false, Scope::Off).is_empty());
 }
+
+#[test]
+fn rex_launcher_arguments_parse() {
+    let args = |s: &str| -> Vec<String> { s.split_whitespace().map(String::from).collect() };
+    let o = crate::parse_args(&args("--rex --workspace /w --home /h")).unwrap();
+    assert!(o.rex);
+    assert_eq!(o.workspace, Some(std::path::PathBuf::from("/w")));
+    assert!(
+        crate::parse_args(&args("--pane chat --group rex --no-steal-focus"))
+            .unwrap()
+            .no_steal_focus
+    );
+    for bad in [
+        "--rex --pane chat",
+        "--rex --group g",
+        "--workspace /w",
+        "--rex --session s",
+    ] {
+        assert!(crate::parse_args(&args(bad)).is_err(), "{bad}");
+    }
+}
+
+/// ADR 0044, decision 6: in a Rex pane, a view's `open` goes to Rex.
+#[test]
+fn open_actions_in_a_rex_pane_go_to_rex() {
+    let mut events = fixture();
+    let last = events.last().unwrap().clone();
+    events.push(view_event(
+        &last,
+        "pdh.alpha",
+        "main",
+        serde_json::json!({"type": "panel", "children": [
+            {"type": "button", "label": "Trajectory", "open": {"kind": "view", "plugin": "pdh.beta", "view": "main"}},
+            {"type": "button", "label": "Docs", "open": {"kind": "url", "url": "https://example.com/x"}},
+            {"type": "button", "label": "Edit", "open": {"kind": "file", "path": "src/a.rs", "line": 7}},
+            {"type": "button", "label": "Self", "open": {"kind": "view", "plugin": "pdh.alpha", "view": "main"}}
+        ]}),
+    ));
+    let b = view_event(
+        events.last().unwrap(),
+        "pdh.beta",
+        "main",
+        serde_json::json!({"type": "text", "text": "b"}),
+    );
+    events.push(b);
+    let mut app = app_with(&events);
+    app.pane = Some(crate::app::Pane::View {
+        id: "pdh.alpha".into(),
+        global: false,
+    });
+    app.rex = true;
+    let press = |app: &mut App| {
+        let out = app.on_key(key(KeyCode::Enter));
+        app.on_key(key(KeyCode::Down));
+        out
+    };
+    assert_eq!(
+        press(&mut app),
+        vec![Action::RexView {
+            id: "pdh.beta".into(),
+            global: false
+        }]
+    );
+    assert_eq!(
+        press(&mut app),
+        vec![Action::RexOpen("https://example.com/x".into())]
+    );
+    assert_eq!(
+        press(&mut app),
+        vec![Action::RexEdit {
+            path: "src/a.rs".into(),
+            line: Some(7)
+        }]
+    );
+    // Its own view: nothing to open.
+    assert_eq!(press(&mut app), Vec::<Action>::new());
+}
+
+#[test]
+fn titles_name_the_pane_and_the_session() {
+    let mut app = app_with(&[]);
+    assert_eq!(crate::pane_title(&app), "PDH · Fix the failing test");
+    app.pane = Some(crate::app::Pane::Chat);
+    assert_eq!(crate::pane_title(&app), "PDH · chat · Fix the failing test");
+    app.pane = Some(crate::app::Pane::View {
+        id: "pdh.tasks".into(),
+        global: true,
+    });
+    assert_eq!(crate::pane_title(&app), "PDH · pdh.tasks · global");
+}

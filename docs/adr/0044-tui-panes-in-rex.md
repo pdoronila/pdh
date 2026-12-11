@@ -1,6 +1,6 @@
 # 0044. The TUI as Rex panes: one view per pane, the daemon as the bus
 
-- Status: accepted, 2026-12-11; phases A and B built
+- Status: accepted, 2026-12-11; phases A, B and C built
 - Builds on: 0014 (regions, "commands describe; clients act"), 0034 (GUI
   layout), 0037 (centre pages), 0038 (global host), 0042 (view trees,
   `open` actions, `pdh_client::view_text`)
@@ -361,6 +361,41 @@ change gets its own ADR.
 - Checked in Rex: a sidebar, a chat and a log pane in one group follow
   `pdh ui group select` and the sidebar's Enter; the chat's
   `program_status` moves with it.
+
+### Phase C
+
+- `clients/tui/src/rex.rs`: finding the CLI (`PDH_REX`, `PATH`, Rex.app),
+  `whoami`, `api list -q` for the methods used, the default layout tree,
+  `split`, `focus`, `open`, blocks by label (`session.list_blocks`). Pane
+  blocks run `pdh-tui` by absolute path with `shell: "none"`; the shell
+  block is the user's shell in the workspace.
+- `pdh tui --rex [--workspace <dir>]`: in a Rex terminal, a new tab
+  ("PDH") in that Rex session (`session.new_window`); elsewhere a new Rex
+  session ("PDH <folder>", `session.create` with the window), then
+  `rex do session.select` to show it, which needs Remote Control; when
+  that fails it prints the command. It exits; the panes run on.
+- The group: panes can't know a session id that doesn't exist yet, so
+  they take `--group rex` and resolve it at start from their own block
+  (`rex whoami`: `session_id`). It stays `rex` in their restart command,
+  and a Rex session's id survives a restart, so a restored layout finds
+  its group again. `pdh.lua`'s `ctx.session_id` is the same key.
+- OSC 7577: every `pdh-tui` started where `OSC7577_TOKEN` is set reports
+  its absolute path, its arguments (plus `--home` when only `PDH_HOME`
+  gave it) and its working directory, and clears it on exit. Rex stores
+  it (`program_resume_records`) and, without `pdh.lua`'s trust rule,
+  marks it `untrusted_reason: no_rule`: the pane comes back as a shell.
+- OSC 2 titles from every `pdh-tui`: `PDH · <pane> · <session>`.
+- Focus: the chat pane calls `session.focus_block` on its own block when
+  a new approval appears in its session (`--no-steal-focus` turns it
+  off). Not checked live: the mock profile asks for no approval.
+- `open` in a Rex pane (`App::rex`): `view` focuses the block labelled
+  `pdh:view:<id>` or splits one below; a view pane's own view does
+  nothing; `file` runs `$EDITOR [+line] <path>` through the user's shell
+  in a split; `url` goes to `rex open`. Outside Rex they behave as
+  before.
+- Not built: the shell block doesn't follow the group to another
+  workspace (decision 5's "new shell block"); that would need a
+  coordinator with the shell's block id, and it can wait for a reason.
 
 ## Consequences
 
