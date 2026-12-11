@@ -112,20 +112,6 @@ pub fn money(d: f64) -> String {
     }
 }
 
-/// Tokens for a line of UI: "950", "12.3k", "4.1M".
-pub fn tokens(n: u64) -> String {
-    match n {
-        0..1_000 => n.to_string(),
-        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
-        _ => format!("{:.1}M", n as f64 / 1e6),
-    }
-}
-
-/// "n unpriced" for calls no catalog layer could price, when there are any.
-pub fn unpriced(n: u64) -> Option<String> {
-    (n > 0).then(|| format!("{n} unpriced"))
-}
-
 impl Root {
     // ---- status ------------------------------------------------------------
 
@@ -609,18 +595,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn money_and_tokens_read_short() {
+    fn money_reads_short() {
         assert_eq!(money(0.), "$0.00");
         assert_eq!(money(12.345), "$12.35");
         assert_eq!(money(12_345.), "$12.3k");
-        assert_eq!(tokens(950), "950");
-        assert_eq!(tokens(12_300), "12.3k");
-        assert_eq!(tokens(4_100_000), "4.1M");
-    }
-
-    #[test]
-    fn spend_unpriced_shows_only_when_some_calls_have_no_price() {
-        assert_eq!(unpriced(0), None);
-        assert_eq!(unpriced(3).as_deref(), Some("3 unpriced"));
     }
 }
