@@ -143,13 +143,20 @@ impl Rex {
         Ok(METHODS.into_iter().filter(|m| !have.contains(m)).collect())
     }
 
-    /// `leaf` (a [`block`] or [`shell_block`]) in a new split after
-    /// `anchor`, focused. Returns the new block's id.
-    pub fn split(&self, anchor: &str, direction: &str, leaf: Value) -> Result<String, String> {
+    /// `leaf` (a [`block`] or [`shell_block`]) in a new split beside
+    /// `anchor` (`side`: `before` left/above, `after` right/below),
+    /// focused. Returns the new block's id.
+    pub fn split(
+        &self,
+        anchor: &str,
+        direction: &str,
+        side: &str,
+        leaf: Value,
+    ) -> Result<String, String> {
         let params = json!({
             "anchor_id": anchor,
             "direction": direction,
-            "side": "after",
+            "side": side,
             "focus": true,
             "layout": leaf,
         });
@@ -180,6 +187,105 @@ impl Rex {
     /// `rex open` on the computer running the Rex app.
     pub fn open(&self, target: &str) -> Result<(), String> {
         self.run(&["open", target]).map(|_| ())
+    }
+}
+
+/// A pane `/pane` and PDH: Open Pane… bring back (ADR 0044).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneSpec {
+    Sidebar,
+    Chat,
+    Log,
+    Shell,
+    View { id: String, global: bool },
+}
+
+impl PaneSpec {
+    /// `sidebar`, `chat`, `log`, `shell`, or a view id (`pdh views`),
+    /// optionally followed by `--global` or `global`.
+    pub fn parse(arg: &str) -> Result<Self, String> {
+        let words: Vec<&str> = arg.split_whitespace().collect();
+        match words.as_slice() {
+            ["sidebar"] | ["sessions"] => Ok(Self::Sidebar),
+            ["chat"] => Ok(Self::Chat),
+            ["log"] => Ok(Self::Log),
+            ["shell"] => Ok(Self::Shell),
+            [id] => Ok(Self::View {
+                id: (*id).to_owned(),
+                global: false,
+            }),
+            [id, "--global" | "global"] => Ok(Self::View {
+                id: (*id).to_owned(),
+                global: true,
+            }),
+            _ => Err(
+                "/pane sidebar | chat | log | shell | <view id> [global] (`pdh views` lists ids)"
+                    .into(),
+            ),
+        }
+    }
+
+    /// The block label the layout gives it.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Sidebar => "pdh:sidebar".into(),
+            Self::Chat => "pdh:chat".into(),
+            Self::Log => "pdh:log".into(),
+            Self::Shell => "shell".into(),
+            Self::View { id, .. } => view_label(id),
+        }
+    }
+
+    /// Where it goes beside the focused pane: (direction, side). The
+    /// sidebar to the left, the chat to the right, the rest below.
+    pub fn placement(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Sidebar => ("horizontal", "before"),
+            Self::Chat => ("horizontal", "after"),
+            Self::Log | Self::Shell | Self::View { .. } => ("vertical", "after"),
+        }
+    }
+
+    /// Its layout leaf: `pdh-tui` in the group (`--group rex`), or a shell
+    /// in `cwd`.
+    pub fn leaf(&self, tui: &Path, home: Option<&Path>, cwd: Option<&str>) -> Value {
+        let label = self.label();
+        let args: Vec<&str> = match self {
+            Self::Shell => return block(Vec::new(), cwd, &label),
+            Self::Sidebar => vec!["--pane", "sidebar"],
+            Self::Chat => vec!["--pane", "chat"],
+            Self::Log => vec!["--pane", "log"],
+            Self::View { id, global } => {
+                let mut a = vec!["--pane", "view", id.as_str()];
+                if *global {
+                    a.push("--global");
+                }
+                a
+            }
+        };
+        block(pane_command(tui, &args, home), cwd, &label)
+    }
+}
+
+impl Rex {
+    /// Focuses the pane `spec` names in `anchor`'s session, or opens it
+    /// beside `anchor`. Returns what happened, for the status line.
+    pub fn open_pane(
+        &self,
+        anchor: &str,
+        spec: &PaneSpec,
+        tui: &Path,
+        home: Option<&Path>,
+        cwd: Option<&str>,
+    ) -> Result<String, String> {
+        let label = spec.label();
+        if let Some(block) = self.find_block(anchor, &label) {
+            self.focus(&block)?;
+            return Ok(format!("{label} is open"));
+        }
+        let (direction, side) = spec.placement();
+        self.split(anchor, direction, side, spec.leaf(tui, home, cwd))?;
+        Ok(format!("opened {label}"))
     }
 }
 
@@ -404,6 +510,43 @@ mod tests {
             "the rule names the path"
         );
         assert_eq!(lua_string("a\\b"), r#""a\\b""#);
+    }
+
+    #[test]
+    fn pane_specs_parse_and_place() {
+        assert_eq!(PaneSpec::parse("sidebar"), Ok(PaneSpec::Sidebar));
+        assert_eq!(PaneSpec::parse(" chat "), Ok(PaneSpec::Chat));
+        assert_eq!(
+            PaneSpec::parse("pdh.tasks global"),
+            Ok(PaneSpec::View {
+                id: "pdh.tasks".into(),
+                global: true
+            })
+        );
+        assert!(PaneSpec::parse("").is_err());
+        assert!(PaneSpec::parse("a b c").is_err());
+        assert_eq!(PaneSpec::Sidebar.placement(), ("horizontal", "before"));
+        assert_eq!(PaneSpec::Log.label(), "pdh:log");
+        let leaf = PaneSpec::View {
+            id: "trajectory".into(),
+            global: false,
+        }
+        .leaf(Path::new("/b/pdh-tui"), None, Some("/w"));
+        assert_eq!(leaf["block"]["label"], "pdh:view:trajectory");
+        assert_eq!(
+            leaf["block"]["options"]["command"],
+            json!([
+                "/b/pdh-tui",
+                "--pane",
+                "view",
+                "trajectory",
+                "--group",
+                "rex"
+            ])
+        );
+        let shell = PaneSpec::Shell.leaf(Path::new("/b/pdh-tui"), None, Some("/w"));
+        assert!(shell["block"]["options"]["command"].is_null());
+        assert_eq!(shell["block"]["options"]["cwd"], "/w");
     }
 
     #[test]

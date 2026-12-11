@@ -1076,7 +1076,7 @@ fn approval_modal(f: &mut Frame, a: &pdh_client::Approval, from: Option<&str>, a
 fn draw_modal(f: &mut Frame, app: &App, modal: &Modal, area: Rect) {
     match modal {
         Modal::Help => {
-            let r = centered(area, 72, 27);
+            let r = centered(area, 72, 29);
             f.render_widget(Clear, r);
             let keys = [
                 ("Tab / Shift-Tab", "move focus: sessions · view · composer"),
@@ -1102,6 +1102,10 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                 ("sessions", "j/k · Enter attach/resume · n new · x stop"),
                 ("plugins", "r reload · u unload · e edit config · l load"),
                 ("log", "j/k · / filter by topic glob · g/G ends"),
+                (
+                    "in Rex",
+                    "/pane sidebar|chat|log|shell|<view id> [global]: bring a pane back",
+                ),
                 (
                     "approval",
                     "y approve · n deny · s deny and stop a script · Esc later",

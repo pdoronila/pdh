@@ -107,18 +107,45 @@ rex.action{
   end,
 }
 
+-- Where each pane goes beside the focused one (as `/pane` in the TUI):
+-- the sidebar left, the chat right, the rest below.
+local PLACES = {
+  sidebar = { "horizontal", "before" },
+  chat = { "horizontal", "after" },
+}
+
+-- The PDH session's workspace for this Rex session's group, if any.
+local function group_workspace(group)
+  local id = pdh({ "ui", "group", "show", group }):gsub("%s+$", "")
+  for _, s in ipairs(pdh_json({ "sessions", "--all", "--json" })) do
+    if s.session_id == id then
+      return s.workspace
+    end
+  end
+  return nil
+end
+
 rex.action{
-  name = "pdh_open_view",
-  title = "PDH: Open View…",
-  description = "Open one of the PDH session's views (or the global ones) in a split.",
+  name = "pdh_open_pane",
+  title = "PDH: Open Pane…",
+  description = "Bring back PDH's sidebar, chat, log or shell, or open a view, in a split.",
   category = "PDH",
-  args = { view = "string?", global = "boolean?" },
+  keywords = "view sidebar chat log shell reopen",
+  -- pane: sidebar | chat | log | shell | view; view: a view id.
+  args = { pane = "string?", view = "string?", global = "boolean?" },
   run = function(ctx, args)
-    local id, global = args.view, args.global == true
-    if id == nil then
-      local rows = pdh_json({ "views", "--group", ctx.session_id, "--global", "--json" })
-      local items, by_key = {}, {}
-      for _, v in ipairs(rows) do
+    local pane, id, global = args.pane, args.view, args.global == true
+    if pane == nil and id ~= nil then
+      pane = "view"
+    end
+    if pane == nil then
+      local items, by_key = {
+        { id = "pane:sidebar", title = "Sidebar", subtitle = "Sessions and agents", icon = "terminal" },
+        { id = "pane:chat", title = "Chat", subtitle = "Transcript, approvals, composer", icon = "terminal" },
+        { id = "pane:log", title = "Log", subtitle = "The session's events", icon = "document" },
+        { id = "pane:shell", title = "Shell", subtitle = "In the session's workspace", icon = "terminal" },
+      }, {}
+      for _, v in ipairs(pdh_json({ "views", "--group", ctx.session_id, "--global", "--json" })) do
         local key = (v.global and "global:" or "session:") .. v.id
         by_key[key] = v
         items[#items + 1] = {
@@ -129,42 +156,55 @@ rex.action{
           icon = "star",
         }
       end
-      if #items == 0 then
-        error("no PDH views", 0)
-      end
-      local key = rex.ui.pick{ title = "PDH view", placeholder = "Filter views", items = items }
+      local key = rex.ui.pick{ title = "PDH pane", placeholder = "Filter panes and views", items = items }
       if key == nil then
         return
       end
-      id, global = by_key[key].id, by_key[key].global
+      if key:sub(1, 5) == "pane:" then
+        pane = key:sub(6)
+      else
+        pane, id, global = "view", by_key[key].id, by_key[key].global
+      end
     end
-    local label = "pdh:view:" .. id
+    local label, command, cwd
+    if pane == "shell" then
+      label, cwd = "shell", group_workspace(ctx.session_id)
+    elseif pane == "view" then
+      if id == nil then
+        error("pane=view needs view=<id>", 0)
+      end
+      label, command = "pdh:view:" .. id, { PDH_TUI, "--pane", "view", id }
+      if global then
+        command[#command + 1] = "--global"
+      end
+    elseif pane == "sidebar" or pane == "chat" or pane == "log" then
+      label, command = "pdh:" .. pane, { PDH_TUI, "--pane", pane }
+    else
+      error("unknown pane " .. tostring(pane) .. " (sidebar, chat, log, shell, view)", 0)
+    end
     local open = block_labelled(label)
     if open ~= nil then
       rex.session.focus_block{ block_id = open }
       return { block_id = open }
     end
-    local command = { PDH_TUI, "--pane", "view", id }
-    if global then
-      command[#command + 1] = "--global"
+    local options = { cwd = cwd }
+    if command ~= nil then
+      command[#command + 1] = "--group"
+      command[#command + 1] = "rex"
+      if PDH_HOME ~= nil then
+        command[#command + 1] = "--home"
+        command[#command + 1] = PDH_HOME
+      end
+      -- Not under a shell or `login`: Rex trusts the pane for restore.
+      options = { command = command, shell = "none", login = false, cwd = cwd }
     end
-    command[#command + 1] = "--group"
-    command[#command + 1] = "rex"
-    if PDH_HOME ~= nil then
-      command[#command + 1] = "--home"
-      command[#command + 1] = PDH_HOME
-    end
+    local place = PLACES[pane] or { "vertical", "after" }
     local split, err = rex.session.new_split{
       anchor_id = ctx.block_id,
-      direction = "vertical",
-      side = "after",
+      direction = place[1],
+      side = place[2],
       focus = true,
-      layout = rex.layout.block{
-        flavor = SHELL,
-        label = label,
-        -- Not under a shell or `login`: Rex trusts the pane for restore.
-        options = { command = command, shell = "none", login = false },
-      },
+      layout = rex.layout.block{ flavor = SHELL, label = label, options = options },
     }
     if err ~= nil then
       error(err, 0)

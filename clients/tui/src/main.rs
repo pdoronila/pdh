@@ -309,7 +309,7 @@ fn install_lua(home: Option<&Path>) -> Result<()> {
     println!("    rex config reload");
     println!();
     println!("It trusts PDH's panes for session restore (resume.trust.pdh) and adds");
-    println!("PDH: Switch Session…, PDH: Open View… and PDH: Open Panes to the palette.");
+    println!("PDH: Switch Session…, PDH: Open Pane… and PDH: Open Panes to the palette.");
     Ok(())
 }
 
@@ -1273,25 +1273,10 @@ async fn perform(
                 }));
             });
         }
-        Action::RexView { id, global } => rex_action(app, &tx, move |cli, anchor| {
-            let label = rex::view_label(&id);
-            if let Some(block) = cli.find_block(&anchor, &label) {
-                cli.focus(&block)?;
-                return Ok(format!("{id} is open"));
-            }
+        Action::RexPane { spec, cwd } => rex_action(app, &tx, move |cli, anchor| {
             let tui = std::env::current_exe().map_err(|e| e.to_string())?;
-            let mut args = vec!["--pane", "view", id.as_str()];
-            if global {
-                args.push("--global");
-            }
             let home = rex::HOME.get().cloned().flatten();
-            let leaf = rex::block(
-                rex::pane_command(&tui, &args, home.as_deref()),
-                None,
-                &label,
-            );
-            cli.split(&anchor, "vertical", leaf)?;
-            Ok(format!("opened {id}"))
+            cli.open_pane(&anchor, &spec, &tui, home.as_deref(), cwd.as_deref())
         }),
         Action::RexEdit { path, line } => rex_action(app, &tx, move |cli, anchor| {
             let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
@@ -1300,11 +1285,8 @@ async fn perform(
                 cmd.push(format!("+{l}"));
             }
             cmd.push(path.clone());
-            cli.split(
-                &anchor,
-                "horizontal",
-                rex::shell_block(cmd, None, &format!("edit:{path}")),
-            )?;
+            let leaf = rex::shell_block(cmd, None, &format!("edit:{path}"));
+            cli.split(&anchor, "horizontal", "after", leaf)?;
             Ok(format!("editing {path}"))
         }),
         Action::RexOpen(url) => rex_action(app, &tx, move |cli, _| {

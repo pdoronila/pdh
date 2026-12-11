@@ -146,12 +146,11 @@ pub enum Action {
         title: String,
     },
     Copy(String),
-    /// In a Rex pane (ADR 0044, decision 6): a split beside this pane
-    /// showing view `id` (`global`: the global host's), or that pane
-    /// focused when it is open already.
-    RexView {
-        id: String,
-        global: bool,
+    /// In Rex (ADR 0044): the pane `spec` names focused, or opened beside
+    /// this one (a view's `open`, `/pane`). `cwd`: a shell's folder.
+    RexPane {
+        spec: crate::rex::PaneSpec,
+        cwd: Option<String>,
     },
     /// In a Rex pane: `$EDITOR` on `path` in a split beside this pane.
     RexEdit {
@@ -301,6 +300,9 @@ pub enum Slash {
     Archived(String),
     /// `/unarchive <n|id>`: the n-th of the last `/archived`, or an id.
     Unarchive(String),
+    /// `/pane <name>` (ADR 0044): in Rex, bring a PDH pane back (or
+    /// forward): sidebar, chat, log, shell or a view.
+    Pane(String),
 }
 
 /// One held message: text, images and when (steer/queue).
@@ -357,6 +359,7 @@ pub fn parse_slash(text: &str) -> Option<Slash> {
         ("/archive", "") => Some(Slash::Archive),
         ("/archived", q) => Some(Slash::Archived(q.to_owned())),
         ("/unarchive", which) if !which.is_empty() => Some(Slash::Unarchive(which.to_owned())),
+        ("/pane", what) => Some(Slash::Pane(what.to_owned())),
         ("/unqueue", n) => n.parse().ok().map(|n| Slash::Unqueue(n, false)),
         ("/send", n) => n.parse().ok().map(|n| Slash::Unqueue(n, true)),
         _ => None,
@@ -1719,6 +1722,11 @@ impl App {
                 if self.composer.text().trim().is_empty() && self.images.is_empty() {
                     return Vec::new();
                 }
+                // `/pane` needs no session.
+                if let Some(Slash::Pane(what)) = parse_slash(self.composer.text()) {
+                    self.composer.take();
+                    return self.open_pane(&what);
+                }
                 let Some(session) = self.current.clone() else {
                     self.status = "no session: Ctrl-N to start one".into();
                     self.open_new_session();
@@ -1823,7 +1831,8 @@ impl App {
                         | Slash::CodeMode(_)
                         | Slash::Archive
                         | Slash::Archived(_)
-                        | Slash::Unarchive(_) => {
+                        | Slash::Unarchive(_)
+                        | Slash::Pane(_) => {
                             unreachable!("handled above")
                         }
                         Slash::Agents => Action::ListAgents(session),
@@ -1934,6 +1943,27 @@ impl App {
             _ => {}
         }
         Vec::new()
+    }
+
+    /// `/pane <what>`: the pane, in Rex. A shell opens in the session's
+    /// workspace.
+    fn open_pane(&mut self, what: &str) -> Vec<Action> {
+        match crate::rex::PaneSpec::parse(what) {
+            Ok(spec) => {
+                let cwd = self.current.as_deref().and_then(|id| {
+                    self.sessions
+                        .iter()
+                        .find(|s| s.session_id == id)
+                        .and_then(|s| s.workspace.as_ref())
+                        .map(|w| w.display().to_string())
+                });
+                vec![Action::RexPane { spec, cwd }]
+            }
+            Err(usage) => {
+                self.status = usage;
+                Vec::new()
+            }
+        }
     }
 
     /// Makes `id` the current session (resetting per-session view state).
@@ -2224,9 +2254,12 @@ impl App {
                 let own = matches!(self.pane, Some(Pane::View { .. }))
                     && self.shown_views().is_some_and(|v| v.contains_key(&key));
                 match id {
-                    Some(id) if !own => out.push(Action::RexView {
-                        id,
-                        global: self.pane_global(),
+                    Some(id) if !own => out.push(Action::RexPane {
+                        spec: crate::rex::PaneSpec::View {
+                            id,
+                            global: self.pane_global(),
+                        },
+                        cwd: None,
                     }),
                     _ => self.status = format!("{} · {}", open.plugin, open.view),
                 }

@@ -415,7 +415,8 @@ change gets its own ADR.
   `pdh sessions --json`, then `pdh ui group select <rex session> <id>`),
   `pdh_open_view {view?, global?}` (pick from `pdh views --group <rex
   session> --global --json`; focus the block labelled `pdh:view:<id>`
-  or split one below the focused block), `pdh_panes {workspace?}` (pick
+  or split one below the focused block; later `pdh_open_pane`, see
+  "Bringing a pane back"), `pdh_panes {workspace?}` (pick
   a workspace PDH's sessions use, or type one; runs `pdh-tui --rex` with
   `REX_PDH_SESSION` set, which the launcher takes as the Rex session to
   add the tab to). `pdh` runs with `PDH_HOME` in its environment.
@@ -450,6 +451,25 @@ change gets its own ADR.
   A rebuilt `pdh-tui` under running panes makes their records
   `program_differs` until they start again: Rex refuses a binary that
   changed, as it should.
+
+### Bringing a pane back
+
+Closing a pane in Rex lost it until a new layout. Two ways back, sharing
+one placement (`rex::PaneSpec`):
+
+- `/pane sidebar | chat | log | shell | <view id> [global]` in the TUI's
+  composer (whole TUI or chat pane, in a Rex terminal; no session
+  needed). It never reaches the session as a message.
+- PDH: Open Pane… (`pdh_open_pane {pane?, view?, global?}`) in Rex's
+  palette, which replaced PDH: Open View…: Sidebar, Chat, Log and Shell
+  above the session's and the global views.
+
+A pane whose label is open is focused instead; otherwise the sidebar
+splits in to the left of the focused pane, the chat to its right, a
+log, a shell or a view below. A shell starts in the group's session's
+workspace. Checked in Rex: the sidebar and chat closed and reopened
+with the action (twice: the second focused), the trajectory view, the
+shell and the sidebar reopened with `/pane` from a chat pane.
 
 ## Consequences
 

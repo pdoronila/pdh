@@ -2615,9 +2615,12 @@ fn open_actions_in_a_rex_pane_go_to_rex() {
     };
     assert_eq!(
         press(&mut app),
-        vec![Action::RexView {
-            id: "pdh.beta".into(),
-            global: false
+        vec![Action::RexPane {
+            spec: crate::rex::PaneSpec::View {
+                id: "pdh.beta".into(),
+                global: false
+            },
+            cwd: None
         }]
     );
     assert_eq!(
@@ -2646,4 +2649,49 @@ fn titles_name_the_pane_and_the_session() {
         global: true,
     });
     assert_eq!(crate::pane_title(&app), "PDH · pdh.tasks · global");
+}
+
+/// `/pane` (ADR 0044): brings a pane back in Rex; it needs no session, and
+/// a shell opens in the session's workspace.
+#[test]
+fn slash_pane_opens_a_pane() {
+    use crate::rex::PaneSpec;
+    let send = |app: &mut App, text: &str| {
+        for c in text.chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+        app.on_key(key(KeyCode::Enter))
+    };
+    let mut app = app_with(&[]);
+    app.sessions[0].workspace = Some("/ws".into());
+    app.focus = Focus::Composer;
+    assert_eq!(
+        send(&mut app, "/pane shell"),
+        vec![Action::RexPane {
+            spec: PaneSpec::Shell,
+            cwd: Some("/ws".into())
+        }]
+    );
+    assert_eq!(
+        send(&mut app, "/pane pdh.tasks global"),
+        vec![Action::RexPane {
+            spec: PaneSpec::View {
+                id: "pdh.tasks".into(),
+                global: true
+            },
+            cwd: Some("/ws".into())
+        }]
+    );
+    assert_eq!(send(&mut app, "/pane"), Vec::<Action>::new());
+    assert!(app.status.starts_with("/pane sidebar"), "{}", app.status);
+    // No session at all: still works.
+    let mut bare = App::new("mock", "/ws");
+    bare.focus = Focus::Composer;
+    assert_eq!(
+        send(&mut bare, "/pane sidebar"),
+        vec![Action::RexPane {
+            spec: PaneSpec::Sidebar,
+            cwd: None
+        }]
+    );
 }
