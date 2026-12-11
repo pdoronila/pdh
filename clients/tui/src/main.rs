@@ -39,7 +39,9 @@ use crate::app::{Action, App, Pane, Tab};
 
 const USAGE: &str = "usage: pdh tui [--pane sidebar|chat|log | --pane view <id> [--global]] [--group <g> | --session <id>] [--home <dir>] [--no-status] [--no-steal-focus]
        pdh tui --rex [--workspace <dir>] [--home <dir>]
+       pdh tui --rex --install-lua [--home <dir>]
   --rex              build PDH's panes in Rex (this Rex session, or a new one) and exit
+  --install-lua      write pdh.lua beside Rex's init.lua (session restore for the panes, PDH actions)
   --pane sidebar     the sessions and agents; Enter picks the group's session
   --pane chat        the session's transcript, approvals and composer
   --pane view <id>   one view full-screen: <plugin>/<view>, a plugin or a view name (`pdh views`)
@@ -62,6 +64,7 @@ struct Opts {
     no_status: bool,
     no_steal_focus: bool,
     rex: bool,
+    install_lua: bool,
     workspace: Option<PathBuf>,
 }
 
@@ -97,6 +100,7 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
             "--no-status" => opts.no_status = true,
             "--no-steal-focus" => opts.no_steal_focus = true,
             "--rex" => opts.rex = true,
+            "--install-lua" => opts.install_lua = true,
             "--workspace" => opts.workspace = Some(PathBuf::from(value(&mut it, "--workspace")?)),
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument `{other}`")),
@@ -115,6 +119,9 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
     }
     if opts.rex && (opts.pane.is_some() || opts.session.is_some() || opts.group.is_some()) {
         return Err("--rex builds the panes itself: leave out --pane, --session, --group".into());
+    }
+    if opts.install_lua && (!opts.rex || opts.workspace.is_some()) {
+        return Err("--install-lua goes with --rex (and not --workspace)".into());
     }
     if opts.workspace.is_some() && !opts.rex {
         return Err("--workspace goes with --rex".into());
@@ -153,6 +160,9 @@ async fn main() -> Result<()> {
         .clone()
         .or_else(|| std::env::var_os("PDH_HOME").map(PathBuf::from));
     let _ = rex::HOME.set(home_flag.clone());
+    if opts.install_lua {
+        return install_lua(home_flag.as_deref());
+    }
     if opts.rex {
         return launch_rex(&opts, home_flag.as_deref());
     }
@@ -267,6 +277,40 @@ fn resume_report(args: &[String], home: Option<&Path>, token: &str) -> Option<St
     ))
 }
 
+/// `pdh tui --rex --install-lua` (ADR 0044, decision 8): `pdh.lua` beside
+/// Rex's `init.lua`, with this machine's paths. It never edits `init.lua`.
+fn install_lua(home: Option<&Path>) -> Result<()> {
+    let tui = std::env::current_exe()?;
+    // `pdh` beside `pdh-tui` (both in one build or install), else PDH_BIN.
+    let sibling = tui.with_file_name("pdh");
+    let pdh = if sibling.is_file() {
+        sibling
+    } else if let Some(bin) = std::env::var_os("PDH_BIN") {
+        PathBuf::from(bin)
+    } else {
+        anyhow::bail!("no `pdh` beside {}; set PDH_BIN", tui.display());
+    };
+    let dir = rex::config_dir().context("no Rex config folder (set REX_CONFIG or HOME)")?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("{}", dir.display()))?;
+    let path = dir.join("pdh.lua");
+    std::fs::write(&path, rex::pdh_lua(&pdh, &tui, home))
+        .with_context(|| format!("{}", path.display()))?;
+    println!("wrote {}", path.display());
+    println!();
+    println!(
+        "Add this line to {} and reload:",
+        dir.join("init.lua").display()
+    );
+    println!();
+    println!("    require(\"pdh\")");
+    println!();
+    println!("    rex config reload");
+    println!();
+    println!("It trusts PDH's panes for session restore (resume.trust.pdh) and adds");
+    println!("PDH: Switch Session…, PDH: Open View… and PDH: Open Panes to the palette.");
+    Ok(())
+}
+
 /// `pdh tui --rex` (ADR 0044, decision 4): PDH's panes in one Rex window,
 /// in this Rex session or a new one. Then it exits; the panes run on.
 fn launch_rex(opts: &Opts, home: Option<&Path>) -> Result<()> {
@@ -284,8 +328,16 @@ fn launch_rex(opts: &Opts, home: Option<&Path>) -> Result<()> {
     };
     let layout = rex::default_layout(&tui, home, &workspace);
     let key = format!("pdh-tui-rex-{}-{}", std::process::id(), now_secs());
-    if rex::inside() {
-        let session = rex.own_session().map_err(anyhow::Error::msg)?;
+    // The Rex session to add a tab to: pdh.lua's `pdh_panes` names it (it
+    // runs with no terminal); else the one this terminal is in.
+    let target = std::env::var("REX_PDH_SESSION")
+        .ok()
+        .filter(|s| !s.is_empty());
+    if target.is_some() || rex::inside() {
+        let session = match target {
+            Some(s) => s,
+            None => rex.own_session().map_err(anyhow::Error::msg)?,
+        };
         rex.call(
             "session.new_window",
             Some(&session),

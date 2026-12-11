@@ -1,6 +1,6 @@
 # 0044. The TUI as Rex panes: one view per pane, the daemon as the bus
 
-- Status: accepted, 2026-12-11; phases A, B and C built
+- Status: accepted, 2026-12-11; phases A to D built
 - Builds on: 0014 (regions, "commands describe; clients act"), 0034 (GUI
   layout), 0037 (centre pages), 0038 (global host), 0042 (view trees,
   `open` actions, `pdh_client::view_text`)
@@ -396,6 +396,40 @@ change gets its own ADR.
 - Not built: the shell block doesn't follow the group to another
   workspace (decision 5's "new shell block"); that would need a
   coordinator with the shell's block id, and it can wait for a reason.
+
+### Phase D
+
+- `clients/tui/rex/pdh.lua`, a template compiled into `pdh-tui`;
+  `pdh tui --rex --install-lua [--home <dir>]` fills in the absolute
+  paths of `pdh` (beside `pdh-tui`, else `PDH_BIN`) and `pdh-tui` and
+  `PDH_HOME`, and writes it beside `init.lua` (`$REX_CONFIG`'s folder,
+  `$XDG_CONFIG_HOME/rex`, `~/.config/rex`), then prints the
+  `require("pdh")` line to add. It never edits `init.lua`; running it
+  again rewrites `pdh.lua`.
+- The trust rule `resume.trust.pdh`: command `pdh-tui` by name (any
+  build's path), flags `--pane` (many), `--global`, `--session`,
+  `--group`, `--home`, `--no-status`, `--no-steal-focus`. `rex config
+  check` lists it with 7 flags kept.
+- Actions (category PDH, each with optional arguments so `rex do` can
+  run them unattended): `pdh_switch_session {session?}` (pick from
+  `pdh sessions --json`, then `pdh ui group select <rex session> <id>`),
+  `pdh_open_view {view?, global?}` (pick from `pdh views --group <rex
+  session> --global --json`; focus the block labelled `pdh:view:<id>`
+  or split one below the focused block), `pdh_panes {workspace?}` (pick
+  a workspace PDH's sessions use, or type one; runs `pdh-tui --rex` with
+  `REX_PDH_SESSION` set, which the launcher takes as the Rex session to
+  add the tab to). `pdh` runs with `PDH_HOME` in its environment.
+- Changed from decision 8's list: no "New session…" action. Starting a
+  session from Rex would mean `pdh run` with nobody at its terminal to
+  answer approvals; the chat pane's Ctrl-N does it with the approval bar
+  there. "Open Panes" took its place.
+- Checked without touching the user's Rex config: installed into a
+  scratch `REX_CONFIG` folder, `rex config check` on it (3 actions, the
+  rule, no warnings), and each action run with `rex do <file> --action
+  …` against a throwaway layout: the chat followed Switch Session, Open
+  View split once then focused the same block, Open Panes added a tab.
+  Not checked: a real restore, which needs the rule loaded into the
+  running server's config and a server restart.
 
 ## Consequences
 

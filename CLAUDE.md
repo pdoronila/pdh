@@ -45,6 +45,7 @@ Read docs/design.md before changing architecture. Decisions live in docs/adr/.
 - just dev       # run daemon with the dev profile
 - pdh daemon [stop|status]   # clients start it on demand; state in $PDH_HOME/run
 - pdh tui                    # the TUI (cargo build -p pdh-tui first)
+- pdh tui --rex --install-lua   # writes pdh.lua (clients/tui/rex/pdh.lua, paths filled in) beside Rex's init.lua; add require("pdh"): trust rule resume.trust.pdh + actions pdh_switch_session, pdh_open_view, pdh_panes
 - pdh tui --rex [--workspace <dir>]   # PDH as Rex panes (ADR 0044): sidebar, chat, trajectory, pipelines, shell; finds `rex` via PDH_REX, PATH or Rex.app; panes use `--group rex`, set titles, report OSC 7577 restart records, `open` → Rex splits, the chat takes focus on approvals (--no-steal-focus)
 - pdh tui --pane sidebar|chat|log | --pane view <id> [--global]  [--group <g> | --session <id>]   # one panel full-screen, e.g. a Rex split (ADR 0044); panes with one --group follow one session (daemon `ui.group.*`, in memory; `pdh ui group select|show`); status to the terminal with OSC 7501 (whole TUI: all; chat: its session; sidebar: the others; --no-status); `pdh sessions [--all] [--json]`, `pdh views [<session> | --group <g>] [--global] [--json]` list them for scripts
 - pdh gui                    # native client (macOS; cargo build -p pdh-gui first)

@@ -268,6 +268,49 @@ pub fn view_label(id: &str) -> String {
     format!("pdh:view:{id}")
 }
 
+/// `pdh.lua` (ADR 0044, decision 8) as shipped, before its paths are in.
+const PDH_LUA: &str = include_str!("../rex/pdh.lua");
+
+/// A Lua string literal for `s`.
+fn lua_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c if c.is_control() => out.push_str(&format!("\\{}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `pdh.lua` with this machine's `pdh`, `pdh-tui` and `PDH_HOME` in it.
+pub fn pdh_lua(pdh: &Path, tui: &Path, home: Option<&Path>) -> String {
+    PDH_LUA
+        .replace("\"@PDH@\"", &lua_string(&pdh.display().to_string()))
+        .replace("\"@PDH_TUI@\"", &lua_string(&tui.display().to_string()))
+        .replace(
+            "@PDH_HOME@",
+            &home.map_or("nil".into(), |h| lua_string(&h.display().to_string())),
+        )
+}
+
+/// Where Rex reads `init.lua` (and so `require` finds `pdh.lua`): beside
+/// `$REX_CONFIG`, else `$XDG_CONFIG_HOME/rex`, else `~/.config/rex`. Only
+/// right when this runs as the user the Rex server runs as, on its machine.
+pub fn config_dir() -> Option<PathBuf> {
+    if let Some(file) = std::env::var_os("REX_CONFIG").map(PathBuf::from) {
+        return file.parent().map(Path::to_path_buf);
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
+        return Some(PathBuf::from(xdg).join("rex"));
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("rex"))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -312,6 +355,26 @@ mod tests {
             ])
         );
         assert_eq!(sidebar["options"]["shell"], "none");
+    }
+
+    #[test]
+    fn pdh_lua_gets_the_paths_and_no_placeholder_is_left() {
+        let lua = pdh_lua(
+            Path::new("/b/pdh"),
+            Path::new("/b/pdh-tui"),
+            Some(Path::new("/h/with \"quote\"")),
+        );
+        assert!(lua.contains("local PDH = \"/b/pdh\""), "{lua}");
+        assert!(lua.contains("local PDH_TUI = \"/b/pdh-tui\""), "{lua}");
+        assert!(
+            lua.contains(r#"local PDH_HOME = "/h/with \"quote\"""#),
+            "{lua}"
+        );
+        assert!(!lua.contains('@'), "a placeholder is left");
+        let lua = pdh_lua(Path::new("/b/pdh"), Path::new("/b/pdh-tui"), None);
+        assert!(lua.contains("local PDH_HOME = nil"), "{lua}");
+        assert!(lua.contains("rex.set(\"resume.trust.pdh\""));
+        assert_eq!(lua_string("a\\b"), r#""a\\b""#);
     }
 
     #[test]
