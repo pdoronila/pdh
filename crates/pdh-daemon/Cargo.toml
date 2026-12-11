@@ -14,6 +14,10 @@ path = "src/main.rs"
 # A build without web search and fetch (Settings has no web section; no web
 # plugin is ever loaded; docs/releasing.md).
 no-web = ["pdh-native/no-web"]
+# A build without self-hosting (ADR 0043): no self-improve agent, no selfhost
+# patch or `self.*` tools, no `pdh upgrade`. Release builds use it: they have
+# no PDH source to improve (docs/releasing.md).
+no-selfhost = []
 
 [dependencies]
 anyhow.workspace = true

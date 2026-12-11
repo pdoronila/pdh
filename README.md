@@ -30,7 +30,7 @@ developed through its own self-hosting loop.
   - a local OpenAI-compatible server (LM Studio, Ollama, or the Local model card in Settings)
 - **Model catalog:** context size, tool support and prices (`pdh models`).
 - **Router:** fallback between providers, plus budgets (ADR 0011).
-- **Agents:** `default` and `self-improve` are built in. You can add your own in
+- **Agents:** `default`, `plugin-maker` and (in builds from source, not releases) `self-improve` are built in. You can add your own in
   `$PDH_HOME/agents` or `<workspace>/agents`. External agent CLIs (Claude Code, Codex, Devin)
   can also run as agents.
 - **Tools:**
@@ -184,6 +184,7 @@ one; `docs/releasing.md` covers what they contain, how to verify them and what C
   works in a worktree, then `self.check`, then `self.eval` (the gate), then `self.merge` or
   `self.upgrade`, which a human approves. See `skills/pdh-self-hosting`. To hand the daemon over
   by hand, use `pdh upgrade --from <worktree>` or `just upgrade`, and `just rollback` to undo.
+  Self-hosting needs PDH's source: release builds leave it out (ADR 0043).
 
 ## Repository layout
 

@@ -58,10 +58,14 @@ cargo_release() {
   for entry in "${packages[@]}"; do
     package=${entry%%:*}
     bin=${entry##*:}
+    # Every release `pdh` is built without self-hosting (ADR 0043): it has
+    # no PDH source to improve.
     local feature=()
+    [ "$package" != pdh-daemon ] || feature=(--features no-selfhost)
     if [ "${no_web:-0}" = 1 ]; then
       case "$package" in
-        pdh-daemon | pdh-tui | pdh-gui) feature=(--features no-web) ;;
+        pdh-daemon) feature=(--features no-web,no-selfhost) ;;
+        pdh-tui | pdh-gui) feature=(--features no-web) ;;
         *) continue ;;
       esac
     fi
@@ -111,6 +115,9 @@ stage() {
   # Data the daemon reads from the working directory (or $PDH_HOME): profiles
   # name their plugins as ../plugins-dist/<name>, so they travel together.
   for dir in profiles agents pipelines catalog skills; do cp -R "$dir" "$out/"; done
+  # No self-hosting in a release (ADR 0043): its agent, patch and skill stay out.
+  rm -rf "$out/agents/self-improve.toml" "$out/profiles/patches/selfhost.toml" \
+    "$out/skills/pdh-self-hosting"
   if [ "${no_web:-0}" = 1 ]; then
     # The no-web variant has no web plugin and no web patch.
     rm -rf "$out"/plugins-dist/web-* "$out/profiles/patches/web.toml"

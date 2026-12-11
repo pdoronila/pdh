@@ -576,6 +576,12 @@ pub fn compose_with(
     if !crate::WEB_ENABLED {
         out.plugins.retain(|e| !is_web_entry(e));
     }
+    // The no-selfhost build mounts no `self.*` tools, whatever a patch asks
+    // (a patch file passed by path included).
+    if !crate::SELFHOST_ENABLED {
+        out.plugins
+            .retain(|e| e.native.as_deref() != Some("selfhost"));
+    }
     for (slot, plugin, folder) in BUILT_IN_WASM {
         let dist = out.dist_for(plugin);
         // A built-in switched off in Settings stays off.
@@ -1054,6 +1060,28 @@ config = { dirs = ["/repo/skills", "/home/me/.pdh/skills"] }
             ]
         );
         assert_eq!(c.config, serde_json::json!({}), "dirs leave the config");
+    }
+
+    /// The no-selfhost build (releases, ADR 0043) drops the `selfhost`
+    /// native, even from a patch passed by path.
+    #[test]
+    fn the_selfhost_native_follows_the_build() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let profiles = dir.path().join("profiles");
+        std::fs::create_dir(&profiles).unwrap();
+        let path = profiles.join("p.toml");
+        std::fs::write(
+            &path,
+            "[[plugin]]\nslot = \"loop\"\nwasm = \"../plugins-dist/loop-react\"\n\n\
+             [[plugin]]\nslot = \"selfhost\"\nnative = \"selfhost\"\n",
+        )
+        .unwrap();
+        let composed = compose_with(&path, dir.path(), &[], false).unwrap();
+        assert_eq!(
+            composed.profile.entry("selfhost").is_some(),
+            crate::SELFHOST_ENABLED
+        );
+        assert!(composed.profile.entry("loop").is_some());
     }
 
     /// The no-web build drops every web plugin a profile asks for; the

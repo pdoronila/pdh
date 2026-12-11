@@ -49,6 +49,11 @@ bumps one target by hand (with its lock file).
    | `profiles/`, `agents/`, `pipelines/`, `catalog/`, `skills/` | the data the daemon reads; a profile names its plugins as `../plugins-dist/<name>`, so the two travel together |
    | `README.md`, `LICENSE*`, `INSTALL.txt` | the short install note |
 
+   Every release `pdh` is built with `--features no-selfhost` (ADR 0043): a released binary has no
+   PDH source to improve, so the self-improve agent, the `selfhost` patch and native (`self.*`) and
+   `pdh upgrade` are refused, and `agents/self-improve.toml`, `profiles/patches/selfhost.toml` and
+   `skills/pdh-self-hosting` are left out of the staged tree. Builds from source keep them.
+
 4. Packs `dist/pdh-<version>-macos-<arch>.tar.gz` and writes its `shasum -a 256` next to it as
    `dist/pdh-<version>-macos-<arch>.tar.gz.sha256` (paths relative to `dist/`, so `shasum -c`
    works there).
@@ -59,7 +64,7 @@ bumps one target by hand (with its lock file).
    If the cross build fails, that is a warning, not an error: the host tarball stands and the log
    stays in `dist/.<triple>.log`.
 5b. Unless `PDH_RELEASE_NO_WEB=0` (`just release-no-web` forces it on): the **no-web variant**. It
-   rebuilds `pdh`, `pdh-tui` and `pdh-gui` with `--features no-web` and stages
+   rebuilds `pdh`, `pdh-tui` and `pdh-gui` with `--features no-web` (`pdh` with `no-web,no-selfhost`) and stages
    `dist/pdh-<version>-macos-<arch>-no-web` (and `-universal-no-web` when the universal build was
    made), signed, notarized and packed like the others, without the `web-*` plugins in `plugins-dist/`
    and without `profiles/patches/web.toml`. In that build no web plugin is composed, the tool registry

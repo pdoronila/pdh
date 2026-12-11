@@ -50,6 +50,17 @@ use std::path::PathBuf;
 /// with their own `no-web` feature.
 pub const WEB_ENABLED: bool = !cfg!(feature = "no-web");
 
+/// False in a `no-selfhost` build (every release build, ADR 0043): a
+/// released binary has no PDH source to improve, so the self-improve agent,
+/// any `kind = "self-improvement"` agent, the `selfhost` patch and native
+/// (the `self.*` tools) and `pdh upgrade` are refused.
+pub const SELFHOST_ENABLED: bool = !cfg!(feature = "no-selfhost");
+
+/// Why a `no-selfhost` build refuses self-hosting.
+pub const SELFHOST_COMPILED_OUT: &str = "self-hosting is not in this build: release builds of PDH \
+     have no PDH source to improve (the self-improve agent, the selfhost patch and \
+     `pdh upgrade` come with a build from a PDH checkout, e.g. `just dev`)";
+
 pub use session::{Approvals, Links, Session, SessionOptions};
 
 /// Picks rustls's process-wide crypto provider. Both `ring` (wasmtime's

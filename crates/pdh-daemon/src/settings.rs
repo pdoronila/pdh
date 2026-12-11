@@ -107,6 +107,13 @@ pub fn patch_dirs(home: &Path, source: Option<&Path>) -> Vec<PathBuf> {
 
 /// A patch file by name or path.
 pub fn find_patch(name: &str, dirs: &[PathBuf]) -> Result<PathBuf, DaemonError> {
+    // A no-selfhost build (releases, ADR 0043) has no selfhost patch.
+    if !crate::SELFHOST_ENABLED && name == "selfhost" {
+        return Err(DaemonError::Profile(format!(
+            "no patch \"selfhost\": {}",
+            crate::SELFHOST_COMPILED_OUT
+        )));
+    }
     let as_path = Path::new(name);
     if as_path.extension().is_some() || as_path.components().count() > 1 {
         return std::path::absolute(as_path).map_err(|e| DaemonError::Profile(e.to_string()));

@@ -173,6 +173,11 @@ fn the_shipped_patches_compose_onto_the_shipped_profiles() {
             "the factory patch turns the gate on"
         );
         for native in ["creator", "selfhost", "sessions"] {
+            // A no-selfhost build drops the selfhost native (ADR 0043).
+            if native == "selfhost" && !pdh_daemon::SELFHOST_ENABLED {
+                assert!(c.profile.entry(native).is_none());
+                continue;
+            }
             assert_eq!(
                 c.profile.entry(native).unwrap().native.as_deref(),
                 Some(native)

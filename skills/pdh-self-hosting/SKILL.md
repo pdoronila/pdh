@@ -9,7 +9,7 @@ You are running inside the program you are about to change. Every change goes th
 
 ## Before you start
 
-- You need a self-improvement agent (`/agent self-improve`). The `self.*` tools refuse otherwise. That agent has limits per task and per day. When the task budget runs out, the human is asked whether to extend it; if you still get `budget exceeded`, they said no (or it is the hard daily limit): stop and report what's done and what's left.
+- You need a self-improvement agent (`/agent self-improve`). The `self.*` tools refuse otherwise. The agent comes only with a PDH built from its source (`just dev`, `cargo build`): release builds leave self-hosting out (ADR 0043), so there it says "self-hosting is not in this build". That agent has limits per task and per day. When the task budget runs out, the human is asked whether to extend it; if you still get `budget exceeded`, they said no (or it is the hard daily limit): stop and report what's done and what's left.
 - Read `CLAUDE.md` and `docs/design.md` (Kernel section) for kernel work. The kernel (`crates/pdh-kernel`) has a 5,000-line budget, excluding tests; new kernel features need an ADR in `docs/adr/`. Scope disposal and remount ordering need proptests.
 
 ## The loop

@@ -156,11 +156,11 @@ fn agent_file(home: &Path, name: &str) {
 async fn automations_start_a_session_for_a_new_todo_with_its_settings() {
     let f = fixture();
     let now = Utc::now();
-    agent_file(f.home.path(), "self-improve");
+    agent_file(f.home.path(), "planner");
     let mut a = todo_automation(&f, now - Duration::hours(1));
     a.agent_rules = vec![AgentRule {
         matches: f.repo.path().display().to_string(),
-        agent: "self-improve".into(),
+        agent: "planner".into(),
     }];
     f.engine.store.put(&a).unwrap();
     todo(&f, "t1", now, Category::Finding);
@@ -171,7 +171,7 @@ async fn automations_start_a_session_for_a_new_todo_with_its_settings() {
         let started = f.orch.started.lock().unwrap();
         let s = &started[0];
         assert_eq!(s.workspace, f.repo.path());
-        assert_eq!(s.agent.as_deref(), Some("self-improve"));
+        assert_eq!(s.agent.as_deref(), Some("planner"));
         assert_eq!(s.codemax, Some(true));
         assert_eq!(s.code_mode, Some(true));
         assert_eq!(s.mode.as_deref(), Some("auto"));
@@ -263,7 +263,7 @@ async fn automations_respect_the_daily_cap_and_a_busy_session() {
 fn automations_pick_agent_explicit_rule_repo_file_then_default() {
     let home = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
-    agent_file(home.path(), "self-improve");
+    agent_file(home.path(), "planner");
     agent_file(home.path(), "fixer");
     let mut a = Automation::default();
     assert_eq!(pick_agent(&a, repo.path(), home.path()).unwrap().0, None);
@@ -289,13 +289,13 @@ fn automations_pick_agent_explicit_rule_repo_file_then_default() {
         }]
     );
     let path = repo.path().display().to_string().to_uppercase();
-    a.agent_rules = store::parse_rules(&format!("{path}=self-improve"));
+    a.agent_rules = store::parse_rules(&format!("{path}=planner"));
     assert_eq!(
         pick_agent(&a, repo.path(), home.path())
             .unwrap()
             .0
             .as_deref(),
-        Some("self-improve"),
+        Some("planner"),
         "case-insensitive rule"
     );
     a.agent = "default".into();

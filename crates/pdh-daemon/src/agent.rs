@@ -36,7 +36,8 @@
 //! mode. Agents that set `models` pin them.
 //!
 //! Built in, in `./agents`: `default` (the profile as it is),
-//! `self-improve` (changes PDH itself) and `plugin-maker` (makes plugins
+//! `self-improve` (changes PDH itself; refused by a `no-selfhost` build,
+//! as every release is, ADR 0043) and `plugin-maker` (makes plugins
 //! with the Creator tools, for people with only the downloaded binary);
 //! agents you make (`$PDH_HOME/agents`, the workspace's) list after them.
 
@@ -97,7 +98,19 @@ fn renamed(name: &str) -> Option<&'static str> {
     (name == "selfhost").then_some("self-improve")
 }
 
+/// The self-hosting agent's names (the current one and the old one).
+fn self_hosting_name(name: &str) -> bool {
+    name == "self-improve" || renamed(name).is_some()
+}
+
 pub fn locate(name: &str, home: &Path, workspace: Option<&Path>) -> Result<PathBuf, DaemonError> {
+    // A no-selfhost build (releases, ADR 0043) has no self-improve agent.
+    if !crate::SELFHOST_ENABLED && self_hosting_name(name) {
+        return Err(err(format!(
+            "no agent {name:?}: {}",
+            crate::SELFHOST_COMPILED_OUT
+        )));
+    }
     if let Some(to) = renamed(name)
         && let Ok(p) = locate(to, home, workspace)
         && !dirs(home, workspace)
@@ -127,6 +140,21 @@ pub fn locate(name: &str, home: &Path, workspace: Option<&Path>) -> Result<PathB
 }
 
 pub fn load(path: &Path) -> Result<Agent, DaemonError> {
+    let agent = read(path)?;
+    // A no-selfhost build refuses every self-improvement agent, not only
+    // the built-in one: they exist to run `self.*`.
+    if !crate::SELFHOST_ENABLED && agent.self_improvement() {
+        return Err(err(format!(
+            "{}: a self-improvement agent: {}",
+            path.display(),
+            crate::SELFHOST_COMPILED_OUT
+        )));
+    }
+    Ok(agent)
+}
+
+/// An agent file as it is, whatever this build allows.
+fn read(path: &Path) -> Result<Agent, DaemonError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| err(format!("reading {}: {e}", path.display())))?;
     let table: toml::Table = text
@@ -193,6 +221,7 @@ pub fn listed(home: &Path, workspace: Option<&Path>) -> Vec<(Agent, bool)> {
         paths.sort();
         for p in paths {
             if let Ok(a) = load(&p)
+                && (crate::SELFHOST_ENABLED || !self_hosting_name(&a.name))
                 && !out.iter().any(|(o, _)| o.name == a.name)
             {
                 out.push((a, builtin));
@@ -462,7 +491,7 @@ wasm = "/d/loop-react"
     }
 
     fn self_improve() -> Agent {
-        load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agents/self-improve.toml")).unwrap()
+        read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agents/self-improve.toml")).unwrap()
     }
 
     #[test]
@@ -593,6 +622,38 @@ wasm = "/d/loop-react"
     }
 
     #[test]
+    fn self_improve_ships_only_where_selfhosting_is_built_in() {
+        // The repo's own agents/ and patches, as a workspace.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let home = tempfile::TempDir::new().unwrap();
+        let file = repo.join("agents/self-improve.toml");
+        let listed: Vec<String> = list(home.path(), Some(&repo))
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert!(listed.iter().any(|n| n == "plugin-maker"), "{listed:?}");
+        let patch_dirs = [repo.join("profiles/patches")];
+        let patch = crate::settings::find_patch("selfhost", &patch_dirs);
+        if crate::SELFHOST_ENABLED {
+            assert!(listed.iter().any(|n| n == "self-improve"), "{listed:?}");
+            assert!(locate("self-improve", home.path(), Some(&repo)).is_ok());
+            assert!(load(&file).unwrap().self_improvement());
+            assert!(patch.is_ok());
+        } else {
+            assert!(!listed.iter().any(|n| n == "self-improve"), "{listed:?}");
+            for name in ["self-improve", "selfhost"] {
+                let e = locate(name, home.path(), Some(&repo)).unwrap_err();
+                assert!(e.to_string().contains("not in this build"), "{e}");
+            }
+            // By path, or as a copy under another name: refused too.
+            let e = load(&file).unwrap_err();
+            assert!(e.to_string().contains("not in this build"), "{e}");
+            let e = patch.unwrap_err();
+            assert!(e.to_string().contains("not in this build"), "{e}");
+        }
+    }
+
+    #[test]
     fn your_agents_list_after_built_in_ones_and_selfhost_is_self_improve() {
         let home = tempfile::TempDir::new().unwrap();
         let agents = home.path().join("agents");
@@ -607,11 +668,13 @@ wasm = "/d/loop-react"
             "[agent]\ndescription = \"mine\"\n",
         )
         .unwrap();
-        // The old name finds the new file.
-        assert_eq!(
-            locate("selfhost", home.path(), None).unwrap(),
-            agents.join("self-improve.toml")
-        );
+        // The old name finds the new file (a no-selfhost build has neither).
+        if crate::SELFHOST_ENABLED {
+            assert_eq!(
+                locate("selfhost", home.path(), None).unwrap(),
+                agents.join("self-improve.toml")
+            );
+        }
         // From $PDH_HOME: yours, not built in.
         let listed = listed(home.path(), None);
         let mine = listed.iter().find(|(a, _)| a.name == "mine").unwrap();

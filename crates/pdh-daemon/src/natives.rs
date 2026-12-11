@@ -142,6 +142,9 @@ fn factories() -> [Factory; 12] {
         Factory {
             name: "selfhost",
             build: |host, _, config| {
+                if !crate::SELFHOST_ENABLED {
+                    return Err(crate::SELFHOST_COMPILED_OUT.into());
+                }
                 let p = parts(host)?;
                 Ok(Arc::new(crate::selfhost::SelfHost::new(
                     crate::selfhost::Config::from_json(config, host.home_for(config)),

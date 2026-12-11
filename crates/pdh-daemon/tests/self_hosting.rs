@@ -11,6 +11,8 @@
 //! leaves tool-fs out), and a test script.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+// Self-hosting is compiled out of a no-selfhost build (ADR 0043).
+#![cfg(not(feature = "no-selfhost"))]
 
 mod common;
 

@@ -1360,6 +1360,9 @@ async fn eval(args: &[String]) -> Result<()> {
 /// running daemon over to the new build (ADR 0013).
 async fn upgrade(args: &[String]) -> Result<()> {
     use pdh_daemon::selfhost;
+    if !pdh_daemon::SELFHOST_ENABLED {
+        bail!("pdh upgrade: {}", pdh_daemon::SELFHOST_COMPILED_OUT);
+    }
     let home = pdh_home();
     let mut from = None;
     let mut repo = None;

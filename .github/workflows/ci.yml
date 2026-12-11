@@ -59,6 +59,9 @@ jobs:
       - run: just lint
       - name: The no-web variant compiles
         run: cargo check -p pdh-daemon -p pdh-gui -p pdh-tui --features no-web
+      # Every release builds pdh this way (ADR 0043).
+      - name: The no-selfhost build passes its tests
+        run: cargo nextest run -p pdh-daemon --features no-selfhost
       - run: just plugins
       - name: Every plugin template builds
         run: |
