@@ -270,6 +270,26 @@ impl Profile {
     }
 }
 
+/// Where the daemon should work when its working directory has no
+/// `profiles/`: the daemon reads `profiles/`, `agents/`, `pipelines/` and
+/// `plugins-dist/` relative to it, and a client may start it anywhere (a
+/// Rex pane in `~`, an app opened from Finder in `/`). The nearest folder
+/// above `exe` with a `profiles/` (a checkout for `target/debug/pdh`, the
+/// unpacked release for its `pdh`), else `home` if it has one (a release
+/// installed into `$PDH_HOME`). `None`: stay (the working directory is
+/// already one, or nothing better is known).
+pub fn data_root(cwd: &Path, exe: &Path, home: &Path) -> Option<PathBuf> {
+    let has_profiles = |d: &Path| d.join("profiles").is_dir();
+    if has_profiles(cwd) {
+        return None;
+    }
+    exe.ancestors()
+        .skip(1)
+        .find(|d| has_profiles(d))
+        .map(Path::to_path_buf)
+        .or_else(|| has_profiles(home).then(|| home.to_path_buf()))
+}
+
 /// `--profile` takes a path, or a name looked up in `$PDH_HOME/profiles`,
 /// `./profiles`, then `./profiles/test` (the scripted-model profiles, kept
 /// out of the New session list).
@@ -1139,5 +1159,27 @@ config = { dirs = ["/repo/skills", "/home/me/.pdh/skills"] }
             composed.profile.entry("prompt").unwrap().wasm.as_deref(),
             Some(Path::new("/elsewhere/assembler"))
         );
+    }
+
+    #[test]
+    fn the_daemon_works_where_its_data_is() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        let exe = repo.join("target/debug/pdh");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(repo.join("profiles")).unwrap();
+        let elsewhere = t.path().join("home-folder");
+        let pdh_home = t.path().join("pdh-home");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(&pdh_home).unwrap();
+        // Started in a folder without profiles: the checkout above the binary.
+        assert_eq!(data_root(&elsewhere, &exe, &pdh_home), Some(repo.clone()));
+        // Already in one: stay.
+        assert_eq!(data_root(&repo, &exe, &pdh_home), None);
+        // A binary with no data above it: $PDH_HOME, if it holds profiles.
+        let lone = t.path().join("bin/pdh");
+        assert_eq!(data_root(&elsewhere, &lone, &pdh_home), None);
+        std::fs::create_dir_all(pdh_home.join("profiles")).unwrap();
+        assert_eq!(data_root(&elsewhere, &lone, &pdh_home), Some(pdh_home));
     }
 }

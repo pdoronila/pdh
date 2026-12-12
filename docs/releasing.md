@@ -226,9 +226,11 @@ What is still missing:
 
 - a `.app` bundle for the GUI: there is no `Info.plist`, icon or `package.metadata.bundle` yet, so
   `bin/pdh-gui` is a plain executable (signed, but not an app). The bundle itself is easy; what
-  blocks it is that the daemon finds its data (`profiles/`, `plugins-dist/`, `agents/`, …) only in
-  `$PDH_HOME`, the workspace or the working directory, and an app opened from Finder starts in `/`.
-  It needs a lookup in `PDH.app/Contents/Resources` (or a first-run install into `$PDH_HOME`) first;
+  blocks it is that the daemon finds its data (`profiles/`, `plugins-dist/`, `agents/`, …) relative
+  to its working directory. A daemon started where there is no `profiles/` (an app opened from Finder
+  starts in `/`) moves to the nearest folder above its executable that has one, else `$PDH_HOME`
+  (`profile::data_root`); `Contents/MacOS` has neither. It needs a lookup in
+  `PDH.app/Contents/Resources` (or a first-run install into `$PDH_HOME`) first;
   then `PDH.app` (with `pdh` next to `pdh-gui` in `Contents/MacOS`, hardened runtime, the same
   entitlements on `pdh`) goes into the `.dmg` and is stapled with it;
 - Linux and Windows: `scripts/release.sh` has `release_linux`/`release_windows` stubs that exit 1.

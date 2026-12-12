@@ -1075,6 +1075,19 @@ async fn daemon(args: &[String]) -> Result<()> {
         }
         Some(other) => bail!("unknown daemon command {other:?}\n{USAGE}"),
     }
+    // Clients start the daemon wherever they run (a Rex pane in `~`):
+    // work where its data is, which it reads relative to here.
+    if let (Ok(cwd), Ok(exe)) = (std::env::current_dir(), std::env::current_exe())
+        && let Some(root) = profile::data_root(&cwd, &exe, &home)
+    {
+        std::env::set_current_dir(&root)
+            .with_context(|| format!("working in {}", root.display()))?;
+        eprintln!(
+            "started in {}: working in {} (its profiles/)",
+            cwd.display(),
+            root.display()
+        );
+    }
     let handoff: Option<pdh_daemon::server::upgrade::Handoff> = if takeover {
         let mut text = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
