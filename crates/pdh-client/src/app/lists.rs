@@ -21,6 +21,9 @@ use crate::{Approval, Transcript, sessions};
 /// the list every 1.5 s: 30 s).
 const WORKSPACES_EVERY: u32 = 20;
 
+/// Session lists between two repeats of a search that isn't complete (5 s).
+const SEARCH_EVERY: u32 = 3;
+
 /// The archived sessions as last asked for.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Archive {
@@ -40,6 +43,12 @@ pub struct Search {
     /// No answer yet.
     pub running: bool,
     pub found: Vec<Found>,
+    /// Sessions the daemon still indexes: the search is repeated until
+    /// there are none, and finds more.
+    pub pending: usize,
+    /// Session lists since the last answer, and a repeat on its way.
+    lists: u32,
+    asked: bool,
 }
 
 /// A session a search found, by its title or folder or by what was said.
@@ -53,6 +62,25 @@ pub struct Found {
     pub archived: bool,
     /// Where it matched, best first; none when only its title did.
     pub hits: Vec<SearchHit>,
+}
+
+impl Search {
+    /// What to say under the query; `keys` is how to choose and open.
+    pub fn hint(&self, keys: &str) -> String {
+        if self.running {
+            return "searching…".into();
+        }
+        let more = match self.pending {
+            0 => String::new(),
+            n => format!(" · still reading {n} older sessions, more may show up"),
+        };
+        match self.found.len() {
+            0 if self.pending > 0 => format!("nothing found yet{more}"),
+            0 => format!("nothing found for “{}”", self.query),
+            1 => format!("1 session · {keys}{more}"),
+            n => format!("{n} sessions · {keys}{more}"),
+        }
+    }
 }
 
 /// When to read the workspaces again.
@@ -105,14 +133,15 @@ impl Controller {
         list.retain(|s| !self.leaving.contains_key(&s.session_id));
         self.sessions = sessions::nest(list);
         self.workspace_poll.lists += 1;
+        let mut out = self.search_again();
         // A session in a folder nobody heard of: the workspaces changed.
         let unmatched = self.unmatched();
         let due = self.workspace_poll.lists >= WORKSPACES_EVERY
             || !unmatched.is_subset(&self.workspace_poll.unmatched);
         if due && !self.workspace_poll.asked {
-            return self.ask_workspaces();
+            out.extend(self.ask_workspaces());
         }
-        Vec::new()
+        out
     }
 
     pub(super) fn ask_workspaces(&mut self) -> Vec<Effect> {
@@ -269,12 +298,30 @@ impl Controller {
             self.search = Search::default();
             return Vec::new();
         }
+        // Enter again while it runs doesn't start another.
+        if self.search.running && self.search.query == query {
+            return Vec::new();
+        }
         self.search = Search {
             query: query.clone(),
             running: true,
-            found: Vec::new(),
+            ..Search::default()
         };
         vec![Effect::Daemon(Request::Search(query))]
+    }
+
+    /// Repeats a search whose sessions were not all indexed yet.
+    fn search_again(&mut self) -> Vec<Effect> {
+        let s = &mut self.search;
+        if s.pending == 0 || s.running || s.asked {
+            return Vec::new();
+        }
+        s.lists += 1;
+        if s.lists < SEARCH_EVERY {
+            return Vec::new();
+        }
+        s.asked = true;
+        vec![Effect::Daemon(Request::Search(s.query.clone()))]
     }
 
     /// One row per session: those named like the query first, then by how
@@ -284,11 +331,16 @@ impl Controller {
         query: &str,
         hits: Vec<SearchHit>,
         archived: &[ArchivedSession],
+        pending: usize,
     ) {
-        if query != self.search.query || !self.search.running {
+        let again = self.search.asked;
+        if query != self.search.query || !(self.search.running || again) {
             return;
         }
         self.search.running = false;
+        self.search.asked = false;
+        self.search.lists = 0;
+        self.search.pending = pending;
         let needle = query.to_lowercase();
         let folder = |s: &SessionInfo| {
             let path = clean_path(s.workspace.as_deref()?);
@@ -338,7 +390,13 @@ impl Controller {
                 ))
             })
             .collect();
-        rows.sort_by_key(|(rank, _)| *rank);
+        // A repeat adds below what is there: the chosen row stays put.
+        let shown = |f: &Found| {
+            let before = &self.search.found;
+            let at = before.iter().position(|b| b.session == f.session);
+            at.unwrap_or(before.len())
+        };
+        rows.sort_by_key(|(rank, f)| (shown(f), *rank));
         self.search.found = rows.into_iter().map(|(_, f)| f).collect();
     }
 
@@ -422,11 +480,17 @@ impl Controller {
                 query,
                 hits,
                 archived,
+                pending,
             } => {
-                self.found(&query, hits, &archived);
+                self.found(&query, hits, &archived, pending);
                 Vec::new()
             }
             Update::SearchFailed(why) => {
+                // A repeat that failed is tried again; nobody asked for it.
+                if std::mem::take(&mut self.search.asked) {
+                    self.search.lists = 0;
+                    return Vec::new();
+                }
                 self.search.running = false;
                 failed(why)
             }

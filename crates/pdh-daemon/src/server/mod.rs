@@ -13,6 +13,7 @@ pub(crate) mod later;
 pub mod leftovers;
 mod main_rotate;
 pub(crate) mod queue;
+mod search;
 pub(crate) mod sessions;
 pub(crate) mod settings_page;
 pub mod upgrade;

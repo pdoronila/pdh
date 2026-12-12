@@ -158,7 +158,10 @@ impl Sessions {
     }
 
     /// `session.archived`: archived sessions, most recently active first.
-    pub fn archived(&self, req: &proto::SessionArchivedList) -> Vec<proto::ArchivedSession> {
+    pub fn archived(
+        self: &std::sync::Arc<Self>,
+        req: &proto::SessionArchivedList,
+    ) -> Vec<proto::ArchivedSession> {
         let limit = req.limit.unwrap_or(200);
         let query = req
             .query

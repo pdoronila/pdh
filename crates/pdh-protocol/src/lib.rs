@@ -252,6 +252,8 @@ pub enum Call {
     SessionArchivedList(SessionArchivedList),
     #[serde(rename = "session.search")]
     SessionSearch(SessionSearch),
+    #[serde(rename = "session.search_pending")]
+    SessionSearchPending(SessionSearchPending),
     #[serde(rename = "turn.submit")]
     TurnSubmit(TurnSubmit),
     #[serde(rename = "turn.cancel")]
@@ -369,6 +371,7 @@ impl Call {
             Call::SessionUnarchive(_) => SessionUnarchive::NAME,
             Call::SessionArchivedList(_) => SessionArchivedList::NAME,
             Call::SessionSearch(_) => SessionSearch::NAME,
+            Call::SessionSearchPending(_) => SessionSearchPending::NAME,
             Call::TurnSubmit(_) => TurnSubmit::NAME,
             Call::TurnCancel(_) => TurnCancel::NAME,
             Call::TurnUnqueue(_) => TurnUnqueue::NAME,
@@ -919,6 +922,17 @@ method!(
     SessionSearch,
     "session.search",
     Vec<SearchHit>
+);
+
+/// How many sessions `session.search` doesn't look into yet: their index is
+/// being built, which the first search of a home starts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSearchPending {}
+method!(
+    SessionSearchPending,
+    SessionSearchPending,
+    "session.search_pending",
+    usize
 );
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

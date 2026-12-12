@@ -2565,6 +2565,7 @@ fn a_search_opens_an_archived_session_to_read() {
     app.answered(Update::Found {
         query: "parser".into(),
         hits: Vec::new(),
+        pending: 0,
         archived: vec![archived("old", "The parser", "api")],
     });
     let drawn = screen(&app, 120, 40);

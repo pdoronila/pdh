@@ -155,7 +155,10 @@ impl Root {
             div()
                 .id(id)
                 .debug_selector(move || id.into())
-                .px_2()
+                // Four fit the sidebar; a long one is cut, never pushed out.
+                .min_w_0()
+                .truncate()
+                .px_1()
                 .py_0p5()
                 .rounded_md()
                 .cursor_pointer()

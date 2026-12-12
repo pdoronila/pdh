@@ -284,6 +284,15 @@ side; a piece of state has one owner at any time.
 - **Search** covers titles, folders and what was said, archived sessions
   too, one row per session. Words the index would read as syntax
   (`foo-bar`) are quoted; before, they failed and found nothing.
+- **A search doesn't wait for the index** (`server/search.rs`). The first
+  search of a home found no session indexed: with 379 of them it seemed
+  stuck, and each Enter started the whole job again beside the others. Now
+  it answers from the indexes that are up to date, one worker builds the
+  rest, newest first, `session.search_pending` says how many are left, and
+  the controller repeats the search until there are none, adding what turns
+  up below. The index leaves out what other events repeat (streamed chunks,
+  the conversation resent with each request, views), which makes it seven
+  times quicker to build and a third of the size.
 - **Workspaces** are read on connecting, every 30 s, and when a session
   shows up in a folder no workspace covers. That was the GUI's poller.
 - `Request::run` answers with the session list ahead of what changed it, so

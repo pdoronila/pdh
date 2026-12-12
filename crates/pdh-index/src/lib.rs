@@ -17,7 +17,19 @@ use serde_json::Value;
 const MAX_TEXT: usize = 64 * 1024;
 
 /// Bumped when the tables change; an index with another version is rebuilt.
-const SCHEMA: &str = "2";
+const SCHEMA: &str = "3";
+
+/// Events whose text is in others too, so searching it finds nothing new:
+/// the answer as it streamed in (`session.assistant` has it whole), the
+/// conversation sent again with each request, a tool's result as the model
+/// got it, and views drawn from the rest. They were most of the text, and
+/// of the time, of an index.
+fn repeats(topic: &str) -> bool {
+    matches!(
+        topic,
+        "model.chunk" | "model.request" | "session.tool_result"
+    ) || topic.starts_with("ui.view.")
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum IndexError {
@@ -67,6 +79,34 @@ pub fn index_path(log_path: &Path) -> PathBuf {
         .parent()
         .unwrap_or(Path::new("."))
         .join("index.sqlite")
+}
+
+/// How many bytes of `log_path` its index lacks: all of them without one,
+/// or with one of another version or another log. Quick, and creates
+/// nothing.
+pub fn behind(log_path: &Path) -> u64 {
+    let len = log_path.metadata().map_or(0, |m| m.len());
+    let path = index_path(log_path);
+    if !path.is_file() {
+        return len;
+    }
+    let offset = || -> rusqlite::Result<Option<u64>> {
+        let conn = Connection::open(&path)?;
+        let get = |key: &str| {
+            conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+        };
+        if get("schema")?.as_deref() != Some(SCHEMA) {
+            return Ok(None);
+        }
+        Ok(get("offset")?.and_then(|o| o.parse().ok()))
+    };
+    match offset() {
+        Ok(Some(offset)) if offset <= len => len - offset,
+        _ => len,
+    }
 }
 
 impl Index {
@@ -188,8 +228,10 @@ impl Index {
                 .get("call_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO events (seq, ts, topic, source, call_id, cause, offset) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?
+            .execute(
                 params![
                     event.seq as i64,
                     event.ts.to_rfc3339(),
@@ -200,16 +242,16 @@ impl Index {
                     offset as i64
                 ],
             )?;
-            let mut payload = event.payload.clone();
-            // Missing blobs only cost search coverage; verification reports them.
-            let _ = hydrate(&mut payload, &blobs);
             let mut text = String::new();
-            collect_text(&payload, &mut text);
+            if !repeats(&event.topic) {
+                let mut payload = event.payload.clone();
+                // Missing blobs only cost search coverage; verification reports them.
+                let _ = hydrate(&mut payload, &blobs);
+                collect_text(&payload, &mut text);
+            }
             if !text.is_empty() {
-                tx.execute(
-                    "INSERT INTO text_fts (rowid, body) VALUES (?1, ?2)",
-                    params![event.seq as i64, text],
-                )?;
+                tx.prepare_cached("INSERT INTO text_fts (rowid, body) VALUES (?1, ?2)")?
+                    .execute(params![event.seq as i64, text])?;
             }
             offset += n as u64;
             next_seq += 1;

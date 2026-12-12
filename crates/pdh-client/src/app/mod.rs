@@ -172,6 +172,9 @@ pub enum Update {
         hits: Vec<SearchHit>,
         /// Every archived session, for their titles.
         archived: Vec<ArchivedSession>,
+        /// Sessions whose words are not searched yet (the daemon is
+        /// indexing them).
+        pending: usize,
     },
     SearchFailed(String),
     /// The main session; `previous` when it replaced one.

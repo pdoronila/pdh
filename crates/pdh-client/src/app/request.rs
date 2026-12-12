@@ -286,6 +286,11 @@ impl Request {
                         // Only for their names: a daemon without an archive
                         // still finds the others.
                         archived: archived(client, None).await.unwrap_or_default(),
+                        // A daemon from before it answers with everything.
+                        pending: client
+                            .call(proto::SessionSearchPending {})
+                            .await
+                            .unwrap_or(0),
                     },
                     Err(e) => Update::SearchFailed(format!("The search failed: {}", reason(&e))),
                 }]

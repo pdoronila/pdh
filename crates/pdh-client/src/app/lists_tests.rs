@@ -234,6 +234,7 @@ fn an_answer_to_an_older_query_is_dropped() {
             query: "one".into(),
             hits: Vec::new(),
             archived: vec![archived("x", "one")],
+            pending: 0,
         },
         &now(None),
     );
@@ -256,6 +257,7 @@ fn a_search_finds_names_first_then_words_once_per_session() {
                 hit("gone", "4"),
             ],
             archived: vec![archived("x", "Old work"), archived("y", "Unrelated")],
+            pending: 0,
         },
         &now(None),
     );
@@ -274,6 +276,52 @@ fn a_search_finds_names_first_then_words_once_per_session() {
     assert!(!c.search.running && note(&out).is_some());
     assert!(c.intent(Intent::Search(" ".into()), &now(None)).is_empty());
     assert_eq!(c.search, Search::default());
+}
+
+/// The daemon indexes old sessions after it answered: the search repeats
+/// by itself and adds what turns up below, until none is left.
+#[test]
+fn a_search_goes_on_while_sessions_are_indexed() {
+    let mut c = with(vec![info("a", "/w"), info("b", "/w")]);
+    let listed = |c: &mut Controller| {
+        let out = c.update(
+            Update::Sessions(vec![info("a", "/w"), info("b", "/w")]),
+            &now(None),
+        );
+        out.contains(&Effect::Daemon(Request::Search("word".into())))
+    };
+    let answer = |c: &mut Controller, hits: &[(&str, &str)], pending| {
+        let hits = hits.iter().map(|(s, t)| hit(s, t)).collect();
+        c.update(
+            Update::Found {
+                query: "word".into(),
+                hits,
+                archived: Vec::new(),
+                pending,
+            },
+            &now(None),
+        );
+        let found = c.search.found.iter().map(|f| f.session.clone());
+        found.collect::<Vec<_>>()
+    };
+    assert_eq!(c.intent(Intent::Search("word".into()), &now(None)).len(), 1);
+    assert!(
+        c.intent(Intent::Search("word".into()), &now(None))
+            .is_empty(),
+        "Enter again starts no second search"
+    );
+    assert_eq!(answer(&mut c, &[("b", "1")], 7), ["b"]);
+    assert!(c.search.hint("keys").contains("7 older sessions"));
+    let asked = (0..10).filter(|_| listed(&mut c)).count();
+    assert_eq!(asked, 1, "one repeat at a time");
+    assert!(!c.search.running, "what was found stays");
+    assert!(
+        c.update(Update::SearchFailed("x".into()), &now(None))
+            .is_empty()
+    );
+    assert_eq!((0..3).filter(|_| listed(&mut c)).count(), 1);
+    assert_eq!(answer(&mut c, &[("a", "1"), ("b", "2")], 0), ["b", "a"]);
+    assert!((0..10).all(|_| !listed(&mut c)), "done");
 }
 
 #[test]

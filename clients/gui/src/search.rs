@@ -85,16 +85,10 @@ impl Root {
     pub(crate) fn search_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let d = self.search.as_ref()?;
         let search = &self.ctl.search;
-        let hint = if search.running {
-            "searching…".into()
-        } else if search.query.is_empty() {
+        let hint = if search.query.is_empty() {
             "Enter searches every session, archived ones too.".to_owned()
         } else {
-            match search.found.len() {
-                0 => format!("Nothing found for “{}”.", search.query),
-                1 => "1 session · Enter opens it".into(),
-                n => format!("{n} sessions · ↑↓ choose · Enter opens"),
-            }
+            search.hint("↑↓ choose · Enter opens")
         };
         let mut rows = div()
             .id("search-found")

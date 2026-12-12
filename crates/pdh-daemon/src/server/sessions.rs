@@ -1425,6 +1425,10 @@ pub struct Sessions {
     reactions: Mutex<HashMap<String, u32>>,
     /// Spend per day across every session's log (ADR 0034).
     spend: Arc<Mutex<crate::spend::SpendIndex>>,
+    /// The search indexes still to build, and the lock on a search that
+    /// brings some up to date itself.
+    pub(super) backlog: Mutex<super::search::Backlog>,
+    pub(super) indexing: Mutex<()>,
 }
 
 /// After this many reactions in a row without a message from the user, the
@@ -1445,6 +1449,8 @@ impl Sessions {
             watched: Mutex::new(Default::default()),
             reactions: Mutex::new(HashMap::new()),
             spend: Default::default(),
+            backlog: Default::default(),
+            indexing: Default::default(),
         })
     }
 
@@ -2369,75 +2375,6 @@ impl Sessions {
         })
     }
 
-    /// Full-text search over every session's index, best matches first.
-    pub fn search(&self, query: &str, limit: usize) -> Vec<proto::SearchHit> {
-        self.search_where(query, limit, |_| true)
-    }
-
-    /// [`Self::search`] over the sessions `ids` names.
-    pub(super) fn search_in(
-        &self,
-        ids: &[String],
-        query: &str,
-        limit: usize,
-    ) -> Vec<proto::SearchHit> {
-        self.search_where(query, limit, |id| ids.iter().any(|i| i == id))
-    }
-
-    fn search_where(
-        &self,
-        query: &str,
-        limit: usize,
-        wanted: impl Fn(&str) -> bool,
-    ) -> Vec<proto::SearchHit> {
-        let mut hits = Vec::new();
-        let Ok(entries) = std::fs::read_dir(self.sessions_dir()) else {
-            return hits;
-        };
-        for entry in entries.flatten() {
-            let log = entry.path().join("session.jsonl");
-            if !log.is_file() || super::global::is_global_dir(&entry.path()) {
-                continue;
-            }
-            let id = entry.file_name().to_string_lossy().into_owned();
-            if !wanted(&id) {
-                continue;
-            }
-            let index = match pdh_index::Index::open(&log) {
-                Ok(index) => index,
-                Err(error) => {
-                    tracing::warn!(%id, %error, "indexing for search");
-                    continue;
-                }
-            };
-            match index.search_ranked(query, limit) {
-                Ok(rows) => {
-                    for (row, rank) in rows {
-                        let snippet = index
-                            .event(row.seq)
-                            .ok()
-                            .flatten()
-                            .map(|e| snippet(&e.payload, query))
-                            .unwrap_or_default();
-                        hits.push(proto::SearchHit {
-                            session_id: id.clone(),
-                            seq: row.seq,
-                            topic: row.topic,
-                            ts: row.ts,
-                            snippet,
-                            rank,
-                        });
-                    }
-                }
-                Err(error) => tracing::debug!(%id, %error, "search"),
-            }
-        }
-        // FTS5 rank: lower is better.
-        hits.sort_by(|a, b| a.rank.total_cmp(&b.rank));
-        hits.truncate(limit);
-        hits
-    }
-
     /// A new session holding turns `1..=turn` of `id`, ready to continue.
     pub async fn fork(&self, req: proto::SessionFork) -> Result<proto::Created, DaemonError> {
         let src_dir = self
@@ -3061,7 +2998,7 @@ fn scan(
 }
 
 /// A short excerpt of the payload's text around the first query term.
-fn snippet(payload: &Value, query: &str) -> String {
+pub(super) fn snippet(payload: &Value, query: &str) -> String {
     let mut text = String::new();
     collect_text(payload, &mut text);
     let lower = text.to_lowercase();

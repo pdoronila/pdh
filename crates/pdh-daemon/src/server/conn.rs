@@ -311,6 +311,7 @@ impl Connection {
                         .map_err(|e| RpcError::new(code::INTERNAL, e.to_string()))?;
                 to_value(hits)
             }
+            Call::SessionSearchPending(_) => to_value(s.search_pending()),
             Call::TurnSubmit(req) => {
                 s.refuse_global(&req.session_id, "sent a turn")?;
                 let running = s.running(&req.session_id).await?;

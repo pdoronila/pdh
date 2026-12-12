@@ -1323,15 +1323,10 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal, area: Rect) {
             let r = centered(area, 90, 24);
             f.render_widget(Clear, r);
             let search = &app.ctl.search;
-            let hint = if search.running {
-                "searching…".to_owned()
-            } else if search.query.is_empty() {
+            let hint = if search.query.is_empty() {
                 "Enter searches titles, folders and what was said, archived sessions too".into()
             } else {
-                match search.found.len() {
-                    0 => format!("nothing found for \"{}\"", search.query),
-                    n => format!("{n} session(s) · ↑↓ choose · Enter open"),
-                }
+                search.hint("↑↓ choose · Enter opens")
             };
             let mut lines = vec![
                 Line::from(vec![

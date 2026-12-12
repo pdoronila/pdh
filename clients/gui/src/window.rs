@@ -6746,7 +6746,13 @@ mod tests {
         let sessions = y(cx, "sessions-list");
         let agents = y(cx, "agents-list");
         assert!(main < archive, "Main first");
-        assert_eq!(archive, tasks, "one row of two buttons");
+        assert_eq!(archive, tasks, "one row of buttons");
+        let row = cx.debug_bounds("page-buttons").unwrap();
+        let last = cx.debug_bounds("open-tasks").unwrap();
+        assert!(
+            last.right() <= row.right(),
+            "in the sidebar: {last:?} {row:?}"
+        );
         assert!(tasks < sessions && sessions < agents);
         let list = cx.debug_bounds("sessions-list").unwrap();
         let archive = cx.debug_bounds("open-archive").unwrap();
@@ -8330,6 +8336,7 @@ mod tests {
                 Update::App(app::Update::Found {
                     query: "parser".into(),
                     hits: vec![hit("t"), hit("old")],
+                    pending: 0,
                     archived: vec![archived("old", "Old work")],
                 }),
                 cx,
