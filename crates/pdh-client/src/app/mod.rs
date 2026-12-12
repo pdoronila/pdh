@@ -2,34 +2,38 @@
 //! a state machine with no I/O and no toolkit. A client hands it an
 //! [`Intent`] or an [`Update`] and carries out the [`Effect`]s, in order.
 //!
-//! It holds what has moved here so far: each session's agent, model and
-//! settings, a command's fork on its way, and a mode-then-send on its way.
-//! The rest of a client's state is still the client's, so calls take what
-//! they need of it as [`Now`].
+//! It holds what has moved here so far: each session's transcript, agent,
+//! model and settings, which sessions are open, and what is on its way to
+//! them. The rest of a client's state is still the client's, so calls take
+//! what they need of it as [`Now`].
+//!
+//! [`Request::run`] carries out what it asks of the daemon.
 
-mod change;
+mod links;
+mod request;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Instant;
 
-use pdh_protocol::{Event, SessionInfo, When};
+use pdh_protocol::{Event, Image, SessionInfo, When};
 use serde_json::{Value, json};
 
-pub use change::{Change, Set};
+pub use links::{Call, Scope};
+pub use request::{Change, Set};
 
 use crate::sessions::{self, Label, SessionSettings};
 use crate::{Item, Transcript};
 
 /// What the client still owns and the controller reads.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct Now<'a> {
     /// The session on screen.
     pub current: Option<&'a str>,
     pub sessions: &'a [SessionInfo],
-    /// A turn runs in `current`.
-    pub running: bool,
     /// The composer's text.
     pub composer: &'a str,
+    pub at: Instant,
 }
 
 /// What the user meant, whatever key or button it was.
@@ -41,6 +45,15 @@ pub enum Intent {
     Codemax(Option<bool>),
     /// Code mode on or off; `None` switches it (ADR 0030).
     CodeMode(Option<bool>),
+    /// Looks at a session: it opens now, ahead of the others.
+    Open(String),
+    /// A message. `when` counts only while a turn runs there.
+    Submit {
+        session: String,
+        text: String,
+        images: Vec<Image>,
+        when: When,
+    },
 }
 
 /// What the daemon answered.
@@ -54,7 +67,38 @@ pub enum Update {
         command: String,
         result: Value,
     },
-    /// A [`Request::Fork`] made this session; the client shows it already.
+    /// A new connection.
+    Connected,
+    Disconnected,
+    /// A [`Call::Read`] answered. The client folds `events` into
+    /// [`Controller::transcripts`] before it hands this on.
+    Read {
+        conn: u64,
+        session: String,
+        events: Option<Vec<Event>>,
+    },
+    Attached {
+        conn: u64,
+        session: String,
+        result: Result<(), String>,
+    },
+    /// The daemon took a message.
+    Delivered(u64),
+    /// It refused one: nothing of it arrived.
+    Refused {
+        id: u64,
+        why: String,
+    },
+    /// The connection went before the answer: it may have arrived.
+    Unanswered(u64),
+    /// The message was never asked of the daemon.
+    NeverLeft(u64),
+    /// A [`Request::Create`] made this session (in the client's list by now).
+    Created(String),
+    CreateFailed(String),
+    /// A word about how something went.
+    Said(String),
+    /// A [`Request::Fork`] made this session (in the client's list by now).
     Forked(String),
     ForkFailed(String),
     /// A session's settings as read (`session.settings`), not changed.
@@ -111,8 +155,10 @@ pub enum Request {
         model: Option<String>,
     },
     Cancel(String),
-    /// Carried out by [`Change::run`].
+    /// Reads a session's settings.
+    Settings(String),
     Change(Change),
+    Call(Call),
 }
 
 /// A session to start.
@@ -122,6 +168,7 @@ pub struct NewSession {
     pub workspace: PathBuf,
     pub agent: Option<String>,
     pub title: Option<String>,
+    pub patches: Vec<PathBuf>,
     /// `None` takes Settings' default (so does `code_mode`).
     pub codemax: Option<bool>,
     pub code_mode: Option<bool>,
@@ -147,6 +194,17 @@ pub enum Shell {
         text: String,
     },
     SetComposer(String),
+    /// Messages that were not sent: ahead of what the composer holds, with
+    /// their images.
+    GiveBack {
+        text: String,
+        images: Vec<Image>,
+    },
+    /// `session` is open now, or could not be opened.
+    Settled {
+        session: String,
+        opened: bool,
+    },
     /// A word in the status line.
     Status(String),
     /// Something a person must see; markdown.
@@ -165,6 +223,16 @@ pub enum Shell {
     },
     /// Shows the panels (or hides them, where they sit beside the chat).
     Panels,
+}
+
+/// What became of an event ([`Controller::event`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Folded {
+    /// The transcript did not have it yet.
+    pub new: bool,
+    /// Views that missed a patch, as (plugin, view): ask for them whole
+    /// (`ui.resync`).
+    pub stale: Vec<(String, String)>,
 }
 
 /// What to do in a command's fork once it exists.
@@ -186,6 +254,9 @@ struct Sending {
 pub struct Controller {
     /// The client's binary (`pdh-gui`), named when it is too old.
     binary: &'static str,
+    /// Each session's transcript, as far as it was read.
+    pub transcripts: HashMap<String, Transcript>,
+    links: links::Links,
     settings: HashMap<String, SessionSettings>,
     agent: HashMap<String, String>,
     model: HashMap<String, String>,
@@ -241,6 +312,8 @@ impl Controller {
     pub fn new(binary: &'static str) -> Self {
         Self {
             binary,
+            transcripts: HashMap::new(),
+            links: links::Links::default(),
             settings: HashMap::new(),
             agent: HashMap::new(),
             model: HashMap::new(),
@@ -278,14 +351,26 @@ impl Controller {
 
     /// Drops what is known of a deleted session.
     pub fn forget(&mut self, session: &str) {
+        self.forget_link(session);
+        self.transcripts.remove(session);
         self.settings.remove(session);
         self.agent.remove(session);
         self.model.remove(session);
         self.sending.retain(|s| s.session != session);
     }
 
-    /// Folds a session event (one its transcript took).
-    pub fn event(&mut self, session: &str, event: &Event) {
+    /// Folds a session event into its transcript and what else it says.
+    pub fn event(&mut self, session: &str, event: &Event) -> Folded {
+        let t = self.transcripts.entry(session.to_owned()).or_default();
+        let new = t.apply(event);
+        let stale = t.take_stale_views();
+        if new {
+            self.label(session, event);
+        }
+        Folded { new, stale }
+    }
+
+    fn label(&mut self, session: &str, event: &Event) {
         match sessions::label(event) {
             Some(Label::Agent(a)) => {
                 self.agent.insert(session.to_owned(), a);
@@ -305,8 +390,8 @@ impl Controller {
 
     /// What a command gets to know: the turns, the last answer, the agent
     /// and the model.
-    pub fn command_context(&self, session: &str, t: Option<&Transcript>) -> Value {
-        let Some(t) = t else {
+    pub fn command_context(&self, session: &str) -> Value {
+        let Some(t) = self.transcripts.get(session) else {
             return json!({});
         };
         let turns: Vec<Value> = t
@@ -335,10 +420,21 @@ impl Controller {
 
     /// The user did something.
     pub fn intent(&mut self, intent: Intent, now: &Now<'_>) -> Vec<Effect> {
+        let intent = match intent {
+            Intent::Open(session) => return self.look_at(&session, now),
+            Intent::Submit {
+                session,
+                text,
+                images,
+                when,
+            } => return self.submit(session, text, images, when, now),
+            other => other,
+        };
         let Some(session) = now.current else {
             return vec![status("no session yet")];
         };
         match intent {
+            Intent::Open(_) | Intent::Submit { .. } => Vec::new(),
             Intent::CycleMode => self.cycle_mode(session),
             Intent::Codemax(on) => {
                 let on = on.unwrap_or(!self.codemax(session));
@@ -402,19 +498,51 @@ impl Controller {
                     ))
                 }
             }
-            Update::Forked(id) => match self.after_fork.take() {
-                Some(AfterFork {
-                    submit: Some(text), ..
-                }) => vec![Effect::Shell(Shell::Submit {
-                    session: id,
-                    text,
-                    when: When::Queue,
-                })],
-                Some(AfterFork {
-                    insert: Some(text), ..
-                }) => vec![Effect::Shell(Shell::SetComposer(text))],
-                _ => Vec::new(),
-            },
+            Update::Connected => {
+                self.connected();
+                Vec::new()
+            }
+            Update::Disconnected => {
+                self.disconnected();
+                Vec::new()
+            }
+            Update::Read { conn, session, .. } => self.read_done(conn, &session, now),
+            Update::Attached {
+                conn,
+                session,
+                result,
+            } => self.attach_done(conn, &session, result, now),
+            Update::Delivered(id) => self.delivered(id),
+            Update::Refused { id, why } => self.refused(id, &why, now),
+            Update::Unanswered(id) => self.unanswered(id, now),
+            Update::NeverLeft(id) => self.never_left(id),
+            Update::Created(id) => {
+                // Brand new: nothing to read before attaching it.
+                self.transcripts.entry(id.clone()).or_default();
+                vec![
+                    Effect::Shell(Shell::SwitchTo(id)),
+                    status("session started"),
+                ]
+            }
+            Update::CreateFailed(why) => failed(format!("The session could not start: {why}")),
+            Update::Said(s) => vec![status(s)],
+            Update::Forked(id) => {
+                let mut out = vec![Effect::Shell(Shell::SwitchTo(id.clone())), status("forked")];
+                match self.after_fork.take() {
+                    Some(AfterFork {
+                        submit: Some(text), ..
+                    }) => out.push(Effect::Shell(Shell::Submit {
+                        session: id,
+                        text,
+                        when: When::Queue,
+                    })),
+                    Some(AfterFork {
+                        insert: Some(text), ..
+                    }) => out.push(Effect::Shell(Shell::SetComposer(text))),
+                    _ => {}
+                }
+                out
+            }
             Update::ForkFailed(why) => {
                 // Its message must not go to some later fork.
                 let kept = self.after_fork.take().and_then(|f| f.submit.or(f.insert));
@@ -594,6 +722,7 @@ impl Controller {
                     workspace,
                     agent: self.agent(&session).map(str::to_owned),
                     title: text("title"),
+                    patches: Vec::new(),
                     codemax: settings.map(|s| s.codemax),
                     code_mode: settings.map(|s| s.code_mode),
                 })));
@@ -625,7 +754,11 @@ impl Controller {
                 None => Effect::Shell(Shell::PickModel { session }),
             }),
             "cancel" => {
-                if now.running {
+                if self
+                    .transcripts
+                    .get(&session)
+                    .is_some_and(Transcript::running)
+                {
                     out.push(status("stopping…"));
                     out.push(Effect::Daemon(Request::Cancel(session)));
                 } else {
@@ -673,5 +806,7 @@ fn no_session(text: &str, out: &mut Vec<Effect>) {
     out.push(status("no session yet: start one (your message is kept)"));
 }
 
+#[cfg(test)]
+mod links_tests;
 #[cfg(test)]
 mod tests;

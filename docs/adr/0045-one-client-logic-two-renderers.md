@@ -1,6 +1,6 @@
 # 0045. One client logic, two renderers
 
-- Status: accepted, 2026-12-12; phase 1 built
+- Status: accepted, 2026-12-12; phases 1 and 2 built
 - Builds on: 0007 (view tree), 0014 ("commands describe; clients act"),
   0019 (mode and submit as one step), 0038 (global views), 0040 (read
   before attach), 0042 (richer view tree), 0044 (TUI panes)
@@ -98,8 +98,8 @@ pub enum Effect {
 - **`Shell`** is the short list of things a toolkit does: set the
   composer's text, copy, open a file or URL, notify, focus a panel, open a
   picker, ask to confirm.
-- **Time is an input**, passed in with the update, so backoff can be
-  tested without a clock.
+- **Time is an input** (`Now::at`), so backoff can be tested without a
+  clock.
 - It depends on neither GPUI nor ratatui, and not on the `text` feature.
 - **Composer text stays in each client's input widget.** An intent carries
   it, and `Shell::SetComposer` changes it. Cursor, selection, IME and
@@ -110,13 +110,15 @@ That is today's arrangement; the flow is the part that diverged.
 
 ### 3. One runner talks to the daemon
 
-`pdh_client::app::run` owns the `Client`: it carries out
-`Effect::Daemon`, reads the notices, reconnects, and feeds `Update`s back.
-It replaces `bridge::perform` and the TUI's `perform`. It keeps the order
-the controller asked for, since a plan must not overtake its mode change.
+`Request::run(client, conn)` carries out an `Effect::Daemon` and answers
+with `Update`s. It replaces the same calls in `bridge::perform` and the
+TUI's `perform`, and says which requests the next one must wait for
+(`in_order`), since a plan must not overtake its mode change.
 
-It runs on tokio. The GUI keeps its runtime thread and channels
-(ADR 0008); the TUI keeps its main loop.
+Each client keeps the loop around it, because that is where they differ:
+the GUI its runtime thread, channels and pollers (ADR 0008), the TUI its
+main loop. They connect, hand on `Connected` and `Disconnected`, and give
+each connection its number.
 
 ### 4. Panels move to view trees, one section at a time
 
@@ -224,6 +226,41 @@ side; a piece of state has one owner at any time.
   stayed behind and went to the next session created.
 - A command's message no longer passes through the composer, so it doesn't
   replace what is typed there.
+
+**Phase 2** (`app/links.rs`, `app/request.rs`):
+
+- `Controller` holds the transcripts too, which sessions are open on this
+  connection, and an outbox. `Controller::open_live` takes each session
+  list; `Intent::Open` and `Intent::Submit` are the rest.
+- **One message per session is in flight**, instead of the TUI's batches.
+  Nothing has to be taken back from a batch a reconnect cut short: a
+  message whose connection went keeps its place until its call answers, and
+  the next one waits. Batch ids, orphaned batches and re-holding are gone.
+- **What an answer means:** taken; refused (nothing arrived: back to the
+  composer, or held in its place for a session not on screen); unanswered
+  (it may have arrived: never sent again by itself, shown to the person);
+  never left (sent again).
+- **`when` is always sent.** Both clients left it out when no turn seemed
+  to run, and the daemon then refuses a message if one does. Two messages
+  typed while a session opened met this: the first started a turn and the
+  second was refused.
+- **A call on a dead connection answers.** `Client::call` could wait
+  forever when the connection went just before it.
+- A message for a session that isn't open opens it, a stopped one too. One
+  typed while the daemon is down goes out when it is back.
+- **Both clients now do what one did:** wait 5 to 60 s before opening a
+  session again that failed (the GUI waited for a click); open background
+  sessions four at a time (the GUI all at once, the TUI one by one); read a
+  session's settings after attaching; give a fork the profile's env (the
+  TUI gave none). Reading recent sessions ahead stays the GUI's choice
+  (`set_read_ahead`).
+- `no_message_is_lost_repeated_or_reordered` plays random typing, refusals,
+  dropped connections, late answers and session switches against the
+  controller. It was checked by breaking the code three ways. The TUI's
+  batch tests went with the batches; `app/links_tests.rs` covers the same
+  cases.
+- **Checked live** (TUI, a scratch home, the mock model): 21 messages typed
+  while the daemon was killed three times arrived once each, in order.
 
 ## Consequences
 

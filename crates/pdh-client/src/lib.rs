@@ -64,7 +64,9 @@ pub enum ClientError {
 /// Notifications from the daemon, in the order it sent them.
 pub type Notices = mpsc::UnboundedReceiver<Notice>;
 
-type Waiting = Arc<Mutex<HashMap<u64, oneshot::Sender<Response>>>>;
+/// Calls waiting for their answer; `None` once the connection is gone, so
+/// none can start to wait for an answer that never comes.
+type Waiting = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Response>>>>>;
 
 /// A connection to the daemon. Cheap to share behind an `Arc`.
 pub struct Client {
@@ -90,7 +92,7 @@ impl Client {
         let (read, mut write) = stream.into_split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         let (notice_tx, notice_rx) = mpsc::unbounded_channel();
-        let waiting: Waiting = Arc::default();
+        let waiting: Waiting = Arc::new(Mutex::new(Some(HashMap::new())));
 
         tokio::spawn(async move {
             while let Some(line) = out_rx.recv().await {
@@ -114,7 +116,8 @@ impl Client {
                         let tx = pending
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .remove(&id);
+                            .as_mut()
+                            .and_then(|w| w.remove(&id));
                         if let Some(tx) = tx {
                             let _ = tx.send(response);
                         }
@@ -129,7 +132,7 @@ impl Client {
             pending
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .clear();
+                .take();
         });
 
         let mut client = Self {
@@ -162,6 +165,8 @@ impl Client {
         self.waiting
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .ok_or(ClientError::Closed)?
             .insert(id, tx);
         let request = Request::new(id, params.into());
         let text = serde_json::to_string(&request)?;

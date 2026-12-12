@@ -20,7 +20,6 @@ mod tests;
 mod ui;
 mod vt;
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,9 +31,9 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use futures_util::StreamExt;
-use pdh_client::app::{Change, Update};
+use pdh_client::app::{Intent, NewSession, Request, Update};
 use pdh_client::pdh_protocol::{self as proto, Notice};
-use pdh_client::{Client, ClientError, Endpoint, Notices, attach};
+use pdh_client::{Client, Endpoint, Notices, attach};
 use ratatui::DefaultTerminal;
 
 use crate::app::{Action, App, Pane, Tab};
@@ -404,10 +403,10 @@ fn write_raw(bytes: &str) {
 struct Conn {
     client: Arc<Client>,
     notices: Notices,
-    /// Sessions this connection is attached to.
-    attached: BTreeSet<String>,
-    /// Sessions a background open is attaching right now.
-    attaching: BTreeSet<String>,
+    /// Its number, as requests carry it ([`Controller::conn`]).
+    ///
+    /// [`Controller::conn`]: pdh_client::app::Controller::conn
+    number: u64,
 }
 
 /// Connects (starting the daemon if needed) in the background; the result
@@ -418,8 +417,7 @@ fn spawn_connect(endpoint: Endpoint, tx: tokio::sync::mpsc::UnboundedSender<Outc
             Ok((client, notices)) => Outcome::Connected(Conn {
                 client: Arc::new(client),
                 notices,
-                attached: BTreeSet::new(),
-                attaching: BTreeSet::new(),
+                number: 0,
             }),
             Err(e) => Outcome::ConnectFailed(e.to_string()),
         };
@@ -550,6 +548,7 @@ async fn run(
                     Some(Notice::Lagged { .. }) | None => {
                         app.status = "connection lost; reconnecting…".into();
                         conn = None;
+                        app.answered(Update::Disconnected);
                     }
                     // Views also arrive as `ui.view.updated` events, which
                     // the transcript folds; nothing more to do.
@@ -559,7 +558,8 @@ async fn run(
                             if let Some(c) = &conn
                                 && app.current.as_deref() == Some(session_id.as_str())
                             {
-                                open_now(c, app, &session_id, &result_tx);
+                                let actions = app.intent(Intent::Open(session_id));
+                                dispatch(c, actions, &result_tx);
                             }
                         }
                     }
@@ -568,17 +568,16 @@ async fn run(
             }
             outcome = results.recv() => {
                 match outcome {
-                    Some(Outcome::Connected(c)) => {
+                    Some(Outcome::Connected(mut c)) => {
                         connecting = false;
                         app.connected = true;
                         let version = c.client.info.daemon_version.clone();
                         app.status = format!("connected to daemon {version}");
+                        // What was open on the old connection is not on this
+                        // one: the list that follows opens it again.
+                        app.answered(Update::Connected);
+                        c.number = app.ctl.conn();
                         conn = Some(c);
-                        // Opens begun on an older connection no longer count:
-                        // this one opens them again (their late results are
-                        // dropped as stale), and backoff from the old one
-                        // does not delay them.
-                        let mut notices = app.clear_opening_state();
                         // A pane in a group follows its session (ADR 0044).
                         if let (Some(group), Some(c)) = (app.group.clone(), conn.as_ref()) {
                             match c.client.call(proto::UiGroupJoin { group }).await {
@@ -604,16 +603,6 @@ async fn run(
                             }
                         }
                         refresh(&mut conn, app, &result_tx).await;
-                        // Messages held for a session this connection does
-                        // not reopen get a word instead of waiting silently;
-                        // the rest go out when their attach answers.
-                        if let Some(c) = conn.as_ref() {
-                            let now = Instant::now();
-                            notices.extend(app.reconnect_notices(&c.attached, &c.attaching, now));
-                            if !notices.is_empty() {
-                                app.status = format!("connected to daemon {version}; {}", notices.join("; "));
-                            }
-                        }
                     }
                     Some(Outcome::ConnectFailed(e)) => {
                         app.status = format!("daemon unavailable: {e} (retrying)");
@@ -705,6 +694,9 @@ fn spawn_settings(client: Arc<Client>, tx: Results) {
     });
 }
 
+/// Where background tasks send their results.
+type Results = tokio::sync::mpsc::UnboundedSender<Outcome>;
+
 /// Results of requests run in the background.
 enum Outcome {
     /// The Daemon pane's `daemon.info` and its round trip (ms).
@@ -716,45 +708,8 @@ enum Outcome {
     Status(String),
     Plugins(String, Vec<proto::PluginInfo>),
     Hits(Vec<proto::SearchHit>),
-    Created(String),
-    /// A fork was made (its id).
-    Forked(String),
     /// An answer `pdh_client::app` decides on (ADR 0045).
     App(Update),
-    /// A background open read `id` (`None`: no read, or it failed). The
-    /// main loop folds the events and answers with the `from_seq` to
-    /// attach from, or `None` when `id` needs no attach any more.
-    Peeked {
-        /// The connection the open runs on; a result from an older one is
-        /// stale (the same below).
-        client: Arc<Client>,
-        id: String,
-        events: Option<Vec<proto::Event>>,
-        reply: tokio::sync::oneshot::Sender<Option<u64>>,
-    },
-    /// A background attach answered.
-    Attached {
-        client: Arc<Client>,
-        id: String,
-        result: Result<(), String>,
-    },
-    /// A `SubmitHeld` batch sent all `sent` of its messages.
-    BatchDone {
-        session: String,
-        batch_id: u64,
-        sent: usize,
-    },
-    /// A `SubmitHeld` batch stopped at a failure after `sent` messages.
-    /// `maybe_delivered`: the connection was lost during the failed call,
-    /// so it may have reached the daemon; a daemon refusal (an RPC error)
-    /// was not delivered (see `batch_failed_status`).
-    BatchFailed {
-        session: String,
-        batch_id: u64,
-        sent: usize,
-        error: String,
-        maybe_delivered: bool,
-    },
 }
 
 /// Refreshes the session list and attaches to every live session not yet
@@ -765,6 +720,7 @@ async fn refresh(conn: &mut Option<Conn>, app: &mut App, tx: &Results) {
         Ok(list) => app.sessions = app::nest(list),
         Err(_) => {
             *conn = None;
+            app.answered(Update::Disconnected);
             return;
         }
     }
@@ -805,164 +761,35 @@ async fn refresh(conn: &mut Option<Conn>, app: &mut App, tx: &Results) {
         let id = first.session_id.clone();
         app.switch_to(&id);
     }
-    // Every live session in the background (for notifications), the one
-    // you are looking at first, so it draws without waiting for the
-    // others. The current session opens on the same machinery as the rest:
-    // the main loop never waits for it.
-    let mut rest: Vec<(String, bool, BTreeMap<String, String>)> = Vec::new();
-    if let Some(current) = app.current.clone()
-        && needs_open(c, app, &current)
-    {
-        let peek = !app.transcripts.contains_key(&current);
-        let env = session_env(app, &current);
-        rest.push((current, peek, env));
-    }
-    // The whole TUI opens every live session (for notifications); a pane
-    // only its own.
-    for s in app
-        .sessions
-        .iter()
-        .filter(|s| s.state != proto::SessionState::Stopped && app.attaches_all())
-    {
-        let id = s.session_id.clone();
-        if rest.iter().any(|(r, ..)| *r == id) {
-            continue;
-        }
-        if !needs_open(c, app, &id) {
-            continue;
-        }
-        let peek = !app.transcripts.contains_key(&id);
-        let env = session_env(app, &id);
-        rest.push((id, peek, env));
-    }
-    if rest.is_empty() {
-        return;
-    }
-    for (id, ..) in &rest {
-        app.attach_started(id);
-    }
-    spawn_open(c.client.clone(), rest, tx.clone());
+    // The session on screen first, then every live one (for notifications);
+    // a pane only its own.
+    let actions = app.open_live();
+    dispatch(c, actions, tx);
 }
 
-/// Whether `id` still needs an attach on this connection: not attached,
-/// no background attach of it in flight, and no open started for it.
-fn needs_open(c: &Conn, app: &App, id: &str) -> bool {
-    !c.attached.contains(id)
-        && !c.attaching.contains(id)
-        && !app.opening.contains(id)
-        && app.gated_till(id, Instant::now()).is_none()
-}
-
-/// Opens `id` now, on its own, because you are looking at it: also when a
-/// background batch has it queued (that batch skips it once this one has
-/// read it). Nothing when it is attached or being attached.
-fn open_now(c: &Conn, app: &mut App, id: &str, tx: &Results) {
-    if c.attached.contains(id) || c.attaching.contains(id) {
-        return;
-    }
-    let peek = !app.transcripts.contains_key(id);
-    let env = session_env(app, id);
-    app.attach_started(id);
-    spawn_open(
-        c.client.clone(),
-        vec![(id.to_owned(), peek, env)],
-        tx.clone(),
-    );
-}
-
-/// The env a session's profile is granted (sent with its attach).
-fn session_env(app: &App, id: &str) -> BTreeMap<String, String> {
-    app.sessions
-        .iter()
-        .find(|s| s.session_id == id)
-        .and_then(|s| s.profile.as_deref())
-        .map(pdh_client::granted_env)
-        .unwrap_or_default()
-}
-
-/// Opens `sessions` (id, read first?, env) one after another off the main
-/// loop: each read goes to the main loop as [`Outcome::Peeked`] and is
-/// folded there before its attach is sent, so live events never arrive
-/// ahead of what was read. Each session's attach answers on its own.
-fn spawn_open(
-    client: Arc<Client>,
-    sessions: Vec<(String, bool, BTreeMap<String, String>)>,
-    tx: Results,
-) {
-    tokio::spawn(async move {
-        for (id, peek, env) in sessions {
-            let events = if peek {
-                client
-                    .call(peek_request(&id))
-                    .await
-                    .ok()
-                    .map(|page| page.events)
-            } else {
-                None
-            };
-            let (reply, answer) = tokio::sync::oneshot::channel();
-            if tx
-                .send(Outcome::Peeked {
-                    client: client.clone(),
-                    id: id.clone(),
-                    events,
-                    reply,
-                })
-                .is_err()
-            {
-                return;
+/// Carries out what opening a session asks for, off the main loop.
+fn dispatch(c: &Conn, actions: Vec<Action>, tx: &Results) {
+    for action in actions {
+        match action {
+            Action::Daemon(request) => spawn_request(c, request, tx),
+            Action::RefreshPlugins(session) => {
+                spawn_plugins(c.client.clone(), session, tx.clone());
             }
-            let Ok(from) = answer.await else { return };
-            let Some(from) = from else { continue };
-            let result = client
-                .call(proto::SessionAttach {
-                    session_id: id.clone(),
-                    topics: Vec::new(),
-                    from_seq: Some(from),
-                    compact: true,
-                    env,
-                })
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string());
-            // A failed attach (an archived session, say) does not stop the
-            // rest of the batch.
-            let _ = tx.send(Outcome::Attached {
-                client: client.clone(),
-                id,
-                result,
-            });
+            // Opening a session asks for nothing else.
+            _ => {}
+        }
+    }
+}
+
+/// Runs a request; its answers come back as [`Outcome::App`].
+fn spawn_request(c: &Conn, request: Request, tx: &Results) {
+    let (client, number, tx) = (c.client.clone(), c.number, tx.clone());
+    tokio::spawn(async move {
+        for update in request.run(&client, number).await {
+            let _ = tx.send(Outcome::App(update));
         }
     });
 }
-
-/// The read before an attach: the whole log, compacted, without resuming.
-fn peek_request(id: &str) -> proto::LogRead {
-    proto::LogRead {
-        session_id: id.to_owned(),
-        from_seq: 0,
-        limit: None,
-        topics: Vec::new(),
-        compact: true,
-    }
-}
-
-/// Folds a session's read (`None`: none, or it failed) into its transcript
-/// the way live events fold, unless this TUI already has one; returns the
-/// `from_seq` to attach from.
-fn fold_read(app: &mut App, id: &str, events: Option<Vec<proto::Event>>) -> u64 {
-    if let Some(events) = events
-        && !app.transcripts.contains_key(id)
-    {
-        for event in &events {
-            app.apply(id, event);
-        }
-    }
-    app.transcripts.get(id).map_or(0, |t| t.next_seq())
-}
-
-/// Where background results go.
-type Results = tokio::sync::mpsc::UnboundedSender<Outcome>;
 
 async fn perform(
     app: &mut App,
@@ -971,7 +798,14 @@ async fn perform(
     results: &tokio::sync::mpsc::UnboundedSender<Outcome>,
 ) {
     let Some(c) = conn.as_mut() else {
-        app.status = "not connected".into();
+        match action {
+            Action::Daemon(request) => {
+                for update in request.offline() {
+                    let _ = results.send(Outcome::App(update));
+                }
+            }
+            _ => app.status = "not connected".into(),
+        }
         return;
     };
     let client = c.client.clone();
@@ -984,7 +818,7 @@ async fn perform(
                     change.sessions.len()
                 );
                 for gone in &change.sessions {
-                    c.attached.remove(gone);
+                    app.ctl.detached(gone);
                 }
                 if let Ok(list) = client.call(proto::SessionList {}).await {
                     app.sessions = app::nest(list);
@@ -1038,8 +872,8 @@ async fn perform(
                 Ok(global) => {
                     let id = global.session_id;
                     app.global = Some(id.clone());
-                    open_now(c, app, &id, &tx);
-                    app.switch_to(&id);
+                    let actions = app.open(&id);
+                    dispatch(c, actions, &tx);
                     app.tab = crate::app::Tab::Panels;
                     app.panel_sel = 0;
                     app.status = format!("{summary} · Panels: Settings sections (Skills)");
@@ -1050,8 +884,8 @@ async fn perform(
         Action::OpenMain => match client.call(proto::SessionMain { profile: None }).await {
             Ok(main) => {
                 let id = main.session_id;
-                open_now(c, app, &id, &tx);
-                app.switch_to(&id);
+                let actions = app.open(&id);
+                dispatch(c, actions, &tx);
                 app.status = "main session".into();
             }
             Err(e) => app.status = format!("the main session could not start: {e}"),
@@ -1063,8 +897,8 @@ async fn perform(
                 if let Ok(list) = client.call(proto::SessionList {}).await {
                     app.sessions = app::nest(list);
                 }
-                open_now(c, app, &id, &tx);
-                app.switch_to(&id);
+                let actions = app.open(&id);
+                dispatch(c, actions, &tx);
                 app.status = match rotated.previous {
                     Some(old) => format!(
                         "fresh main session; {} is archived",
@@ -1075,21 +909,13 @@ async fn perform(
             }
             Err(e) => app.status = format!("no fresh main session: {e}"),
         },
-        Action::Attach(id) => {
-            if c.attached.contains(&id) {
-                app.status.clear();
-            } else {
-                // Opened off the main loop, ahead of any background batch,
-                // so the draw never waits for it; the held messages go out
-                // when it answers (Outcome::Attached).
-                open_now(c, app, &id, &tx);
-                app.status = "opening the session…".into();
-            }
-            app.switch_to(&id);
-            if app.tab == Tab::Plugins {
-                spawn_plugins(client, id, tx);
+        // Awaited, not spawned: what follows must reach the daemon after it.
+        Action::Daemon(request) if request.in_order() => {
+            for update in request.run(&client, c.number).await {
+                let _ = tx.send(Outcome::App(update));
             }
         }
+        Action::Daemon(request) => spawn_request(c, request, &tx),
         Action::ListAgents(session) => {
             tokio::spawn(async move {
                 let r = client
@@ -1107,34 +933,6 @@ async fn perform(
                             .join(", ")
                     ),
                     Err(e) => format!("agent.list failed: {e}"),
-                }));
-            });
-        }
-        // Every session's mode: nothing waits for it.
-        Action::Change(change @ Change::DefaultMode(_)) => {
-            tokio::spawn(async move {
-                for update in change.run(&client).await {
-                    let _ = tx.send(Outcome::App(update));
-                }
-            });
-        }
-        // Awaited, not spawned: what follows must reach the daemon after it.
-        Action::Change(change) => {
-            for update in change.run(&client).await {
-                let _ = tx.send(Outcome::App(update));
-            }
-        }
-        Action::SwitchAgent { session, name } => {
-            tokio::spawn(async move {
-                let r = client
-                    .call(proto::SessionAgent {
-                        session_id: session,
-                        name: name.clone(),
-                    })
-                    .await;
-                let _ = tx.send(Outcome::Status(match r {
-                    Ok(_) => format!("agent: {name}"),
-                    Err(e) => format!("/agent {name}: {e}"),
                 }));
             });
         }
@@ -1167,86 +965,6 @@ async fn perform(
                     }
                     Err(e) => format!("model.list failed: {e}"),
                 }));
-            });
-        }
-        Action::SelectModel {
-            session,
-            provider,
-            model,
-        } => {
-            tokio::spawn(async move {
-                let r = client
-                    .call(proto::SessionModel {
-                        session_id: session,
-                        provider: provider.clone(),
-                        model: model.clone(),
-                    })
-                    .await;
-                let _ = tx.send(Outcome::Status(match r {
-                    Ok(_) => format!(
-                        "model: {provider}{}",
-                        model.map(|m| format!("/{m}")).unwrap_or_default()
-                    ),
-                    Err(e) => format!("/model: {e}"),
-                }));
-            });
-        }
-        Action::Submit {
-            session,
-            text,
-            images,
-            when,
-        } => {
-            tokio::spawn(async move {
-                let r = client
-                    .call(proto::TurnSubmit {
-                        session_id: session,
-                        text,
-                        images,
-                        when,
-                    })
-                    .await;
-                if let Err(e) = r {
-                    let _ = tx.send(Outcome::Status(format!("submit failed: {e}")));
-                }
-            });
-        }
-        Action::SubmitHeld {
-            session,
-            batch_id,
-            messages,
-        } => {
-            // One task, one message at a time; the main loop learns how many
-            // went out (BatchDone/BatchFailed) and sets the status.
-            tokio::spawn(async move {
-                let mut sent = 0usize;
-                for (text, images, when) in messages {
-                    if let Err(e) = client
-                        .call(proto::TurnSubmit {
-                            session_id: session.clone(),
-                            text,
-                            images,
-                            when,
-                        })
-                        .await
-                    {
-                        let maybe_delivered = !matches!(e, pdh_client::ClientError::Rpc(_));
-                        let _ = tx.send(Outcome::BatchFailed {
-                            session,
-                            batch_id,
-                            sent,
-                            error: e.to_string(),
-                            maybe_delivered,
-                        });
-                        return;
-                    }
-                    sent += 1;
-                }
-                let _ = tx.send(Outcome::BatchDone {
-                    session,
-                    batch_id,
-                    sent,
-                });
             });
         }
         Action::Unqueue { session, id, send } => {
@@ -1302,21 +1020,6 @@ async fn perform(
                     Ok(result) => Outcome::App(Update::CommandResult(result)),
                     Err(e) => Outcome::Status(format!("/{name}: {e}")),
                 });
-            });
-        }
-        Action::Rename { session, title } => {
-            tokio::spawn(async move {
-                let r = client
-                    .call(proto::SessionRename {
-                        session_id: session,
-                        title: title.clone(),
-                    })
-                    .await;
-                let _ = tx.send(Outcome::Status(match r {
-                    Ok(true) => format!("renamed to {title}"),
-                    Ok(false) => "rename failed: no such session".into(),
-                    Err(e) => format!("rename failed: {e}"),
-                }));
             });
         }
         Action::RexPane { spec, cwd } => rex_action(app, &tx, move |cli, anchor| {
@@ -1413,67 +1116,17 @@ async fn perform(
                 Err(e) => format!("copy failed: {e}"),
             };
         }
-        Action::Cancel(session) => {
-            tokio::spawn(async move {
-                let r = client
-                    .call(proto::TurnCancel {
-                        session_id: session,
-                    })
-                    .await;
-                let _ = tx.send(Outcome::Status(match r {
-                    Ok(c) if c.cancelled => "turn cancelled".into(),
-                    Ok(_) => "no turn running".into(),
-                    Err(e) => format!("cancel failed: {e}"),
-                }));
-            });
-        }
         Action::Create(new) => {
-            let profile_path = locate_profile(&new.profile.to_string_lossy(), &client.info.home);
-            let workspace = PathBuf::from(shellexpand(&new.workspace.to_string_lossy()));
-            let env = pdh_client::granted_env(&profile_path);
             app.status = "starting session…".into();
-            tokio::spawn(async move {
-                let workspace = std::path::absolute(&workspace).unwrap_or(workspace);
-                let r = client
-                    .call(proto::SessionCreate {
-                        profile: profile_path,
-                        workspace,
-                        env,
-                        title: new.title,
-                        patches: Vec::new(),
-                        safe: std::env::var("PDH_SAFE").is_ok_and(|v| v == "1"),
-                        agent: new.agent,
-                        codemax: new.codemax,
-                        code_mode: new.code_mode,
-                    })
-                    .await;
-                let _ = tx.send(match r {
-                    Ok(created) => Outcome::Created(created.session_id),
-                    Err(e) => Outcome::Status(format!("could not start: {e}")),
-                });
+            let request = Request::Create(NewSession {
+                profile: locate_profile(&new.profile.to_string_lossy(), &client.info.home),
+                workspace: PathBuf::from(shellexpand(&new.workspace.to_string_lossy())),
+                ..new
             });
-        }
-        Action::Fork { session, turn } => {
-            app.status = format!("forking at turn {turn}…");
-            tokio::spawn(async move {
-                let r = client
-                    .call(proto::SessionFork {
-                        session_id: session,
-                        turn,
-                        env: Default::default(),
-                    })
-                    .await;
-                let _ = tx.send(match r {
-                    Ok(created) => Outcome::Forked(created.session_id),
-                    Err(e) => Outcome::App(Update::ForkFailed(match e {
-                        ClientError::Rpc(r) => r.message,
-                        other => other.to_string(),
-                    })),
-                });
-            });
+            spawn_request(c, request, &tx);
         }
         Action::Close(session) => {
-            c.attached.remove(&session);
+            app.ctl.detached(&session);
             tokio::spawn(async move {
                 let r = client
                     .call(proto::SessionClose {
@@ -1598,113 +1251,6 @@ fn spawn_plugins(
     });
 }
 
-/// Whether a background open read should fold its events and allow the
-/// attach: same connection, not attached, the session is opening and not
-/// already attaching (a stale connection, a session already attached, or
-/// one already being attached must not fold).
-fn peek_folds(same_conn: bool, attached: bool, opening: bool, attaching: bool) -> bool {
-    same_conn && !attached && opening && !attaching
-}
-
-/// What to do with an attach result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AttachedDecision {
-    /// Stale connection: drop the result.
-    Ignore,
-    /// Attached: fold, then answer with the held messages.
-    SettleOk,
-    /// Attach failed: back off, return held messages to the composer.
-    SettleErr,
-}
-
-fn attached_action(same_conn: bool, ok: bool) -> AttachedDecision {
-    if !same_conn {
-        AttachedDecision::Ignore
-    } else if ok {
-        AttachedDecision::SettleOk
-    } else {
-        AttachedDecision::SettleErr
-    }
-}
-
-/// A read for `id` arrived on this connection: `id` is attaching from now
-/// on; folds the read and returns the `from_seq` to attach from.
-fn peek_bookkeeping(
-    attaching: &mut BTreeSet<String>,
-    app: &mut App,
-    id: &str,
-    events: Option<Vec<proto::Event>>,
-) -> u64 {
-    attaching.insert(id.to_owned());
-    fold_read(app, id, events)
-}
-
-/// `id` attached: moves it from attaching to attached, clears its backoff
-/// and an opening status, and returns the held batch (if any).
-fn settle_attach(
-    attached: &mut BTreeSet<String>,
-    attaching: &mut BTreeSet<String>,
-    app: &mut App,
-    id: &str,
-) -> Vec<Action> {
-    attaching.remove(id);
-    attached.insert(id.to_owned());
-    app.attach_succeeded(id);
-    if app.status == "opening the session…" || app.status == "sending when the session is ready…"
-    {
-        app.status.clear();
-    }
-    app.attach_answered(id)
-}
-
-/// `id`'s attach failed: no longer attaching; backs it off (and returns its
-/// held messages to the composer if it is the current session).
-fn fail_attach(attaching: &mut BTreeSet<String>, app: &mut App, id: &str, error: &str) {
-    attaching.remove(id);
-    app.attach_failed(id, error);
-}
-
-/// After a failed batch (its sent messages already removed): the first
-/// held message is the one whose call failed, and it may have reached the
-/// daemon (a dropped connection fails a call that was delivered), so it is
-/// never sent again. The current session's messages, that one included,
-/// go back into the composer; another session's failed one is let go and
-/// named, and the rest stay held and go out, in order, ahead of the next
-/// message to it (or once it is attached again after a reconnect).
-/// Returns the status line.
-fn batch_failed_status(app: &mut App, session: &str, error: &str, maybe_delivered: bool) -> String {
-    if app.current.as_deref() == Some(session) {
-        let n = app.return_held_to_composer(session);
-        let what = if n == 1 { "message" } else { "messages" };
-        let note = if maybe_delivered {
-            " (the first may have been delivered)"
-        } else {
-            ""
-        };
-        return format!("submit failed: {error}; {n} held {what} returned to the composer{note}");
-    }
-    let mut status = format!("submit failed: {error}");
-    if maybe_delivered && app.let_go_first_held(session) {
-        status.push_str(&format!(
-            "; 1 message for {} may have been delivered (not sent again)",
-            app::short(session)
-        ));
-    }
-    let left = app
-        .pending_submits
-        .iter()
-        .filter(|(s, ..)| s == session)
-        .count();
-    if left > 0 {
-        let what = if left == 1 { "message" } else { "messages" };
-        status.push_str(&format!(
-            "; {left} held {what} not sent for {} (they go before the next message to it)",
-            app::short(session)
-        ));
-    }
-    status
-}
-
 /// Applies a background result; returns the actions it leads to (a
 /// command's result, or what to do in a fork a command made).
 async fn handle_outcome(
@@ -1714,117 +1260,23 @@ async fn handle_outcome(
     tx: &Results,
 ) -> Vec<Action> {
     match outcome {
-        Outcome::App(update) => app.answered(update),
-        Outcome::Peeked {
-            client,
-            id,
-            events,
-            reply,
-        } => {
-            let from = match conn.as_mut() {
-                // The open was started by refresh/attach on this connection;
-                // the app is marked `opening` and must fold its read, then
-                // allow the attach.
-                Some(c)
-                    if peek_folds(
-                        Arc::ptr_eq(&c.client, &client),
-                        c.attached.contains(&id),
-                        app.opening.contains(&id),
-                        c.attaching.contains(&id),
-                    ) =>
-                {
-                    Some(peek_bookkeeping(&mut c.attaching, app, &id, events))
-                }
-                // Attached or being attached meanwhile (you opened it), or
-                // a stale connection, or disconnected.
-                _ => None,
-            };
-            // No attach here leaves `opening` alone: the open that is
-            // attaching (or attached) it settles it, and a new connection
-            // already cleared what older ones began.
-            let _ = reply.send(from);
-            Vec::new()
-        }
-        Outcome::Attached { client, id, result } => {
-            let same_conn = conn
-                .as_ref()
-                .is_some_and(|c| Arc::ptr_eq(&c.client, &client));
-            match attached_action(same_conn, result.is_ok()) {
-                // An older connection's attach: dropped. The new connection
-                // cleared `opening` and opens the session again.
-                AttachedDecision::Ignore => Vec::new(),
-                AttachedDecision::SettleOk => {
-                    let Some(c) = conn.as_mut() else {
-                        return Vec::new();
-                    };
-                    settle_attach(&mut c.attached, &mut c.attaching, app, &id)
-                }
-                AttachedDecision::SettleErr => {
-                    let Some(c) = conn.as_mut() else {
-                        return Vec::new();
-                    };
-                    let e = match result {
-                        Ok(()) => "attach failed".to_owned(),
-                        Err(e) => e,
-                    };
-                    fail_attach(&mut c.attaching, app, &id, &e);
-                    Vec::new()
-                }
+        Outcome::App(update) => {
+            if matches!(update, Update::Created(_) | Update::Forked(_)) {
+                // In the list before it is shown.
+                refresh(conn, app, tx).await;
+                app.focus = app::Focus::Composer;
             }
-        }
-        Outcome::BatchDone {
-            session,
-            batch_id,
-            sent,
-        } => {
-            if !app.batch_outcome(&session, batch_id, sent) {
-                app.orphan_result(batch_id, None, false);
-                return Vec::new();
-            }
-            let next: Vec<Action> = app.take_followup_batch(&session).into_iter().collect();
-            if next.is_empty() && app.status == "sending when the session is ready…" {
-                app.status.clear();
-            }
-            next
-        }
-        Outcome::BatchFailed {
-            session,
-            batch_id,
-            sent,
-            error,
-            maybe_delivered,
-        } => {
-            if app.batch_outcome(&session, batch_id, sent) {
-                app.status = batch_failed_status(app, &session, &error, maybe_delivered);
-            } else if let Some(status) = app.orphan_result(batch_id, Some(sent), maybe_delivered) {
-                app.status = status;
-                // Re-held messages for a session attached meanwhile: nothing
-                // else would send them.
-                if let Some(c) = conn.as_ref() {
-                    return app.reopen_held_batches(&c.attached, &c.attaching, Instant::now());
-                }
-            }
-            Vec::new()
-        }
-        Outcome::Forked(id) => {
-            apply_outcome(app, conn, Outcome::Created(id.clone()), tx).await;
-            app.answered(Update::Forked(id))
+            app.answered(update)
         }
         other => {
-            apply_outcome(app, conn, other, tx).await;
+            apply_outcome(app, other);
             Vec::new()
         }
     }
 }
 
-async fn apply_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome, tx: &Results) {
+fn apply_outcome(app: &mut App, outcome: Outcome) {
     match outcome {
-        Outcome::App(_)
-        | Outcome::Forked(_)
-        | Outcome::Peeked { .. }
-        | Outcome::Attached { .. }
-        | Outcome::BatchDone { .. }
-        | Outcome::BatchFailed { .. } => {}
         Outcome::Status(s) => app.status = s,
         Outcome::Daemon(status, ms) => {
             app.daemon_pane.status = Some(status);
@@ -1859,16 +1311,8 @@ async fn apply_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome,
                 *selected = 0;
             }
         }
-        Outcome::Connected(_) | Outcome::ConnectFailed(_) => {}
-        Outcome::Created(id) => {
-            refresh(conn, app, tx).await;
-            app.switch_to(&id);
-            if let Some(c) = conn.as_ref() {
-                open_now(c, app, &id, tx);
-            }
-            app.focus = app::Focus::Composer;
-            app.status = format!("session {}", app::short(&id));
-        }
+        // Handled where they arrive.
+        Outcome::App(_) | Outcome::Connected(_) | Outcome::ConnectFailed(_) => {}
     }
 }
 

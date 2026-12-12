@@ -3,10 +3,10 @@
 //! whole thing is testable without a terminal.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use pdh_client::app::{self, Change, Controller, Effect, Intent, NewSession, Now, Request, Shell};
+use pdh_client::app::{self, Controller, Effect, Intent, NewSession, Now, Request, Scope, Shell};
 use pdh_client::pdh_protocol::view::{Field, FieldKind};
 use pdh_client::pdh_protocol::{self as proto, Event};
 use pdh_client::sessions;
@@ -147,10 +147,8 @@ pub enum Action {
         args: String,
         context: serde_json::Value,
     },
-    Rename {
-        session: String,
-        title: String,
-    },
+    /// A request `pdh_client::app` made or carries out (ADR 0045).
+    Daemon(Request),
     Copy(String),
     /// In Rex (ADR 0044): the pane `spec` names focused, or opened beside
     /// this one (a view's `open`, `/pane`). `cwd`: a shell's folder.
@@ -171,24 +169,6 @@ pub enum Action {
     SettingsReload,
     /// The Daemon pane: stop the daemon; this TUI starts a new one.
     DaemonRestart,
-    Submit {
-        session: String,
-        text: String,
-        images: Vec<proto::Image>,
-        /// While a turn runs: steer into it or queue (ADR 0021).
-        when: Option<proto::When>,
-    },
-    /// Held messages for one session, in order: sent one at a time by one
-    /// task (a `Submit` per message can be reordered by the daemon). The
-    /// messages stay in [`App::pending_submits`] until the batch reports
-    /// which were sent (`Outcome::BatchDone`/`BatchFailed`).
-    SubmitHeld {
-        session: String,
-        /// The batch this action belongs to; its outcome is only accepted
-        /// with the same id (a stale batch is dropped).
-        batch_id: u64,
-        messages: Vec<(String, Vec<proto::Image>, Option<proto::When>)>,
-    },
     /// Opens the main session (`session.main`), creating it on first use.
     OpenMain,
     /// `/main new`: starts a fresh main session (`session.main.new`) and
@@ -215,14 +195,8 @@ pub enum Action {
         /// With `approved: false`: deny and stop the calling script.
         stop: bool,
     },
-    Cancel(String),
-    Attach(String),
-    /// The profile may be a name.
+    /// From the dialog: the profile may be a name, the paths start with ~.
     Create(NewSession),
-    Fork {
-        session: String,
-        turn: u64,
-    },
     Close(String),
     Search(String),
     RefreshPlugins(String),
@@ -253,21 +227,8 @@ pub enum Action {
     PasteImage,
     /// `/agents`, or `/agent` without a name.
     ListAgents(String),
-    /// A change of settings, or a mode-then-send (ADR 0045).
-    Change(Change),
-    /// `/agent <name>`.
-    SwitchAgent {
-        session: String,
-        name: String,
-    },
     /// `/models`, or `/model` without a model.
     ListModels(String),
-    /// `/model <provider>[/<model>]`.
-    SelectModel {
-        session: String,
-        provider: String,
-        model: Option<String>,
-    },
     Quit,
 }
 
@@ -304,21 +265,6 @@ pub enum Slash {
     /// `/pane <name>` (ADR 0044): in Rex, bring a PDH pane back (or
     /// forward): sidebar, chat, log, shell or a view.
     Pane(String),
-}
-
-/// One held message: text, images and when (steer/queue).
-pub type HeldMessage = (String, Vec<proto::Image>, Option<proto::When>);
-
-/// How long a session whose attach just failed waits before it may be
-/// opened again, by consecutive failure count.
-pub fn backoff_delay(failures: u32) -> Duration {
-    match failures {
-        1 => Duration::from_secs(5),
-        2 => Duration::from_secs(10),
-        3 => Duration::from_secs(20),
-        4 => Duration::from_secs(40),
-        _ => Duration::from_secs(60),
-    }
 }
 
 /// `/agent planner`, `/model openrouter/deepseek/deepseek-v4-flash`, ...;
@@ -376,9 +322,11 @@ pub enum Pick {
     Earlier,
 }
 
+/// The status while the session on screen opens.
+const OPENING: &str = "opening the session…";
+
 pub struct App {
     pub sessions: Vec<proto::SessionInfo>,
-    pub transcripts: HashMap<String, Transcript>,
     pub logs: HashMap<String, VecDeque<Event>>,
     pub current: Option<String>,
     pub tab: Tab,
@@ -423,7 +371,7 @@ pub struct App {
     /// The last `/archived` answer (ADR 0036), for `/unarchive <n>`.
     pub archived: Vec<proto::ArchivedSession>,
     /// What both clients do alike (ADR 0045); it holds each session's
-    /// agent, model and settings.
+    /// transcript, agent, model and settings, and the messages on their way.
     pub ctl: Controller,
     pub connected: bool,
     pub focused: bool,
@@ -431,33 +379,6 @@ pub struct App {
     /// Sessions whose turn ended while you were looking elsewhere, and
     /// how (`true` = failed). Cleared when you switch to them.
     pub unread: BTreeMap<String, bool>,
-    /// Sessions being opened (read, then attached): a message sent to one
-    /// waits in [`App::pending_submits`] until the attach answers.
-    pub opening: BTreeSet<String>,
-    /// Messages held for a session still opening or mid-batch: (session,
-    /// text, images, when), sent in order once it is attached. These stay
-    /// in the list for the whole batch; `attach_answered` only issues the
-    /// first one.
-    pub pending_submits: Vec<(String, String, Vec<proto::Image>, Option<proto::When>)>,
-    /// Sessions with a `SubmitHeld` batch running right now (the gate).
-    pub batch_in_flight: BTreeSet<String>,
-    /// Session -> the `batch_id` of its current `SubmitHeld` batch.
-    pub batch_id_for: BTreeMap<String, u64>,
-    /// Session -> how many held messages its current batch carries (the
-    /// first that many of its `pending_submits` entries).
-    pub batch_len: BTreeMap<String, usize>,
-    /// Batches let go by a reconnect while in flight, by batch id: their
-    /// session and messages. Never sent again, not even in part: when the
-    /// old task's result arrives, the messages from the one whose call
-    /// failed onward may have been delivered, so they go back to the
-    /// composer (current session) or are named (another session).
-    pub orphan_batches: BTreeMap<u64, (String, Vec<HeldMessage>)>,
-    /// Counter for batch ids.
-    pub batch_seq: u64,
-    /// Consecutive attach failures per session (backoff, see `backoff_delay`).
-    pub attach_fails: BTreeMap<String, u32>,
-    /// Session -> when it may be opened again (the failure's retry deadline).
-    pub attach_retry_at: BTreeMap<String, Instant>,
     /// `--pane` (ADR 0044); `None` is the whole TUI.
     pub pane: Option<Pane>,
     /// `--session`: the session a pane shows (id or unique prefix/suffix),
@@ -486,7 +407,6 @@ impl App {
     pub fn new(profile: &str, workspace: &str) -> Self {
         Self {
             sessions: Vec::new(),
-            transcripts: HashMap::new(),
             logs: HashMap::new(),
             current: None,
             tab: Tab::Transcript,
@@ -518,15 +438,6 @@ impl App {
             focused: true,
             defaults: (profile.to_owned(), workspace.to_owned()),
             unread: BTreeMap::new(),
-            opening: BTreeSet::new(),
-            pending_submits: Vec::new(),
-            batch_in_flight: BTreeSet::new(),
-            batch_id_for: BTreeMap::new(),
-            batch_len: BTreeMap::new(),
-            orphan_batches: BTreeMap::new(),
-            batch_seq: 0,
-            attach_fails: BTreeMap::new(),
-            attach_retry_at: BTreeMap::new(),
             pane: None,
             pin: None,
             group: None,
@@ -539,62 +450,69 @@ impl App {
         }
     }
 
-    /// The user did something `pdh_client::app` decides on.
-    fn intent(&mut self, intent: Intent) -> Vec<Action> {
-        let composer = self.composer.text().to_owned();
-        let running = self.transcript().is_some_and(Transcript::running);
-        let effects = self.ctl.intent(
-            intent,
+    /// Hands `pdh_client::app` (ADR 0045) what it needs to know, and does
+    /// what it decides.
+    fn decide(&mut self, f: impl FnOnce(&mut Controller, &Now<'_>) -> Vec<Effect>) -> Vec<Action> {
+        let effects = f(
+            &mut self.ctl,
             &Now {
                 current: self.current.as_deref(),
                 sessions: &self.sessions,
-                running,
-                composer: &composer,
+                composer: self.composer.text(),
+                at: Instant::now(),
             },
         );
-        self.carry_out(effects)
-    }
-
-    /// The daemon answered something `pdh_client::app` decides on.
-    pub fn answered(&mut self, update: app::Update) -> Vec<Action> {
-        let composer = self.composer.text().to_owned();
-        let running = self.transcript().is_some_and(Transcript::running);
-        let effects = self.ctl.update(
-            update,
-            &Now {
-                current: self.current.as_deref(),
-                sessions: &self.sessions,
-                running,
-                composer: &composer,
-            },
-        );
-        self.carry_out(effects)
-    }
-
-    fn carry_out(&mut self, effects: Vec<Effect>) -> Vec<Action> {
         effects
             .into_iter()
             .flat_map(|effect| match effect {
-                Effect::Daemon(request) => vec![match request {
-                    Request::Create(new) => Action::Create(new),
-                    Request::Fork { session, turn } => Action::Fork { session, turn },
-                    Request::Rename { session, title } => Action::Rename { session, title },
-                    Request::SetAgent { session, name } => Action::SwitchAgent { session, name },
-                    Request::SetModel {
-                        session,
-                        provider,
-                        model,
-                    } => Action::SelectModel {
-                        session,
-                        provider,
-                        model,
-                    },
-                    Request::Cancel(session) => Action::Cancel(session),
-                    Request::Change(change) => Action::Change(change),
-                }],
+                Effect::Daemon(request) => vec![Action::Daemon(request)],
                 Effect::Shell(shell) => self.shell(shell),
             })
             .collect()
+    }
+
+    /// The user did something.
+    pub fn intent(&mut self, intent: Intent) -> Vec<Action> {
+        self.decide(|ctl, now| ctl.intent(intent, now))
+    }
+
+    /// The daemon answered something.
+    pub fn answered(&mut self, update: app::Update) -> Vec<Action> {
+        // A read is folded here, where the log and the cursor are; one for
+        // a session this TUI already has says nothing new.
+        if let app::Update::Read {
+            session,
+            events: Some(events),
+            ..
+        } = &update
+            && !self.ctl.transcripts.contains_key(session)
+        {
+            for event in events {
+                self.apply(session, event);
+            }
+        }
+        self.decide(|ctl, now| ctl.update(update, now))
+    }
+
+    /// The session list came: opens what this TUI shows or watches.
+    pub fn open_live(&mut self) -> Vec<Action> {
+        let all = self.attaches_all();
+        self.decide(|ctl, now| ctl.open_live(Scope { all, skip: None }, now))
+    }
+
+    /// Shows `id`, opening it now.
+    pub fn open(&mut self, id: &str) -> Vec<Action> {
+        self.switch_to(id);
+        self.status = if self.ctl.attached(id) {
+            String::new()
+        } else {
+            OPENING.into()
+        };
+        let mut out = self.intent(Intent::Open(id.to_owned()));
+        if self.tab == Tab::Plugins {
+            out.push(Action::RefreshPlugins(id.to_owned()));
+        }
+        out
     }
 
     fn shell(&mut self, shell: Shell) -> Vec<Action> {
@@ -604,17 +522,13 @@ impl App {
                 text,
                 when,
             } => {
-                let running = self
-                    .transcripts
-                    .get(&session)
-                    .is_some_and(Transcript::running);
                 // What was attached for the command goes with its message.
                 let images = if self.composer.text().trim().is_empty() {
                     std::mem::take(&mut self.images)
                 } else {
                     Vec::new()
                 };
-                return self.submit(session, text, images, running.then_some(when));
+                return self.submit(session, text, images, when);
             }
             Shell::Sent { session, .. } => {
                 if self.current.as_deref() == Some(session.as_str()) {
@@ -626,6 +540,23 @@ impl App {
                     self.focus = Focus::Composer;
                 }
                 self.composer = TextInput::new(&text);
+            }
+            Shell::GiveBack { text, mut images } => {
+                let typed = self.composer.text().trim();
+                let all = match (text.is_empty(), typed.is_empty()) {
+                    (false, false) => format!("{text}\n\n{typed}"),
+                    (true, _) => typed.to_owned(),
+                    (_, true) => text,
+                };
+                self.composer = TextInput::new(&all);
+                images.append(&mut self.images);
+                self.images = images;
+                self.focus = Focus::Composer;
+            }
+            Shell::Settled { session, .. } => {
+                if self.current.as_deref() == Some(session.as_str()) && self.status == OPENING {
+                    self.status.clear();
+                }
             }
             Shell::Status(s) => self.status = s,
             // The status line is all there is for it: markdown on one line.
@@ -643,9 +574,8 @@ impl App {
             Shell::Copy(text) => return vec![Action::Copy(text)],
             Shell::OpenFile(path) => return self.open_file(path, None),
             Shell::SwitchTo(id) => {
-                self.switch_to(&id);
                 self.tab = Tab::Transcript;
-                return vec![Action::Attach(id)];
+                return self.open(&id);
             }
             Shell::NewSession => self.open_new_session(),
             Shell::PickAgent { session } => return vec![Action::ListAgents(session)],
@@ -669,447 +599,28 @@ impl App {
         vec![Action::Copy(at)]
     }
 
-    /// A message for `session`: sent now, or held while the session is
-    /// still opening or its batch is running (sent by
-    /// [`App::attach_answered`] / [`App::take_followup_batch`]).
+    /// A message for `session`; `when` counts only while a turn runs there.
     pub fn submit(
         &mut self,
         session: String,
         text: String,
         images: Vec<proto::Image>,
-        when: Option<proto::When>,
+        when: proto::When,
     ) -> Vec<Action> {
         if self.global.as_deref() == Some(session.as_str()) {
             self.status = "the Settings host takes no turns: pick a session".into();
             return Vec::new();
         }
-        if self.opening.contains(&session) || self.batch_in_flight.contains(&session) {
-            self.pending_submits.push((session, text, images, when));
-            self.status = "sending when the session is ready…".into();
-            return Vec::new();
-        }
-        if self.pending_submits.iter().any(|(s, ..)| *s == session) {
-            // Held messages left by a failed batch go out first, in order,
-            // with this one behind them.
-            self.pending_submits
-                .push((session.clone(), text, images, when));
-            return self.take_followup_batch(&session).into_iter().collect();
-        }
-        vec![Action::Submit {
+        self.intent(Intent::Submit {
             session,
             text,
             images,
             when,
-        }]
-    }
-
-    /// `session` is being opened: messages to it wait for the attach.
-    pub fn attach_started(&mut self, session: &str) {
-        self.opening.insert(session.to_owned());
-    }
-
-    /// `session` is attached: the held messages for it stay in
-    /// [`App::pending_submits`] and go out as one ordered `SubmitHeld`
-    /// (sent one at a time); `vec![]` when none are held. A batch id is
-    /// issued here; the batch's outcome is only accepted with that id.
-    pub fn attach_answered(&mut self, session: &str) -> Vec<Action> {
-        self.opening.remove(session);
-        let held: Vec<_> = self
-            .pending_submits
-            .iter()
-            .filter(|(s, ..)| s == session)
-            .cloned()
-            .collect();
-        if held.is_empty() {
-            return Vec::new();
-        }
-        self.batch_seq += 1;
-        let batch_id = self.batch_seq;
-        self.batch_in_flight.insert(session.to_owned());
-        self.batch_id_for.insert(session.to_owned(), batch_id);
-        self.batch_len.insert(session.to_owned(), held.len());
-        vec![Action::SubmitHeld {
-            session: session.to_owned(),
-            batch_id,
-            messages: held
-                .into_iter()
-                .map(|(_, text, images, when)| (text, images, when))
-                .collect(),
-        }]
-    }
-
-    /// `session`'s batch reported `sent` successful messages: removes the
-    /// first `sent` held entries for `session` (in order, keeping the rest:
-    /// post-batch typed messages and the other sessions') and drops the
-    /// gate state.
-    pub fn advance_batch(&mut self, session: &str, sent: usize) {
-        let mut kept: Vec<_> = Vec::with_capacity(self.pending_submits.len());
-        let mut removed = 0usize;
-        for (s, text, images, when) in std::mem::take(&mut self.pending_submits) {
-            if s == session && removed < sent {
-                removed += 1;
-                continue;
-            }
-            kept.push((s, text, images, when));
-        }
-        self.pending_submits = kept;
-        self.batch_in_flight.remove(session);
-        self.batch_id_for.remove(session);
-        self.batch_len.remove(session);
-    }
-
-    /// The messages left for `session` after its batch made progress
-    /// (post-batch typed ones), as the next ordered `SubmitHeld`; `None`
-    /// when nothing is left.
-    pub fn take_followup_batch(&mut self, session: &str) -> Option<Action> {
-        let held: Vec<_> = self
-            .pending_submits
-            .iter()
-            .filter(|(s, ..)| s == session)
-            .cloned()
-            .collect();
-        if held.is_empty() {
-            return None;
-        }
-        self.batch_seq += 1;
-        let batch_id = self.batch_seq;
-        self.batch_in_flight.insert(session.to_owned());
-        self.batch_id_for.insert(session.to_owned(), batch_id);
-        self.batch_len.insert(session.to_owned(), held.len());
-        Some(Action::SubmitHeld {
-            session: session.to_owned(),
-            batch_id,
-            messages: held
-                .into_iter()
-                .map(|(_, text, images, when)| (text, images, when))
-                .collect(),
         })
     }
 
-    /// `session`'s batch (`batch_id`) reported its result (`sent`
-    /// successful): applies the outcome and returns whether it was the
-    /// live batch. A stale or duplicate `batch_id` drops the result and
-    /// returns `false`.
-    pub fn batch_outcome(&mut self, session: &str, batch_id: u64, sent: usize) -> bool {
-        if self.batch_id_for.get(session) != Some(&batch_id) {
-            return false;
-        }
-        self.advance_batch(session, sent);
-        true
-    }
-
-    /// The result of a batch a reconnect let go (`failed_after`: `Some(sent)`
-    /// when it stopped at a failure after `sent` successful calls, `None`
-    /// when all went out). The batch task stops at its first failed call,
-    /// so only the message at index `sent` can have reached the daemon, and
-    /// only when `maybe_delivered` (the connection was lost; a daemon
-    /// refusal was not delivered); the ones after it were never sent. The
-    /// current session gets them all back in the composer (to resend by
-    /// hand); another session's possibly delivered one is named and let
-    /// go, and the rest are held again.
-    pub fn orphan_result(
-        &mut self,
-        batch_id: u64,
-        failed_after: Option<usize>,
-        maybe_delivered: bool,
-    ) -> Option<String> {
-        let (session, msgs) = self.orphan_batches.remove(&batch_id)?;
-        let sent = failed_after?;
-        let mut tail: Vec<_> = msgs.into_iter().skip(sent).collect();
-        if tail.is_empty() {
-            return None;
-        }
-        let plural = |n: usize| if n == 1 { "message" } else { "messages" };
-        if self.current.as_deref() == Some(session.as_str()) {
-            let n = tail.len();
-            self.give_back_to_composer(tail);
-            let note = if maybe_delivered {
-                " (the first may have been delivered)"
-            } else {
-                ""
-            };
-            return Some(format!(
-                "{n} {} not sent before the reconnect: returned to the composer{note}",
-                plural(n)
-            ));
-        }
-        let mut parts = Vec::new();
-        if maybe_delivered {
-            tail.remove(0);
-            parts.push(format!(
-                "1 message for {} may have been delivered before the reconnect: not sent again",
-                short(&session)
-            ));
-        }
-        if !tail.is_empty() {
-            let n = tail.len();
-            parts.push(format!(
-                "{n} {} for {} not sent before the reconnect: held again",
-                plural(n),
-                short(&session)
-            ));
-            let held = tail
-                .into_iter()
-                .map(|(text, images, when)| (session.clone(), text, images, when));
-            // Ahead of everything held for the session, but behind a batch
-            // in flight (it runs from the front of the session's entries and
-            // has already gone out): messages typed later stay behind them.
-            let skip = if self.batch_in_flight.contains(&session) {
-                self.batch_len.get(&session).copied().unwrap_or(0)
-            } else {
-                0
-            };
-            let at = self
-                .pending_submits
-                .iter()
-                .enumerate()
-                .filter(|(_, (s, ..))| *s == session)
-                .map(|(i, _)| i)
-                .nth(skip)
-                .unwrap_or(self.pending_submits.len());
-            let tail_entries = self.pending_submits.split_off(at);
-            self.pending_submits.extend(held);
-            self.pending_submits.extend(tail_entries);
-        }
-        Some(parts.join("; "))
-    }
-
-    /// Puts `msgs` into the composer, in order and ahead of what is typed
-    /// there, with their images.
-    fn give_back_to_composer(&mut self, msgs: Vec<HeldMessage>) {
-        let mut texts: Vec<String> = msgs.iter().map(|(t, ..)| t.clone()).collect();
-        if !self.composer.text().trim().is_empty() {
-            texts.push(self.composer.text().to_owned());
-        }
-        self.composer = TextInput::new(&texts.join("\n"));
-        for (_, images, _) in msgs {
-            self.images.extend(images);
-        }
-        self.focus = Focus::Composer;
-    }
-
-    /// The `attach_failed` composer path, factored out so the reconnect
-    /// notice can reuse it: holds for `current` go back into the composer.
-    pub fn return_held_to_composer(&mut self, session: &str) -> usize {
-        let (held, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_submits)
-            .into_iter()
-            .partition(|(s, ..)| s == session);
-        self.pending_submits = rest;
-        let n = held.len();
-        if n > 0 {
-            self.give_back_to_composer(
-                held.into_iter()
-                    .map(|(_, text, images, when)| (text, images, when))
-                    .collect(),
-            );
-        }
-        n
-    }
-
-    /// Lets go of `session`'s first held message: after a live batch
-    /// failed, the one whose call failed (it may have reached the daemon,
-    /// so it is never sent again). Returns whether there was one.
-    pub fn let_go_first_held(&mut self, session: &str) -> bool {
-        match self.pending_submits.iter().position(|(s, ..)| s == session) {
-            Some(i) => {
-                self.pending_submits.remove(i);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// `session` could not be attached: nothing held for it is sent. The
-    /// current session's messages go back into the composer; a background
-    /// session's stay held for the next attach. A failed attach backs the
-    /// session off for a while instead of re-opening it every tick.
-    pub fn attach_failed(&mut self, session: &str, error: &str) {
-        self.opening.remove(session);
-        let failures = self.attach_fails.entry(session.to_owned()).or_default();
-        *failures += 1;
-        let delay = backoff_delay(*failures);
-        self.attach_retry_at
-            .insert(session.to_owned(), Instant::now() + delay);
-        if self.current.as_deref() == Some(session) {
-            self.return_held_to_composer(session);
-            self.status = format!("attach failed: {error} (retrying in {}s)", delay.as_secs());
-        } else if self.pending_submits.iter().any(|(s, ..)| s == session) {
-            self.status = format!(
-                "attach failed: {error}; the message to {} is not sent yet (retrying in {}s)",
-                short(session),
-                delay.as_secs()
-            );
-        }
-    }
-
-    /// `session` attached: clears its backoff.
-    pub fn attach_succeeded(&mut self, session: &str) {
-        self.attach_fails.remove(session);
-        self.attach_retry_at.remove(session);
-    }
-
-    /// When `session` may be opened again (the deadline from a failure),
-    /// or `None` if it is not backed off.
-    pub fn gated_till(&self, session: &str, now: Instant) -> Option<Instant> {
-        self.attach_retry_at
-            .get(session)
-            .copied()
-            .filter(|deadline| now < *deadline)
-    }
-
-    /// A reconnect happened: everything the old connection was doing to
-    /// open sessions is gone. Clears `opening`, the in-flight batch gates
-    /// and any attach backoff — a failure from an attach in flight when
-    /// the connection dropped must not delay reopening on the new
-    /// connection (so every live session is opened again, and a held
-    /// message the new connection does not reopen is a stopped session's). A
-    /// batch in flight was handed to the old connection and may have been
-    /// delivered (its task can still be sending), so its messages are let
-    /// go rather than sent again; the return names them, one notice per
-    /// session. Other held messages stay, and go out once their session is
-    /// attached again ([`App::attach_answered`] /
-    /// [`App::reopen_held_batches`]).
-    pub fn clear_opening_state(&mut self) -> Vec<String> {
-        self.opening.clear();
-        self.attach_fails.clear();
-        self.attach_retry_at.clear();
-        let mut notices = Vec::new();
-        let in_flight: Vec<(String, usize)> =
-            std::mem::take(&mut self.batch_len).into_iter().collect();
-        for (session, n) in in_flight {
-            if let Some(id) = self.batch_id_for.get(&session).copied() {
-                let msgs: Vec<_> = self
-                    .pending_submits
-                    .iter()
-                    .filter(|(s, ..)| *s == session)
-                    .take(n)
-                    .map(|(_, text, images, when)| (text.clone(), images.clone(), *when))
-                    .collect();
-                self.orphan_batches.insert(id, (session.clone(), msgs));
-            }
-            self.advance_batch(&session, n);
-            let what = if n == 1 { "message" } else { "messages" };
-            notices.push(format!(
-                "{n} {what} for {} may not have been sent (the connection dropped while sending)",
-                short(&session)
-            ));
-        }
-        self.batch_in_flight.clear();
-        self.batch_id_for.clear();
-        notices
-    }
-
-    /// After a reconnect: the current session's held messages that will
-    /// not be sent go back into the composer; other sessions' are named.
-    /// One notice per session (empty when nothing is held).
-    pub fn reconnect_notices(
-        &mut self,
-        attached: &BTreeSet<String>,
-        attaching: &BTreeSet<String>,
-        now: Instant,
-    ) -> Vec<String> {
-        let plural = |n: usize| if n == 1 { "" } else { "s" };
-        let mut notices = Vec::new();
-        for (session, count, reason) in self.held_not_reopening(attached, attaching, now) {
-            if self.current.as_deref() == Some(session.as_str()) {
-                let n = self.return_held_to_composer(&session);
-                notices.push(format!(
-                    "returned {n} held message{} to the composer",
-                    plural(n)
-                ));
-            } else {
-                notices.push(format!(
-                    "not sent: {count} message{} for {} ({reason})",
-                    plural(count),
-                    short(&session)
-                ));
-            }
-        }
-        notices
-    }
-
-    /// Held messages for a session already attached and idle go out as a
-    /// fresh ordered `SubmitHeld` batch each: no attach will answer for it,
-    /// so nothing else would send them. Called when a late orphan result
-    /// re-holds messages ([`App::orphan_result`]), which usually arrives
-    /// after the session attached on the new connection.
-    /// Sessions still opening or attaching are left to
-    /// [`App::attach_answered`] (sending here too would send twice); a
-    /// session with a batch in flight, backing off, stopped or missing from
-    /// the list keeps its messages (the reconnect notice names those). The
-    /// batch a reconnect let go is never among them: its messages left
-    /// `pending_submits` in [`App::clear_opening_state`].
-    pub fn reopen_held_batches(
-        &mut self,
-        attached: &BTreeSet<String>,
-        attaching: &BTreeSet<String>,
-        now: Instant,
-    ) -> Vec<Action> {
-        let mut ready: Vec<String> = Vec::new();
-        for (session, ..) in &self.pending_submits {
-            if ready.contains(session)
-                || !attached.contains(session)
-                || attaching.contains(session)
-                || self.opening.contains(session)
-                || self.batch_in_flight.contains(session)
-                || self.gated_till(session, now).is_some()
-                || self.is_stopped(session)
-            {
-                continue;
-            }
-            ready.push(session.clone());
-        }
-        ready
-            .iter()
-            .filter_map(|s| self.take_followup_batch(s))
-            .collect()
-    }
-
-    /// Whether `session` is stopped or not in the session list.
-    fn is_stopped(&self, session: &str) -> bool {
-        self.sessions
-            .iter()
-            .find(|s| s.session_id == session)
-            .is_none_or(|s| s.state == proto::SessionState::Stopped)
-    }
-
-    /// Messages held for a session that will not reopen right now:
-    /// `(session, count, reason)`, distinct per session, where `reason` is
-    /// `backing off` when the session is gated by a failure, else `stopped`
-    /// (or missing from the session list). A reconnect clears the backoff
-    /// and opens every live session again, so its notice only names
-    /// stopped ones.
-    pub fn held_not_reopening(
-        &self,
-        attached: &BTreeSet<String>,
-        attaching: &BTreeSet<String>,
-        now: Instant,
-    ) -> Vec<(String, usize, &'static str)> {
-        let mut out: Vec<(String, usize, &'static str)> = Vec::new();
-        for (session, ..) in &self.pending_submits {
-            if attached.contains(session)
-                || attaching.contains(session)
-                || self.opening.contains(session)
-                || self.batch_in_flight.contains(session)
-            {
-                continue;
-            }
-            let reason = if self.gated_till(session, now).is_some() {
-                "backing off"
-            } else {
-                "stopped"
-            };
-            if let Some(entry) = out.iter_mut().find(|(s, ..)| s == session) {
-                entry.1 += 1;
-            } else {
-                out.push((session.clone(), 1, reason));
-            }
-        }
-        out
-    }
-
     pub fn transcript(&self) -> Option<&Transcript> {
-        self.transcripts.get(self.current.as_deref()?)
+        self.ctl.transcripts.get(self.current.as_deref()?)
     }
 
     /// The views the Panels tab (or a view pane) draws: every view of the
@@ -1199,6 +710,7 @@ impl App {
         // row list are only touched when there is something to apply.
         let current = self.current.as_deref() == Some(session);
         let would_apply = self
+            .ctl
             .transcripts
             .get(session)
             .is_none_or(|t| t.would_apply(event));
@@ -1207,13 +719,12 @@ impl App {
         } else {
             None
         };
-        let t = self.transcripts.entry(session.to_owned()).or_default();
-        let applied = t.apply(event);
+        let folded = self.ctl.event(session, event);
         // A patch that didn't fit: its view is asked for whole (ADR 0042).
-        for (plugin, view) in t.take_stale_views() {
+        for (plugin, view) in folded.stale {
             self.resync.push((session.to_owned(), plugin, view));
         }
-        if !applied {
+        if !folded.new {
             return None;
         }
         if let Some(before) = before {
@@ -1227,7 +738,6 @@ impl App {
         if log.len() > LOG_CAP {
             log.pop_front();
         }
-        self.ctl.event(session, event);
         let current = self.current.as_deref() == Some(session);
         let watching = self.focused && current;
         let title = self.title_of(session);
@@ -1266,7 +776,7 @@ impl App {
     /// What `session` is doing: from its live transcript when attached,
     /// else from the daemon's session list.
     pub fn activity(&self, session: &str) -> Activity {
-        pdh_client::sessions::activity(&self.sessions, &self.transcripts, session)
+        pdh_client::sessions::activity(&self.sessions, &self.ctl.transcripts, session)
     }
 
     /// The current session's subagents (any depth) that are still working.
@@ -1274,7 +784,7 @@ impl App {
         let Some(cur) = self.current.as_deref() else {
             return Vec::new();
         };
-        pdh_client::sessions::busy_subagents(&self.sessions, &self.transcripts, cur)
+        pdh_client::sessions::busy_subagents(&self.sessions, &self.ctl.transcripts, cur)
             .into_iter()
             .map(|s| self.title_of(&s.session_id))
             .collect()
@@ -1297,7 +807,7 @@ impl App {
         let current = self.current.as_deref()?;
         pdh_client::sessions::approval_in(
             &self.sessions,
-            &self.transcripts,
+            &self.ctl.transcripts,
             current,
             &self.deferred,
         )
@@ -1619,7 +1129,7 @@ impl App {
             // Only the chat (or the whole TUI) cancels: the turn is its.
             (Some(id), true) if self.takes_turns() => {
                 self.status = "cancelling the turn (Ctrl-C again to quit)".into();
-                vec![Action::Cancel(id.clone())]
+                vec![Action::Daemon(Request::Cancel(id.clone()))]
             }
             _ => {
                 self.status = "press Ctrl-C again to quit".into();
@@ -1751,18 +1261,18 @@ impl App {
                             unreachable!("handled above")
                         }
                         Slash::Agents => Action::ListAgents(session),
-                        Slash::Agent(name) => Action::SwitchAgent { session, name },
+                        Slash::Agent(name) => Action::Daemon(Request::SetAgent { session, name }),
                         Slash::Models => Action::ListModels(session),
-                        Slash::Model(provider, model) => Action::SelectModel {
+                        Slash::Model(provider, model) => Action::Daemon(Request::SetModel {
                             session,
                             provider,
                             model,
-                        },
+                        }),
                     }];
                 }
                 if let Some((name, args)) = parse_command(self.composer.text()) {
                     self.composer.take();
-                    let context = self.ctl.command_context(&session, self.transcript());
+                    let context = self.ctl.command_context(&session);
                     self.status = format!("/{name}");
                     return vec![Action::RunCommand {
                         session,
@@ -1776,14 +1286,10 @@ impl App {
                     self.composer = TextInput::new(&format!("/{rest}"));
                 }
                 // While a turn runs, Enter steers into it (Ctrl-L queues).
-                let when = self
-                    .transcript()
-                    .is_some_and(Transcript::running)
-                    .then_some(proto::When::Steer);
                 self.scroll = 0;
                 let text = self.composer.take();
                 let images = std::mem::take(&mut self.images);
-                self.submit(session, text, images, when)
+                self.submit(session, text, images, proto::When::Steer)
             }
             // Ctrl-L ("later"): queue for the next turn (a plain send when
             // idle).
@@ -1794,13 +1300,9 @@ impl App {
                 let Some(session) = self.current.clone() else {
                     return Vec::new();
                 };
-                let when = self
-                    .transcript()
-                    .is_some_and(Transcript::running)
-                    .then_some(proto::When::Queue);
                 let text = self.composer.take();
                 let images = std::mem::take(&mut self.images);
-                self.submit(session, text, images, when)
+                self.submit(session, text, images, proto::When::Queue)
             }
             KeyCode::Esc => {
                 self.focus = Focus::Main;
@@ -1837,9 +1339,8 @@ impl App {
             KeyCode::Enter => {
                 if let Some(s) = self.sessions.get(self.session_sel) {
                     let id = s.session_id.clone();
-                    self.switch_to(&id);
                     self.focus = Focus::Composer;
-                    return vec![Action::Attach(id)];
+                    return self.open(&id);
                 }
             }
             KeyCode::Char('n') => self.open_new_session(),
@@ -2001,10 +1502,10 @@ impl App {
                     Some(Pick::Earlier) | None => None,
                 };
                 if let (Some(turn), Some(session)) = (turn, self.current.clone()) {
-                    return vec![Action::Fork {
+                    return vec![Action::Daemon(Request::Fork {
                         session,
                         turn: turn as u64,
-                    }];
+                    })];
                 }
             }
             KeyCode::Char('i') | KeyCode::Esc => self.focus = Focus::Composer,
@@ -2224,9 +1725,8 @@ impl App {
         match open.kind.as_str() {
             "session" if !open.id.is_empty() => {
                 let id = open.id.clone();
-                self.switch_to(&id);
                 self.tab = Tab::Transcript;
-                out.push(Action::Attach(id));
+                out.extend(self.open(&id));
             }
             "view" if self.rex => {
                 let id = self.transcript().map(|t| {
@@ -2374,6 +1874,7 @@ impl App {
                         workspace: workspace.text().trim().into(),
                         agent: None,
                         title: None,
+                        patches: Vec::new(),
                         codemax: None,
                         code_mode: None,
                     });
@@ -2396,8 +1897,7 @@ impl App {
                     if let Some(hit) = hits.get(*selected).filter(|_| query.is_empty()) {
                         let id = hit.session_id.clone();
                         self.modal = None;
-                        self.switch_to(&id);
-                        return vec![Action::Attach(id)];
+                        return self.open(&id);
                     }
                     let q = query.take();
                     return vec![Action::Search(q)];
@@ -2410,8 +1910,7 @@ impl App {
                     if let Some(hit) = hits.get(*selected) {
                         let id = hit.session_id.clone();
                         self.modal = None;
-                        self.switch_to(&id);
-                        return vec![Action::Attach(id)];
+                        return self.open(&id);
                     }
                 }
                 _ => {

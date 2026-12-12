@@ -7,6 +7,7 @@
 use chrono::Utc;
 use gpui::{Context, Focusable, Hsla, SharedString, div, prelude::*, px, relative};
 use pdh_client::agents::{AgentRow, State};
+use pdh_client::app::Request;
 use pdh_client::pdh_protocol::SessionInfo;
 use pdh_client::sessions::{self, Activity};
 
@@ -25,7 +26,7 @@ impl Root {
             .filter(|s| !sessions::folded_away(&self.sessions, s, &self.ui.open_sessions))
             .cloned()
             .collect();
-        let agents = pdh_client::agents::agents(&self.sessions, &self.transcripts, Utc::now());
+        let agents = pdh_client::agents::agents(&self.sessions, &self.ctl.transcripts, Utc::now());
         let working = agents
             .iter()
             .filter(|a| matches!(a.state, State::Working | State::Waiting))
@@ -240,7 +241,11 @@ impl Root {
         let id = self.main_id();
         let current = id.is_some() && self.current == id;
         let (mark, color) = match id.as_deref() {
-            Some(id) => mark_of(sessions::activity(&self.sessions, &self.transcripts, id)),
+            Some(id) => mark_of(sessions::activity(
+                &self.sessions,
+                &self.ctl.transcripts,
+                id,
+            )),
             None => ("◆", theme::accent()),
         };
         let doing = id.as_deref().and_then(|id| {
@@ -672,7 +677,7 @@ impl Root {
     ) -> impl IntoElement {
         let id = s.session_id.clone();
         let depth = sessions::depth(&self.sessions, s);
-        let activity = sessions::activity(&self.sessions, &self.transcripts, &id);
+        let activity = sessions::activity(&self.sessions, &self.ctl.transcripts, &id);
         let (mark, color) = mark_of(activity);
         let current = self.current.as_deref() == Some(id.as_str());
         let hovered = self.hovered_row.as_deref() == Some(id.as_str());
@@ -853,7 +858,6 @@ impl Root {
         self.send(Cmd::Delete(id.to_owned()));
         let removed = remove_with_subagents(&mut self.sessions, id);
         for gone in &removed {
-            self.transcripts.remove(gone);
             self.unread.remove(gone);
             self.ctl.forget(gone);
             self.drafts.remove(gone);
@@ -898,10 +902,10 @@ impl Root {
             move |this, input, e: &InputEvent, window, cx| {
                 if let InputEvent::Submit = e {
                     let title = input.read(cx).text().trim().to_owned();
-                    this.send(Cmd::Rename {
+                    this.send(Cmd::Daemon(Request::Rename {
                         session: session.clone(),
                         title,
-                    });
+                    }));
                     this.renaming = None;
                     this.focus_composer(window, cx);
                     cx.notify();

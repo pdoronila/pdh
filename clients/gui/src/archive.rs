@@ -85,7 +85,7 @@ impl Root {
         self.send(Cmd::Archive(id.to_owned()));
         let removed = crate::sidebar::remove_with_subagents(&mut self.sessions, id);
         for gone in &removed {
-            self.attached.remove(gone);
+            self.ctl.detached(gone);
             self.unread.remove(gone);
         }
         if self.current.as_ref().is_some_and(|c| removed.contains(c)) {
@@ -114,7 +114,8 @@ impl Root {
 
     /// The archived session's events arrived: its chat, read-only.
     pub(crate) fn show_archived(&mut self, id: String, events: Vec<Event>, cx: &mut Context<Self>) {
-        self.transcripts
+        self.ctl
+            .transcripts
             .insert(id.clone(), Transcript::from_events(&events));
         self.archive.open = false;
         self.archive.reading = Some(id.clone());

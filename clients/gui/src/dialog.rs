@@ -9,6 +9,7 @@ use gpui::{
     AnyElement, App, Context, Entity, Focusable, MouseButton, PathPromptOptions, SharedString,
     Subscription, Window, div, prelude::*, px,
 };
+use pdh_client::app;
 use pdh_client::pdh_protocol as proto;
 
 use crate::bridge::Cmd;
@@ -129,14 +130,14 @@ impl NewSession {
     }
 
     /// The `session.create` this dialog describes, if it is complete.
-    pub fn create(&self, cx: &App) -> Option<Cmd> {
+    pub fn create(&self, cx: &App) -> Option<app::NewSession> {
         let workspace = PathBuf::from(self.workspace.read(cx).text().trim());
         if !workspace.is_dir() {
             return None;
         }
         let workspace = std::path::absolute(&workspace).unwrap_or(workspace);
         let title = self.title.read(cx).text().trim().to_owned();
-        Some(Cmd::Create {
+        Some(app::NewSession {
             profile: self.profile.clone()?,
             workspace,
             agent: self.agent.clone(),

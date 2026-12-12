@@ -16,7 +16,17 @@ fn now(composer: &str) -> Now<'_> {
     Now {
         current: Some("s"),
         composer,
-        ..Now::default()
+        ..nowhere()
+    }
+}
+
+/// No session on screen.
+fn nowhere() -> Now<'static> {
+    Now {
+        current: None,
+        sessions: &[],
+        composer: "",
+        at: Instant::now(),
     }
 }
 
@@ -153,6 +163,7 @@ fn a_new_session_keeps_the_agent_and_modes() {
             workspace: "/w".into(),
             agent: Some("planner".into()),
             title: Some("Next".into()),
+            patches: Vec::new(),
             codemax: Some(true),
             code_mode: Some(false),
         })]
@@ -189,11 +200,15 @@ fn a_fork_gets_its_message_and_a_failed_one_leaves_none_behind() {
     );
     assert_eq!(
         c.update(Update::Forked("f".into()), &now("")),
-        [Effect::Shell(Shell::Submit {
-            session: "f".into(),
-            text: "again".into(),
-            when: When::Queue,
-        })]
+        [
+            Effect::Shell(Shell::SwitchTo("f".into())),
+            status("forked"),
+            Effect::Shell(Shell::Submit {
+                session: "f".into(),
+                text: "again".into(),
+                when: When::Queue,
+            })
+        ]
     );
     run(&mut c, json!({ "kind": "fork", "turn": 0, "insert": "go" }));
     assert_eq!(
@@ -204,7 +219,8 @@ fn a_fork_gets_its_message_and_a_failed_one_leaves_none_behind() {
     run(&mut c, fork.clone());
     let out = c.update(Update::ForkFailed("no".into()), &now(""));
     assert_eq!(composer(&out), Some("again"));
-    assert!(c.update(Update::Forked("g".into()), &now("")).is_empty());
+    let out = c.update(Update::Forked("g".into()), &now(""));
+    assert_eq!(out.len(), 2, "{out:?}");
     // A draft is not overwritten for it.
     run(&mut c, fork);
     let out = c.update(Update::ForkFailed("no".into()), &now("draft"));
@@ -239,7 +255,7 @@ fn lists_run_in_order_on_the_session_they_open() {
 #[test]
 fn without_a_session_a_message_is_kept_and_a_session_still_opens() {
     let mut c = Controller::new("pdh-x");
-    let none = Now::default();
+    let none = nowhere();
     for update in [Update::CommandResult(json!({ "submit": PLAN })), approve()] {
         let out = c.update(update, &none);
         assert_eq!(composer(&out), Some(PLAN));
@@ -340,9 +356,18 @@ mod daemon_calls {
 
     type Answer = Result<Value, RpcError>;
 
+    impl From<Change> for Request {
+        fn from(c: Change) -> Self {
+            Request::Change(c)
+        }
+    }
+
     /// The updates, and the methods the daemon was asked for, in order.
     /// No answer for a method closes the connection.
-    async fn ask(change: Change, answer: fn(&str) -> Option<Answer>) -> (Vec<Update>, Vec<String>) {
+    async fn ask(
+        request: impl Into<Request>,
+        answer: fn(&str) -> Option<Answer>,
+    ) -> (Vec<Update>, Vec<String>) {
         let dir = std::env::temp_dir().join(format!(
             "pdh-app-{}-{:?}",
             std::process::id(),
@@ -382,7 +407,7 @@ mod daemon_calls {
             asked
         });
         let (client, _notices) = Client::connect(&path, "t", "test").await.unwrap();
-        let updates = change.run(&client).await;
+        let updates = request.into().run(&client, 1).await;
         drop(client);
         let _ = std::fs::remove_dir_all(&dir);
         (updates, server.await.unwrap())
@@ -472,5 +497,70 @@ mod daemon_calls {
         assert!(matches!(&updates[..], [Update::Configured { .. }]));
         let (updates, _) = ask(c(), |_| Some(Err(RpcError::new(code::BUSY, "running")))).await;
         assert!(why(&updates).contains("A turn is running"), "{updates:?}");
+    }
+
+    fn submit(conn: u64) -> Request {
+        Request::Call(Call::Submit {
+            conn,
+            id: 7,
+            session: "s".into(),
+            text: "go".into(),
+            images: Vec::new(),
+            when: When::Steer,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_message_hears_whether_it_arrived() {
+        let (u, asked) = ask(submit(1), |_| Some(Ok(json!({ "turn": 1 })))).await;
+        assert_eq!(asked, ["turn.submit"]);
+        assert_eq!(u, [Update::Delivered(7)]);
+        let no = |_: &str| Some(Err(RpcError::new(code::FAILED, "no")));
+        assert_eq!(
+            ask(submit(1), no).await.0,
+            [Update::Refused {
+                id: 7,
+                why: "no".into()
+            }]
+        );
+        assert_eq!(ask(submit(1), |_| None).await.0, [Update::Unanswered(7)]);
+        // For an older connection: it doesn't leave.
+        let (u, asked) = ask(submit(0), |_| None).await;
+        assert!(asked.is_empty());
+        assert_eq!(u, [Update::NeverLeft(7)]);
+        assert_eq!(submit(1).offline(), [Update::NeverLeft(7)]);
+    }
+
+    /// A call made after the connection went answers too: the next message
+    /// waits for it.
+    #[tokio::test]
+    async fn a_call_on_a_dead_connection_does_not_hang() {
+        let dir = std::env::temp_dir().join(format!("pdh-dead-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s");
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (read, mut write) = listener.accept().await.unwrap().0.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let line = lines.next_line().await.unwrap().unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let msg = json!({ "jsonrpc": "2.0", "id": req["id"],
+                "result": { "protocol": 1, "daemon_version": "0", "home": "/" } });
+            write
+                .write_all(format!("{msg}\n").as_bytes())
+                .await
+                .unwrap();
+        });
+        let (client, mut notices) = Client::connect(&path, "t", "test").await.unwrap();
+        server.await.unwrap();
+        // The reader saw the end.
+        assert!(notices.recv().await.is_none());
+        let answer =
+            tokio::time::timeout(std::time::Duration::from_secs(5), submit(1).run(&client, 1))
+                .await
+                .expect("an answer");
+        assert_eq!(answer, [Update::Unanswered(7)]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

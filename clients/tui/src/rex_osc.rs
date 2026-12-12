@@ -185,7 +185,7 @@ fn last_line(t: &Transcript) -> Option<String> {
 
 /// The record for `session` (`id` set by the caller).
 fn record_of(app: &App, session: &str) -> Record {
-    let t = app.transcripts.get(session);
+    let t = app.ctl.transcripts.get(session);
     let (state, msg) = match (app.activity(session), t) {
         (Activity::Waiting, Some(t)) => {
             let (kind, msg) = blocked(t);
@@ -245,7 +245,7 @@ pub fn records(app: &App, done: bool, scope: Scope) -> Vec<Record> {
             let mut root = record_of(app, cur);
             if done && root.state == State::Idle {
                 root.state = State::Done;
-                root.msg = app.transcripts.get(cur).and_then(last_line);
+                root.msg = app.ctl.transcripts.get(cur).and_then(last_line);
             }
             out.push(root);
         }

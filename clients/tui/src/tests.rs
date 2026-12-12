@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use pdh_client::app::{Change, Set, Update};
+use pdh_client::app::{Call, Change, Request, Set, Update};
 use pdh_client::pdh_protocol::{self as proto, Event};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -48,6 +48,66 @@ fn app_with(events: &[Event]) -> App {
         app.apply(ID, e);
     }
     app
+}
+
+/// Connects `app` and opens what it wants, as the daemon's answers would.
+fn online(app: &mut App) {
+    app.answered(Update::Connected);
+    let mut asked = app.open_live();
+    while let Some(action) = asked.pop() {
+        asked.extend(match action {
+            Action::Daemon(Request::Call(Call::Read { conn, session })) => {
+                app.answered(Update::Read {
+                    conn,
+                    session,
+                    events: None,
+                })
+            }
+            Action::Daemon(Request::Call(Call::Attach { conn, session, .. })) => {
+                app.answered(Update::Attached {
+                    conn,
+                    session,
+                    result: Ok(()),
+                })
+            }
+            _ => Vec::new(),
+        });
+    }
+}
+
+/// The requests tied to the connection: `read s`, `attach s 0`,
+/// `submit s text Steer`.
+fn calls(actions: &[Action]) -> Vec<String> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Daemon(Request::Call(c)) => Some(match c {
+                Call::Read { session, .. } => format!("read {session}"),
+                Call::Attach {
+                    session, from_seq, ..
+                } => format!("attach {session} {from_seq}"),
+                Call::Submit {
+                    session,
+                    text,
+                    when,
+                    ..
+                } => format!("submit {session} {text} {when:?}"),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The daemon took the message in `actions`; what that leads to.
+fn delivered(app: &mut App, actions: &[Action]) -> Vec<Action> {
+    let id = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Daemon(Request::Call(Call::Submit { id, .. })) => Some(*id),
+            _ => None,
+        })
+        .expect("a message");
+    app.answered(Update::Delivered(id))
 }
 
 fn screen(app: &App, w: u16, h: u16) -> String {
@@ -176,18 +236,14 @@ fn the_plugin_table_lists_slots_and_activity() {
 fn keys_drive_the_composer_focus_and_turns() {
     let events = fixture();
     let mut app = app_with(&events);
+    online(&mut app);
     assert_eq!(app.focus, Focus::Composer);
     for c in "hello".chars() {
         app.on_key(key(KeyCode::Char(c)));
     }
     assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
-        vec![Action::Submit {
-            session: ID.into(),
-            text: "hello".into(),
-            images: vec![],
-            when: None,
-        }]
+        calls(&app.on_key(key(KeyCode::Enter))),
+        [format!("submit {} hello Steer", ID)]
     );
     assert!(app.composer.is_empty());
     app.on_key(key(KeyCode::Tab));
@@ -197,10 +253,10 @@ fn keys_drive_the_composer_focus_and_turns() {
     // `f` on the turn header forks at turn 1.
     assert_eq!(
         app.on_key(key(KeyCode::Char('f'))),
-        vec![Action::Fork {
+        vec![Action::Daemon(Request::Fork {
             session: ID.into(),
             turn: 1
-        }]
+        })]
     );
     // Ctrl-C on a running turn cancels; twice quits.
     let user = events
@@ -209,7 +265,10 @@ fn keys_drive_the_composer_focus_and_turns() {
         .unwrap();
     let mut running = app_with(&events[..user + 3]);
     assert!(running.transcript().unwrap().running());
-    assert_eq!(running.on_key(ctrl('c')), vec![Action::Cancel(ID.into())]);
+    assert_eq!(
+        running.on_key(ctrl('c')),
+        vec![Action::Daemon(Request::Cancel(ID.into()))]
+    );
     assert_eq!(running.on_key(ctrl('c')), vec![Action::Quit]);
     assert_eq!(app.on_key(ctrl('t')), vec![]);
     assert_eq!(app.tab, Tab::Panels);
@@ -561,6 +620,7 @@ fn a_finished_subagent_is_marked_done_in_the_parent() {
 #[test]
 fn plugin_commands_run_and_their_results_become_actions() {
     let mut app = app_with(&fixture());
+    online(&mut app);
     for c in "/retry".chars() {
         app.on_key(key(KeyCode::Char(c)));
     }
@@ -592,20 +652,28 @@ fn plugin_commands_run_and_their_results_become_actions() {
     let fork = serde_json::json!({ "action": { "kind": "fork", "turn": 0, "submit": "Fix the failing test" } });
     assert_eq!(
         app.answered(Update::CommandResult(fork)),
-        vec![Action::Fork {
+        vec![Action::Daemon(Request::Fork {
             session: ID.into(),
             turn: 0
-        }]
+        })]
     );
-    assert_eq!(
-        app.answered(Update::Forked("fork-id".into())),
-        vec![Action::Submit {
-            session: "fork-id".into(),
-            text: "Fix the failing test".into(),
-            images: vec![],
-            when: None,
-        }]
-    );
+    // It opens first; then the message goes to it.
+    let opening = app.answered(Update::Forked("fork-id".into()));
+    assert_eq!(calls(&opening), ["read fork-id"]);
+    assert_eq!(app.current.as_deref(), Some("fork-id"));
+    let conn = app.ctl.conn();
+    app.answered(Update::Read {
+        conn,
+        session: "fork-id".into(),
+        events: None,
+    });
+    let open = app.answered(Update::Attached {
+        conn,
+        session: "fork-id".into(),
+        result: Ok(()),
+    });
+    assert_eq!(calls(&open), ["submit fork-id Fix the failing test Queue"]);
+    app.switch_to(ID);
     // Insert fills the composer; a note shows in the status line.
     assert!(
         app.answered(Update::CommandResult(
@@ -621,13 +689,8 @@ fn plugin_commands_run_and_their_results_become_actions() {
     // `//` sends a literal slash; /agent keeps its built-in handling.
     app.composer = crate::input::TextInput::new("//etc/hosts");
     assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
-        vec![Action::Submit {
-            session: ID.into(),
-            text: "/etc/hosts".into(),
-            images: vec![],
-            when: None,
-        }]
+        calls(&app.on_key(key(KeyCode::Enter))),
+        [format!("submit {} /etc/hosts Steer", ID)]
     );
     assert_eq!(
         crate::app::parse_command("/title  Calc fix "),
@@ -649,11 +712,11 @@ fn approving_a_plan_is_one_request_and_new_keeps_the_agent() {
             { "submit": "The plan is approved." }
         ]))
     };
-    let mode_submit = Action::Change(Change::ModeSubmit {
+    let mode_submit = Action::Daemon(Request::Change(Change::ModeSubmit {
         session: ID.into(),
         mode: "auto".into(),
         text: "The plan is approved.".into(),
-    });
+    }));
     assert_eq!(app.answered(approve()), vec![mode_submit.clone()]);
     // Refused: no turn is submitted, the text and the reason are there.
     let refused = app.answered(Update::NotSubmitted {
@@ -681,7 +744,7 @@ fn approving_a_plan_is_one_request_and_new_keeps_the_agent() {
     let actions = app.answered(Update::CommandResult(
         json!({ "action": { "kind": "new", "title": "Next" } }),
     ));
-    let [Action::Create(new)] = &actions[..] else {
+    let [Action::Daemon(Request::Create(new))] = &actions[..] else {
         panic!("{actions:?}")
     };
     assert_eq!(new.agent.as_deref(), Some("planner"));
@@ -697,6 +760,7 @@ fn while_a_turn_runs_enter_steers_ctrl_l_queues_and_slash_unqueue_works() {
         .position(|e| e.topic == "session.user")
         .unwrap();
     let mut app = app_with(&events[..user + 3]);
+    online(&mut app);
     assert!(app.transcript().unwrap().running());
     let typed = |app: &mut App, text: &str| {
         for c in text.chars() {
@@ -704,24 +768,13 @@ fn while_a_turn_runs_enter_steers_ctrl_l_queues_and_slash_unqueue_works() {
         }
     };
     typed(&mut app, "use b.rs");
-    assert_eq!(
-        app.on_key(key(KeyCode::Enter)),
-        vec![Action::Submit {
-            session: ID.into(),
-            text: "use b.rs".into(),
-            images: vec![],
-            when: Some(proto::When::Steer),
-        }]
-    );
+    let steered = app.on_key(key(KeyCode::Enter));
+    assert_eq!(calls(&steered), [format!("submit {} use b.rs Steer", ID)]);
+    delivered(&mut app, &steered);
     typed(&mut app, "then docs");
     assert_eq!(
-        app.on_key(ctrl('l')),
-        vec![Action::Submit {
-            session: ID.into(),
-            text: "then docs".into(),
-            images: vec![],
-            when: Some(proto::When::Queue),
-        }]
+        calls(&app.on_key(ctrl('l'))),
+        [format!("submit {} then docs Queue", ID)]
     );
     // The daemon's events: the queue shows in the status bar.
     let mut queued = events[user].clone();
@@ -748,6 +801,7 @@ fn while_a_turn_runs_enter_steers_ctrl_l_queues_and_slash_unqueue_works() {
 fn slash_tasks_shows_the_panels_and_open_session_attaches() {
     let events = fixture();
     let mut app = app_with(&events);
+    online(&mut app);
     for c in "/tasks".chars() {
         app.on_key(key(KeyCode::Char(c)));
     }
@@ -756,7 +810,7 @@ fn slash_tasks_shows_the_panels_and_open_session_attaches() {
     let actions = app.answered(Update::CommandResult(
         serde_json::json!({ "action": { "kind": "open-session", "session": "child-1" } }),
     ));
-    assert_eq!(actions, vec![Action::Attach("child-1".into())]);
+    assert_eq!(calls(&actions), ["read child-1"]);
     assert_eq!(app.current.as_deref(), Some("child-1"));
     assert_eq!(app.tab, Tab::Transcript);
 }
@@ -852,7 +906,8 @@ fn slash_codemode_switches_code_mode() {
         Some(crate::app::Slash::CodeMode(None))
     );
     assert_eq!(crate::app::parse_slash("/codemode maybe"), None);
-    let configure = |on: bool| Action::Change(Change::configure(ID, Set::CodeMode(on)));
+    let configure =
+        |on: bool| Action::Daemon(Request::Change(Change::configure(ID, Set::CodeMode(on))));
     let mut app = app_with(&fixture());
     let send = |app: &mut App, text: &str| {
         for c in text.chars() {
@@ -1066,245 +1121,6 @@ fn slash_archive_lists_and_unarchives() {
     assert_eq!(crate::app::parse_slash("/unarchive"), None);
 }
 
-#[test]
-fn a_message_to_a_session_still_opening_waits_for_the_attach() {
-    let mut app = app_with(&[]);
-    app.attach_started(ID);
-    assert_eq!(typed(&mut app, "hello"), vec![]);
-    assert!(app.composer.is_empty());
-    assert_eq!(app.status, "sending when the session is ready…");
-    assert_eq!(typed(&mut app, "again"), vec![]);
-    assert_eq!(app.pending_submits.len(), 2);
-    // Another session's attach sends nothing held for this one.
-    assert_eq!(app.attach_answered("other"), vec![]);
-    // Held messages go out as one ordered batch.
-    assert_eq!(
-        app.attach_answered(ID),
-        vec![Action::SubmitHeld {
-            session: ID.into(),
-            batch_id: 1,
-            messages: vec![
-                ("hello".into(), vec![], None),
-                ("again".into(), vec![], None)
-            ],
-        }]
-    );
-    // The batch's messages stay held until it reports what it sent.
-    assert_eq!(app.pending_submits.len(), 2);
-    assert!(app.batch_in_flight.contains(ID));
-    assert!(app.batch_outcome(ID, 1, 2));
-    assert!(app.pending_submits.is_empty());
-    assert!(app.batch_in_flight.is_empty());
-    assert_eq!(app.take_followup_batch(ID), None);
-    // Attached and no batch running: messages go straight out again, one
-    // at a time.
-    assert_eq!(
-        typed(&mut app, "now"),
-        vec![Action::Submit {
-            session: ID.into(),
-            text: "now".into(),
-            images: vec![],
-            when: None,
-        }]
-    );
-}
-
-#[test]
-fn a_failed_attach_sends_nothing_and_gives_the_message_back() {
-    let mut app = app_with(&[]);
-    app.attach_started(ID);
-    assert_eq!(typed(&mut app, "hello"), vec![]);
-    app.attach_failed(ID, "boom");
-    assert!(app.pending_submits.is_empty());
-    assert_eq!(app.composer.text(), "hello");
-    assert!(app.status.contains("boom"), "{}", app.status);
-    // A background session keeps its message for the next attach.
-    app.composer.take();
-    app.attach_started("bg");
-    app.answered(Update::CommandResult(serde_json::json!({
-        "action": { "kind": "fork", "turn": 0, "submit": "resend" }
-    })));
-    assert_eq!(app.answered(Update::Forked("bg".into())), vec![]);
-    app.attach_failed("bg", "boom");
-    assert_eq!(app.pending_submits.len(), 1);
-    assert!(app.status.contains("not sent"), "{}", app.status);
-    assert!(app.composer.is_empty());
-    app.attach_started("bg");
-    assert_eq!(
-        app.attach_answered("bg"),
-        vec![Action::SubmitHeld {
-            session: "bg".into(),
-            batch_id: 1,
-            messages: vec![("resend".into(), vec![], None)],
-        }]
-    );
-}
-
-#[test]
-fn held_messages_for_other_sessions_keep_their_place() {
-    let mut app = app_with(&[]);
-    for (s, t) in [("a", "1"), ("b", "2"), ("a", "3"), ("b", "4")] {
-        app.pending_submits.push((s.into(), t.into(), vec![], None));
-    }
-    assert_eq!(
-        app.attach_answered("a"),
-        vec![Action::SubmitHeld {
-            session: "a".into(),
-            batch_id: 1,
-            messages: vec![("1".into(), vec![], None), ("3".into(), vec![], None)],
-        }]
-    );
-    assert!(app.batch_outcome("a", 1, 2));
-    let rest: Vec<&str> = app
-        .pending_submits
-        .iter()
-        .map(|(_, t, ..)| t.as_str())
-        .collect();
-    assert_eq!(rest, ["2", "4"]);
-}
-
-#[test]
-fn backoff_delay_doubles_up_to_a_minute() {
-    use crate::app::backoff_delay;
-    use std::time::Duration;
-    let secs: Vec<u64> = (1..=7).map(|n| backoff_delay(n).as_secs()).collect();
-    assert_eq!(secs, [5, 10, 20, 40, 60, 60, 60]);
-    assert_eq!(backoff_delay(1), Duration::from_secs(5));
-}
-
-#[test]
-fn a_failed_attach_backs_the_session_off_until_it_succeeds() {
-    use std::time::{Duration, Instant};
-    let mut app = app_with(&[]);
-    app.attach_started("bg");
-    app.pending_submits
-        .push(("bg".into(), "hi".into(), vec![], None));
-    let before = Instant::now();
-    app.attach_failed("bg", "boom");
-    assert_eq!(app.attach_fails.get("bg"), Some(&1));
-    let deadline = app.gated_till("bg", before).expect("gated");
-    assert!(deadline >= before + Duration::from_secs(5));
-    assert!(app.status.contains("retrying in 5s"), "{}", app.status);
-    assert_eq!(app.gated_till("bg", deadline), None);
-    assert_eq!(app.gated_till("other", before), None);
-    app.attach_started("bg");
-    app.attach_failed("bg", "boom");
-    assert_eq!(app.attach_fails.get("bg"), Some(&2));
-    assert!(app.status.contains("retrying in 10s"), "{}", app.status);
-    app.attach_succeeded("bg");
-    assert!(app.attach_fails.is_empty());
-    assert!(app.attach_retry_at.is_empty());
-    assert_eq!(app.gated_till("bg", Instant::now()), None);
-}
-
-#[test]
-fn held_not_reopening_names_stopped_and_backed_off_sessions() {
-    use std::collections::BTreeSet;
-    use std::time::Instant;
-    let mut app = app_with(&[]);
-    for s in ["stopped", "gated", "stopped", "live", "busy", "open"] {
-        app.pending_submits
-            .push((s.into(), "m".into(), vec![], None));
-    }
-    app.attach_failed("gated", "boom");
-    app.attach_started("open");
-    let attached: BTreeSet<String> = ["live".to_owned()].into();
-    let attaching: BTreeSet<String> = ["busy".to_owned()].into();
-    assert_eq!(
-        app.held_not_reopening(&attached, &attaching, Instant::now()),
-        vec![
-            ("stopped".to_owned(), 2, "stopped"),
-            ("gated".to_owned(), 1, "backing off"),
-        ]
-    );
-}
-
-#[test]
-fn a_reconnect_returns_the_current_sessions_held_messages() {
-    use std::collections::BTreeSet;
-    use std::time::Instant;
-    let mut app = app_with(&[]);
-    app.pending_submits
-        .push((ID.into(), "mine".into(), vec![], None));
-    app.pending_submits.push((
-        "01b00000-0000-7000-8000-000000000002".into(),
-        "x".into(),
-        vec![],
-        None,
-    ));
-    app.pending_submits.push((
-        "01b00000-0000-7000-8000-000000000002".into(),
-        "y".into(),
-        vec![],
-        None,
-    ));
-    let none = BTreeSet::new();
-    let notices = app.reconnect_notices(&none, &none, Instant::now());
-    assert_eq!(notices.len(), 2, "{notices:?}");
-    assert_eq!(notices[0], "returned 1 held message to the composer");
-    assert!(
-        notices[1].starts_with("not sent: 2 messages for "),
-        "{}",
-        notices[1]
-    );
-    assert!(notices[1].ends_with("(stopped)"), "{}", notices[1]);
-    assert_eq!(app.composer.text(), "mine");
-    assert_eq!(app.pending_submits.len(), 2);
-    // Nothing held: nothing to say.
-    let mut quiet = app_with(&[]);
-    assert!(
-        quiet
-            .reconnect_notices(&none, &none, Instant::now())
-            .is_empty()
-    );
-}
-
-#[test]
-fn a_read_folds_only_on_its_own_connection_while_opening() {
-    use crate::peek_folds;
-    // Same connection, opening, neither attached nor attaching: fold and attach.
-    assert!(peek_folds(true, false, true, false));
-    // A stale connection's read is dropped.
-    assert!(!peek_folds(false, false, true, false));
-    // Attached meanwhile (you opened it yourself).
-    assert!(!peek_folds(true, true, true, false));
-    // Already being attached (open_now raced a background batch).
-    assert!(!peek_folds(true, false, true, true));
-    // No longer opening (a reconnect cleared it).
-    assert!(!peek_folds(true, false, false, false));
-}
-
-#[test]
-fn an_attach_result_settles_only_on_its_own_connection() {
-    use crate::{AttachedDecision, attached_action};
-    assert_eq!(attached_action(false, true), AttachedDecision::Ignore);
-    assert_eq!(attached_action(false, false), AttachedDecision::Ignore);
-    assert_eq!(attached_action(true, true), AttachedDecision::SettleOk);
-    assert_eq!(attached_action(true, false), AttachedDecision::SettleErr);
-}
-
-#[test]
-fn a_read_folds_into_the_transcript_and_the_attach_goes_on_from_it() {
-    let events = fixture();
-    let last = events.iter().map(|e| e.seq).max().unwrap();
-    let mut app = app_with(&[]);
-    let fresh = "0199aaaa-0000-7000-8000-000000000002";
-    let read = crate::peek_request(fresh);
-    assert!(read.compact && read.from_seq == 0 && read.topics.is_empty());
-    // A failed read attaches from 0.
-    assert_eq!(crate::fold_read(&mut app, fresh, None), 0);
-    assert_eq!(
-        crate::fold_read(&mut app, fresh, Some(events.clone())),
-        last + 1
-    );
-    assert!(app.transcripts.contains_key(fresh));
-    // A session this TUI already has is not refolded.
-    assert_eq!(
-        crate::fold_read(&mut app, fresh, Some(Vec::new())),
-        last + 1
-    );
-}
-
 /// A turn with `items` tool calls (ids `c{number}-{i}`).
 fn windowed_turn(number: usize, items: usize) -> pdh_client::Turn {
     let call = |i: usize| pdh_client::ToolCall {
@@ -1394,7 +1210,7 @@ fn the_window_keeps_the_newest_steps() {
 
 fn long_app(turns: usize, items: usize) -> App {
     let mut app = app_with(&[]);
-    let t = app.transcripts.entry(ID.into()).or_default();
+    let t = app.ctl.transcripts.entry(ID.into()).or_default();
     t.turns = (1..=turns).map(|n| windowed_turn(n, items)).collect();
     app.focus = Focus::Main;
     app
@@ -1600,527 +1416,6 @@ fn pick_at_agrees_with_picks_row_for_row() {
     check(&app);
 }
 
-/// Two messages held for `ID` while it opens, then the attach answers:
-/// batch 1 is in flight with both.
-fn app_with_a_batch() -> App {
-    let mut app = app_with(&[]);
-    app.attach_started(ID);
-    typed(&mut app, "one");
-    typed(&mut app, "two");
-    assert_eq!(app.attach_answered(ID).len(), 1);
-    assert_eq!(app.batch_id_for.get(ID), Some(&1));
-    app
-}
-
-fn held_texts(app: &App) -> Vec<&str> {
-    app.pending_submits
-        .iter()
-        .map(|(_, t, ..)| t.as_str())
-        .collect()
-}
-
-#[test]
-fn advance_batch_removes_only_sent_and_keeps_post_batch_messages() {
-    let mut app = app_with_a_batch();
-    // Typed while the batch runs: waits behind it.
-    assert_eq!(typed(&mut app, "three"), vec![]);
-    assert_eq!(app.status, "sending when the session is ready…");
-    app.pending_submits
-        .push(("other".into(), "x".into(), vec![], None));
-    assert!(app.batch_outcome(ID, 1, 2));
-    assert_eq!(held_texts(&app), ["three", "x"]);
-    // The same result again is a duplicate: dropped.
-    assert!(!app.batch_outcome(ID, 1, 2));
-    assert_eq!(held_texts(&app), ["three", "x"]);
-}
-
-#[test]
-fn a_successful_batch_sends_only_the_post_batch_messages_as_a_follow_up() {
-    let mut app = app_with_a_batch();
-    typed(&mut app, "three");
-    assert!(app.batch_outcome(ID, 1, 2));
-    assert_eq!(
-        app.take_followup_batch(ID),
-        Some(Action::SubmitHeld {
-            session: ID.into(),
-            batch_id: 2,
-            messages: vec![("three".into(), vec![], None)],
-        })
-    );
-    // The follow-up is a gate of its own.
-    assert!(app.batch_in_flight.contains(ID));
-    assert!(app.batch_outcome(ID, 2, 1));
-    assert!(app.pending_submits.is_empty());
-    assert_eq!(app.take_followup_batch(ID), None);
-    assert!(app.batch_in_flight.is_empty());
-}
-
-#[test]
-fn a_failed_batch_leaves_unsent_messages_pending() {
-    let mut app = app_with_a_batch();
-    assert!(app.batch_outcome(ID, 1, 1));
-    assert_eq!(held_texts(&app), ["two"]);
-    assert!(app.batch_in_flight.is_empty());
-    assert!(app.batch_id_for.is_empty());
-    // The current session's unsent message goes back to the composer.
-    let status = crate::batch_failed_status(&mut app, ID, "boom", true);
-    assert_eq!(
-        status,
-        "submit failed: boom; 1 held message returned to the composer (the first may have been delivered)"
-    );
-    assert!(app.pending_submits.is_empty());
-    assert_eq!(app.composer.text(), "two");
-}
-
-#[test]
-fn after_a_failed_background_batch_a_new_message_cannot_overtake_the_held_ones() {
-    let mut app = app_with(&[]);
-    app.attach_started("bg");
-    app.submit("bg".into(), "one".into(), vec![], None);
-    app.submit("bg".into(), "two".into(), vec![], None);
-    app.submit("bg".into(), "three".into(), vec![], None);
-    assert_eq!(app.attach_answered("bg").len(), 1);
-    // "one" went out; the call for "two" failed.
-    assert!(app.batch_outcome("bg", 1, 1));
-    let status = crate::batch_failed_status(&mut app, "bg", "boom", true);
-    // "two" may have reached the daemon: let go, never sent again.
-    assert!(
-        status.contains("1 message for bg may have been delivered (not sent again)"),
-        "{status}"
-    );
-    assert!(status.contains("1 held message not sent for"), "{status}");
-    assert_eq!(held_texts(&app), ["three"]);
-    // The next message to it goes out behind the held one, in one batch.
-    assert_eq!(
-        app.submit("bg".into(), "four".into(), vec![], None),
-        vec![Action::SubmitHeld {
-            session: "bg".into(),
-            batch_id: 2,
-            messages: vec![
-                ("three".into(), vec![], None),
-                ("four".into(), vec![], None)
-            ],
-        }]
-    );
-    assert!(app.batch_outcome("bg", 2, 2));
-    assert!(app.pending_submits.is_empty());
-}
-
-#[test]
-fn a_reconnect_mid_batch_never_sends_the_batch_again() {
-    let mut app = app_with_a_batch();
-    // Typed while the batch runs: not part of it.
-    typed(&mut app, "three");
-    let notices = app.clear_opening_state();
-    assert_eq!(notices.len(), 1);
-    assert!(notices[0].starts_with("2 messages for "), "{}", notices[0]);
-    // Only the message the old batch never carried is still held.
-    assert_eq!(held_texts(&app), ["three"]);
-    // Reattached: just that one goes out.
-    assert_eq!(
-        app.attach_answered(ID),
-        vec![Action::SubmitHeld {
-            session: ID.into(),
-            batch_id: 2,
-            messages: vec![("three".into(), vec![], None)],
-        }]
-    );
-    // The old batch's late result is not the live batch's.
-    assert!(!app.batch_outcome(ID, 1, 1));
-    // It failed after "one": "two" may have been delivered, so it comes
-    // back to the composer and is never held or sent again.
-    let status = app.orphan_result(1, Some(1), true).unwrap();
-    assert!(status.contains("may have been delivered"), "{status}");
-    assert_eq!(app.composer.text(), "two");
-    assert_eq!(held_texts(&app), ["three"]);
-    assert!(app.batch_outcome(ID, 2, 1));
-    assert!(app.pending_submits.is_empty());
-}
-
-#[test]
-fn a_batch_let_go_by_a_reconnect_gives_back_what_it_did_not_send() {
-    let mut app = app_with_a_batch();
-    app.clear_opening_state();
-    assert!(app.pending_submits.is_empty());
-    // The old task's call for "two" failed after "one" went out: "two"
-    // may have been delivered, so it comes back to the composer.
-    let status = app.orphan_result(1, Some(1), true).unwrap();
-    assert_eq!(
-        status,
-        "1 message not sent before the reconnect: returned to the composer (the first may have been delivered)"
-    );
-    assert_eq!(app.composer.text(), "two");
-    assert!(app.pending_submits.is_empty());
-    // Reported once only.
-    assert_eq!(app.orphan_result(1, Some(1), true), None);
-
-    // A background session: the batch stopped at its failed call, so only
-    // that one ("one") may have been delivered; it is named and let go.
-    // "two" was never sent: held again, ahead of what came later.
-    let bg_batch = || {
-        let mut app = app_with(&[]);
-        app.attach_started("bg");
-        app.submit("bg".into(), "one".into(), vec![], None);
-        app.submit("bg".into(), "two".into(), vec![], None);
-        assert_eq!(app.attach_answered("bg").len(), 1);
-        app.submit("bg".into(), "three".into(), vec![], None);
-        app.clear_opening_state();
-        assert_eq!(held_texts(&app), ["three"]);
-        app
-    };
-    let mut app = bg_batch();
-    assert_eq!(
-        app.orphan_result(1, Some(0), true).unwrap(),
-        "1 message for bg may have been delivered before the reconnect: not sent again; \
-         1 message for bg not sent before the reconnect: held again"
-    );
-    assert_eq!(held_texts(&app), ["two", "three"]);
-    assert!(app.composer.is_empty());
-    // A daemon refusal delivered nothing: both are held again, in order.
-    let mut app = bg_batch();
-    assert_eq!(
-        app.orphan_result(1, Some(0), false).unwrap(),
-        "2 messages for bg not sent before the reconnect: held again"
-    );
-    assert_eq!(held_texts(&app), ["one", "two", "three"]);
-
-    // A batch that finished sends nothing back.
-    let mut app = app_with_a_batch();
-    app.clear_opening_state();
-    assert_eq!(app.orphan_result(1, None, false), None);
-    assert!(app.orphan_batches.is_empty());
-}
-
-#[test]
-fn a_stale_batch_result_is_dropped() {
-    let mut app = app_with_a_batch();
-    app.attach_failed("gone", "boom");
-    // A reconnect: the old connection's batch no longer counts, and
-    // backoff from it does not delay the new one.
-    assert_eq!(app.clear_opening_state().len(), 1);
-    assert!(app.batch_in_flight.is_empty() && app.batch_id_for.is_empty());
-    assert!(app.attach_fails.is_empty() && app.attach_retry_at.is_empty());
-    assert!(!app.batch_outcome(ID, 1, 2));
-    // Handed to the old connection: let go, never sent again.
-    assert!(held_texts(&app).is_empty());
-}
-
-#[test]
-fn held_not_reopening_skips_a_session_with_a_batch_in_flight() {
-    use std::collections::BTreeSet;
-    use std::time::Instant;
-    let app = app_with_a_batch();
-    let none = BTreeSet::new();
-    assert!(
-        app.held_not_reopening(&none, &none, Instant::now())
-            .is_empty()
-    );
-}
-
-#[test]
-fn settling_an_open_updates_attaching_attached_and_the_backoff() {
-    use std::collections::BTreeSet;
-    let events = fixture();
-    let last = events.iter().map(|e| e.seq).max().unwrap();
-    let fresh = "0199aaaa-0000-7000-8000-000000000003";
-    let mut app = app_with(&[]);
-    let mut attached = BTreeSet::new();
-    let mut attaching = BTreeSet::new();
-    app.attach_started(fresh);
-    assert_eq!(
-        crate::peek_bookkeeping(&mut attaching, &mut app, fresh, Some(events)),
-        last + 1
-    );
-    assert!(attaching.contains(fresh));
-    assert!(app.transcripts.contains_key(fresh));
-
-    // A failure: no longer attaching, backed off, not attached.
-    app.pending_submits
-        .push((fresh.into(), "hi".into(), vec![], None));
-    crate::fail_attach(&mut attaching, &mut app, fresh, "boom");
-    assert!(attaching.is_empty() && attached.is_empty());
-    assert_eq!(app.attach_fails.get(fresh), Some(&1));
-    assert!(app.attach_retry_at.contains_key(fresh));
-    assert!(app.status.contains("retrying"), "{}", app.status);
-
-    // Opened again and attached: held messages go out as a batch.
-    app.attach_started(fresh);
-    attaching.insert(fresh.to_owned());
-    app.status = "opening the session…".into();
-    let actions = crate::settle_attach(&mut attached, &mut attaching, &mut app, fresh);
-    assert!(attaching.is_empty());
-    assert!(attached.contains(fresh));
-    assert!(app.status.is_empty(), "{}", app.status);
-    assert!(app.attach_fails.is_empty() && app.attach_retry_at.is_empty());
-    assert!(!app.opening.contains(fresh));
-    assert_eq!(
-        actions,
-        vec![Action::SubmitHeld {
-            session: fresh.into(),
-            batch_id: 1,
-            messages: vec![("hi".into(), vec![], None)],
-        }]
-    );
-}
-
-/// Adds a session `id` in `state` to the app's session list.
-fn add_session(app: &mut App, id: &str, state: proto::SessionState) {
-    let mut info = app.sessions[0].clone();
-    info.session_id = id.into();
-    info.state = state;
-    app.sessions.push(info);
-}
-
-#[test]
-fn a_reconnect_clears_the_backoff_so_only_stopped_sessions_are_named() {
-    use std::collections::BTreeSet;
-    use std::time::Instant;
-    let mut app = app_with(&[]);
-    add_session(&mut app, "gated", proto::SessionState::Stopped);
-    app.pending_submits
-        .push(("gated".into(), "m".into(), vec![], None));
-    app.attach_failed("gated", "boom");
-    let none = BTreeSet::new();
-    assert_eq!(
-        app.held_not_reopening(&none, &none, Instant::now()),
-        vec![("gated".to_owned(), 1, "backing off")]
-    );
-    app.clear_opening_state();
-    // The gate is gone: a live session would be opened again; one the new
-    // connection does not reopen is stopped.
-    assert_eq!(app.gated_till("gated", Instant::now()), None);
-    assert_eq!(
-        app.held_not_reopening(&none, &none, Instant::now()),
-        vec![("gated".to_owned(), 1, "stopped")]
-    );
-}
-
-#[test]
-fn reopen_held_batches_sends_only_for_attached_live_sessions() {
-    use std::collections::BTreeSet;
-    use std::time::Instant;
-    let mut app = app_with(&[]);
-    for (id, state) in [
-        ("live", proto::SessionState::Idle),
-        ("opening", proto::SessionState::Idle),
-        ("gated", proto::SessionState::Idle),
-        ("stopped", proto::SessionState::Stopped),
-    ] {
-        add_session(&mut app, id, state);
-    }
-    for (s, t) in [
-        ("live", "a"),
-        ("opening", "o"),
-        ("gated", "g"),
-        ("live", "b"),
-        ("stopped", "s"),
-        ("missing", "m"),
-    ] {
-        app.pending_submits.push((s.into(), t.into(), vec![], None));
-    }
-    app.attach_started("opening");
-    app.attach_failed("gated", "boom");
-    let attached: BTreeSet<String> = ["live", "gated", "stopped", "missing"]
-        .map(str::to_owned)
-        .into();
-    let none = BTreeSet::new();
-    assert_eq!(
-        app.reopen_held_batches(&attached, &none, Instant::now()),
-        vec![Action::SubmitHeld {
-            session: "live".into(),
-            batch_id: 1,
-            messages: vec![("a".into(), vec![], None), ("b".into(), vec![], None)],
-        }]
-    );
-    assert!(app.batch_in_flight.contains("live"));
-    // Its batch is in flight: not sent twice.
-    assert!(
-        app.reopen_held_batches(&attached, &none, Instant::now())
-            .is_empty()
-    );
-    // The others keep their messages.
-    assert_eq!(held_texts(&app), ["a", "o", "g", "b", "s", "m"]);
-    // A session still attaching waits for its attach to answer.
-    let attaching: BTreeSet<String> = ["live".to_owned()].into();
-    app.advance_batch("live", 0);
-    assert!(
-        app.reopen_held_batches(&attached, &attaching, Instant::now())
-            .is_empty()
-    );
-}
-
-/// The reconnect sequence as the main loop runs it on `Connected`:
-/// clear_opening_state, refresh (opens what is live), reconnect_notices;
-/// then the attaches answer and the old batch reports.
-#[test]
-fn the_reconnect_sequence_end_to_end() {
-    use std::collections::BTreeSet;
-    use std::time::Instant;
-    let bg = "01c00000-0000-7000-8000-0000000000bb";
-    let st = "01c00000-0000-7000-8000-0000000000cc";
-    let gt = "01c00000-0000-7000-8000-0000000000dd";
-    // The current session has batch 1 (one, two) in flight and "three"
-    // typed behind it.
-    let mut app = app_with_a_batch();
-    typed(&mut app, "three");
-    add_session(&mut app, bg, proto::SessionState::Idle);
-    add_session(&mut app, st, proto::SessionState::Stopped);
-    add_session(&mut app, gt, proto::SessionState::Stopped);
-    // A background session attached with a message left held by an
-    // earlier failure; a stopped one; one backed off by a failed attach.
-    app.pending_submits
-        .push((bg.into(), "x".into(), vec![], None));
-    app.pending_submits
-        .push((st.into(), "s".into(), vec![], None));
-    app.pending_submits
-        .push((gt.into(), "g".into(), vec![], None));
-    app.attach_failed(gt, "boom");
-
-    // Connected.
-    let notices = app.clear_opening_state();
-    assert_eq!(
-        notices,
-        vec![format!(
-            "2 messages for {} may not have been sent (the connection dropped while sending)",
-            crate::app::short(ID)
-        )]
-    );
-    assert_eq!(held_texts(&app), ["three", "x", "s", "g"]);
-    // refresh: the live sessions open again on the new connection, whose
-    // attached set starts empty (stopped sessions are not opened).
-    app.attach_started(ID);
-    app.attach_started(bg);
-    let attached: BTreeSet<String> = BTreeSet::new();
-    let attaching = BTreeSet::new();
-    let now = Instant::now();
-    let notices = app.reconnect_notices(&attached, &attaching, now);
-    assert_eq!(
-        notices,
-        vec![
-            format!(
-                "not sent: 1 message for {} (stopped)",
-                crate::app::short(st)
-            ),
-            format!(
-                "not sent: 1 message for {} (stopped)",
-                crate::app::short(gt)
-            ),
-        ]
-    );
-    // bg attaches: its held message goes out.
-    assert_eq!(
-        app.attach_answered(bg),
-        vec![Action::SubmitHeld {
-            session: bg.into(),
-            batch_id: 2,
-            messages: vec![("x".into(), vec![], None)],
-        }]
-    );
-    // The current session attaches: only "three" goes out.
-    assert_eq!(
-        app.attach_answered(ID),
-        vec![Action::SubmitHeld {
-            session: ID.into(),
-            batch_id: 3,
-            messages: vec![("three".into(), vec![], None)],
-        }]
-    );
-    // The old batch reports late: "one" went out, "two" failed. "two"
-    // comes back to the composer and is never sent again.
-    assert!(!app.batch_outcome(ID, 1, 1));
-    let status = app.orphan_result(1, Some(1), true).unwrap();
-    assert!(status.contains("returned to the composer"), "{status}");
-    assert_eq!(app.composer.text(), "two");
-    assert!(app.batch_outcome(ID, 3, 1));
-    assert!(app.batch_outcome(bg, 2, 1));
-    assert_eq!(held_texts(&app), ["s", "g"]);
-
-    // The current session not reopening (stopped): its held messages go
-    // back to the composer.
-    let mut app = app_with(&[]);
-    app.sessions[0].state = proto::SessionState::Stopped;
-    app.pending_submits
-        .push((ID.into(), "mine".into(), vec![], None));
-    app.clear_opening_state();
-    let none = BTreeSet::new();
-    assert!(
-        app.reopen_held_batches(&none, &none, Instant::now())
-            .is_empty()
-    );
-    assert_eq!(
-        app.reconnect_notices(&none, &none, Instant::now()),
-        vec!["returned 1 held message to the composer".to_owned()]
-    );
-    assert_eq!(app.composer.text(), "mine");
-    assert!(app.pending_submits.is_empty());
-}
-
-#[test]
-fn a_batch_refused_by_the_daemon_keeps_the_failed_message_held() {
-    let mut app = app_with(&[]);
-    app.attach_started("bg");
-    app.submit("bg".into(), "one".into(), vec![], None);
-    app.submit("bg".into(), "two".into(), vec![], None);
-    assert_eq!(app.attach_answered("bg").len(), 1);
-    // "one" went out; the daemon refused "two" (e.g. busy upgrading):
-    // it was not delivered, so it stays held, in order.
-    assert!(app.batch_outcome("bg", 1, 1));
-    let status = crate::batch_failed_status(&mut app, "bg", "busy", false);
-    assert!(!status.contains("may have been delivered"), "{status}");
-    assert_eq!(held_texts(&app), ["two"]);
-    // The current session's go back to the composer without the note.
-    let mut app = app_with_a_batch();
-    assert!(app.batch_outcome(ID, 1, 1));
-    assert_eq!(
-        crate::batch_failed_status(&mut app, ID, "busy", false),
-        "submit failed: busy; 1 held message returned to the composer"
-    );
-}
-
-#[test]
-fn a_late_orphan_result_sends_its_unsent_messages_once_the_session_is_attached() {
-    use std::collections::BTreeSet;
-    use std::time::Instant;
-    let mut app = app_with(&[]);
-    add_session(&mut app, "bg", proto::SessionState::Idle);
-    app.attach_started("bg");
-    app.submit("bg".into(), "one".into(), vec![], None);
-    app.submit("bg".into(), "two".into(), vec![], None);
-    assert_eq!(app.attach_answered("bg").len(), 1);
-    app.clear_opening_state();
-    // Reattached on the new connection with nothing held; then the old
-    // batch reports: "one" refused by the daemon, "two" never sent.
-    assert!(app.attach_answered("bg").is_empty());
-    assert!(app.orphan_result(1, Some(0), false).is_some());
-    let attached: BTreeSet<String> = ["bg".to_owned()].into();
-    let none = BTreeSet::new();
-    assert_eq!(
-        app.reopen_held_batches(&attached, &none, Instant::now()),
-        vec![Action::SubmitHeld {
-            session: "bg".into(),
-            batch_id: 2,
-            messages: vec![("one".into(), vec![], None), ("two".into(), vec![], None)],
-        }]
-    );
-}
-
-#[test]
-fn re_held_messages_go_behind_the_batch_in_flight_but_ahead_of_later_ones() {
-    let mut app = app_with(&[]);
-    app.attach_started("bg");
-    app.submit("bg".into(), "one".into(), vec![], None);
-    assert_eq!(app.attach_answered("bg").len(), 1);
-    app.clear_opening_state();
-    // The new connection's batch (a, b) is in flight, "c" typed behind it.
-    app.attach_started("bg");
-    app.submit("bg".into(), "a".into(), vec![], None);
-    app.submit("bg".into(), "b".into(), vec![], None);
-    assert_eq!(app.attach_answered("bg").len(), 1);
-    app.submit("bg".into(), "c".into(), vec![], None);
-    assert!(app.orphan_result(1, Some(0), false).is_some());
-    assert_eq!(held_texts(&app), ["a", "b", "one", "c"]);
-}
-
 /// ADR 0042: the gallery draws, and its `copy` and `insert` buttons run on
 /// the client; a `confirm` one asks first.
 #[test]
@@ -2284,7 +1579,10 @@ fn settings_view_toggles_submit_as_they_change() {
         "{sent:?}"
     );
     // The global host takes no turns.
-    assert!(app.submit(session, "hi".into(), vec![], None).is_empty());
+    assert!(
+        app.submit(session, "hi".into(), vec![], proto::When::Steer)
+            .is_empty()
+    );
     assert!(app.status.contains("takes no turns"), "{}", app.status);
 }
 
@@ -2371,7 +1669,7 @@ fn a_pane_leaves_turns_and_approvals_to_the_chat() {
     assert!(
         !app.on_key(ctrl('c'))
             .iter()
-            .any(|a| matches!(a, Action::Cancel(_)))
+            .any(|a| matches!(a, Action::Daemon(Request::Cancel(_))))
     );
     assert_eq!(app.on_key(ctrl('c')), vec![Action::Quit]);
 }
@@ -2470,7 +1768,7 @@ fn status_records_report_working_and_blocked() {
     let r = records(&app, false, Scope::All);
     assert_eq!(r[0].state, State::Working, "{r:?}");
     let mut app = app_with(&events[..=cut]);
-    let t = app.transcripts.get_mut(ID).unwrap();
+    let t = app.ctl.transcripts.get_mut(ID).unwrap();
     t.pending.insert(
         "c1".into(),
         pdh_client::Approval {
@@ -2526,7 +1824,7 @@ fn panes_choose_and_follow_the_groups_session() {
     // Down, Enter: the other session, announced next.
     side.on_key(key(KeyCode::Down));
     let actions = side.on_key(key(KeyCode::Enter));
-    assert_eq!(actions, vec![Action::Attach("other-session".into())]);
+    assert_eq!(calls(&actions), Vec::<String>::new(), "open already");
     assert_eq!(side.focus, Focus::Sessions);
     assert_eq!(side.to_announce().as_deref(), Some("other-session"));
 
@@ -2582,6 +1880,7 @@ fn the_sidebar_pane_draws_sessions_and_agents_only() {
 #[test]
 fn the_chat_pane_draws_the_transcript_and_takes_turns() {
     let mut app = app_with(&fixture());
+    online(&mut app);
     app.pane = Some(crate::app::Pane::Chat);
     let s = screen(&app, 100, 30);
     assert!(s.contains("› Fix the failing test"), "{s}");
@@ -2595,10 +1894,7 @@ fn the_chat_pane_draws_the_transcript_and_takes_turns() {
         app.on_key(key(KeyCode::Char(c)));
     }
     let actions = app.on_key(key(KeyCode::Enter));
-    assert!(
-        actions.iter().any(|a| matches!(a, Action::Submit { .. })),
-        "{actions:?}"
-    );
+    assert!(calls(&actions)[0].starts_with("submit"), "{actions:?}");
 }
 
 /// The chat reports the session shown, the sidebar the others busy.
@@ -2945,4 +2241,79 @@ fn the_daemon_pane_restarts_on_a_second_r() {
     let screen = format!("{:?}", term.backend().buffer());
     assert!(screen.contains("1.2.3"));
     assert!(screen.contains("3 loaded"));
+}
+
+/// ADR 0045 phase 2: what `pdh_client::app` decides about opening and
+/// sending, as this TUI does it (its own tests cover the rest).
+#[test]
+fn messages_wait_for_their_session_and_come_back_when_it_does_not_open() {
+    let mut app = app_with(&[]);
+    app.images.push(proto::Image {
+        media_type: "image/png".into(),
+        data: "x".into(),
+    });
+    app.answered(Update::Connected);
+    let asked = app.open_live();
+    assert_eq!(calls(&asked), [format!("read {ID}")]);
+    typed(&mut app, "one");
+    typed(&mut app, "two");
+    assert!(app.composer.is_empty() && app.images.is_empty());
+    assert_eq!(app.status, "sending when the session is ready…");
+    // The read is folded; the attach goes on from it.
+    let events = fixture();
+    let next = events.last().unwrap().seq + 1;
+    let conn = app.ctl.conn();
+    let asked = app.answered(Update::Read {
+        conn,
+        session: ID.into(),
+        events: Some(events),
+    });
+    assert_eq!(calls(&asked), [format!("attach {ID} {next}")]);
+    assert!(!app.transcript().unwrap().turns.is_empty());
+    assert!(!app.log_events().is_empty());
+    let failing = |app: &mut App| {
+        app.answered(Update::Attached {
+            conn,
+            session: ID.into(),
+            result: Err("boom".into()),
+        })
+    };
+    app.composer = crate::input::TextInput::new("draft");
+    failing(&mut app);
+    assert_eq!(app.composer.text(), "one\n\ntwo\n\ndraft");
+    assert_eq!(app.images.len(), 1, "with the image of the first");
+    assert!(app.status.contains("boom"), "{}", app.status);
+
+    // Open: one at a time, in order.
+    let mut app = app_with(&[]);
+    online(&mut app);
+    let first = typed(&mut app, "one");
+    assert_eq!(calls(&first), [format!("submit {ID} one Steer")]);
+    assert!(calls(&typed(&mut app, "two")).is_empty());
+    let next = delivered(&mut app, &first);
+    assert_eq!(calls(&next), [format!("submit {ID} two Steer")]);
+}
+
+#[test]
+fn opening_a_session_shows_until_it_is_open() {
+    let mut app = app_with(&[]);
+    online(&mut app);
+    second_session(&mut app, "other-session", "Other");
+    app.tab = Tab::Plugins;
+    let actions = app.open("other-session");
+    assert_eq!(app.status, "opening the session…");
+    assert_eq!(calls(&actions), ["read other-session"]);
+    assert!(actions.contains(&Action::RefreshPlugins("other-session".into())));
+    let conn = app.ctl.conn();
+    app.answered(Update::Read {
+        conn,
+        session: "other-session".into(),
+        events: None,
+    });
+    app.answered(Update::Attached {
+        conn,
+        session: "other-session".into(),
+        result: Ok(()),
+    });
+    assert!(app.status.is_empty(), "{}", app.status);
 }

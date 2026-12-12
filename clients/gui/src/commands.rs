@@ -4,7 +4,7 @@
 //! effects are carried out here.
 
 use gpui::{AnyElement, ClipboardItem, Context, SharedString, div, prelude::*, px};
-use pdh_client::app::{self, Effect, Intent, Now, Request, Shell};
+use pdh_client::app::{self, Controller, Effect, Intent, Now, Shell};
 use pdh_client::pdh_protocol as proto;
 
 use crate::bridge::Cmd;
@@ -188,7 +188,7 @@ impl Root {
         let Some(session) = self.current.clone() else {
             return;
         };
-        let context = self.ctl.command_context(&session, self.transcript());
+        let context = self.ctl.command_context(&session);
         self.status = format!("/{name}");
         self.send(Cmd::RunCommand {
             session,
@@ -198,74 +198,63 @@ impl Root {
         });
     }
 
-    /// The user did something `pdh_client::app` decides on.
-    pub(crate) fn intent(&mut self, intent: Intent, cx: &mut Context<Self>) {
+    /// Hands `pdh_client::app` (ADR 0045) what it needs to know, and does
+    /// what it decides.
+    pub(crate) fn decide(
+        &mut self,
+        f: impl FnOnce(&mut Controller, &Now<'_>) -> Vec<Effect>,
+        cx: &mut Context<Self>,
+    ) {
         let composer = self.composer.read(cx).text().to_owned();
-        let running = self.running();
-        let effects = self.ctl.intent(
-            intent,
+        let effects = f(
+            &mut self.ctl,
             &Now {
                 current: self.current.as_deref(),
                 sessions: &self.sessions,
-                running,
                 composer: &composer,
+                at: std::time::Instant::now(),
             },
         );
-        self.carry_out(effects, cx);
-    }
-
-    /// The daemon answered something `pdh_client::app` decides on.
-    pub(crate) fn answered(&mut self, update: app::Update, cx: &mut Context<Self>) {
-        let composer = self.composer.read(cx).text().to_owned();
-        let running = self.running();
-        let effects = self.ctl.update(
-            update,
-            &Now {
-                current: self.current.as_deref(),
-                sessions: &self.sessions,
-                running,
-                composer: &composer,
-            },
-        );
-        self.carry_out(effects, cx);
-    }
-
-    fn carry_out(&mut self, effects: Vec<Effect>, cx: &mut Context<Self>) {
         for effect in effects {
             match effect {
-                Effect::Daemon(request) => self.request(request),
-                Effect::Shell(shell) => self.shell(shell, cx),
+                Effect::Daemon(request) => self.send(Cmd::Daemon(request)),
+                // Only these show: the session-list poll mostly asks for
+                // nothing, and must not lay the chat out again.
+                Effect::Shell(shell) => {
+                    self.shell(shell, cx);
+                    cx.notify();
+                }
             }
         }
-        cx.notify();
     }
 
-    fn request(&mut self, request: Request) {
-        self.send(match request {
-            Request::Create(new) => Cmd::Create {
-                profile: new.profile,
-                workspace: new.workspace,
-                agent: new.agent,
-                title: new.title,
-                patches: Vec::new(),
-                codemax: new.codemax,
-                code_mode: new.code_mode,
-            },
-            Request::Fork { session, turn } => Cmd::Fork { session, turn },
-            Request::Rename { session, title } => Cmd::Rename { session, title },
-            Request::SetAgent { session, name } => Cmd::SetAgent { session, name },
-            Request::SetModel {
-                session,
-                provider,
-                model,
-            } => Cmd::SetModel {
-                session,
-                provider,
-                model,
-            },
-            Request::Cancel(session) => Cmd::Cancel(session),
-            Request::Change(change) => Cmd::Change(change),
-        });
+    /// The user did something.
+    pub(crate) fn intent(&mut self, intent: Intent, cx: &mut Context<Self>) {
+        self.decide(|ctl, now| ctl.intent(intent, now), cx);
+    }
+
+    /// The daemon answered something.
+    pub(crate) fn answered(&mut self, update: app::Update, cx: &mut Context<Self>) {
+        // A read is folded here, where the snapshots and the scroll are.
+        if let app::Update::Read {
+            session,
+            events: Some(events),
+            ..
+        } = &update
+        {
+            self.fold(session, events);
+        }
+        let created = match &update {
+            app::Update::Created(id) => Some(id.clone()),
+            _ => None,
+        };
+        self.decide(|ctl, now| ctl.update(update, now), cx);
+        // What was typed before there was a session.
+        if let Some(id) = created
+            && let Some((text, images)) = self.held.take()
+        {
+            self.deliver(id, text, images, proto::When::Steer, cx);
+        }
     }
 
     fn shell(&mut self, shell: Shell, cx: &mut Context<Self>) {
@@ -294,6 +283,18 @@ impl Root {
                 }
             }
             Shell::SetComposer(text) => self.composer.update(cx, |c, cx| c.set_text(&text, cx)),
+            Shell::GiveBack { text, mut images } => {
+                let typed = self.composer.read(cx).text().trim().to_owned();
+                let all: Vec<String> = [text, typed]
+                    .into_iter()
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                self.composer
+                    .update(cx, |c, cx| c.set_text(&all.join("\n\n"), cx));
+                images.append(&mut self.images);
+                self.images = images;
+            }
+            Shell::Settled { session, opened } => self.settled(&session, opened),
             Shell::Status(s) => self.status = s,
             Shell::Note(note) => self.note = Some(note),
             Shell::Copy(text) => {

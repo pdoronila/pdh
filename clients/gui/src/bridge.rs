@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pdh_client::app;
+use pdh_client::app::{self, Request};
 use pdh_client::pdh_protocol::{self as proto, Event, Notice};
 use pdh_client::{Client, ClientError, Endpoint};
 use serde_json::Value;
@@ -27,20 +27,8 @@ pub enum Cmd {
     RemoveWorkspace {
         path: PathBuf,
     },
-    /// Attach from `from_seq`; `profile` grants the env a stopped session
-    /// needs to resume.
-    Attach {
-        session: String,
-        profile: Option<PathBuf>,
-        from_seq: u64,
-    },
-    Submit {
-        session: String,
-        text: String,
-        images: Vec<proto::Image>,
-        /// While a turn runs: steer into it or queue (ADR 0021).
-        when: Option<proto::When>,
-    },
+    /// A request `pdh_client::app` made (ADR 0045).
+    Daemon(Request),
     /// The Settings page (ADR 0024).
     SettingsGet,
     /// A key for the keychain (its Debug never shows the value).
@@ -112,7 +100,6 @@ pub enum Cmd {
         /// With `approved: false`: deny and stop the calling script.
         stop: bool,
     },
-    Cancel(String),
     UiCommand {
         session: String,
         plugin: String,
@@ -131,18 +118,6 @@ pub enum Cmd {
         plugin: String,
         view: String,
     },
-    Create {
-        profile: PathBuf,
-        workspace: PathBuf,
-        agent: Option<String>,
-        title: Option<String>,
-        /// Profile patches, applied in this order.
-        patches: Vec<PathBuf>,
-        /// Codemax (ADR 0025); `None` takes Settings' default.
-        codemax: Option<bool>,
-        /// Code mode (ADR 0030); `None` takes Settings' default.
-        code_mode: Option<bool>,
-    },
     /// Stop the session and remove it (and its subagents) from disk.
     Delete(String),
     /// Archive a session (ADR 0036): it leaves the list, stays on disk.
@@ -155,14 +130,6 @@ pub enum Cmd {
     },
     /// An archived session's events, folded, to read without resuming it.
     ReadArchived(String),
-    /// A session's compact log, folded before it is attached (or read
-    /// ahead in the background): the chat draws without waiting for the
-    /// attach's replay.
-    Peek(String),
-    Rename {
-        session: String,
-        title: String,
-    },
     ListProfiles {
         workspace: Option<PathBuf>,
     },
@@ -171,21 +138,6 @@ pub enum Cmd {
     },
     ListModels {
         session: String,
-    },
-    SetAgent {
-        session: String,
-        name: String,
-    },
-    /// A change of settings, or a mode-then-send (ADR 0045).
-    Change(app::Change),
-    SetModel {
-        session: String,
-        provider: String,
-        model: Option<String>,
-    },
-    Fork {
-        session: String,
-        turn: u64,
     },
     ListCommands {
         session: String,
@@ -244,7 +196,6 @@ pub enum Update {
     Disconnected(String),
     Sessions(Vec<proto::SessionInfo>),
     Event(String, Box<Event>),
-    Created(String),
     /// `session.archived` answered (for the query it was asked with).
     Archived {
         query: String,
@@ -254,16 +205,6 @@ pub enum Update {
     ArchivedEvents {
         session: String,
         events: Vec<Event>,
-    },
-    /// A [`Cmd::Peek`]'s answer: the session's compact log so far.
-    Peeked {
-        session: String,
-        events: Vec<Event>,
-    },
-    /// A [`Cmd::Peek`] failed (no banner: the attach that follows shows
-    /// what is wrong).
-    PeekFailed {
-        session: String,
     },
     /// `session.unarchive` succeeded: the session is listed again.
     Unarchived(String),
@@ -296,15 +237,10 @@ pub enum Update {
     Agents(Vec<proto::AgentInfo>),
     /// `provider/model` ids.
     Models(Vec<String>),
-    /// A fork was created (its id).
-    Forked(String),
     Commands {
         session: String,
         list: Vec<proto::CommandInfo>,
     },
-    /// What a command asks the client to do (`{submit}`, `{insert}`,
-    /// `{note}` or `{action}`).
-    CommandResult(serde_json::Value),
     Completions {
         query: String,
         list: Vec<proto::Completion>,
@@ -331,14 +267,6 @@ pub enum Update {
     TerminalNotRunning {
         session: String,
     },
-    /// `session.attach` failed: the window forgets it (so a click retries)
-    /// and shows `reason`.
-    AttachFailed {
-        session: String,
-        reason: String,
-    },
-    /// `session.attach` answered for `session`.
-    Attached(String),
     /// The daemon asks for a view drawn and captured (`ui.capture`).
     Capture {
         request_id: String,
@@ -373,6 +301,8 @@ async fn run(
     // Set while Restart stops the daemon: reconnecting then would start a
     // new daemon while the old one still closes its sessions.
     let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Counted as the controller counts them: one per `Connected`.
+    let mut conn = 0;
     loop {
         while stopping.load(std::sync::atomic::Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -386,6 +316,7 @@ async fn run(
             }
         };
         let client = Arc::new(client);
+        conn += 1;
         let _ = up.send(Update::Connected(client.info.daemon_version.clone()));
         // Previews may ask this window to draw and capture views (ADR 0042).
         {
@@ -525,20 +456,19 @@ async fn run(
                         });
                         continue;
                     }
-                    // Settings changes finish before later commands start:
-                    // approving a plan is "mode, then send the plan".
+                    // Settings changes finish before later commands start.
                     // Keystrokes must reach the shell in the order typed.
-                    if matches!(
-                        cmd,
-                        Cmd::Change(app::Change::Configure { .. } | app::Change::ModeSubmit { .. })
-                            | Cmd::TerminalInput { .. }
-                    ) {
-                        perform(&client, cmd, &up).await;
+                    let in_order = match &cmd {
+                        Cmd::Daemon(request) => request.in_order(),
+                        cmd => matches!(cmd, Cmd::TerminalInput { .. }),
+                    };
+                    if in_order {
+                        perform(&client, conn, cmd, &up).await;
                         continue;
                     }
                     let client = Arc::clone(&client);
                     let up = up.clone();
-                    tokio::spawn(async move { perform(&client, cmd, &up).await });
+                    tokio::spawn(async move { perform(&client, conn, cmd, &up).await });
                 }
             }
         }
@@ -588,7 +518,8 @@ async fn refresh_workspaces(client: &Client, up: &mpsc::UnboundedSender<Update>)
     }
 }
 
-async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) {
+/// Carries out `cmd` on connection `conn` ([`app::Controller::conn`]).
+async fn perform(client: &Client, conn: u64, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) {
     let status = |s: String| {
         let _ = up.send(Update::Status(s));
     };
@@ -598,50 +529,19 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
         let _ = up.send(Update::Note(s));
     };
     match cmd {
-        Cmd::Attach {
-            session,
-            profile,
-            from_seq,
-        } => {
-            let env = profile
-                .as_deref()
-                .map(pdh_client::granted_env)
-                .unwrap_or_default();
-            if let Err(e) = client
-                .call(proto::SessionAttach {
-                    session_id: session.clone(),
-                    topics: Vec::new(),
-                    from_seq: Some(from_seq),
-                    compact: true,
-                    env,
-                })
-                .await
-            {
-                // The window forgets the attach (a click retries it) and
-                // shows why.
-                let _ = up.send(Update::AttachFailed {
-                    session,
-                    reason: reason(&e),
-                });
-                return;
+        Cmd::Daemon(request) => {
+            for update in request.run(client, conn).await {
+                let made = matches!(update, app::Update::Created(_) | app::Update::Forked(_));
+                // In the sidebar before it is shown, not on the next poll.
+                if made && let Ok(list) = client.call(proto::SessionList {}).await {
+                    let _ = up.send(Update::Sessions(list));
+                }
+                let _ = up.send(Update::App(update));
+                if made {
+                    // The daemon may have added its folder as a workspace.
+                    refresh_workspaces(client, up).await;
+                }
             }
-            let _ = up.send(Update::Attached(session.clone()));
-            // Its settings as they are now: a replay from a later seq would
-            // miss the event that set them (the chips would read defaults).
-            if let Ok(settings) = client
-                .call(proto::SessionSettings {
-                    session_id: session.clone(),
-                })
-                .await
-            {
-                let _ = up.send(Update::App(app::Update::Settings {
-                    session: session.clone(),
-                    settings,
-                }));
-            }
-            // Which tabs are still alive: the replay may hold tabs of a
-            // daemon that has since restarted.
-            terminal_list(client, session, up).await;
         }
         Cmd::TerminalList { session } => terminal_list(client, session, up).await,
         Cmd::TerminalOpen {
@@ -681,24 +581,6 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 terminal_failed(up, session, "closing the terminal", &e);
             }
         }
-        Cmd::Submit {
-            session,
-            text,
-            images,
-            when,
-        } => {
-            if let Err(e) = client
-                .call(proto::TurnSubmit {
-                    session_id: session,
-                    text,
-                    images,
-                    when,
-                })
-                .await
-            {
-                note(format!("Your message was not sent: {}", reason(&e)));
-            }
-        }
         Cmd::Unqueue { session, id, send } => {
             if let Err(e) = client
                 .call(proto::TurnUnqueue {
@@ -727,16 +609,6 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 .await
             {
                 status(format!("approval failed: {e}"));
-            }
-        }
-        Cmd::Cancel(session) => {
-            if let Err(e) = client
-                .call(proto::TurnCancel {
-                    session_id: session,
-                })
-                .await
-            {
-                status(format!("stop failed: {e}"));
             }
         }
         Cmd::UiResync {
@@ -919,42 +791,6 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
             }
             Err(e) => note(format!("No fresh main session: {}", reason(&e))),
         },
-        Cmd::Create {
-            profile,
-            workspace,
-            agent,
-            title,
-            patches,
-            codemax,
-            code_mode,
-        } => {
-            let env = pdh_client::granted_env(&profile);
-            match client
-                .call(proto::SessionCreate {
-                    profile,
-                    workspace,
-                    env,
-                    title,
-                    patches,
-                    safe: false,
-                    agent,
-                    codemax,
-                    code_mode,
-                })
-                .await
-            {
-                Ok(c) => {
-                    // Show it in the sidebar now, not on the next poll.
-                    if let Ok(list) = client.call(proto::SessionList {}).await {
-                        let _ = up.send(Update::Sessions(list));
-                    }
-                    let _ = up.send(Update::Created(c.session_id));
-                    // The daemon may have added its folder as a workspace.
-                    refresh_workspaces(client, up).await;
-                }
-                Err(e) => status(format!("could not start the session: {e}")),
-            }
-        }
         Cmd::Delete(session) => {
             match client
                 .call(proto::SessionDelete {
@@ -1029,43 +865,6 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
             }
             Err(e) => note(format!("Could not read the session: {e}")),
         },
-        Cmd::Peek(session) => match client
-            .call(proto::LogRead {
-                session_id: session.clone(),
-                from_seq: 0,
-                limit: None,
-                topics: Vec::new(),
-                compact: true,
-            })
-            .await
-        {
-            Ok(page) => {
-                let _ = up.send(Update::Peeked {
-                    session,
-                    events: page.events,
-                });
-            }
-            Err(_) => {
-                let _ = up.send(Update::PeekFailed { session });
-            }
-        },
-        Cmd::Rename { session, title } => {
-            match client
-                .call(proto::SessionRename {
-                    session_id: session,
-                    title,
-                })
-                .await
-            {
-                Ok(true) => {
-                    if let Ok(list) = client.call(proto::SessionList {}).await {
-                        let _ = up.send(Update::Sessions(list));
-                    }
-                }
-                Ok(false) => status("rename failed: no such session".into()),
-                Err(e) => status(format!("rename failed: {e}")),
-            }
-        }
         Cmd::ListWorkspaces => refresh_workspaces(client, up).await,
         Cmd::AddWorkspace { path, name } => {
             match client.call(proto::WorkspaceAdd { path, name }).await {
@@ -1131,53 +930,6 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 Err(e) => status(format!("listing models failed: {e}")),
             }
         }
-        Cmd::Change(change) => {
-            for update in change.run(client).await {
-                let _ = up.send(Update::App(update));
-            }
-        }
-        Cmd::SetAgent { session, name } => {
-            if let Err(e) = client
-                .call(proto::SessionAgent {
-                    session_id: session,
-                    name,
-                })
-                .await
-            {
-                status(format!("switching agent failed: {e}"));
-            }
-        }
-        Cmd::Fork { session, turn } => {
-            let profile = client
-                .call(proto::SessionList {})
-                .await
-                .ok()
-                .and_then(|l| l.into_iter().find(|s| s.session_id == session))
-                .and_then(|s| s.profile);
-            let env = profile
-                .as_deref()
-                .map(pdh_client::granted_env)
-                .unwrap_or_default();
-            match client
-                .call(proto::SessionFork {
-                    session_id: session,
-                    turn,
-                    env,
-                })
-                .await
-            {
-                Ok(c) => {
-                    // Show it in the sidebar now, not on the next poll.
-                    if let Ok(list) = client.call(proto::SessionList {}).await {
-                        let _ = up.send(Update::Sessions(list));
-                    }
-                    let _ = up.send(Update::Forked(c.session_id));
-                }
-                Err(e) => {
-                    let _ = up.send(Update::App(app::Update::ForkFailed(reason(&e))));
-                }
-            }
-        }
         Cmd::ListCommands { session } => {
             match client
                 .call(proto::CommandList {
@@ -1213,7 +965,7 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 .await
             {
                 Ok(result) => {
-                    let _ = up.send(Update::CommandResult(result));
+                    let _ = up.send(Update::App(app::Update::CommandResult(result)));
                 }
                 Err(e) => note(format!("/{name} failed: {}", reason(&e))),
             }
@@ -1232,22 +984,6 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 .await
             {
                 let _ = up.send(Update::Completions { query, list });
-            }
-        }
-        Cmd::SetModel {
-            session,
-            provider,
-            model,
-        } => {
-            if let Err(e) = client
-                .call(proto::SessionModel {
-                    session_id: session,
-                    provider,
-                    model,
-                })
-                .await
-            {
-                status(format!("switching model failed: {e}"));
             }
         }
     }

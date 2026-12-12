@@ -6,7 +6,7 @@
 //! [`crate::panels`], [`crate::dialog`]); session logic comes from
 //! `pdh_client` so the TUI behaves the same.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -20,7 +20,7 @@ use gpui::{
 use pdh_client::pdh_protocol::{self as proto};
 
 use crate::chat::{ChatPane, Tick};
-use pdh_client::app::{self, Controller, Intent};
+use pdh_client::app::{self, Controller, Intent, Request, Scope};
 use pdh_client::sessions;
 use pdh_client::view_model::Action;
 use pdh_client::{Endpoint, Transcript, attach};
@@ -344,26 +344,6 @@ pub struct Root {
     cmds: mpsc::UnboundedSender<Cmd>,
     /// Nested (subagents under parents), newest first otherwise.
     pub(crate) sessions: Vec<proto::SessionInfo>,
-    pub(crate) transcripts: HashMap<String, Transcript>,
-    pub(crate) attached: HashSet<String>,
-    /// Sessions whose `session.attach` failed: the session-list poll leaves
-    /// them alone (no retry every 1.5 s); a click on one, or a reconnect,
-    /// tries again.
-    pub(crate) attach_failures: HashSet<String>,
-    /// Sessions being read (`Cmd::Peek`) before their attach, with the
-    /// profile the attach then grants.
-    peeking: HashMap<String, Option<PathBuf>>,
-    /// Sessions whose `Cmd::Attach` is sent and not yet answered.
-    attaching: HashSet<String>,
-    /// Recent sessions to read ahead (never attached) once the current
-    /// one's attach answered, one at a time; `prefetching` is in flight.
-    prefetch: std::collections::VecDeque<String>,
-    prefetching: Option<String>,
-    /// The read-ahead was queued (once per connection).
-    prefetch_queued: bool,
-    /// Messages sent while their session was still opening: (session,
-    /// text, images), sent in order once its attach answers.
-    held_attach: Vec<(String, String, Vec<proto::Image>)>,
     /// Each session's events as received (peeks, snapshots, then live),
     /// for the transcript snapshots; dropped above [`snapshot::CAP`].
     stores: HashMap<String, snapshot::Store>,
@@ -414,7 +394,7 @@ pub struct Root {
     pub(crate) history_pos: Option<usize>,
     draft: String,
     /// Text and images typed before a session existed, sent once it does.
-    held: Option<(String, Vec<proto::Image>)>,
+    pub(crate) held: Option<(String, Vec<proto::Image>)>,
     pub(crate) dialog: Option<NewSession>,
     /// The remembered workspaces (ADR 0039).
     pub(crate) workspaces: Vec<proto::WorkspaceInfo>,
@@ -629,15 +609,6 @@ impl Root {
             home,
             cmds,
             sessions: Vec::new(),
-            transcripts: HashMap::new(),
-            attached: HashSet::new(),
-            attach_failures: HashSet::new(),
-            peeking: HashMap::new(),
-            attaching: HashSet::new(),
-            prefetch: Default::default(),
-            prefetching: None,
-            prefetch_queued: false,
-            held_attach: Vec::new(),
             stores: HashMap::new(),
             store_lru: Vec::new(),
             viewed: Vec::new(),
@@ -657,7 +628,11 @@ impl Root {
             captures: std::collections::VecDeque::new(),
             capturing: false,
             view_local: Default::default(),
-            ctl: Controller::new("pdh-gui"),
+            ctl: {
+                let mut ctl = Controller::new("pdh-gui");
+                ctl.set_read_ahead(PREFETCH);
+                ctl
+            },
             unread: HashMap::new(),
             ui,
             composer,
@@ -731,7 +706,7 @@ impl Root {
     }
 
     pub(crate) fn transcript(&self) -> Option<&Transcript> {
-        self.transcripts.get(self.current.as_deref()?)
+        self.ctl.transcripts.get(self.current.as_deref()?)
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -743,7 +718,7 @@ impl Root {
     /// most every [`crate::activity::CHAT_ANIM`]; the rest repaints through
     /// `tick`, which leaves the cached chat alone.
     fn animate(&mut self, cx: &mut Context<Self>) {
-        let busy = self.transcripts.values().any(Transcript::running)
+        let busy = self.ctl.transcripts.values().any(Transcript::running)
             || self
                 .sessions
                 .iter()
@@ -1031,7 +1006,7 @@ impl Root {
         if !stale {
             return;
         }
-        self.transcripts.remove(id);
+        self.ctl.transcripts.remove(id);
         self.stores.remove(id);
         snapshot::remove(&self.home, id);
         if listed.is_none() {
@@ -1040,7 +1015,9 @@ impl Root {
             }
         } else {
             // Nothing to read first: attach from the start.
-            self.transcripts.insert(id.to_owned(), Transcript::new());
+            self.ctl
+                .transcripts
+                .insert(id.to_owned(), Transcript::new());
         }
     }
 
@@ -1078,6 +1055,7 @@ impl Root {
     pub fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
         match update {
             Update::Connected(version) => {
+                self.answered(app::Update::Connected, cx);
                 self.connected = true;
                 self.status = format!("connected to daemon {version}");
                 // The global views come from the daemon's host (ADR 0038),
@@ -1111,13 +1089,7 @@ impl Root {
             Update::Spend(answer) => self.spend = Some(answer),
             Update::Disconnected(why) => {
                 self.connected = false;
-                self.attached.clear();
-                self.attach_failures.clear();
-                self.peeking.clear();
-                self.attaching.clear();
-                self.prefetch.clear();
-                self.prefetching = None;
-                self.prefetch_queued = false;
+                self.answered(app::Update::Disconnected, cx);
                 self.global.attached = false;
                 self.global.attaching = false;
                 self.latency = None;
@@ -1145,14 +1117,21 @@ impl Root {
                     });
                     self.ensure_terminal();
                 }
-                self.attach_live();
+                let skip = self.archive.reading.clone();
+                self.decide(
+                    |ctl, now| {
+                        let scope = Scope {
+                            all: true,
+                            skip: skip.as_deref(),
+                        };
+                        ctl.open_live(scope, now)
+                    },
+                    cx,
+                );
                 // No attach of the current session to wait for (none, or
                 // archived, or failed before): the global host now.
                 if self.global_pending
-                    && !self
-                        .current
-                        .as_ref()
-                        .is_some_and(|c| self.attached.contains(c))
+                    && !self.current.as_ref().is_some_and(|c| self.ctl.opening(c))
                 {
                     self.send_pending_global();
                 }
@@ -1160,8 +1139,6 @@ impl Root {
             Update::Event(session, event) => self.on_event(session, &event, cx),
             Update::Archived { query, list } => self.archived_listed(query, list, cx),
             Update::ArchivedEvents { session, events } => self.show_archived(session, events, cx),
-            Update::Peeked { session, events } => self.peeked(session, Some(events)),
-            Update::PeekFailed { session } => self.peeked(session, None),
             Update::Unarchived(id) => self.unarchived(id, cx),
             Update::SettingsPage(page) => {
                 let cm = &page["codemax"];
@@ -1199,15 +1176,6 @@ impl Root {
             }
             Update::GlobalFailed(error) => self.global_not_found(error),
             Update::GlobalAttached { session, result } => self.global_attached(session, result),
-            Update::Created(id) => {
-                self.status = "session started".into();
-                // Brand new: nothing to read before attaching it.
-                self.transcripts.entry(id.clone()).or_default();
-                self.switch_to(&id, cx);
-                if let Some((text, images)) = self.held.take() {
-                    self.submit_now(id, text, images, None, cx);
-                }
-            }
             Update::Status(s) => self.status = s,
             Update::Note(note) => self.note = Some(note),
             Update::App(update) => self.answered(update, cx),
@@ -1250,128 +1218,34 @@ impl Root {
                 self.completions = list;
                 self.completion_query = Some(query);
             }
-            Update::CommandResult(result) => self.answered(app::Update::CommandResult(result), cx),
-            Update::AttachFailed { session, reason } => {
-                self.attach_answered(&session);
-                self.attach_failed(&session, reason);
-                // Back in the composer, to send once it opens; held for
-                // a session not on screen, they go with its next attach.
-                if self.current.as_deref() == Some(session.as_str()) {
-                    let held = self.take_held(&session);
-                    if !held.is_empty() {
-                        let mut texts: Vec<String> = Vec::new();
-                        for (text, images) in held {
-                            if !text.is_empty() {
-                                texts.push(text);
-                            }
-                            self.images.extend(images);
-                        }
-                        let draft = self.composer.read(cx).text().trim().to_owned();
-                        if !draft.is_empty() {
-                            texts.push(draft);
-                        }
-                        let text = texts.join("\n\n");
-                        self.composer.update(cx, |c, cx| c.set_text(&text, cx));
-                    }
-                }
-            }
-            Update::Attached(session) => {
-                self.attach_answered(&session);
-                let held = self.take_held(&session);
-                if !held.is_empty() {
-                    self.status = "sent".into();
-                }
-                for (text, images) in held {
-                    self.submit_now(session.clone(), text, images, None, cx);
-                }
-            }
             u @ (Update::TerminalTabs { .. }
             | Update::TerminalOpened { .. }
             | Update::TerminalError { .. }
             | Update::TerminalNotRunning { .. }) => self.terminal_update(u),
-            Update::Forked(id) => {
-                self.status = "forked".into();
-                self.switch_to(&id, cx);
-                self.answered(app::Update::Forked(id), cx);
-            }
         }
     }
 
-    /// Attaches the current session, its subagents, and every live session
-    /// (for notifications), each from where its transcript left off.
-    fn attach_live(&mut self) {
-        // Cached rows (a cold start's sidebar) are never attached.
-        if !self.live_list {
-            return;
+    /// `session` is open, or could not be opened.
+    pub(crate) fn settled(&mut self, session: &str, opened: bool) {
+        if self.current.as_deref() == Some(session) {
+            crate::boot::mark(crate::boot::Mark::AttachReply);
+            self.send_pending_global();
         }
-        let wanted: Vec<(String, Option<PathBuf>)> = self
-            .sessions
-            .iter()
-            .filter(|s| {
-                s.state != proto::SessionState::Stopped
-                    || self.current.as_deref() == Some(&s.session_id)
-            })
-            .filter(|s| !self.attach_failures.contains(&s.session_id))
-            .map(|s| (s.session_id.clone(), s.profile.clone()))
-            .collect();
-        for (id, profile) in wanted {
-            self.attach(&id, profile);
-        }
-    }
-
-    fn attach(&mut self, id: &str, profile: Option<PathBuf>) {
-        // An archived session is read, not attached (ADR 0036).
-        if self.archive.reading.as_deref() == Some(id) {
-            return;
-        }
-        if !self.attached.insert(id.to_owned()) {
-            return;
-        }
-        // Nothing to show yet: read the log first, so the chat draws before
-        // the attach's replay; the attach then goes on from its end.
-        if !self.transcripts.contains_key(id) {
-            if self.prefetching.as_deref() != Some(id) {
-                self.send(Cmd::Peek(id.to_owned()));
-            }
-            self.peeking.insert(id.to_owned(), profile);
-            return;
-        }
-        self.send_attach(id, profile);
-    }
-
-    fn send_attach(&mut self, id: &str, profile: Option<PathBuf>) {
-        let from_seq = self.transcripts.get(id).map_or(0, Transcript::next_seq);
-        self.attaching.insert(id.to_owned());
-        self.send(Cmd::Attach {
-            session: id.to_owned(),
-            profile,
-            from_seq,
-        });
-    }
-
-    /// A `Cmd::Peek` answered: `events` folded (`None`: it failed), then
-    /// the attach it stood in for, unless it was only a read-ahead.
-    fn peeked(&mut self, session: String, events: Option<Vec<proto::Event>>) {
-        if let Some(events) = events {
-            self.fold(&session, &events);
-        }
-        if self.prefetching.as_deref() == Some(session.as_str()) {
-            self.prefetching = None;
-        }
-        if let Some(profile) = self.peeking.remove(&session) {
-            self.send_attach(&session, profile);
-        }
-        if self.prefetching.is_none() {
-            self.next_prefetch();
+        if opened {
+            // Which tabs are still alive: the replay may hold tabs of a
+            // daemon that has since restarted.
+            self.send(Cmd::TerminalList {
+                session: session.to_owned(),
+            });
         }
     }
 
     /// Folds a session's log (a peek, an archived read) into its
     /// transcript; events it already has are skipped.
     pub(crate) fn fold(&mut self, session: &str, events: &[proto::Event]) {
-        let t = self.transcripts.entry(session.to_owned()).or_default();
+        self.ctl.transcripts.entry(session.to_owned()).or_default();
         for e in events {
-            t.apply(e);
+            self.ctl.event(session, e);
         }
         let store = self.stores.entry(session.to_owned()).or_default();
         if !store.extend(events) {
@@ -1386,88 +1260,11 @@ impl Root {
         }
     }
 
-    /// The current session is still opening: a message waits for it.
-    fn opening(&self, session: &str) -> bool {
-        self.peeking.contains_key(session) || self.attaching.contains(session)
-    }
-
-    /// The messages held for `session`'s attach, oldest first.
-    fn take_held(&mut self, session: &str) -> Vec<(String, Vec<proto::Image>)> {
-        let (mine, rest) = std::mem::take(&mut self.held_attach)
-            .into_iter()
-            .partition(|(s, _, _)| s == session);
-        self.held_attach = rest;
-        mine.into_iter()
-            .map(|(_, text, images)| (text, images))
-            .collect()
-    }
-
-    /// Up to [`PREFETCH`] recent top-level sessions to read ahead (never
-    /// attached), once per connection, after the current one opened.
-    fn queue_prefetch(&mut self) {
-        if self.prefetch_queued || !self.live_list {
-            return;
-        }
-        self.prefetch_queued = true;
-        let mut roots: Vec<&proto::SessionInfo> = self
-            .sessions
-            .iter()
-            .filter(|s| s.parent.is_none())
-            .filter(|s| !matches!(s.role.as_deref(), Some("main" | "global" | "main-previous")))
-            .filter(|s| self.current.as_deref() != Some(s.session_id.as_str()))
-            .filter(|s| self.archive.reading.as_deref() != Some(s.session_id.as_str()))
-            .filter(|s| !self.transcripts.contains_key(&s.session_id))
-            .collect();
-        roots.sort_by(|a, b| b.updated.cmp(&a.updated));
-        self.prefetch = roots
-            .into_iter()
-            .take(PREFETCH)
-            .map(|s| s.session_id.clone())
-            .collect();
-        self.next_prefetch();
-    }
-
-    /// Sends the next read-ahead still worth reading.
-    fn next_prefetch(&mut self) {
-        while self.prefetching.is_none() {
-            let Some(id) = self.prefetch.pop_front() else {
-                return;
-            };
-            if self.transcripts.contains_key(&id) || self.attached.contains(&id) {
-                continue;
-            }
-            self.send(Cmd::Peek(id.clone()));
-            self.prefetching = Some(id);
-        }
-    }
-
-    /// `session.attach` answered (either way) for `session`.
-    fn attach_answered(&mut self, session: &str) {
-        self.attaching.remove(session);
-        if self.current.as_deref() == Some(session) {
-            crate::boot::mark(crate::boot::Mark::AttachReply);
-            self.send_pending_global();
-            self.queue_prefetch();
-        }
-    }
-
     /// Sends the `Cmd::FindGlobal` held back on connecting, once.
     fn send_pending_global(&mut self) {
         if std::mem::take(&mut self.global_pending) {
             self.send(Cmd::FindGlobal);
         }
-    }
-
-    /// `session.attach` failed: forgotten and set aside, so the poll doesn't
-    /// retry it but the next click (or a reconnect) does, and the reason
-    /// shown where it is seen.
-    fn attach_failed(&mut self, session: &str, reason: String) {
-        self.attached.remove(session);
-        self.peeking.remove(session);
-        self.attach_failures.insert(session.to_owned());
-        let note = format!("Couldn't open the session: {reason}");
-        self.status = note.lines().next().unwrap_or_default().to_owned();
-        self.note = Some(note);
     }
 
     fn on_event(&mut self, session: String, event: &proto::Event, cx: &mut Context<Self>) {
@@ -1483,17 +1280,15 @@ impl Root {
             }
             return;
         }
-        let t = self.transcripts.entry(session.clone()).or_default();
-        let applied = t.apply(event);
-        let stale = t.take_stale_views();
-        for (plugin, view) in stale {
+        let folded = self.ctl.event(&session, event);
+        for (plugin, view) in folded.stale {
             self.send(Cmd::UiResync {
                 session: session.clone(),
                 plugin,
                 view,
             });
         }
-        if !applied {
+        if !folded.new {
             return;
         }
         match self.stores.get_mut(&session) {
@@ -1515,7 +1310,6 @@ impl Root {
             None => {}
         }
         self.terminal_event(&session, event);
-        self.ctl.event(&session, event);
         let current = self.current.as_deref() == Some(session.as_str());
         if current {
             crate::boot::mark(crate::boot::Mark::ChatPopulated);
@@ -1559,7 +1353,7 @@ impl Root {
         if self.archive.reading.as_deref().is_some_and(|r| r != id) {
             // Leaving an archived session: it was only read.
             if let Some(read) = self.archive.reading.take() {
-                self.transcripts.remove(&read);
+                self.ctl.transcripts.remove(&read);
             }
         }
         self.archive.open = false;
@@ -1577,10 +1371,10 @@ impl Root {
         self.follow = true;
         self.scroll.scroll_to_bottom();
         self.picker = None;
-        let profile = self.info(id).and_then(|s| s.profile.clone());
-        // An explicit switch retries a failed attach.
-        self.attach_failures.remove(id);
-        self.attach(id, profile);
+        // An archived session is read, not attached (ADR 0036).
+        if self.archive.reading.as_deref() != Some(id) {
+            self.intent(Intent::Open(id.to_owned()), cx);
+        }
         self.ensure_terminal();
         cx.notify();
     }
@@ -1650,24 +1444,16 @@ impl Root {
             cx.notify();
             return;
         };
-        if let Cmd::Create {
-            profile,
-            workspace,
-            agent,
-            ..
-        } = &create
-        {
-            self.ui.used_workspace(workspace);
-            self.ui.last_profile = Some(profile.clone());
-            self.ui.last_agent = agent.clone();
-            self.save_ui();
-        }
+        self.ui.used_workspace(&create.workspace);
+        self.ui.last_profile = Some(create.profile.clone());
+        self.ui.last_agent = create.agent.clone();
+        self.save_ui();
         let text = self.composer.read(cx).text().trim().to_owned();
         if !text.is_empty() || !self.images.is_empty() {
             self.held = Some((text, std::mem::take(&mut self.images)));
             self.composer.update(cx, |c, cx| c.set_text("", cx));
         }
-        self.send(create);
+        self.send(Cmd::Daemon(Request::Create(create)));
         self.dialog = None;
         self.status = "starting the session…".into();
         self.focus_composer(window, cx);
@@ -1787,8 +1573,8 @@ impl Root {
         self.history_pos = None;
     }
 
-    /// Sends a message to `session`, or holds it while the session opens.
-    /// `when` counts only while a turn runs there.
+    /// Sends a message to `session`, now or once it is open. `when` counts
+    /// only while a turn runs there.
     pub(crate) fn deliver(
         &mut self,
         session: String,
@@ -1797,38 +1583,20 @@ impl Root {
         when: proto::When,
         cx: &mut Context<Self>,
     ) {
-        if self.opening(&session) {
-            self.held_attach.push((session, text, images));
-            self.status = "sending when the session is ready…".into();
-            return;
-        }
-        let running = self
-            .transcripts
-            .get(&session)
-            .is_some_and(Transcript::running);
-        self.submit_now(session, text, images, running.then_some(when), cx);
-    }
-
-    fn submit_now(
-        &mut self,
-        session: String,
-        text: String,
-        images: Vec<proto::Image>,
-        when: Option<proto::When>,
-        cx: &mut Context<Self>,
-    ) {
         if !text.is_empty() && self.history.last() != Some(&text) {
             self.history.push(text.clone());
         }
         self.follow = true;
         self.scroll.scroll_to_bottom();
-        self.send(Cmd::Submit {
-            session,
-            text,
-            images,
-            when,
-        });
-        cx.notify();
+        self.intent(
+            Intent::Submit {
+                session,
+                text,
+                images,
+                when,
+            },
+            cx,
+        );
     }
 
     /// The current session's mode (`ask` until its settings say).
@@ -2053,7 +1821,7 @@ impl Root {
         if let Some(id) = self.current.clone()
             && self.running()
         {
-            self.send(Cmd::Cancel(id));
+            self.send(Cmd::Daemon(Request::Cancel(id)));
             self.status = "stopping…".into();
         }
     }
@@ -2149,8 +1917,13 @@ impl Root {
     /// The approval to show: the current session's, then its subagents'.
     pub(crate) fn approval(&self) -> Option<(String, pdh_client::Approval)> {
         let current = self.current.as_deref()?;
-        sessions::approval_in(&self.sessions, &self.transcripts, current, &BTreeSet::new())
-            .map(|(s, a)| (s.to_owned(), a.clone()))
+        sessions::approval_in(
+            &self.sessions,
+            &self.ctl.transcripts,
+            current,
+            &BTreeSet::new(),
+        )
+        .map(|(s, a)| (s.to_owned(), a.clone()))
     }
 
     /// Answers the shown approval; `stop` (with a deny) also ends the
@@ -2678,20 +2451,20 @@ impl Root {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         match picker {
-                            Picker::Agent => this.send(Cmd::SetAgent {
+                            Picker::Agent => this.send(Cmd::Daemon(Request::SetAgent {
                                 session: s.clone(),
                                 name: n.clone(),
-                            }),
+                            })),
                             Picker::Model => {
                                 let (provider, model) = match n.split_once('/') {
                                     Some((p, m)) => (p.to_owned(), Some(m.to_owned())),
                                     None => (n.clone(), None),
                                 };
-                                this.send(Cmd::SetModel {
+                                this.send(Cmd::Daemon(Request::SetModel {
                                     session: s.clone(),
                                     provider,
                                     model,
-                                });
+                                }));
                             }
                         }
                         this.status = format!("switching to {n}");
@@ -3189,7 +2962,7 @@ mod tests {
     use pdh_client::pdh_protocol::Event;
     use serde_json::json;
 
-    use pdh_client::app::{Change, Set};
+    use pdh_client::app::{Call, Change, NewSession, Set};
 
     use super::*;
 
@@ -3240,15 +3013,39 @@ mod tests {
         root: Entity<Root>,
         cmds: mpsc::UnboundedReceiver<Cmd>,
         home: PathBuf,
+        /// Messages sent and not answered.
+        messages: Vec<u64>,
     }
 
     impl Harness {
+        /// What was asked since the last look. Messages and attaches carry
+        /// connection 0 and messages id 0, to compare with [`submit`] and
+        /// [`attach`].
         fn sent(&mut self) -> Vec<Cmd> {
             let mut out = Vec::new();
-            while let Ok(c) = self.cmds.try_recv() {
+            while let Ok(mut c) = self.cmds.try_recv() {
+                if let Cmd::Daemon(Request::Call(call)) = &mut c {
+                    match call {
+                        Call::Read { conn, .. } | Call::Attach { conn, .. } => *conn = 0,
+                        Call::Submit { conn, id, .. } => {
+                            self.messages.push(*id);
+                            (*conn, *id) = (0, 0);
+                        }
+                    }
+                }
                 out.push(c);
             }
             out
+        }
+
+        /// The daemon took every message sent so far.
+        fn delivered(&mut self, cx: &mut VisualTestContext) {
+            self.sent();
+            for id in std::mem::take(&mut self.messages) {
+                self.root.update(cx, |root, cx| {
+                    root.apply(Update::App(app::Update::Delivered(id)), cx);
+                });
+            }
         }
     }
 
@@ -3279,14 +3076,18 @@ mod tests {
             root.motions = root.motions.still();
             root
         });
-        (
-            Harness {
-                root,
-                cmds: cmd_rx,
-                home,
-            },
-            vcx,
-        )
+        let mut h = Harness {
+            root,
+            cmds: cmd_rx,
+            home,
+            messages: Vec::new(),
+        };
+        // As the bridge counts: a connection before anything else.
+        h.root.update(vcx, |root, cx| {
+            root.answered(app::Update::Connected, cx);
+        });
+        h.sent();
+        (h, vcx)
     }
 
     fn fixture() -> Vec<Event> {
@@ -3349,22 +3150,72 @@ mod tests {
         cx.run_until_parked();
     }
 
-    /// The current session's peek and attach answered (with no events).
+    /// `session`'s read answered (`None`: it failed).
+    fn read(root: &mut Root, id: &str, events: Option<Vec<Event>>, cx: &mut Context<Root>) {
+        let update = app::Update::Read {
+            conn: root.ctl.conn(),
+            session: id.into(),
+            events,
+        };
+        root.apply(Update::App(update), cx);
+    }
+
+    /// Its attach answered.
+    fn attached(root: &mut Root, id: &str, result: Result<(), &str>, cx: &mut Context<Root>) {
+        let update = app::Update::Attached {
+            conn: root.ctl.conn(),
+            session: id.into(),
+            result: result.map_err(str::to_owned),
+        };
+        root.apply(Update::App(update), cx);
+    }
+
+    /// Its read and attach answered (with no events).
     fn opened(root: &mut Root, id: &str, cx: &mut Context<Root>) {
-        root.apply(
-            Update::Peeked {
-                session: id.into(),
-                events: Vec::new(),
-            },
-            cx,
-        );
-        root.apply(Update::Attached(id.into()), cx);
+        read(root, id, Some(Vec::new()), cx);
+        attached(root, id, Ok(()), cx);
+    }
+
+    /// The connection went and came back.
+    fn reconnect(root: &mut Root, cx: &mut Context<Root>) {
+        root.apply(Update::Disconnected("lost".into()), cx);
+        root.apply(Update::Connected("t".into()), cx);
+    }
+
+    fn submit(session: &str, text: &str, when: proto::When) -> Cmd {
+        Cmd::Daemon(Request::Call(Call::Submit {
+            conn: 0,
+            id: 0,
+            session: session.into(),
+            text: text.into(),
+            images: Vec::new(),
+            when,
+        }))
+    }
+
+    fn attach(session: &str, from_seq: u64) -> Cmd {
+        Cmd::Daemon(Request::Call(Call::Attach {
+            conn: 0,
+            session: session.into(),
+            profile: None,
+            from_seq,
+        }))
+    }
+
+    /// The messages sent, as text.
+    fn submits(cmds: &[Cmd]) -> Vec<String> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                Cmd::Daemon(Request::Call(Call::Submit { text, .. })) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn peeks(cmds: &[Cmd]) -> Vec<String> {
         cmds.iter()
             .filter_map(|c| match c {
-                Cmd::Peek(session) => Some(session.clone()),
+                Cmd::Daemon(Request::Call(Call::Read { session, .. })) => Some(session.clone()),
                 _ => None,
             })
             .collect()
@@ -3373,7 +3224,7 @@ mod tests {
     fn attaches(cmds: &[Cmd]) -> Vec<String> {
         cmds.iter()
             .filter_map(|c| match c {
-                Cmd::Attach { session, .. } => Some(session.clone()),
+                Cmd::Daemon(Request::Call(Call::Attach { session, .. })) => Some(session.clone()),
                 _ => None,
             })
             .collect()
@@ -3436,14 +3287,13 @@ mod tests {
         let sent = h.sent();
         assert_eq!(peeks(&sent), vec!["s".to_owned()]);
         assert!(!sent.contains(&Cmd::FindGlobal), "waits for the attach");
-        h.root
-            .update(cx, |root, cx| root.apply(Update::Attached("s".into()), cx));
+        h.root.update(cx, |root, cx| opened(root, "s", cx));
         assert_eq!(
             h.sent().iter().filter(|c| **c == Cmd::FindGlobal).count(),
             1
         );
         h.root.update(cx, |root, cx| {
-            root.apply(Update::Attached("s".into()), cx);
+            opened(root, "s", cx);
             root.apply(Update::Sessions(vec![session("s")]), cx);
         });
         assert!(!h.sent().contains(&Cmd::FindGlobal), "sent once");
@@ -3455,13 +3305,8 @@ mod tests {
         });
         assert!(!h.sent().contains(&Cmd::FindGlobal));
         h.root.update(cx, |root, cx| {
-            root.apply(
-                Update::AttachFailed {
-                    session: "s".into(),
-                    reason: "gone".into(),
-                },
-                cx,
-            )
+            read(root, "s", None, cx);
+            attached(root, "s", Err("gone"), cx);
         });
         assert!(h.sent().contains(&Cmd::FindGlobal));
     }
@@ -3485,26 +3330,18 @@ mod tests {
         });
         assert!(h.sent().is_empty());
         h.root.update(cx, |root, cx| {
-            root.apply(
-                Update::Peeked {
-                    session: "s".into(),
-                    events: vec![
-                        *event(0, "session.user", json!({ "text": "go" })),
-                        *event(1, "session.turn.finished", json!({})),
-                    ],
-                },
+            read(
+                root,
+                "s",
+                Some(vec![
+                    *event(0, "session.user", json!({ "text": "go" })),
+                    *event(1, "session.turn.finished", json!({})),
+                ]),
                 cx,
             );
-            assert_eq!(root.transcripts["s"].turns.len(), 1, "folded");
+            assert_eq!(root.ctl.transcripts["s"].turns.len(), 1, "folded");
         });
-        assert_eq!(
-            h.sent(),
-            [Cmd::Attach {
-                session: "s".into(),
-                profile: None,
-                from_seq: 2,
-            }]
-        );
+        assert_eq!(h.sent(), [attach("s", 2)]);
     }
 
     #[gpui::test]
@@ -3512,20 +3349,11 @@ mod tests {
         let (mut h, cx) = open(cx);
         h.root.update(cx, |root, cx| {
             root.apply(Update::Sessions(vec![session("s")]), cx);
-            root.apply(
-                Update::PeekFailed {
-                    session: "s".into(),
-                },
-                cx,
-            );
+            read(root, "s", None, cx);
             assert!(root.note.is_none(), "no banner");
         });
         let sent = h.sent();
-        assert!(sent.contains(&Cmd::Attach {
-            session: "s".into(),
-            profile: None,
-            from_seq: 0,
-        }));
+        assert!(sent.contains(&attach("s", 0)));
     }
 
     /// A message sent while the session opens waits for its attach; a
@@ -3541,44 +3369,28 @@ mod tests {
         cx.simulate_keystrokes("enter");
         let submits = |sent: &[Cmd]| {
             sent.iter()
-                .filter(|c| matches!(c, Cmd::Submit { .. }))
+                .filter(|c| !submits(std::slice::from_ref(c)).is_empty())
                 .count()
         };
         assert_eq!(submits(&h.sent()), 0, "held while reading");
         h.root.update(cx, |root, cx| {
             assert_eq!(root.status, "sending when the session is ready…");
-            root.apply(
-                Update::Peeked {
-                    session: "s".into(),
-                    events: Vec::new(),
-                },
-                cx,
-            );
+            read(root, "s", Some(Vec::new()), cx);
         });
         assert_eq!(submits(&h.sent()), 0, "held while attaching");
         h.root
-            .update(cx, |root, cx| root.apply(Update::Attached("s".into()), cx));
-        assert!(h.sent().contains(&Cmd::Submit {
-            session: "s".into(),
-            text: "hello".into(),
-            images: Vec::new(),
-            when: None,
-        }));
+            .update(cx, |root, cx| attached(root, "s", Ok(()), cx));
+        assert!(h.sent().contains(&submit("s", "hello", proto::When::Steer)));
         // Again, and this time the attach fails.
         h.root.update(cx, |root, cx| {
-            root.apply(Update::Disconnected("lost".into()), cx);
+            reconnect(root, cx);
             root.apply(Update::Sessions(vec![session("s")]), cx);
         });
         cx.simulate_input("again");
         cx.simulate_keystrokes("enter");
         h.root.update(cx, |root, cx| {
-            root.apply(
-                Update::AttachFailed {
-                    session: "s".into(),
-                    reason: "gone".into(),
-                },
-                cx,
-            );
+            read(root, "s", None, cx);
+            attached(root, "s", Err("gone"), cx);
             assert_eq!(root.composer.read(cx).text(), "again", "given back");
         });
         assert_eq!(submits(&h.sent()), 0);
@@ -3597,29 +3409,19 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.simulate_input("two");
         cx.simulate_keystrokes("enter");
-        let texts = |sent: &[Cmd]| -> Vec<String> {
-            sent.iter()
-                .filter_map(|c| match c {
-                    Cmd::Submit { text, .. } => Some(text.clone()),
-                    _ => None,
-                })
-                .collect()
-        };
-        assert!(texts(&h.sent()).is_empty(), "held while opening");
+        assert!(submits(&h.sent()).is_empty(), "held while opening");
         h.root.update(cx, |root, cx| {
-            root.apply(
-                Update::Peeked {
-                    session: "s".into(),
-                    events: Vec::new(),
-                },
-                cx,
-            );
-            root.apply(Update::Attached("s".into()), cx);
+            read(root, "s", Some(Vec::new()), cx);
+            attached(root, "s", Ok(()), cx);
         });
-        assert_eq!(texts(&h.sent()), vec!["one".to_owned(), "two".to_owned()]);
+        // One at a time: the second when the daemon has the first.
+        h.delivered(cx);
+        h.delivered(cx);
+        h.root
+            .read_with(cx, |r, _| assert!(r.ctl.unsent("s").is_empty()));
         // Again, and this time the attach fails: both come back.
         h.root.update(cx, |root, cx| {
-            root.apply(Update::Disconnected("lost".into()), cx);
+            reconnect(root, cx);
             root.apply(Update::Sessions(vec![session("s")]), cx);
         });
         cx.simulate_input("three");
@@ -3627,17 +3429,12 @@ mod tests {
         cx.simulate_input("four");
         cx.simulate_keystrokes("enter");
         h.root.update(cx, |root, cx| {
-            root.apply(
-                Update::AttachFailed {
-                    session: "s".into(),
-                    reason: "gone".into(),
-                },
-                cx,
-            );
+            read(root, "s", None, cx);
+            attached(root, "s", Err("gone"), cx);
             assert_eq!(root.composer.read(cx).text(), "three\n\nfour");
-            assert!(root.held_attach.is_empty());
+            assert!(root.ctl.unsent("s").is_empty());
         });
-        assert!(texts(&h.sent()).is_empty());
+        assert!(submits(&h.sent()).is_empty());
     }
 
     /// A session created here has no store: its live events from seq 0
@@ -3646,7 +3443,7 @@ mod tests {
     fn live_events_from_the_start_make_a_store(cx: &mut TestAppContext) {
         let (h, cx) = open(cx);
         h.root.update(cx, |root, cx| {
-            root.apply(Update::Created("new".into()), cx);
+            root.apply(Update::App(app::Update::Created("new".into())), cx);
             assert!(!root.stores.contains_key("new"));
             for seq in 0..2 {
                 root.apply(
@@ -3703,7 +3500,7 @@ mod tests {
         });
         assert_eq!(peeks(&h.sent()), vec!["s".to_owned()]);
         h.root.update(cx, |root, cx| opened(root, "s", cx));
-        let mut read = Vec::new();
+        let mut ahead = Vec::new();
         for _ in 0..4 {
             let sent = h.sent();
             assert!(attaches(&sent).iter().all(|a| a == "s"), "{sent:?}");
@@ -3712,26 +3509,21 @@ mod tests {
                 break;
             }
             assert_eq!(p.len(), 1, "one at a time: {sent:?}");
-            read.extend(p.clone());
+            ahead.extend(p.clone());
             h.root.update(cx, |root, cx| {
-                root.apply(
-                    Update::Peeked {
-                        session: p[0].clone(),
-                        events: vec![*event(0, "session.user", json!({ "text": "hi" }))],
-                    },
+                read(
+                    root,
+                    &p[0].clone(),
+                    Some(vec![*event(0, "session.user", json!({ "text": "hi" }))]),
                     cx,
                 );
             });
         }
-        assert_eq!(read, ["a", "b", "c"]);
+        assert_eq!(ahead, ["a", "b", "c"]);
         h.root.update(cx, |root, cx| root.switch_to("a", cx));
         let sent = h.sent();
         assert!(peeks(&sent).is_empty(), "{sent:?}");
-        assert!(sent.contains(&Cmd::Attach {
-            session: "a".into(),
-            profile: None,
-            from_seq: 1,
-        }));
+        assert!(sent.contains(&attach("a", 1)));
     }
 
     /// A snapshot of the last session draws its chat before the daemon
@@ -3748,18 +3540,14 @@ mod tests {
             root.ui.last_session = Some("s".into());
             root.load_snapshot();
             assert_eq!(root.current.as_deref(), Some("s"));
-            assert_eq!(root.transcripts["s"].turns.len(), 1, "drawn at once");
+            assert_eq!(root.ctl.transcripts["s"].turns.len(), 1, "drawn at once");
             let mut listed = session("s");
             listed.head = Some(1);
             root.apply(Update::Sessions(vec![listed]), cx);
         });
         let sent = h.sent();
         assert!(peeks(&sent).is_empty(), "{sent:?}");
-        assert!(sent.contains(&Cmd::Attach {
-            session: "s".into(),
-            profile: None,
-            from_seq: 2,
-        }));
+        assert!(sent.contains(&attach("s", 2)));
         // Live events are kept too; leaving it writes its snapshot.
         h.root.update(cx, |root, cx| {
             root.apply(
@@ -3792,7 +3580,7 @@ mod tests {
             let mut kept: Vec<String> = root.stores.keys().cloned().collect();
             kept.sort();
             assert_eq!(kept, ["cur", "s3", "s4", "s5", "s6", "s7", "s8"]);
-            assert_eq!(root.transcripts.len(), 10, "transcripts stay");
+            assert_eq!(root.ctl.transcripts.len(), 10, "transcripts stay");
             // Viewing s4 makes it current; a new read then drops the
             // oldest one kept (s3), never the one left (cur).
             root.switch_to("s4", cx);
@@ -3818,15 +3606,11 @@ mod tests {
             let mut listed = session("s");
             listed.head = Some(0);
             root.apply(Update::Sessions(vec![listed]), cx);
-            assert!(root.transcripts["s"].turns.is_empty(), "dropped");
+            assert!(root.ctl.transcripts["s"].turns.is_empty(), "dropped");
         });
         let sent = h.sent();
         assert!(peeks(&sent).is_empty(), "{sent:?}");
-        assert!(sent.contains(&Cmd::Attach {
-            session: "s".into(),
-            profile: None,
-            from_seq: 0,
-        }));
+        assert!(sent.contains(&attach("s", 0)));
         assert_eq!(snapshot::load(&h.home, "s"), None, "file removed");
     }
 
@@ -3894,7 +3678,9 @@ mod tests {
         cx.simulate_input("hello there");
         cx.simulate_keystrokes("enter");
         assert!(
-            !h.sent().iter().any(|c| matches!(c, Cmd::Submit { .. })),
+            !h.sent()
+                .iter()
+                .any(|c| !submits(std::slice::from_ref(c)).is_empty()),
             "no session yet: nothing is sent"
         );
         cx.simulate_keystrokes("cmd-n");
@@ -3939,11 +3725,11 @@ mod tests {
         let create = h
             .sent()
             .into_iter()
-            .find(|c| matches!(c, Cmd::Create { .. }))
+            .find(|c| matches!(c, Cmd::Daemon(Request::Create(_))))
             .expect("session.create");
         assert_eq!(
             create,
-            Cmd::Create {
+            Cmd::Daemon(Request::Create(NewSession {
                 profile: "/p/coding.toml".into(),
                 workspace: std::path::absolute(&workspace).unwrap(),
                 agent: None,
@@ -3951,25 +3737,20 @@ mod tests {
                 patches: Vec::new(),
                 codemax: Some(false),
                 code_mode: None,
-            }
+            }))
         );
         h.root.update(cx, |root, cx| {
             assert!(root.dialog.is_none());
-            root.apply(Update::Created("new".into()), cx);
+            root.apply(Update::App(app::Update::Created("new".into())), cx);
         });
         let sent = h.sent();
-        assert!(sent.contains(&Cmd::Attach {
-            session: "new".into(),
-            profile: None,
-            from_seq: 0
-        }));
+        assert!(sent.contains(&attach("new", 0)));
+        assert!(submits(&sent).is_empty(), "once it is open");
+        h.root
+            .update(cx, |root, cx| attached(root, "new", Ok(()), cx));
+        let sent = h.sent();
         assert!(
-            sent.contains(&Cmd::Submit {
-                session: "new".into(),
-                text: "hello there".into(),
-                images: Vec::new(),
-                when: None,
-            }),
+            sent.contains(&submit("new", "hello there", proto::When::Steer)),
             "{sent:?}"
         );
         let state = GuiState::load(&h.home);
@@ -4020,10 +3801,10 @@ mod tests {
         let create = h
             .sent()
             .into_iter()
-            .find(|c| matches!(c, Cmd::Create { .. }))
+            .find(|c| matches!(c, Cmd::Daemon(Request::Create(_))))
             .expect("session.create");
         assert!(
-            matches!(&create, Cmd::Create { patches, .. } if patches.is_empty()),
+            matches!(&create, Cmd::Daemon(Request::Create(NewSession { patches, .. })) if patches.is_empty()),
             "{create:?}"
         );
     }
@@ -4038,32 +3819,17 @@ mod tests {
         h.sent();
         cx.simulate_input("use b.rs");
         cx.simulate_keystrokes("enter");
-        assert_eq!(
-            h.sent(),
-            [Cmd::Submit {
-                session: "s".into(),
-                text: "use b.rs".into(),
-                images: Vec::new(),
-                when: Some(proto::When::Steer),
-            }]
-        );
+        assert_eq!(h.sent(), [submit("s", "use b.rs", proto::When::Steer)]);
         assert_eq!(
             h.root
                 .read_with(cx, |r, cx| r.composer.read(cx).text().to_owned()),
             "",
             "sent, so the composer empties"
         );
+        h.delivered(cx);
         cx.simulate_input("then the docs");
         cx.simulate_keystrokes("cmd-enter");
-        assert_eq!(
-            h.sent(),
-            [Cmd::Submit {
-                session: "s".into(),
-                text: "then the docs".into(),
-                images: Vec::new(),
-                when: Some(proto::When::Queue),
-            }]
-        );
+        assert_eq!(h.sent(), [submit("s", "then the docs", proto::When::Queue)]);
         // The daemon's events: the steer sits in the turn, the queued
         // message above the composer with Steer now and ✕.
         h.root.update(cx, |root, cx| {
@@ -4128,7 +3894,7 @@ mod tests {
         let left = cx.update(|_, cx| h.root.read(cx).transcript().unwrap().queued.len());
         assert_eq!(left, 0, "unqueued goes");
         cx.simulate_keystrokes("escape");
-        assert_eq!(h.sent(), [Cmd::Cancel("s".into())]);
+        assert_eq!(h.sent(), [Cmd::Daemon(Request::Cancel("s".into()))]);
         paint(cx);
     }
 
@@ -4176,13 +3942,9 @@ mod tests {
             cx.simulate_input(text);
             cx.simulate_keystrokes("enter");
         }
-        assert_eq!(
-            h.sent()
-                .into_iter()
-                .filter(|c| matches!(c, Cmd::Submit { .. }))
-                .count(),
-            2
-        );
+        assert_eq!(submits(&h.sent()), ["first"]);
+        h.delivered(cx);
+        assert_eq!(submits(&h.sent()), ["second"]);
         paint(cx);
         cx.simulate_keystrokes("up");
         let text = |cx: &mut VisualTestContext| {
@@ -4586,15 +4348,7 @@ mod tests {
             root.composer.update(cx, |c, cx| c.set_text("//nope", cx))
         });
         cx.simulate_keystrokes("enter");
-        assert_eq!(
-            h.sent(),
-            [Cmd::Submit {
-                session: "s".into(),
-                text: "/nope".into(),
-                images: Vec::new(),
-                when: None,
-            }]
-        );
+        assert_eq!(h.sent(), [submit("s", "/nope", proto::When::Steer)]);
     }
 
     #[gpui::test]
@@ -4606,38 +4360,41 @@ mod tests {
                 Update::Event("s".into(), event(2, "session.turn.finished", json!({}))),
                 cx,
             );
-            root.apply(Update::CommandResult(json!({ "note": "**Commands**" })), cx);
+            root.apply(
+                Update::App(app::Update::CommandResult(
+                    json!({ "note": "**Commands**" }),
+                )),
+                cx,
+            );
             assert_eq!(root.note.as_deref(), Some("**Commands**"));
             root.apply(
-                Update::CommandResult(json!({ "submit": "Run git diff" })),
+                Update::App(app::Update::CommandResult(
+                    json!({ "submit": "Run git diff" }),
+                )),
                 cx,
             );
         });
         let sent = h.sent();
         assert!(
-            sent.contains(&Cmd::Submit {
-                session: "s".into(),
-                text: "Run git diff".into(),
-                images: Vec::new(),
-                when: None,
-            }),
+            sent.contains(&submit("s", "Run git diff", proto::When::Queue)),
             "{sent:?}"
         );
         // /rewind: fork, then put the old message back in the composer.
         h.root.update(cx, |root, cx| {
             root.apply(
-                Update::CommandResult(
+                Update::App(app::Update::CommandResult(
                     json!({ "action": { "kind": "fork", "turn": 0, "insert": "go" } }),
-                ),
+                )),
                 cx,
             );
         });
-        assert!(h.sent().contains(&Cmd::Fork {
+        assert!(h.sent().contains(&Cmd::Daemon(Request::Fork {
             session: "s".into(),
             turn: 0
-        }));
-        h.root
-            .update(cx, |root, cx| root.apply(Update::Forked("f".into()), cx));
+        })));
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::App(app::Update::Forked("f".into())), cx)
+        });
         assert_eq!(
             h.root.read_with(cx, |r, _| r.current.clone()).as_deref(),
             Some("f")
@@ -4678,25 +4435,30 @@ mod tests {
             // Shift-Tab / the chip: plan → ask.
             root.intent(Intent::CycleMode, cx);
         });
-        let configure = |mode: &str| Cmd::Change(Change::configure("s", Set::Mode(mode.into())));
+        let configure = |mode: &str| {
+            Cmd::Daemon(Request::Change(Change::configure(
+                "s",
+                Set::Mode(mode.into()),
+            )))
+        };
         assert!(h.sent().contains(&configure("ask")));
         // A plan's Approve: the mode and the plan as one step, nothing else.
         h.root.update(cx, |root, cx| {
             root.apply(
-                Update::CommandResult(json!([
+                Update::App(app::Update::CommandResult(json!([
                     { "action": { "kind": "mode", "mode": "auto" } },
                     { "submit": "The plan is approved." }
-                ])),
+                ]))),
                 cx,
             );
         });
         assert_eq!(
             h.sent(),
-            [Cmd::Change(Change::ModeSubmit {
+            [Cmd::Daemon(Request::Change(Change::ModeSubmit {
                 session: "s".into(),
                 mode: "auto".into(),
                 text: "The plan is approved.".into(),
-            })]
+            }))]
         );
         // The text waits in the composer until the daemon took it.
         let composer = |h: &Harness, cx: &mut VisualTestContext| {
@@ -4735,10 +4497,10 @@ mod tests {
             root.composer
                 .update(cx, |c, cx| c.set_text("half a thought", cx));
             root.apply(
-                Update::CommandResult(json!([
+                Update::App(app::Update::CommandResult(json!([
                     { "action": { "kind": "mode", "mode": "auto" } },
                     { "submit": plan }
-                ])),
+                ]))),
                 cx,
             );
             assert_eq!(root.composer.read(cx).text(), plan);
@@ -4762,13 +4524,15 @@ mod tests {
                 cx,
             );
             root.apply(
-                Update::CommandResult(json!({ "action": { "kind": "new", "title": "Next" } })),
+                Update::App(app::Update::CommandResult(
+                    json!({ "action": { "kind": "new", "title": "Next" } }),
+                )),
                 cx,
             );
         });
         let sent = h.sent();
         assert!(
-            sent.iter().any(|c| matches!(c, Cmd::Create { agent: Some(a), title: Some(t), codemax: Some(true), code_mode: Some(false), .. } if a == "planner" && t == "Next")),
+            sent.iter().any(|c| matches!(c, Cmd::Daemon(Request::Create(NewSession { agent: Some(a), title: Some(t), codemax: Some(true), code_mode: Some(false), .. })) if a == "planner" && t == "Next")),
             "{sent:?}"
         );
     }
@@ -4783,20 +4547,24 @@ mod tests {
                 cx,
             );
             root.apply(
-                Update::CommandResult(json!([
+                Update::App(app::Update::CommandResult(json!([
                     { "action": { "kind": "mode", "mode": "auto" } },
                     { "submit": "go" }
-                ])),
+                ]))),
                 cx,
             );
         });
         let sent = h.sent();
         let mode_submits = sent
             .iter()
-            .filter(|c| matches!(c, Cmd::Change(Change::ModeSubmit { .. })))
+            .filter(|c| matches!(c, Cmd::Daemon(Request::Change(Change::ModeSubmit { .. }))))
             .count();
         assert_eq!(mode_submits, 1, "{sent:?}");
-        assert!(!sent.iter().any(|c| matches!(c, Cmd::Submit { .. })));
+        assert!(
+            !sent
+                .iter()
+                .any(|c| !submits(std::slice::from_ref(c)).is_empty())
+        );
         // What the bridge sends when session.mode_submit fails.
         h.root.update(cx, |root, cx| {
             root.apply(
@@ -4828,22 +4596,24 @@ mod tests {
             );
             // `/mode auto`: what command.run answers.
             root.apply(
-                Update::CommandResult(json!({ "action": { "kind": "mode", "mode": "auto" } })),
+                Update::App(app::Update::CommandResult(
+                    json!({ "action": { "kind": "mode", "mode": "auto" } }),
+                )),
                 cx,
             );
         });
         let sent = h.sent();
         assert!(
-            sent.contains(&Cmd::Change(Change::configure(
+            sent.contains(&Cmd::Daemon(Request::Change(Change::configure(
                 "s",
                 Set::Mode("auto".into())
-            ))),
+            )))),
             "{sent:?}"
         );
         assert!(
             !sent
                 .iter()
-                .any(|c| matches!(c, Cmd::Change(Change::ModeSubmit { .. })))
+                .any(|c| matches!(c, Cmd::Daemon(Request::Change(Change::ModeSubmit { .. }))))
         );
         // The reply, before any session.settings.changed arrives.
         h.root.update(cx, |root, cx| {
@@ -4866,7 +4636,9 @@ mod tests {
         running(&h.root, cx);
         h.root.update(cx, |root, cx| {
             root.apply(
-                Update::CommandResult(json!({ "action": { "kind": "teleport" } })),
+                Update::App(app::Update::CommandResult(
+                    json!({ "action": { "kind": "teleport" } }),
+                )),
                 cx,
             );
             let note = root.note.clone().unwrap();
@@ -4923,7 +4695,9 @@ mod tests {
             "look at @docs/calc.md "
         );
         assert!(
-            !h.sent().iter().any(|c| matches!(c, Cmd::Submit { .. })),
+            !h.sent()
+                .iter()
+                .any(|c| !submits(std::slice::from_ref(c)).is_empty()),
             "Enter took the completion"
         );
     }
@@ -5686,7 +5460,7 @@ mod tests {
         assert_eq!(current.as_deref(), Some("b"));
         assert!(!open_page);
         assert!(
-            !h.sent().iter().any(|c| matches!(c, Cmd::Attach { .. })),
+            attaches(&h.sent()).is_empty(),
             "an archived session is not attached"
         );
         let restore = cx.debug_bounds("archived-restore").expect("Restore");
@@ -5698,8 +5472,7 @@ mod tests {
         });
         let sent = h.sent();
         assert!(
-            sent.iter()
-                .any(|c| matches!(c, Cmd::Attach { session, .. } if session == "b")),
+            attaches(&sent).contains(&"b".to_owned()),
             "restored, it attaches: {sent:?}"
         );
         assert!(h.root.read_with(cx, |r, _| r.archive.reading.is_none()));
@@ -6600,7 +6373,9 @@ mod tests {
             .update(cx, |root, cx| root.intent(Intent::CycleMode, cx));
         let sent = h.sent();
         assert!(
-            sent.contains(&Cmd::Change(Change::DefaultMode("auto".into()))),
+            sent.contains(&Cmd::Daemon(Request::Change(Change::DefaultMode(
+                "auto".into()
+            )))),
             "{sent:?}"
         );
     }
@@ -6661,9 +6436,9 @@ mod tests {
                 if session == "g" && plugin == "pdh.tasks" && command == "start" && args["id"] == "todo-here")));
         h.root.update(cx, |root, cx| {
             root.apply(
-                Update::CommandResult(
+                Update::App(app::Update::CommandResult(
                     json!({ "action": { "kind": "open-session", "session": "child" } }),
-                ),
+                )),
                 cx,
             );
             assert_eq!(
@@ -6718,9 +6493,9 @@ mod tests {
         // Open session: the task's (sub)session.
         h.root.update(cx, |root, cx| {
             root.apply(
-                Update::CommandResult(
+                Update::App(app::Update::CommandResult(
                     json!({ "action": { "kind": "open-session", "session": "child" } }),
-                ),
+                )),
                 cx,
             );
             assert_eq!(root.current.as_deref(), Some("child"));
@@ -6780,7 +6555,10 @@ mod tests {
         h.root.read_with(cx, |root, _| {
             assert_eq!(root.tasks_title(), "Tasks 2", "the sidebar's count");
             assert!(root.current.is_none());
-            assert!(root.transcripts.is_empty(), "not a session of the sidebar");
+            assert!(
+                root.ctl.transcripts.is_empty(),
+                "not a session of the sidebar"
+            );
         });
         assert!(cx.debug_bounds("tasks-page").is_some());
         let merge = cx.debug_bounds("action-0").expect("the Merge button");
@@ -7190,7 +6968,7 @@ mod tests {
         paint(cx);
         // The working agent is listed, from Main, with what it is doing.
         let rows = h.root.update(cx, |root, _| {
-            pdh_client::agents::agents(&root.sessions, &root.transcripts, chrono::Utc::now())
+            pdh_client::agents::agents(&root.sessions, &root.ctl.transcripts, chrono::Utc::now())
         });
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].from.as_deref(), Some("Main"));
@@ -7281,7 +7059,7 @@ mod tests {
             root.ui.terminal_open = true;
             root.apply(Update::Sessions(vec![main.clone()]), cx);
             root.apply(Update::Main("m".into()), cx);
-            assert!(root.attached.contains("m"));
+            assert!(root.ctl.opening("m"));
             // The terminal list raced ahead of the attach: not an error.
             root.apply(
                 Update::TerminalNotRunning {
@@ -7289,14 +7067,14 @@ mod tests {
                 },
                 cx,
             );
-            root.apply(
-                Update::AttachFailed {
-                    session: "m".into(),
-                    reason: "capability \"env JINA_API_KEY\" is not supported".into(),
-                },
+            read(root, "m", None, cx);
+            attached(
+                root,
+                "m",
+                Err("capability \"env JINA_API_KEY\" is not supported"),
                 cx,
             );
-            assert!(!root.attached.contains("m"), "forgotten, so it retries");
+            assert!(!root.ctl.opening("m"), "forgotten, so it retries");
             let note = root.note.clone().unwrap_or_default();
             assert!(note.starts_with("Couldn't open the session: "), "{note}");
             assert!(note.contains("JINA_API_KEY"), "{note}");
@@ -7306,42 +7084,32 @@ mod tests {
         });
         paint(cx);
         h.sent();
-        let attaches = |sent: &[Cmd]| {
-            sent.iter()
-                .filter(|c| {
-                    matches!(c, Cmd::Attach { session, .. } | Cmd::Peek(session) if session == "m")
-                })
-                .count()
-        };
         // The session-list poll doesn't retry it.
         h.root.update(cx, |root, cx| {
             root.apply(Update::Sessions(vec![main.clone()]), cx);
             root.apply(Update::Sessions(vec![main.clone()]), cx);
-            assert!(!root.attached.contains("m"), "still not attached");
-            assert!(root.attach_failures.contains("m"));
+            assert!(!root.ctl.opening("m"), "still not attached");
         });
-        assert_eq!(attaches(&h.sent()), 0, "no attach from the poll");
+        assert_eq!(peeks(&h.sent()).len(), 0, "no attach from the poll");
         // A click on it tries again.
         h.root.update(cx, |root, cx| root.switch_to("m", cx));
-        assert_eq!(attaches(&h.sent()), 1, "switch_to retries");
+        assert_eq!(peeks(&h.sent()).len(), 1, "switch_to retries");
         h.root.update(cx, |root, _| {
-            assert!(root.attached.contains("m"));
-            assert!(!root.attach_failures.contains("m"));
+            assert!(root.ctl.opening("m"));
         });
         // A reconnect clears it too.
         h.root.update(cx, |root, cx| {
-            root.apply(
-                Update::AttachFailed {
-                    session: "m".into(),
-                    reason: "again".into(),
-                },
-                cx,
-            );
+            read(root, "m", None, cx);
+            attached(root, "m", Err("again"), cx);
             root.apply(Update::Disconnected("gone".into()), cx);
-            assert!(root.attach_failures.is_empty());
+            root.apply(Update::Connected("t".into()), cx);
             root.apply(Update::Sessions(vec![main.clone()]), cx);
         });
-        assert_eq!(attaches(&h.sent()), 1, "the poll after a reconnect retries");
+        assert_eq!(
+            peeks(&h.sent()).len(),
+            1,
+            "the poll after a reconnect retries"
+        );
     }
 
     #[gpui::test]
@@ -7721,7 +7489,8 @@ mod tests {
         });
         paint(cx);
         h.sent();
-        let configure = |on: bool| Cmd::Change(Change::configure("s", Set::CodeMode(on)));
+        let configure =
+            |on: bool| Cmd::Daemon(Request::Change(Change::configure("s", Set::CodeMode(on))));
         assert_eq!(
             h.root.read_with(cx, |r, _| r.code_mode_chip()),
             "code mode: off"
@@ -7754,14 +7523,18 @@ mod tests {
         // `/codemode`: no `on` switches it, `on` sets it.
         h.root.update(cx, |root, cx| {
             root.apply(
-                Update::CommandResult(json!({ "action": { "kind": "code_mode" } })),
+                Update::App(app::Update::CommandResult(
+                    json!({ "action": { "kind": "code_mode" } }),
+                )),
                 cx,
             );
         });
         assert!(h.sent().contains(&configure(false)));
         h.root.update(cx, |root, cx| {
             root.apply(
-                Update::CommandResult(json!({ "action": { "kind": "code_mode", "on": true } })),
+                Update::App(app::Update::CommandResult(
+                    json!({ "action": { "kind": "code_mode", "on": true } }),
+                )),
                 cx,
             );
         });
@@ -7968,7 +7741,10 @@ mod tests {
         cx.simulate_click(chip.center(), Modifiers::none());
         assert!(
             h.sent()
-                .contains(&Cmd::Change(Change::configure("s", Set::Codemax(true))))
+                .contains(&Cmd::Daemon(Request::Change(Change::configure(
+                    "s",
+                    Set::Codemax(true)
+                ))))
         );
         assert_eq!(short_model("claude-plan/claude-opus-5-5"), "Opus 5.5");
         let models = ("Opus 5.5".to_owned(), "inkling".to_owned());

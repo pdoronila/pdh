@@ -35,7 +35,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         .split(rows[0]);
     // Sessions above, Agents below (ADR 0023).
     let agent_rows =
-        pdh_client::agents::agents(&app.sessions, &app.transcripts, chrono::Utc::now());
+        pdh_client::agents::agents(&app.sessions, &app.ctl.transcripts, chrono::Utc::now());
     let agents_height = (agent_rows.len() as u16 * 2 + 2).clamp(3, 14);
     let side = Layout::default()
         .direction(Direction::Vertical)
@@ -258,7 +258,7 @@ fn draw_sidebar(f: &mut Frame, app: &App) {
         .constraints([Constraint::Min(3), Constraint::Length(1)])
         .split(area);
     let agent_rows =
-        pdh_client::agents::agents(&app.sessions, &app.transcripts, chrono::Utc::now());
+        pdh_client::agents::agents(&app.sessions, &app.ctl.transcripts, chrono::Utc::now());
     let agents_height = (agent_rows.len() as u16 * 2 + 2).clamp(3, rows[0].height / 2);
     let side = Layout::default()
         .direction(Direction::Vertical)
@@ -1087,6 +1087,7 @@ fn status(f: &mut Frame, app: &App, area: Rect) {
         ));
         if app.ctl.codemax(cur) {
             let driver = app
+                .ctl
                 .transcripts
                 .get(cur)
                 .map(|t| t.codemax.clone())
@@ -1099,7 +1100,7 @@ fn status(f: &mut Frame, app: &App, area: Rect) {
         if app.ctl.code_mode(cur) {
             spans.push(Span::styled("[code mode] ", Style::new().fg(Color::Yellow)));
         }
-        if let Some((text, tone)) = app.transcripts.get(cur).and_then(context_meter) {
+        if let Some((text, tone)) = app.ctl.transcripts.get(cur).and_then(context_meter) {
             let color = match tone.as_str() {
                 "error" => Color::Red,
                 "warn" => Color::Yellow,
@@ -1107,7 +1108,7 @@ fn status(f: &mut Frame, app: &App, area: Rect) {
             };
             spans.push(Span::styled(format!("[{text}] "), Style::new().fg(color)));
         }
-        let queued = app.transcripts.get(cur).map_or(0, |t| t.queued.len());
+        let queued = app.ctl.transcripts.get(cur).map_or(0, |t| t.queued.len());
         if queued > 0 {
             spans.push(Span::styled(
                 format!("[{queued} queued] "),
