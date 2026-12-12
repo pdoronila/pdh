@@ -120,8 +120,13 @@ impl Mount {
     /// Emits an event on the trial bus and waits for it to be handled.
     pub async fn emit(&self, topic: &str, payload: Value) -> Result<(), String> {
         let ctx = self.ctx.as_ref().ok_or("the build is not mounted")?;
-        ctx.emit(topic, payload).map_err(|e| e.to_string())?;
+        let seq = ctx.emit(topic, payload).map_err(|e| e.to_string())?;
         let _ = self.kernel.settle().await;
+        // A UI plugin takes events in the background: without this a render
+        // right after could still show the state before.
+        if self.world == "ui-plugin" {
+            self.call("ui@1", "handled", json!({ "seq": seq })).await?;
+        }
         Ok(())
     }
 

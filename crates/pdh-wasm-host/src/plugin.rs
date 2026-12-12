@@ -30,6 +30,8 @@ pub(crate) struct Service<B> {
     pub(crate) view_state: std::sync::Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
     /// Each view's last tree, to send the next as a patch (ADR 0042).
     pub(crate) patcher: std::sync::Mutex<pdh_protocol::view_patch::Patcher>,
+    /// The seq of the last event the UI pump is done with.
+    pub(crate) handled: tokio::sync::watch::Sender<u64>,
     /// A tool plugin's last `specs` answer, given while an `invoke` holds
     /// its instance.
     pub(crate) specs: std::sync::Mutex<Option<serde_json::Value>>,
@@ -46,6 +48,7 @@ impl<B> Service<B> {
             instance: Mutex::new(None),
             view_state: std::sync::Mutex::default(),
             patcher: std::sync::Mutex::default(),
+            handled: tokio::sync::watch::Sender::new(0),
             specs: std::sync::Mutex::default(),
             invoking: std::sync::atomic::AtomicBool::new(false),
         }

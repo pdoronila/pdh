@@ -10,8 +10,10 @@
 //! ignored, returning null, when `plugin` names another UI plugin, so a
 //! client can call every provider). `state` stores a view's client state
 //! (a selected file, an expanded row), shared by the session's clients, and
-//! re-renders with it. Each `ui.view.updated` carries the view's `region`
-//! and `title` from the manifest's `[ui.views]` (docs/adr/0014).
+//! re-renders with it. `handled {seq}` answers once the pump is done with
+//! that event (a preview renders what came of it). Each `ui.view.updated`
+//! carries the view's `region` and `title` from the manifest's `[ui.views]`
+//! (docs/adr/0014).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +31,9 @@ use crate::runtime::{bad_args, failed, instance, parse_or_string};
 
 /// Re-render at most this often.
 const DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// How long `handled` waits for the pump.
+const HANDLE_WAIT: Duration = Duration::from_secs(10);
 
 impl ServiceObj for Service<UiPlugin> {
     fn call<'a>(
@@ -59,6 +64,18 @@ impl ServiceObj for Service<UiPlugin> {
                         .insert(view, state);
                     publish(self).await;
                     Ok(json!({ "plugin": self.loaded.manifest.id }))
+                }
+                // Events reach the plugin in the background: wait for one.
+                "handled" => {
+                    let seq = args["seq"].as_u64().unwrap_or(0);
+                    let mut handled = self.handled.subscribe();
+                    tokio::time::timeout(HANDLE_WAIT, handled.wait_for(|h| *h >= seq))
+                        .await
+                        .map_err(|_| {
+                            ServiceError::Failed(format!("event {seq} was not handled in time"))
+                        })?
+                        .map_err(|e| ServiceError::Failed(e.to_string()))?;
+                    Ok(Value::Null)
                 }
                 // A client missed a patch (ADR 0042): the next render of
                 // the view (all views without one) goes out whole.
@@ -284,14 +301,14 @@ pub(crate) fn start_pump(service: &Arc<Service<UiPlugin>>, ctx: &Context) -> Res
         // Always publish once: the initial (or rebuilt) views.
         publish(&pump).await;
         while let Some(event) = live.recv().await {
-            if last.is_some_and(|l| event.seq <= l) || !wanted(&event) {
-                continue;
+            if last.is_none_or(|l| event.seq > l) && wanted(&event) {
+                match pump.on_event(&event).await {
+                    Ok(true) => dirty.notify_one(),
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(%error, "ui plugin on-event"),
+                }
             }
-            match pump.on_event(&event).await {
-                Ok(true) => dirty.notify_one(),
-                Ok(false) => {}
-                Err(error) => tracing::warn!(%error, "ui plugin on-event"),
-            }
+            pump.handled.send_replace(event.seq);
         }
     })?;
     Ok(())
