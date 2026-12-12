@@ -725,18 +725,19 @@ impl SubmitOn {
 }
 
 /// Something a view asks the client to do (ADR 0042, decision 3): open a
-/// file, session or view, a URL, fill the composer, or copy text. Plugins
+/// file, session or view, a URL, fill the composer, copy text, or run an
+/// agent CLI's sign-in (PDH's own command for it, by name). Plugins
 /// only ask; the client decides, and ignores kinds it doesn't know.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Open {
-    /// `file`, `session`, `view`, `url`, `insert` or `copy`.
+    /// `file`, `session`, `view`, `url`, `insert`, `copy` or `login`.
     pub kind: String,
     /// `file`: relative paths resolve against the session's workspace.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<u64>,
-    /// `session`: its id.
+    /// `session`: its id. `login`: the CLI (`claude`, `codex`, `devin`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
     /// `view`: the plugin and view to focus.
@@ -782,6 +783,7 @@ impl Open {
             "url" => format!("open {}", self.url),
             "insert" => format!("insert into the composer: {}", self.text),
             "copy" => format!("copy: {}", self.text),
+            "login" => format!("log in to {}", self.id),
             other => format!("unknown open kind {other:?}"),
         }
     }

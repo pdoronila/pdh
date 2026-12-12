@@ -11,6 +11,7 @@ use pdh_client::app::{self, Controller, Effect, Intent, NewSession, Now, Request
 use pdh_client::pdh_protocol::view::{Field, FieldKind};
 use pdh_client::pdh_protocol::{self as proto, Event};
 use pdh_client::sessions::{self, Folds, Row, RowKey};
+use pdh_client::settings::{self, Section};
 use pdh_client::{Transcript, Turn};
 
 use crate::input::TextInput;
@@ -180,13 +181,13 @@ pub enum Action {
     },
     /// In a Rex pane: `rex open` (the browser on the Rex app's computer).
     RexOpen(String),
-    /// The Settings pane: change one setting, then read the page again.
-    SettingsChange(crate::native::SettingsAct),
-    /// The Settings pane: read the page again.
+    /// A CLI's sign-in in a Rex pane of its own.
+    RexLogin(String),
+    /// Settings: read again what isn't in settings.toml (logins, keys).
     SettingsReload,
     /// The Daemon pane: stop the daemon; this TUI starts a new one.
     DaemonRestart,
-    /// `/settings`: shows a summary of the Settings page in the status line.
+    /// `/settings`: shows the Settings page in the Panels tab.
     ShowSettings,
     /// From the dialog: the profile may be a name, the paths start with ~.
     Create(NewSession),
@@ -356,6 +357,10 @@ pub struct App {
     /// its Panels tab holds the Settings sections (ADR 0042). It takes no
     /// turns.
     pub global: Option<String>,
+    /// The whole TUI shows Settings (`/settings`) while its Panels tab is
+    /// on the global host; and the section chosen there or in the pane.
+    pub in_settings: bool,
+    pub section: Option<String>,
     /// Views to ask for whole (`ui.resync`): (session, plugin, view).
     pub resync: Vec<(String, String, String)>,
     pub log_filter: String,
@@ -386,9 +391,8 @@ pub struct App {
     pub announced: Option<String>,
     /// The Daemon pane's last `daemon.info`.
     pub daemon_pane: crate::native::DaemonPane,
-    /// The Settings pane's last `settings.get` page, and its selected row.
+    /// The Settings pane's last `settings.get` page, for the keys.
     pub settings_page: Option<serde_json::Value>,
-    pub settings_sel: usize,
     ctrl_c: Option<Instant>,
 }
 
@@ -419,6 +423,8 @@ impl App {
             panel_field: 0,
             panel_edit: None,
             global: None,
+            in_settings: false,
+            section: None,
             resync: Vec::new(),
             log_filter: String::new(),
             row: RowKey::Main,
@@ -436,7 +442,6 @@ impl App {
             announced: None,
             daemon_pane: crate::native::DaemonPane::default(),
             settings_page: None,
-            settings_sel: 0,
             ctrl_c: None,
         }
     }
@@ -503,7 +508,7 @@ impl App {
 
     /// The session list came: opens what this TUI shows or watches.
     fn listed(&mut self) -> Vec<Action> {
-        // The daemon and Settings panes show no session.
+        // The daemon's pane shows no session.
         if self.session_less() {
             return Vec::new();
         }
@@ -684,6 +689,16 @@ impl App {
         &self,
     ) -> Option<std::borrow::Cow<'_, BTreeMap<(String, String), proto::view::Node>>> {
         let t = self.transcript()?;
+        if self.settings_shown() {
+            let (sections, at) = self.sections();
+            let mut one = BTreeMap::new();
+            if let Some(Section::View { plugin, view, .. }) = sections.into_iter().nth(at) {
+                let key = (plugin, view);
+                let node = t.views.get(&key)?.clone();
+                one.insert(key, node);
+            }
+            return Some(std::borrow::Cow::Owned(one));
+        }
         match &self.pane {
             Some(Pane::View { id, .. }) => {
                 let key = pdh_client::view_model::find_view(t.views.keys(), id)?;
@@ -692,6 +707,56 @@ impl App {
             }
             _ => Some(std::borrow::Cow::Borrowed(&t.views)),
         }
+    }
+
+    /// Whether the panels are the Settings page: its pane, or `/settings`
+    /// in the whole TUI.
+    pub fn settings_shown(&self) -> bool {
+        match self.pane {
+            Some(Pane::Settings) => true,
+            None => self.in_settings && self.current.is_some() && self.current == self.global,
+            _ => false,
+        }
+    }
+
+    /// The Settings sections and the one shown.
+    pub fn sections(&self) -> (Vec<Section>, usize) {
+        let host = self.global.as_ref();
+        let all = settings::sections(host.and_then(|g| self.ctl.transcripts.get(g)));
+        let at = settings::chosen(&all, self.section.as_deref());
+        (all, at)
+    }
+
+    /// Whether the section shown is drawn here, not as a view.
+    pub fn keys_shown(&self) -> bool {
+        let (all, at) = self.sections();
+        self.settings_shown() && all.get(at) == Some(&Section::Keys)
+    }
+
+    /// The Settings section `by` further on, around the ends.
+    fn turn_section(&mut self, by: isize) -> Vec<Action> {
+        let (all, at) = self.sections();
+        let n = all.len() as isize;
+        let next = (at as isize + by).rem_euclid(n.max(1)) as usize;
+        self.section = all.get(next).map(Section::id);
+        self.panel_sel = 0;
+        self.panel_field = 0;
+        self.status.clear();
+        if self.keys_shown() {
+            vec![Action::SettingsReload]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Shows Settings in the Panels tab: `host` is the global host.
+    pub fn show_settings(&mut self, host: &str) -> Vec<Action> {
+        self.global = Some(host.to_owned());
+        let out = self.open(host);
+        self.tab = Tab::Panels;
+        self.focus = Focus::Main;
+        self.in_settings = true;
+        out
     }
 
     /// Whether this TUI opens every live session (the whole TUI and the
@@ -712,10 +777,10 @@ impl App {
         self.group.is_some() && self.pin.is_none() && !self.pane_global() && !self.session_less()
     }
 
-    /// Whether this pane shows no session at all (the daemon, Settings):
+    /// Whether this pane shows no session at all (the daemon):
     /// it opens none and follows no group.
     pub fn session_less(&self) -> bool {
-        matches!(self.pane, Some(Pane::Daemon | Pane::Settings))
+        matches!(self.pane, Some(Pane::Daemon))
     }
 
     /// The session to tell the group about, when this pane chose one it
@@ -738,7 +803,10 @@ impl App {
 
     /// Whether this is a pane of the global host's views.
     pub fn pane_global(&self) -> bool {
-        matches!(&self.pane, Some(Pane::View { global: true, .. }))
+        matches!(
+            &self.pane,
+            Some(Pane::View { global: true, .. } | Pane::Settings)
+        )
     }
 
     /// The session `--session` names: an exact id, else the one id that
@@ -1046,10 +1114,9 @@ impl App {
         if let Some(pane) = &self.pane {
             // Only the chat takes turns and answers approvals (ADR 0044).
             match pane {
-                Pane::View { .. } => return self.panels_key(key),
+                Pane::View { .. } | Pane::Settings => return self.panels_key(key),
                 Pane::Log => return self.log_key(key),
                 Pane::Daemon => return self.daemon_key(key),
-                Pane::Settings => return self.settings_key(key),
                 Pane::Sidebar => {
                     let out = self.sessions_key(key);
                     self.focus = Focus::Sessions;
@@ -1226,10 +1293,18 @@ impl App {
                 if self.composer.text().trim().is_empty() && self.images.is_empty() {
                     return Vec::new();
                 }
-                // `/pane` needs no session.
-                if let Some(Slash::Pane(what)) = parse_slash(self.composer.text()) {
-                    self.composer.take();
-                    return self.open_pane(&what);
+                // These need no session.
+                match parse_slash(self.composer.text()) {
+                    Some(Slash::Pane(what)) => {
+                        self.composer.take();
+                        return self.open_pane(&what);
+                    }
+                    Some(Slash::Settings) => {
+                        self.composer.take();
+                        self.status = "reading settings…".into();
+                        return vec![Action::ShowSettings];
+                    }
+                    _ => {}
                 }
                 let Some(session) = self.current.clone() else {
                     self.status = "no session: Ctrl-N to start one".into();
@@ -1274,10 +1349,6 @@ impl App {
                         }
                         Slash::MainNew => {
                             return self.intent(Intent::NewMain { profile: None });
-                        }
-                        Slash::Settings => {
-                            self.status = "reading settings…".into();
-                            return vec![Action::ShowSettings];
                         }
                         Slash::Codemax(on) => return self.intent(Intent::Codemax(on)),
                         Slash::CodeMode(on) => return self.intent(Intent::CodeMode(on)),
@@ -1572,49 +1643,6 @@ impl App {
         }
     }
 
-    /// The Settings pane: ↑↓ pick a row, Enter or Space changes it, r reads
-    /// the page again.
-    fn settings_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        let rows = self
-            .settings_page
-            .as_ref()
-            .map(crate::native::settings_rows)
-            .unwrap_or_default();
-        match key.code {
-            KeyCode::Down | KeyCode::Char('j') if !rows.is_empty() => {
-                self.settings_sel = (self.settings_sel + 1).min(rows.len() - 1);
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.settings_sel = self.settings_sel.saturating_sub(1);
-            }
-            KeyCode::PageDown => {
-                self.settings_sel = (self.settings_sel + 10).min(rows.len().saturating_sub(1));
-            }
-            KeyCode::PageUp => self.settings_sel = self.settings_sel.saturating_sub(10),
-            KeyCode::Char('r') => {
-                self.status = "reading Settings…".into();
-                return vec![Action::SettingsReload];
-            }
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                let Some(row) = rows.get(self.settings_sel) else {
-                    return Vec::new();
-                };
-                match &row.act {
-                    None => {
-                        self.status = row
-                            .note
-                            .clone()
-                            .unwrap_or_else(|| format!("{} is changed in the GUI", row.label));
-                    }
-                    Some(crate::native::SettingsAct::Pane(what)) => return self.open_pane(what),
-                    Some(act) => return vec![Action::SettingsChange(act.clone())],
-                }
-            }
-            _ => {}
-        }
-        Vec::new()
-    }
-
     /// Makes `id` the current session (resetting per-session view state).
     pub fn switch_to(&mut self, id: &str) {
         self.ctl.unread.remove(id);
@@ -1628,6 +1656,7 @@ impl App {
             self.panel_sel = 0;
             self.panel_field = 0;
             self.panel_edit = None;
+            self.in_settings = false;
         }
         self.row = match self.ctl.main_id() {
             Some(main) if main == id => RowKey::Main,
@@ -1705,6 +1734,23 @@ impl App {
             }
             self.status = "cancelled".into();
             return Vec::new();
+        }
+        if self.settings_shown() && self.panel_edit.is_none() {
+            let in_pane = self.pane.is_some();
+            match key.code {
+                KeyCode::Char(']') => return self.turn_section(1),
+                KeyCode::Char('[') => return self.turn_section(-1),
+                // In the whole TUI, Tab goes to the composer.
+                KeyCode::Tab if in_pane => return self.turn_section(1),
+                KeyCode::BackTab if in_pane => return self.turn_section(-1),
+                KeyCode::Char('r') => {
+                    self.status = "reading Settings…".into();
+                    return vec![Action::SettingsReload];
+                }
+                // Nothing to change there.
+                _ if self.keys_shown() => return Vec::new(),
+                _ => {}
+            }
         }
         let actions = self
             .shown_views()
@@ -2010,6 +2056,14 @@ impl App {
                     out.push(Action::Copy(url.to_owned()));
                 }
                 None => self.status = "not an http(s) link".into(),
+            },
+            "login" => match settings::login_command(&open.id) {
+                Some(cmd) if self.rex => out.push(Action::RexLogin(cmd.to_owned())),
+                Some(cmd) => {
+                    out.push(Action::Copy(cmd.to_owned()));
+                    self.status = format!("copied `{cmd}`: run it in a shell, then Check again");
+                }
+                None => self.status = format!("no login for {}", open.id),
             },
             "file" => out.extend(self.open_file(open.path.clone(), open.line)),
             other => self.status = format!("can't open {other:?}"),
@@ -2370,72 +2424,4 @@ pub fn archived_summary(list: &[proto::ArchivedSession]) -> String {
         String::new()
     };
     format!("archived: {}{more} · /unarchive <n>", rows.join(" · "))
-}
-
-pub fn settings_summary(page: &serde_json::Value) -> String {
-    let list = |k: &str| page[k].as_array().cloned().unwrap_or_default();
-    let clis: Vec<String> = list("clis")
-        .iter()
-        .map(|c| {
-            let state = match (c["installed"].as_bool(), c["logged_in"].as_bool()) {
-                (Some(false), _) => "not installed",
-                (_, Some(true)) => "logged in",
-                (_, Some(false)) => "NOT logged in",
-                _ => "installed",
-            };
-            format!("{} {state}", c["name"].as_str().unwrap_or("?"))
-        })
-        .collect();
-    let keys = list("providers")
-        .iter()
-        .filter(|p| p["stored"] == true)
-        .count();
-    let off: Vec<String> = list("plugins")
-        .iter()
-        .filter(|p| p["enabled"] == false)
-        .filter_map(|p| p["slot"].as_str().map(str::to_owned))
-        .collect();
-    let ticked = list("models").len();
-    let cm = &page["codemax"];
-    let stages_off: Vec<&str> = ["plan_first", "switch_on_approval", "handback", "review"]
-        .into_iter()
-        .filter(|k| cm[*k] == false)
-        .collect();
-    let stats = &page["codemax_stats"];
-    let handed: u64 = stats["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|m| m["with_handback"].as_u64())
-        .sum();
-    let mut extra = String::new();
-    if !stages_off.is_empty() {
-        extra.push_str(&format!(" · codemax stages off: {}", stages_off.join(", ")));
-    }
-    if let Some(turns) = stats["turns"].as_u64().filter(|t| *t > 0) {
-        extra.push_str(&format!(
-            " · handed back {handed} of {turns} turns (pdh codemax stats)"
-        ));
-    }
-    format!(
-        "{} · {keys} provider key(s) saved · plugins off: {} · models shown: {} · codemax {} → {}{}{extra} · edit in the GUI (Cmd-,)",
-        clis.join(", "),
-        if off.is_empty() {
-            "none".into()
-        } else {
-            off.join(", ")
-        },
-        if ticked == 0 {
-            "all".into()
-        } else {
-            ticked.to_string()
-        },
-        cm["plan"].as_str().unwrap_or("?"),
-        cm["implement"].as_str().unwrap_or("?"),
-        if cm["on_by_default"] == true {
-            " (on by default)"
-        } else {
-            ""
-        }
-    )
 }

@@ -783,13 +783,21 @@ fn field(
             Span::raw(v.to_owned())
         }
     };
+    let mut help_inline = false;
     match f.kind {
         FieldKind::Toggle => {
             let on = matches!(f.typed(value), serde_json::Value::Bool(true));
-            out.push(line(vec![Span::styled(
+            let mut l = line(vec![Span::styled(
                 if on { "[x]" } else { "[ ]" },
                 Style::new().fg(Color::Cyan),
-            )]));
+            )]);
+            // What it does beside it, where it fits.
+            help_inline =
+                !f.help.is_empty() && l.width() + 2 + f.help.chars().count() <= pad.len() + inner;
+            if help_inline {
+                l.push_span(Span::styled(format!("  {}", f.help), DIM));
+            }
+            out.push(l);
         }
         FieldKind::Select => {
             let shown = f
@@ -822,7 +830,7 @@ fn field(
             out.push(line(vec![placeholder(value)]));
         }
     }
-    if !f.help.is_empty() {
+    if !f.help.is_empty() && !help_inline {
         out.push(Line::from(Span::styled(format!("{pad}  {}", f.help), DIM)));
     }
     if !f.error.is_empty() {

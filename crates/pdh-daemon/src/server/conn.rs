@@ -226,7 +226,7 @@ impl Connection {
             Call::SessionMain(req) => to_value(s.main(req.profile).await.map_err(failed)?),
             Call::SessionMainNew(req) => to_value(s.main_new(req.profile).await?),
             Call::SessionGlobal(_) => to_value(s.global().await.map_err(failed)?),
-            Call::SettingsGet(_) => s.settings_get().await.map_err(failed)?,
+            Call::SettingsGet(_) => s.settings_get().map_err(failed)?,
             Call::SettingsCredential(req) => s
                 .settings_credential(&req.name, req.value)
                 .await

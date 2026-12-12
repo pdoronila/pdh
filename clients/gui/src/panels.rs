@@ -1943,6 +1943,9 @@ fn render_form(
                 let known = d.inputs.borrow().get(&key).cloned();
                 Some(match known {
                     Some(input) => {
+                        if !f.placeholder.is_empty() {
+                            input.update(cx, |t, _| t.set_placeholder(&f.placeholder));
+                        }
                         if changed {
                             input.update(cx, |t, cx| t.set_text(&f.value, cx));
                         }

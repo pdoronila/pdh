@@ -620,7 +620,7 @@ method!(
 // Each changing method rewrites `$PDH_HOME/settings.toml` (or the keychain)
 // and answers the whole page again, like `settings.get`.
 
-/// The whole page: CLIs, provider keys (stored yes/no, never values),
+/// The whole page: provider keys (stored yes/no, never values), models,
 /// plugins and patches of the default profile, budgets, general.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettingsGet {}

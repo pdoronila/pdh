@@ -599,6 +599,9 @@ async fn run(
                                 Ok(global) => {
                                     app.global = Some(global.session_id.clone());
                                     app.switch_to(&global.session_id);
+                                    if app.settings_shown() {
+                                        refresh_settings(&c.client, &global.session_id, &result_tx);
+                                    }
                                 }
                                 Err(e) => app.status = format!("no global host: {e}"),
                             }
@@ -684,7 +687,25 @@ fn spawn_daemon_info(client: Arc<Client>, tx: Results) {
     });
 }
 
-/// `settings.get`, for the Settings pane.
+/// Settings opened (or `r`): its views read what isn't in settings.toml
+/// again (logins, …), and so does the section drawn here.
+fn refresh_settings(client: &Arc<Client>, global: &str, tx: &Results) {
+    spawn_settings(client.clone(), tx.clone());
+    let request = proto::UiCommand {
+        session_id: global.to_owned(),
+        plugin: pdh_client::settings::PLUGIN.into(),
+        command: pdh_client::settings::REFRESH.into(),
+        args: serde_json::json!({}),
+    };
+    let (client, tx) = (client.clone(), tx.clone());
+    tokio::spawn(async move {
+        if let Err(e) = client.call(request).await {
+            let _ = tx.send(Outcome::Status(format!("settings: {e}")));
+        }
+    });
+}
+
+/// `settings.get`, for the Settings section drawn here.
 fn spawn_settings(client: Arc<Client>, tx: Results) {
     tokio::spawn(async move {
         let outcome = match client.call(proto::SettingsGet {}).await {
@@ -725,13 +746,9 @@ async fn refresh(conn: &mut Option<Conn>, app: &mut App, tx: &Results) {
         }
     };
     dispatch(c, actions, tx);
-    // The daemon and Settings panes show no session: they read their own.
-    match app.pane {
-        Some(Pane::Daemon) => spawn_daemon_info(c.client.clone(), tx.clone()),
-        Some(Pane::Settings) if app.settings_page.is_none() => {
-            spawn_settings(c.client.clone(), tx.clone());
-        }
-        _ => {}
+    // The daemon's pane shows no session: it reads its own.
+    if let Some(Pane::Daemon) = app.pane {
+        spawn_daemon_info(c.client.clone(), tx.clone());
     }
 }
 
@@ -779,26 +796,14 @@ async fn perform(
     let client = c.client.clone();
     let tx = results.clone();
     match action {
-        Action::ShowSettings => {
-            let summary = match client.call(proto::SettingsGet {}).await {
-                Ok(page) => crate::app::settings_summary(&page),
-                Err(e) => format!("settings: {e}"),
-            };
-            // The Settings sections drawn as views (Skills, ADR 0042) are
-            // the global host's: open it in the Panels tab.
-            match client.call(proto::SessionGlobal {}).await {
-                Ok(global) => {
-                    let id = global.session_id;
-                    app.global = Some(id.clone());
-                    let actions = app.open(&id);
-                    dispatch(c, actions, &tx);
-                    app.tab = crate::app::Tab::Panels;
-                    app.panel_sel = 0;
-                    app.status = format!("{summary} · Panels: Settings sections (Skills)");
-                }
-                Err(_) => app.status = summary,
+        Action::ShowSettings => match client.call(proto::SessionGlobal {}).await {
+            Ok(global) => {
+                let actions = app.show_settings(&global.session_id);
+                dispatch(c, actions, &tx);
+                refresh_settings(&c.client, &global.session_id, &tx);
             }
-        }
+            Err(e) => app.status = format!("settings: {e}"),
+        },
         // Awaited, not spawned: what follows must reach the daemon after it.
         Action::Daemon(request) if request.in_order() => {
             for update in request.run(&client, c.number).await {
@@ -894,53 +899,16 @@ async fn perform(
             cli.split(&anchor, "horizontal", "after", leaf)?;
             Ok(format!("editing {path}"))
         }),
-        Action::SettingsReload => spawn_settings(client, tx),
-        Action::SettingsChange(act) => {
-            app.status = "saving…".into();
-            tokio::spawn(async move {
-                let r = match &act {
-                    native::SettingsAct::Plugin { slot, enabled } => {
-                        client
-                            .call(proto::SettingsPlugin {
-                                slot: slot.clone(),
-                                enabled: *enabled,
-                            })
-                            .await
-                    }
-                    native::SettingsAct::Patch { name, on } => {
-                        client
-                            .call(proto::SettingsPatch {
-                                name: name.clone(),
-                                on: *on,
-                            })
-                            .await
-                    }
-                    native::SettingsAct::General(general) => {
-                        client
-                            .call(proto::SettingsGeneral {
-                                general: general.clone(),
-                            })
-                            .await
-                    }
-                    native::SettingsAct::Pane(_) => Ok(serde_json::Value::Null),
-                };
-                match r {
-                    Ok(page) => {
-                        let _ = tx.send(Outcome::Status(native::settings_done(&act)));
-                        // Most changes answer with the whole page; the mode
-                        // answers only itself, so read the page again.
-                        if page.get("general").is_some() {
-                            let _ = tx.send(Outcome::Settings(page));
-                        } else {
-                            spawn_settings(client, tx);
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Outcome::Status(format!("not saved: {e}")));
-                    }
-                }
-            });
-        }
+        Action::SettingsReload => match &app.global {
+            Some(global) => refresh_settings(&client, global, &tx),
+            None => spawn_settings(client, tx),
+        },
+        Action::RexLogin(cmd) => rex_action(app, &tx, move |cli, anchor| {
+            let words = cmd.split_whitespace().map(str::to_owned).collect();
+            let leaf = rex::shell_block(words, None, &format!("login:{cmd}"));
+            cli.split(&anchor, "horizontal", "after", leaf)?;
+            Ok(format!("`{cmd}` runs beside this; then Check again"))
+        }),
         Action::DaemonRestart => {
             // Stop it: the connection goes and this TUI starts a new daemon
             // (clients start it on demand), as the GUI's Restart does.
@@ -1106,9 +1074,10 @@ fn apply_outcome(app: &mut App, outcome: Outcome) {
             };
         }
         Outcome::Settings(page) => {
-            let rows = native::settings_rows(&page).len();
-            app.settings_sel = app.settings_sel.min(rows.saturating_sub(1));
             app.settings_page = Some(page);
+            if app.status.starts_with("reading") {
+                app.status.clear();
+            }
         }
         Outcome::Plugins(session, list) => {
             if app.current.as_deref() == Some(session.as_str()) {

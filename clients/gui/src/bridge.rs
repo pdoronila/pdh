@@ -20,18 +20,7 @@ pub enum Cmd {
     SettingsGet,
     /// A key for the keychain (its Debug never shows the value).
     SettingsCredential(proto::SettingsCredential),
-    SettingsPlugin {
-        slot: String,
-        enabled: bool,
-    },
-    SettingsPatch {
-        name: String,
-        on: bool,
-    },
-    SettingsBudgets(Value),
     SettingsGeneral(Value),
-    /// Probe one CLI again.
-    SettingsCheck(String),
     /// List a provider's models with its saved key.
     SettingsTest(String),
     SettingsCustomProvider(proto::SettingsCustomProvider),
@@ -41,12 +30,6 @@ pub enum Cmd {
     Spend,
     /// Stops the daemon; the bridge reconnects, which starts a new one.
     RestartDaemon,
-    /// A provider's whole model list (`models:<provider>` result).
-    SettingsModels(String),
-    SettingsPick {
-        ids: Vec<String>,
-        on: bool,
-    },
     /// Runs `cmd` in a new terminal tab of `session` (a CLI's login).
     TerminalRun {
         session: String,
@@ -161,6 +144,8 @@ pub enum Update {
     },
     /// The Settings page as the daemon sees it.
     SettingsPage(Value),
+    /// Not read or not changed: why.
+    SettingsFailed(String),
     /// One check or test's answer: `("cli:claude" | "test:openrouter", …)`.
     SettingsResult(String, Value),
     Status(String),
@@ -493,26 +478,8 @@ async fn perform(client: &Client, conn: u64, cmd: Cmd, up: &mpsc::UnboundedSende
         Cmd::SettingsGet => settings(client, proto::SettingsGet {}, up).await,
         Cmd::SettingsCredential(req) => settings(client, req, up).await,
         Cmd::SettingsCustomProvider(req) => settings(client, req, up).await,
-        Cmd::SettingsPlugin { slot, enabled } => {
-            settings(client, proto::SettingsPlugin { slot, enabled }, up).await
-        }
-        Cmd::SettingsPatch { name, on } => {
-            settings(client, proto::SettingsPatch { name, on }, up).await
-        }
-        Cmd::SettingsBudgets(budgets) => {
-            settings(client, proto::SettingsBudgets { budgets }, up).await
-        }
         Cmd::SettingsGeneral(general) => {
             settings(client, proto::SettingsGeneral { general }, up).await
-        }
-        Cmd::SettingsCheck(cli) => {
-            let key = format!("cli:{cli}");
-            match client.call(proto::SettingsCheck { cli }).await {
-                Ok(v) => {
-                    let _ = up.send(Update::SettingsResult(key, v));
-                }
-                Err(e) => note(format!("The check failed: {}", reason(&e))),
-            }
         }
         Cmd::SettingsTest(provider) => {
             let key = format!("test:{provider}");
@@ -531,18 +498,6 @@ async fn perform(client: &Client, conn: u64, cmd: Cmd, up: &mpsc::UnboundedSende
         }
         // Handled in the connection loop (it needs the endpoint).
         Cmd::RestartDaemon => {}
-        Cmd::SettingsModels(provider) => {
-            let key = format!("models:{provider}");
-            match client.call(proto::SettingsModels { provider }).await {
-                Ok(v) => {
-                    let _ = up.send(Update::SettingsResult(key, v));
-                }
-                Err(e) => note(format!("Listing models failed: {}", reason(&e))),
-            }
-        }
-        Cmd::SettingsPick { ids, on } => {
-            settings(client, proto::SettingsPick { ids, on }, up).await
-        }
         Cmd::TerminalRun { session, cmd } => {
             // An interactive login: don't wait for it to finish.
             let r = client
@@ -769,7 +724,7 @@ where
             let _ = up.send(Update::SettingsPage(page));
         }
         Err(e) => {
-            let _ = up.send(Update::Note(format!("Settings: {}", reason(&e))));
+            let _ = up.send(Update::SettingsFailed(format!("Settings: {}", reason(&e))));
         }
     }
 }

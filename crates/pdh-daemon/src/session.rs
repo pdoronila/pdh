@@ -68,6 +68,8 @@ pub struct Links {
     pub upgrader: Option<Arc<dyn crate::selfhost::Upgrader>>,
     /// The daemon, for the main session's `sessions.*` (none in-process).
     pub orchestrator: Option<Arc<dyn crate::orchestrator::Orchestrator>>,
+    /// The daemon's Settings, for the global host's sections.
+    pub settings: Option<Arc<dyn crate::settings_views::sections::SettingsHost>>,
     /// The keychain: granted env names not set by the client are looked up
     /// here before the process env. `None` (tests, `Session::start`) skips it.
     pub credentials: Option<pdh_credentials::Credentials>,
@@ -270,6 +272,7 @@ impl Session {
             children: links.children,
             upgrader: links.upgrader,
             orchestrator: links.orchestrator,
+            settings: links.settings,
             credentials: links.credentials.clone(),
             redactor: Arc::clone(&redactor),
             session: Arc::clone(&me),

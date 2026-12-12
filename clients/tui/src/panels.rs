@@ -6,7 +6,7 @@
 use pdh_client::view_model;
 use pdh_client::view_text::{self, Opts};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
@@ -16,8 +16,52 @@ use crate::vt;
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
 
+/// The Settings sections, the one shown marked, over as many lines as they
+/// need.
+fn sections(app: &App, width: u16) -> Vec<Line<'static>> {
+    let (all, at) = app.sections();
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0;
+    for (i, s) in all.iter().enumerate() {
+        let title = format!(" {} ", s.title());
+        let w = title.chars().count() + 1;
+        if used + w > width as usize && !spans.is_empty() {
+            out.push(Line::from(std::mem::take(&mut spans)));
+            used = 0;
+        }
+        used += w;
+        spans.push(Span::styled(
+            title,
+            if i == at {
+                Style::new().fg(Color::Cyan).bold().underlined()
+            } else {
+                DIM
+            },
+        ));
+        spans.push(Span::raw(" "));
+    }
+    out.push(Line::from(spans));
+    out
+}
+
 /// [`lines`] in `area`, scrolled so the selection shows.
+/// Settings has its sections on top.
 pub fn draw(f: &mut Frame, app: &App, area: Rect) {
+    let mut area = area;
+    if app.settings_shown() {
+        let head = sections(app, area.width);
+        let rows = Layout::vertical([
+            Constraint::Length(head.len() as u16 + 1),
+            Constraint::Min(1),
+        ])
+        .split(area);
+        f.render_widget(Paragraph::new(Text::from(head)), rows[0]);
+        area = rows[1];
+        if app.keys_shown() {
+            return crate::ui::draw_keys(f, app, area);
+        }
+    }
     let lines = lines(app, area.width);
     let height = area.height as usize;
     let at = view_text::selected_line(&lines).unwrap_or(0);
@@ -80,10 +124,13 @@ pub fn lines(app: &App, width: u16) -> Vec<Line<'static>> {
     let mut action = 0usize;
     let terminal = |text: &str, rows: u16, cols: u16| vt::render(text, rows, cols);
     for v in views {
-        out.push(Line::from(Span::styled(
-            format!("{} · {}", v.plugin, v.view),
-            DIM,
-        )));
+        // Settings names its sections above.
+        if !app.settings_shown() {
+            out.push(Line::from(Span::styled(
+                format!("{} · {}", v.plugin, v.view),
+                DIM,
+            )));
+        }
         let key = format!("{}/{}", v.plugin, v.view);
         let opts = Opts {
             width,

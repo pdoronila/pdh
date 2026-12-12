@@ -18,6 +18,7 @@ pub mod highlight;
 #[cfg(feature = "text")]
 pub mod preview;
 pub mod sessions;
+pub mod settings;
 pub mod terminal;
 mod transcript;
 pub mod view_model;

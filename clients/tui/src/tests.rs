@@ -860,27 +860,13 @@ fn slash_main_opens_the_main_session_and_agents_show_under_sessions() {
 }
 
 #[test]
-fn slash_settings_asks_for_the_page_and_sums_it_up() {
+fn slash_settings_shows_the_page() {
     let events = fixture();
     let mut app = app_with(&events);
     for c in "/settings".chars() {
         app.on_key(key(KeyCode::Char(c)));
     }
     assert_eq!(app.on_key(key(KeyCode::Enter)), vec![Action::ShowSettings]);
-    let line = crate::app::settings_summary(&serde_json::json!({
-        "clis": [{ "name": "claude", "installed": true, "logged_in": false },
-                 { "name": "devin", "installed": false }],
-        "providers": [{ "id": "openrouter", "stored": true }],
-        "plugins": [{ "slot": "web-search", "enabled": false }, { "slot": "fs", "enabled": true }],
-        "models": ["openrouter/a"],
-        "codemax": { "plan": "claude-plan/claude-opus-5-5", "implement": "openrouter/a", "on_by_default": true,
-                     "review": false, "handback": true },
-        "codemax_stats": { "turns": 5, "models": [{ "implement": "openrouter/a", "with_handback": 2 }] },
-    }));
-    assert_eq!(
-        line,
-        "claude NOT logged in, devin not installed · 1 provider key(s) saved · plugins off: web-search · models shown: 1 · codemax claude-plan/claude-opus-5-5 → openrouter/a (on by default) · codemax stages off: review · handed back 2 of 5 turns (pdh codemax stats) · edit in the GUI (Cmd-,)"
-    );
     assert_eq!(
         crate::app::codemax_status(
             "auto",
@@ -2135,9 +2121,10 @@ fn slash_pane_opens_a_pane() {
     );
     assert_eq!(send(&mut app, "/pane"), Vec::<Action>::new());
     assert!(app.status.starts_with("/pane sidebar"), "{}", app.status);
-    // No session at all: still works.
+    // No session at all: still works, and so does `/settings`.
     let mut bare = App::new("mock", "/ws");
     bare.focus = Focus::Composer;
+    assert_eq!(send(&mut bare, "/settings"), vec![Action::ShowSettings]);
     assert_eq!(
         send(&mut bare, "/pane sidebar"),
         vec![Action::RexPane {
@@ -2149,136 +2136,128 @@ fn slash_pane_opens_a_pane() {
 
 fn settings_page() -> serde_json::Value {
     serde_json::json!({
-        "clis": [{"name": "claude", "installed": true, "logged_in": false}],
-        "providers": [{"id": "anthropic", "title": "Anthropic", "stored": true}],
-        "custom_providers": [],
-        "web": true,
-        "plugins": [
-            {"slot": "model", "source": "claude-plan", "enabled": true, "required": true},
-            {"slot": "cost", "source": "cost-panel", "enabled": true, "required": false},
-            {"slot": "web_search", "source": "", "enabled": false, "required": false}
-        ],
-        "patches": [{"name": "factory", "about": "checks and review", "on": false}],
-        "models": [],
-        "codemax": {"plan": "opus", "implement": "sonnet"},
-        "general": {"default_profile": "coding", "default_mode": "ask", "code_mode": false,
-                    "automation_auto_merge": false, "archive_after_days": 14},
-        "file": "/h/settings.toml"
+        "providers": [
+            {"id": "anthropic", "title": "Anthropic", "env": "ANTHROPIC_API_KEY", "stored": true},
+            {"id": "commandcode", "title": "Command Code", "env": "COMMAND_CODE_API_KEY", "stored": false}],
+        "credentials": [
+            {"provider": "anthropic", "env": "ANTHROPIC_API_KEY", "stored": true},
+            {"provider": "github", "env": "GITHUB_TOKEN", "stored": false}],
+        "custom_providers": []
     })
 }
 
+/// ADR 0045 phase 4: a view names a CLI to log in to, never a command: in
+/// Rex it runs beside the pane, elsewhere it is copied.
 #[test]
-fn settings_rows_follow_the_gui_page() {
-    use crate::native::{SettingsAct, settings_rows};
-    let rows = settings_rows(&settings_page());
-    let find = |label: &str| rows.iter().find(|r| r.label == label).unwrap().clone();
-    assert_eq!(
-        find("Default mode").act,
-        Some(SettingsAct::General(
-            serde_json::json!({"default_mode": "auto"})
-        ))
-    );
-    assert_eq!(
-        find("Code mode for new sessions").act,
-        Some(SettingsAct::General(serde_json::json!({"code_mode": true})))
-    );
-    // A required plugin can't be switched off; the others flip.
-    assert_eq!(find("model").act, None);
-    assert_eq!(find("model").value, "on (required)");
-    assert_eq!(
-        find("cost").act,
-        Some(SettingsAct::Plugin {
-            slot: "cost".into(),
-            enabled: false
-        })
-    );
-    assert_eq!(
-        find("web_search").act,
-        Some(SettingsAct::Plugin {
-            slot: "web_search".into(),
-            enabled: true
-        })
-    );
-    assert_eq!(
-        find("factory").act,
-        Some(SettingsAct::Patch {
-            name: "factory".into(),
-            on: true
-        })
-    );
-    assert_eq!(find("claude").value, "not logged in");
-    assert!(find("claude").note.unwrap().contains("claude auth login"));
-    assert_eq!(find("Anthropic").value, "key saved");
-    assert_eq!(
-        find("Web search & fetch").act,
-        Some(SettingsAct::General(serde_json::json!({"web": false})))
-    );
-    assert_eq!(
-        find("Skills").act,
-        Some(SettingsAct::Pane("pdh.settings.skills global".into()))
-    );
-    // Sections come in the GUI's order.
-    let mut sections: Vec<&str> = rows.iter().map(|r| r.section).collect();
-    sections.dedup();
-    assert_eq!(
-        sections,
-        [
-            "General",
-            "Agent CLIs",
-            "Providers & keys",
-            "Models",
-            "Plugins",
-            "Patches",
-            "More"
-        ]
-    );
-}
-
-#[test]
-fn the_settings_pane_changes_the_selected_row() {
-    use crate::app::Pane;
-    use crate::native::{SettingsAct, settings_rows};
-    let mut app = App::new("mock", "/ws");
-    app.pane = Some(Pane::Settings);
-    assert!(app.session_less());
-    app.group = Some("rex-1".into());
-    assert!(!app.follows_group(), "settings follows no session");
-    app.settings_page = Some(settings_page());
-    let rows = settings_rows(&settings_page());
-    let cost = rows.iter().position(|r| r.label == "cost").unwrap();
-    for _ in 0..cost {
-        app.on_key(key(KeyCode::Down));
-    }
-    assert_eq!(app.settings_sel, cost);
+fn a_login_button_runs_pdh_s_own_command_for_the_cli() {
+    let mut events = fixture();
+    let last = events.last().unwrap().clone();
+    let button = |id: &str| serde_json::json!({ "type": "button", "label": id, "open": { "kind": "login", "id": id } });
+    events.push(view_event(
+        &last,
+        "zz",
+        "login",
+        serde_json::json!({ "type": "panel", "children": [button("claude"), button("rm -rf /")] }),
+    ));
+    let mut app = app_with(&events);
+    app.tab = Tab::Panels;
+    app.focus = Focus::Main;
+    app.panel_sel = pdh_client::view_model::actions(&app.transcript().unwrap().views)
+        .iter()
+        .position(|a| a.plugin == "zz")
+        .unwrap();
     assert_eq!(
         app.on_key(key(KeyCode::Enter)),
-        vec![Action::SettingsChange(SettingsAct::Plugin {
-            slot: "cost".into(),
-            enabled: false
-        })]
+        vec![Action::Copy("claude auth login".into())]
+    );
+    app.rex = true;
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        vec![Action::RexLogin("claude auth login".into())]
+    );
+    app.on_key(key(KeyCode::Down));
+    assert_eq!(app.on_key(key(KeyCode::Enter)), vec![]);
+    assert!(app.status.contains("no login"), "{}", app.status);
+}
+
+/// A Settings view of the global host.
+fn settings_view(seq: u64, plugin: &str, view: &str, title: &str) -> Event {
+    let mut e = fixture().remove(0);
+    e.seq = seq;
+    e.topic = "ui.view.updated".into();
+    e.payload = serde_json::json!({ "plugin": plugin, "view": view, "region": "settings", "title": title,
+        "tree": { "type": "form", "submit": view, "submit_on": "change", "fields": [
+            { "name": "on", "label": format!("{title} switch"), "kind": "toggle", "value": "false" }] } });
+    e
+}
+
+/// ADR 0045 phase 4: Settings is the global host's sections one at a time,
+/// in their order, in its pane and in the whole TUI's Panels tab.
+#[test]
+fn settings_shows_one_section_at_a_time() {
+    use crate::app::Pane;
+    let mut app = App::new("mock", "/ws");
+    app.pane = Some(Pane::Settings);
+    app.group = Some("rex-1".into());
+    assert!(!app.follows_group(), "settings follows no session");
+    assert!(app.pane_global());
+    app.global = Some("g".into());
+    app.switch_to("g");
+    app.apply("g", &settings_view(1, "pdh.settings", "budgets", "Budgets"));
+    app.apply("g", &settings_view(2, "pdh.settings", "general", "General"));
+    app.apply(
+        "g",
+        &settings_view(3, "pdh.settings.skills", "skills", "Skills"),
+    );
+    let s = screen(&app, 100, 20);
+    assert!(
+        s.contains("General switch") && !s.contains("Budgets switch"),
+        "{s}"
+    );
+    assert!(s.contains("Providers & keys"), "its sections: {s}");
+    let sent = app.on_key(key(KeyCode::Char(' ')));
+    assert!(
+        matches!(&sent[..], [Action::UiCommand { session, plugin, command, .. }]
+            if session == "g" && plugin == "pdh.settings" && command == "general"),
+        "{sent:?}"
+    );
+    // The section drawn here reads the page.
+    assert_eq!(app.on_key(key(KeyCode::Tab)), vec![Action::SettingsReload]);
+    app.settings_page = Some(settings_page());
+    let s = screen(&app, 100, 30);
+    assert!(s.contains("Anthropic") && s.contains("key saved"), "{s}");
+    assert!(
+        s.contains("pdh auth add commandcode") && s.contains("pdh auth add github"),
+        "{s}"
+    );
+    app.on_key(key(KeyCode::Tab));
+    assert!(screen(&app, 100, 20).contains("Budgets switch"));
+    app.on_key(key(KeyCode::BackTab));
+    app.on_key(key(KeyCode::BackTab));
+    app.on_key(key(KeyCode::BackTab));
+    assert!(
+        screen(&app, 100, 20).contains("Skills switch"),
+        "around the end"
     );
     assert_eq!(
         app.on_key(key(KeyCode::Char('r'))),
         vec![Action::SettingsReload]
     );
-    // A row without an action says how to change it instead.
-    app.settings_sel = 0;
-    assert!(app.on_key(key(KeyCode::Enter)).is_empty());
-    assert!(app.status.contains("Default profile"));
-    // A section drawn as a view opens as a pane.
-    app.settings_sel = rows.iter().position(|r| r.label == "Skills").unwrap();
-    assert!(matches!(
-        app.on_key(key(KeyCode::Enter)).as_slice(),
-        [Action::RexPane {
-            spec: crate::rex::PaneSpec::View { global: true, .. },
-            ..
-        }]
-    ));
-    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
-    term.draw(|f| ui::draw(f, &app)).unwrap();
-    let screen = format!("{:?}", term.backend().buffer());
-    assert!(screen.contains("Providers & keys"));
-    assert!(screen.contains("factory"));
+    app.settings_page = None;
+
+    // The whole TUI: `/settings`, then `[` and `]`.
+    let mut app = app_with(&fixture());
+    app.apply("g", &settings_view(1, "pdh.settings", "budgets", "Budgets"));
+    app.apply("g", &settings_view(2, "pdh.settings", "general", "General"));
+    app.show_settings("g");
+    assert!(screen(&app, 140, 30).contains("General switch"));
+    app.on_key(key(KeyCode::Char('[')));
+    assert!(screen(&app, 140, 30).contains("Budgets switch"));
+    app.switch_to(ID);
+    assert!(
+        !app.settings_shown(),
+        "another session's panels are its own"
+    );
 }
 
 #[test]

@@ -190,6 +190,14 @@ mod tests {
         assert_eq!(logged_in("devin", true, "", "").0, None);
     }
 
+    /// Clients run the sign-in a view names by CLI.
+    #[test]
+    fn clients_know_every_cli_s_login() {
+        for c in CLIS {
+            assert_eq!(pdh_client::settings::login_command(c.name), Some(c.login));
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_fake_cli_on_path_is_probed_and_a_missing_one_is_not_installed() {

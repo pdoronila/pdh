@@ -32,6 +32,7 @@ pub(crate) struct SessionParts {
     pub children: Option<Arc<dyn crate::subagent::Children>>,
     pub upgrader: Option<Arc<dyn crate::selfhost::Upgrader>>,
     pub orchestrator: Option<Arc<dyn crate::orchestrator::Orchestrator>>,
+    pub settings: Option<Arc<dyn crate::settings_views::sections::SettingsHost>>,
     pub credentials: Option<pdh_credentials::Credentials>,
     pub redactor: Arc<Redactor>,
     /// The session itself, once it exists (Creator drives it).
@@ -43,7 +44,7 @@ fn parts(host: &NativeHost) -> Result<Arc<SessionParts>, String> {
         .ok_or_else(|| "this plugin needs a daemon session".to_owned())
 }
 
-fn factories() -> [Factory; 12] {
+fn factories() -> [Factory; 13] {
     [
         // The spend chart as a view (ADR 0042 phase C): global host.
         Factory {
@@ -61,6 +62,22 @@ fn factories() -> [Factory; 12] {
                 Ok(Arc::new(crate::settings_views::SkillsPlugin::new(
                     host.home_for(config),
                 )))
+            },
+        },
+        // The Settings page's own sections (ADR 0045 phase 4): global host.
+        Factory {
+            name: "settings",
+            build: |host, _, config| {
+                let settings = parts(host)?
+                    .settings
+                    .clone()
+                    .ok_or("the Settings sections need the daemon")?;
+                Ok(Arc::new(
+                    crate::settings_views::sections::SettingsPlugin::new(
+                        host.home_for(config),
+                        settings,
+                    ),
+                ))
             },
         },
         // The global host's loop (ADR 0038): takes no turns.
@@ -226,6 +243,8 @@ mod tests {
             "pipeline",
             "global-host",
             "automations",
+            "settings",
+            "settings-skills",
         ] {
             assert_eq!(names.iter().filter(|n| **n == name).count(), 1, "{name}");
         }

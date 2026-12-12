@@ -387,7 +387,8 @@ typed (numbers, booleans); `submit_on: "change"` makes toggles and selects
 submit as they change (settings rows). Buttons, toolbar items and entries
 take `open: {kind, ...}` with or without a `command`: `file {path, line}`,
 `session {id}`, `view {plugin, view}`, `url {url}` (http/https),
-`insert {text}` (into the composer) and `copy {text}`.
+`insert {text}` (into the composer), `copy {text}` and `login {id}` (an agent
+CLI's own sign-in, by name: claude, codex or devin).
 
 Layout and collections (ADR 0042 phase B): `row {children, align, wrap}`
 (one line, stacks when narrow), `columns {children, weights}` (side by side

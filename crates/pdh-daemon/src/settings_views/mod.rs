@@ -3,7 +3,8 @@
 //! `settings`, so the GUI's Settings page and the TUI's `/settings` draw
 //! them with no session open and no Settings code of their own.
 //!
-//! The first is Settings → Skills (ADR 0035): which skills the prompt's
+//! [`sections`] holds the page's own (ADR 0045 phase 4). Here is
+//! Settings → Skills (ADR 0035): which skills the prompt's
 //! index lists (`[skills] allow` in settings.toml), one toggle per skill
 //! that submits as it changes.
 
@@ -18,6 +19,11 @@ use pdh_kernel::{
 use serde_json::{Value, json};
 
 use crate::user_settings::UserSettings;
+
+mod general;
+mod models;
+mod plugins;
+pub mod sections;
 
 /// The Skills section's plugin id.
 pub const SKILLS: &str = "pdh.settings.skills";

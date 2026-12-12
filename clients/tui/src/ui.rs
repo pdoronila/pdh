@@ -62,8 +62,7 @@ fn draw_pane(f: &mut Frame, app: &App, pane: &Pane) {
         Pane::Sidebar => return draw_sidebar(f, app),
         Pane::Chat => return draw_chat(f, app),
         Pane::Daemon => return draw_daemon(f, app),
-        Pane::Settings => return draw_settings(f, app),
-        Pane::View { .. } | Pane::Log => {}
+        Pane::View { .. } | Pane::Settings | Pane::Log => {}
     }
     let area = f.area();
     let rows = Layout::default()
@@ -80,9 +79,14 @@ fn draw_pane(f: &mut Frame, app: &App, pane: &Pane) {
     };
     let what = match pane {
         Pane::View { id, .. } => id.clone(),
+        Pane::Settings => "settings".into(),
         _ => "log".into(),
     };
-    let outer = block(&format!("{what} · {session}"), true);
+    let title = match pane {
+        Pane::Settings => what,
+        _ => format!("{what} · {session}"),
+    };
+    let outer = block(&title, true);
     let body = outer.inner(rows[0]);
     f.render_widget(outer, rows[0]);
     match (pane, app.transcript()) {
@@ -95,7 +99,7 @@ fn draw_pane(f: &mut Frame, app: &App, pane: &Pane) {
             .style(DIM),
             body,
         ),
-        (Pane::View { .. }, Some(_)) => {
+        (Pane::View { .. } | Pane::Settings, Some(_)) => {
             crate::panels::draw(f, app, body);
         }
         (_, Some(_)) => log(f, app, body),
@@ -107,6 +111,7 @@ fn draw_pane(f: &mut Frame, app: &App, pane: &Pane) {
     };
     let keys = match pane {
         Pane::View { .. } => " ↑↓ select · Enter run · Ctrl-Q quit ",
+        Pane::Settings => " Tab section · ↑↓ select · Enter change · r reload · Ctrl-Q quit ",
         _ => " ↑↓ move · / filter · Ctrl-Q quit ",
     };
     f.render_widget(
@@ -170,83 +175,31 @@ fn draw_daemon(f: &mut Frame, app: &App) {
     pane_status(f, app, rows[1], " R restart · Ctrl-Q quit ");
 }
 
-/// `--pane settings`: the GUI's Settings page as rows; Enter changes the
-/// ones a key can (switches, plugins, patches) or opens a section's pane.
-fn draw_settings(f: &mut Frame, app: &App) {
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(1)])
-        .split(f.area());
-    let outer = block("settings", true);
-    let body = outer.inner(rows[0]);
-    f.render_widget(outer, rows[0]);
+/// The Settings section drawn here instead of as a view: which keys are
+/// saved (ADR 0045, decision 4).
+pub fn draw_keys(f: &mut Frame, app: &App, body: Rect) {
     let Some(page) = &app.settings_page else {
-        let text = if app.connected {
-            "Reading Settings…"
-        } else {
-            "Connecting to the daemon…"
-        };
-        f.render_widget(Paragraph::new(text).style(DIM), body);
-        pane_status(f, app, rows[1], " Ctrl-Q quit ");
+        f.render_widget(Paragraph::new("Reading Settings…").style(DIM), body);
         return;
     };
-    let settings = crate::native::settings_rows(page);
-    let mut lines: Vec<Line> = Vec::new();
-    let mut selected_line = 0;
-    let mut section = "";
-    for (i, r) in settings.iter().enumerate() {
-        if r.section != section {
-            if !lines.is_empty() {
-                lines.push(Line::from(""));
-            }
-            lines.push(Line::from(Span::styled(
-                format!(" {}", r.section),
-                Style::new().fg(ACCENT).bold(),
-            )));
-            section = r.section;
-        }
-        let sel = i == app.settings_sel;
-        if sel {
-            selected_line = lines.len();
-        }
-        let value_style = match r.value.as_str() {
-            "on" | "logged in" | "key saved" | "custom · key saved" => {
-                Style::new().fg(Color::Green)
-            }
-            "off" | "not logged in" | "no key" | "not installed" => Style::new().fg(Color::Yellow),
-            _ => Style::new(),
-        };
-        let marker = if sel { "▸ " } else { "  " };
-        let label_style = if sel {
-            Style::new().add_modifier(Modifier::REVERSED)
-        } else if r.act.is_some() {
-            Style::new()
-        } else {
-            DIM
-        };
-        let mut spans = vec![
-            Span::raw(format!(" {marker}")),
-            Span::styled(format!("{:<38}", r.label), label_style),
-            Span::raw(" "),
-            Span::styled(r.value.clone(), value_style),
-        ];
-        if let Some(note) = &r.note {
-            spans.push(Span::styled(format!("   {note}"), DIM));
-        }
-        lines.push(Line::from(spans));
-    }
-    let height = body.height as usize;
-    let scroll = selected_line.saturating_sub(height.saturating_sub(3));
-    f.render_widget(
-        Paragraph::new(Text::from(lines)).scroll((scroll as u16, 0)),
-        body,
-    );
-    pane_status(
-        f,
-        app,
-        rows[1],
-        " ↑↓ select · Enter change/open · r reload · Ctrl-Q quit ",
-    );
+    let mut lines: Vec<Line> = crate::native::key_rows(page)
+        .into_iter()
+        .map(|r| {
+            let saved = r.note.is_empty();
+            let color = if saved { Color::Green } else { Color::Yellow };
+            Line::from(vec![
+                Span::raw(format!("  {:<38} ", r.label)),
+                Span::styled(format!("{:<12}", r.value), Style::new().fg(color)),
+                Span::styled(r.note, DIM),
+            ])
+        })
+        .collect();
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  Keys are in the keychain. Add one in a shell with the command beside it, or in the GUI.",
+        DIM,
+    )));
+    f.render_widget(Paragraph::new(Text::from(lines)), body);
 }
 
 /// `--pane sidebar` (ADR 0044): the sessions and the agents; Enter picks
@@ -502,13 +455,12 @@ fn agents(f: &mut Frame, app: &App, rows: &[pdh_client::agents::AgentRow], area:
 
 fn main(f: &mut Frame, app: &App, area: Rect) {
     let focused = app.focus == Focus::Main;
-    let outer = block(
-        &app.current
-            .as_deref()
-            .map(|id| app.title_of(id))
-            .unwrap_or_else(|| "PDH".into()),
-        focused,
-    );
+    let title = match app.current.as_deref() {
+        _ if app.settings_shown() => "Settings".into(),
+        Some(id) => app.title_of(id),
+        None => "PDH".into(),
+    };
+    let outer = block(&title, focused);
     let inner = outer.inner(area);
     f.render_widget(outer, area);
     let parts = Layout::default()

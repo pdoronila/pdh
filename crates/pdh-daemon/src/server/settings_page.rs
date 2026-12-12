@@ -9,8 +9,11 @@ use serde_json::{Value, json};
 
 use pdh_client::pdh_protocol as proto;
 
+use pdh_kernel::BoxFuture;
+
 use super::sessions::Sessions;
 use crate::DaemonError;
+use crate::settings_views::sections::{Change, SettingsHost};
 use crate::user_settings::UserSettings;
 
 /// Slots every session needs: Settings will not switch them off.
@@ -60,7 +63,16 @@ impl Sessions {
             .or_else(|| std::env::var(name).ok().filter(|v| !v.is_empty()))
     }
 
-    pub async fn settings_get(&self) -> Result<Value, DaemonError> {
+    /// `settings.get`: what settings.toml and the keychain say. Quick to
+    /// read: what isn't (the agent CLIs, codemax's handbacks) only the
+    /// Settings sections ask for.
+    pub fn settings_get(&self) -> Result<Value, DaemonError> {
+        self.settings_page(|env| self.key(env).is_some())
+    }
+
+    /// The page; `has_key` says whether a key this home has no record of
+    /// saving exists all the same.
+    fn settings_page(&self, has_key: impl Fn(&str) -> bool) -> Result<Value, DaemonError> {
         let s = self.user_settings()?;
         let home = &self.config.home;
         let stored = self
@@ -92,14 +104,14 @@ impl Sessions {
                 let env = c.env();
                 json!({ "name": c.name, "slot": c.slug(), "profile_slot": c.slot(), "base_url": c.base_url, "env": env,
                         "models": c.models, "context_window": c.context_window,
-                        "stored": stored.contains(&env) || self.key(&env).is_some() })
+                        "stored": stored.contains(&env) || has_key(&env) })
             })
             .collect();
         let providers: Vec<Value> = crate::keys::PROVIDERS
             .iter()
             .map(|(id, title, env)| {
                 json!({ "id": id, "title": title, "env": env,
-                        "stored": stored.contains(*env) || self.key(env).is_some() })
+                        "stored": stored.contains(*env) || has_key(env) })
             })
             .collect();
         let profile = default_profile_path(home, &s);
@@ -113,7 +125,6 @@ impl Sessions {
             .map(|p| p.name)
             .collect();
         Ok(json!({
-            "clis": crate::clis::probe_all(&s.clis).await,
             "providers": providers,
             "custom_providers": custom_providers,
             "web": if crate::WEB_ENABLED { json!(s.web != Some(false)) } else { json!("compiled-out") },
@@ -128,7 +139,6 @@ impl Sessions {
             // plugins/compactor MAX_CONTEXT_TOKENS
             "context_limit_default": 512_000,
             "codemax": s.codemax.page(),
-            "codemax_stats": crate::settings::codemax_stats(home, None),
             "general": { "default_profile": s.default_profile.clone().unwrap_or_else(|| "coding".into()),
                          "default_mode": s.default_mode.clone().unwrap_or_else(|| "ask".into()),
                          "code_mode": s.code_mode,
@@ -163,10 +173,15 @@ impl Sessions {
                     .map_err(|e| DaemonError::Profile(e.to_string()))?;
             }
         }
-        self.settings_get().await
+        self.settings_get()
     }
 
     pub async fn settings_plugin(&self, slot: &str, enabled: bool) -> Result<Value, DaemonError> {
+        self.save_plugin(slot, enabled)?;
+        self.settings_get()
+    }
+
+    fn save_plugin(&self, slot: &str, enabled: bool) -> Result<(), DaemonError> {
         if !enabled && REQUIRED.contains(&slot) {
             return Err(DaemonError::Profile(format!(
                 "{slot} is needed by every session; it can't be switched off"
@@ -175,26 +190,49 @@ impl Sessions {
         let mut s = self.user_settings()?;
         s.set_plugin(slot, enabled);
         s.save(&self.config.home)?;
-        self.settings_get().await
+        Ok(())
     }
 
     pub async fn settings_patch(&self, name: &str, on: bool) -> Result<Value, DaemonError> {
+        self.save_patch(name, on).await?;
+        self.settings_get()
+    }
+
+    async fn save_patch(&self, name: &str, on: bool) -> Result<(), DaemonError> {
         let mut s = self.user_settings()?;
         s.set_patch(name, on);
         s.save(&self.config.home)?;
         // The global host's task list follows the factory patch (ADR 0038).
         self.refresh_global().await;
-        self.settings_get().await
+        Ok(())
     }
 
     pub async fn settings_budgets(&self, budgets: &Value) -> Result<Value, DaemonError> {
+        self.save_budgets(budgets)?;
+        self.settings_get()
+    }
+
+    fn save_budgets(&self, budgets: &Value) -> Result<(), DaemonError> {
         let mut s = self.user_settings()?;
         s.set_budgets(budgets);
-        s.save(&self.config.home)?;
-        self.settings_get().await
+        s.save(&self.config.home)
     }
 
     pub async fn settings_general(&self, general: &Value) -> Result<Value, DaemonError> {
+        self.save_general(general).await?;
+        // Only the mode (the header's Shift-Tab): a short answer, not
+        // the whole page.
+        if let Some(mode) = general["default_mode"]
+            .as_str()
+            .filter(|m| !m.trim().is_empty())
+            && general.as_object().is_some_and(|o| o.len() == 1)
+        {
+            return Ok(json!({ "default_mode": mode.trim() }));
+        }
+        self.settings_get()
+    }
+
+    async fn save_general(&self, general: &Value) -> Result<(), DaemonError> {
         let mut s = self.user_settings()?;
         let text = |v: &Value| {
             v.as_str()
@@ -355,13 +393,8 @@ impl Sessions {
                     running.set_mode(&self.config.home, &mode).await;
                 }
             }
-            // Only the mode (the header's Shift-Tab): a short answer, not
-            // the whole page (which probes every CLI).
-            if general.as_object().is_some_and(|o| o.len() == 1) {
-                return Ok(json!({ "default_mode": mode }));
-            }
         }
-        self.settings_get().await
+        Ok(())
     }
 
     pub async fn settings_check(&self, cli: &str) -> Result<Value, DaemonError> {
@@ -381,10 +414,15 @@ impl Sessions {
     }
 
     pub async fn settings_pick(&self, ids: &[String], on: bool) -> Result<Value, DaemonError> {
+        self.save_pick(ids, on)?;
+        self.settings_get()
+    }
+
+    fn save_pick(&self, ids: &[String], on: bool) -> Result<(), DaemonError> {
         let mut s = self.user_settings()?;
         s.pick(ids, on);
         s.save(&self.config.home)?;
-        self.settings_get().await
+        Ok(())
     }
 
     pub async fn settings_test(&self, provider: &str) -> Result<Value, DaemonError> {
@@ -475,7 +513,90 @@ impl Sessions {
             previous.save(&self.config.home)?;
             return Err(e);
         }
-        self.settings_get().await
+        self.settings_get()
+    }
+}
+
+/// The daemon's Settings for the global host's sections: the same code as
+/// the protocol's calls.
+pub(super) struct DaemonSettings(pub std::sync::Weak<Sessions>);
+
+impl DaemonSettings {
+    fn sessions(&self) -> Result<std::sync::Arc<Sessions>, String> {
+        self.0
+            .upgrade()
+            .ok_or_else(|| "the daemon is shutting down".to_owned())
+    }
+}
+
+impl SettingsHost for DaemonSettings {
+    fn page(&self) -> BoxFuture<'_, Result<Value, String>> {
+        // Drawn when the daemon starts, with nobody there: reading the
+        // keychain then could ask the person for leave, and wait for it.
+        let in_env = |env: &str| std::env::var(env).is_ok_and(|v| !v.is_empty());
+        Box::pin(async move { self.sessions()?.settings_page(in_env).map_err(said) })
+    }
+
+    fn change(&self, change: Change) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let s = self.sessions()?;
+            match change {
+                Change::General(v) => s.save_general(&v).await,
+                Change::Budgets(v) => s.save_budgets(&v),
+                Change::Plugin { slot, enabled } => s.save_plugin(&slot, enabled),
+                Change::Patch { name, on } => s.save_patch(&name, on).await,
+                Change::Pick { ids, on } => s.save_pick(&ids, on),
+            }
+            .map_err(said)
+        })
+    }
+
+    fn clis<'a>(&'a self, only: Option<&'a str>) -> BoxFuture<'a, Vec<Value>> {
+        Box::pin(async move {
+            let commands = match self.sessions().map(|s| s.user_settings()) {
+                Ok(Ok(s)) => s.clis,
+                _ => Default::default(),
+            };
+            match only {
+                None => crate::clis::probe_all(&commands).await,
+                Some(name) => match crate::clis::CLIS.iter().find(|c| c.name == name) {
+                    Some(c) => {
+                        vec![crate::clis::probe(c, commands.get(name).map(Vec::as_slice)).await]
+                    }
+                    None => Vec::new(),
+                },
+            }
+        })
+    }
+
+    fn models<'a>(&'a self, provider: &'a str) -> BoxFuture<'a, Value> {
+        Box::pin(async move {
+            let answer = match self.sessions() {
+                Ok(s) => s.settings_models(provider).await.map_err(said),
+                Err(e) => Err(e),
+            };
+            answer.unwrap_or_else(|e| json!({ "ok": false, "error": e }))
+        })
+    }
+
+    fn handbacks(&self) -> BoxFuture<'_, Value> {
+        Box::pin(async move {
+            let Ok(s) = self.sessions() else {
+                return Value::Null;
+            };
+            let home = s.config.home.clone();
+            tokio::task::spawn_blocking(move || crate::settings::codemax_stats(&home, None))
+                .await
+                .unwrap_or_default()
+        })
+    }
+}
+
+/// An error as Settings shows it.
+fn said(e: DaemonError) -> String {
+    match e {
+        DaemonError::Profile(text) => text,
+        other => other.to_string(),
     }
 }
 

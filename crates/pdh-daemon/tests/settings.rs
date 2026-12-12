@@ -72,14 +72,6 @@ async fn keys_plugins_and_budgets_are_set_from_the_settings_page() {
     let page = client.call(proto::SettingsGet {}).await.unwrap();
     assert_eq!(page["keychain"], true);
     assert_eq!(provider(&page, "local-anthropic")["stored"], false);
-    let clis: Vec<&str> = page["clis"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(clis, ["claude", "codex", "devin"]);
-
     // A key: stored, and its value is nowhere on disk or in the answer.
     let page = client
         .call(proto::SettingsCredential {
@@ -169,6 +161,147 @@ async fn keys_plugins_and_budgets_are_set_from_the_settings_page() {
     assert!(
         safe.profile.entry("budgets").is_some(),
         "--safe ignores Settings"
+    );
+    daemon.shutdown().await;
+}
+
+/// ADR 0045 phase 4: the Settings sections are the global host's views, and
+/// their forms save what the protocol's calls would.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_settings_sections_are_views_that_save() {
+    let home = TempDir::new().unwrap();
+    let socket = home.path().join("d.sock");
+    let daemon = Daemon::serve(ServeOptions {
+        config: DaemonConfig {
+            home: home.path().to_owned(),
+            token: TOKEN.to_owned(),
+            redaction_key: Some([9; 32]),
+            safe: false,
+            credentials: None,
+        },
+        socket: Some(socket.clone()),
+        websocket: false,
+        write_runtime_info: false,
+    })
+    .await
+    .unwrap();
+    let (client, _notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
+    let global = client.call(proto::SessionGlobal {}).await.unwrap();
+    let press = |command: &str, args: Value| {
+        client.call(proto::UiCommand {
+            session_id: global.session_id.clone(),
+            plugin: "pdh.settings".into(),
+            command: command.into(),
+            args,
+        })
+    };
+    let tree = |view: &'static str| {
+        let (client, session_id) = (&client, global.session_id.clone());
+        async move {
+            let page = client
+                .call(proto::LogRead {
+                    session_id,
+                    from_seq: 0,
+                    limit: None,
+                    topics: vec!["ui.view.*".into()],
+                    compact: false,
+                })
+                .await
+                .unwrap();
+            let last = page
+                .events
+                .into_iter()
+                .rev()
+                .find(|e| e.payload["plugin"] == "pdh.settings" && e.payload["view"] == view);
+            last.map(|e| e.payload).unwrap_or_default()
+        }
+    };
+
+    let answer = press(
+        "limits",
+        json!({ "agent_step_limit": 40, "archive_after_days": "" }),
+    )
+    .await
+    .unwrap();
+    assert!(answer.is_null(), "{answer}");
+    press(
+        "budgets",
+        json!({ "daily_budget.dollars": 3.5, "daily_budget.tokens": "" }),
+    )
+    .await
+    .unwrap();
+    press(
+        "general",
+        json!({ "default_mode": "auto", "code_mode": true }),
+    )
+    .await
+    .unwrap();
+    let saved = std::fs::read_to_string(home.path().join("settings.toml")).unwrap();
+    for want in [
+        "agent_step_limit = 40",
+        "default_mode = \"auto\"",
+        "code_mode = true",
+        "dollars = 3.5",
+    ] {
+        assert!(saved.contains(want), "{want}: {saved}");
+    }
+    let general = tree("general").await;
+    assert_eq!(general["region"], "settings");
+    assert!(
+        general.to_string().contains("\"value\":\"40\""),
+        "{general}"
+    );
+
+    // What can't be saved says why, and saves nothing.
+    let answer = press("budgets", json!({ "budget.dollars": "lots" }))
+        .await
+        .unwrap();
+    assert!(
+        answer["note"].as_str().unwrap().contains("lots"),
+        "{answer}"
+    );
+    let answer = press("limits", json!({ "agent_step_limit": 0 }))
+        .await
+        .unwrap();
+    assert!(
+        answer["note"].as_str().unwrap().contains("positive"),
+        "{answer}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("settings.toml")).unwrap(),
+        saved
+    );
+
+    // Opening Settings looks at the agent CLIs, after it answered.
+    press("refresh", json!({})).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let clis = tree("clis").await.to_string();
+        if ["Claude Code", "Codex", "Devin"]
+            .iter()
+            .all(|c| clis.contains(c))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{clis}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    // A file nobody can read is named, not overwritten.
+    std::fs::write(home.path().join("settings.toml"), "nonsense = [").unwrap();
+    press("refresh", json!({})).await.unwrap();
+    let general = tree("general").await.to_string();
+    assert!(
+        general.contains("can't be read") && general.contains("pdh auth"),
+        "{general}"
+    );
+    let answer = press("general", json!({ "code_mode": false }))
+        .await
+        .unwrap();
+    assert!(answer["note"].is_string());
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("settings.toml")).unwrap(),
+        "nonsense = ["
     );
     daemon.shutdown().await;
 }
@@ -431,7 +564,8 @@ async fn codemax_stages_reach_new_and_open_sessions() {
         "{cm}"
     );
     assert_eq!(cm["friction"], json!({ "sensitivity": "high" }));
-    assert_eq!(page["codemax_stats"]["models"][0]["planner_finished"], 1);
+    let stats = pdh_daemon::settings::codemax_stats(home.path(), None);
+    assert_eq!(stats["models"][0]["planner_finished"], 1);
     let saved = std::fs::read_to_string(home.path().join("settings.toml")).unwrap();
     assert!(
         saved.contains("plan_first = false") && saved.contains("[codemax.friction]"),

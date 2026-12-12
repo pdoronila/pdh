@@ -469,6 +469,8 @@ pub struct Root {
     pub(crate) motions: crate::layout::Motions,
     /// The Settings page (ADR 0024).
     pub(crate) prefs: crate::settings::SettingsState,
+    /// A `settings.get` is on its way.
+    settings_asked: bool,
     /// The Archive page and the archived session being read (ADR 0036).
     pub(crate) archive: crate::archive::ArchiveState,
     pub(crate) tasks: crate::tasks_page::TasksState,
@@ -669,6 +671,7 @@ impl Root {
             drawer_open: false,
             motions,
             prefs: Default::default(),
+            settings_asked: false,
             archive: Default::default(),
             tasks: Default::default(),
             automations: Default::default(),
@@ -1044,6 +1047,7 @@ impl Root {
             Update::Connected(version) => {
                 self.answered(app::Update::Connected, cx);
                 self.connected = true;
+                self.settings_asked = false;
                 self.status = format!("connected to daemon {version}");
                 // The global views come from the daemon's host (ADR 0038),
                 // after the chat that is about to open has attached.
@@ -1115,6 +1119,21 @@ impl Root {
             }
             Update::Event(session, event) => self.on_event(session, &event, cx),
             Update::SettingsPage(page) => {
+                self.settings_asked = false;
+                // A new default profile is what the New session dialog
+                // picks first.
+                let default = |p: &serde_json::Value| {
+                    let name = p["general"]["default_profile"].as_str();
+                    name.map(str::to_owned)
+                };
+                let (was, now) = (self.prefs.page.as_ref().and_then(default), default(&page));
+                if was.is_some()
+                    && was != now
+                    && let Some(p) = self.profiles.iter().find(|p| Some(&p.name) == now.as_ref())
+                {
+                    self.ui.last_profile = Some(p.path.clone());
+                    self.save_ui();
+                }
                 let cm = &page["codemax"];
                 let on = cm["on_by_default"] == true;
                 if let (Some(plan), Some(implement)) =
@@ -1133,6 +1152,10 @@ impl Root {
                     self.save_ui();
                 }
                 self.prefs.page = Some(page);
+            }
+            Update::SettingsFailed(why) => {
+                self.settings_asked = false;
+                self.note = Some(why);
             }
             Update::SettingsResult(key, value) => {
                 self.prefs.results.insert(key, value);
@@ -1233,6 +1256,15 @@ impl Root {
         // The global host's events stay in its own transcript.
         if self.global.is(&session) {
             self.global.transcript.apply(event);
+            // Settings changed (here, in another client, by hand): this
+            // window keeps some of them too.
+            if event.topic.starts_with("ui.view.")
+                && event.payload["plugin"] == pdh_client::settings::PLUGIN
+                && !self.settings_asked
+            {
+                self.settings_asked = true;
+                self.send(Cmd::SettingsGet);
+            }
             for (plugin, view) in self.global.transcript.take_stale_views() {
                 self.send(Cmd::UiResync {
                     session: session.clone(),
@@ -1774,6 +1806,7 @@ impl Root {
                 Some(url) => cx.open_url(url),
                 None => self.status = "not an http(s) link".into(),
             },
+            "login" => self.settings_login(&open.id, cx),
             "file" => {
                 let mut path = PathBuf::from(&open.path);
                 if path.is_relative()
@@ -5419,40 +5452,6 @@ mod tests {
         assert!(h.root.read_with(cx, |r, _| r.ctl.archive.reading.is_none()));
     }
 
-    /// ADR 0036: Settings → General → Archive sends the days as a number.
-    #[gpui::test]
-    fn the_archive_days_are_a_setting(cx: &mut TestAppContext) {
-        let (mut h, cx) = open(cx);
-        let mut page = settings_page();
-        page["general"]["archive_after_days"] = json!(14);
-        h.root.update(cx, |root, cx| {
-            root.open_settings(cx);
-            root.apply(Update::SettingsPage(page), cx);
-            root.prefs.section = 5;
-        });
-        paint(cx);
-        assert!(cx.debug_bounds("save-archive-after-days").is_some());
-        h.sent();
-        for (typed, sent) in [("30", Some(30)), ("0 days", Some(0)), ("soon", None)] {
-            h.root.update(cx, |root, cx| {
-                let input = root.prefs.inputs.get("archive-after-days").unwrap().clone();
-                input.update(cx, |i, cx| i.set_text(typed, cx));
-                root.save_archive_days(cx);
-            });
-            let cmds = h.sent();
-            match sent {
-                Some(days) => assert!(
-                    cmds.contains(&Cmd::SettingsGeneral(json!({ "archive_after_days": days }))),
-                    "{typed}: {cmds:?}"
-                ),
-                None => {
-                    assert!(cmds.is_empty(), "{cmds:?}");
-                    assert!(h.root.read_with(cx, |r, _| r.note.is_some()));
-                }
-            }
-        }
-    }
-
     /// Times opening a long session (ADR 0036): folding its backfill and
     /// laying out the chat. Feed it a backfill the `open_timing` example
     /// dumped: `PDH_GUI_TIMING_LOG=<file.jsonl> cargo nextest run -p pdh-gui
@@ -7291,23 +7290,15 @@ mod tests {
     fn settings_page() -> serde_json::Value {
         json!({
             "keychain": true,
-            "clis": [{ "name": "claude", "title": "Claude Code", "installed": true, "version": "2.1 (Claude Code)",
-                       "logged_in": false, "login_cmd": "claude auth login", "used_by": "claude-plan", "install": "" }],
             "providers": [{ "id": "anthropic", "title": "Anthropic API", "env": "ANTHROPIC_API_KEY", "stored": false }],
             "credentials": [],
-            "plugins": [
-                { "slot": "web-search", "source": "web-search", "enabled": true, "required": false },
-                { "slot": "model", "source": "router", "enabled": true, "required": true }
-            ],
-            "patches": [{ "name": "rust-hooks", "about": "cargo check after edits", "on": false }],
-            "budgets": {},
             "general": { "default_profile": "coding", "profiles": ["coding", "main"], "aws": {} },
             "file": "/tmp/settings.toml"
         })
     }
 
     #[gpui::test]
-    fn the_settings_page_has_custom_providers_and_a_web_switch(cx: &mut TestAppContext) {
+    fn the_settings_page_has_custom_providers(cx: &mut TestAppContext) {
         let (mut h, cx) = open(cx);
         let mut page = settings_page();
         page["web"] = json!(true);
@@ -7319,17 +7310,10 @@ mod tests {
         h.root.update(cx, |root, cx| {
             root.open_settings(cx);
             root.apply(Update::SettingsPage(page.clone()), cx);
-            root.prefs.section = 1;
+            root.prefs.section = Some("keys".into());
         });
         paint(cx);
         h.sent();
-        // The web switch turns web off.
-        let web = cx.debug_bounds("toggle-web").expect("the web toggle");
-        cx.simulate_click(web.center(), Modifiers::none());
-        assert!(
-            h.sent()
-                .contains(&Cmd::SettingsGeneral(json!({ "web": false })))
-        );
         // Edit loads the saved provider; Save sends it back with its models.
         let edit = cx.debug_bounds("custom-edit-0").expect("Edit");
         cx.simulate_click(edit.center(), Modifiers::none());
@@ -7359,7 +7343,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_settings_page_saves_keys_toggles_plugins_and_logs_in(cx: &mut TestAppContext) {
+    fn the_settings_page_saves_keys_and_logs_in(cx: &mut TestAppContext) {
         let (mut h, cx) = open(cx);
         let mut main = session("m");
         main.role = Some("main".into());
@@ -7372,12 +7356,26 @@ mod tests {
         cx.simulate_click(gear.center(), Modifiers::none());
         assert!(h.sent().contains(&Cmd::SettingsGet));
         h.root.update(cx, |root, cx| {
-            root.apply(Update::SettingsPage(settings_page()), cx)
+            root.apply(Update::SettingsPage(settings_page()), cx);
+            root.apply(Update::Global("g".into()), cx);
+            root.apply(
+                Update::Event(
+                    "g".into(),
+                    event(
+                        1,
+                        "ui.view.updated",
+                        json!({ "plugin": "pdh.settings", "view": "clis", "region": "settings", "title": "Agent CLIs",
+                                "tree": { "type": "button", "label": "Log in", "open": { "kind": "login", "id": "claude" } } }),
+                    ),
+                ),
+                cx,
+            );
+            root.prefs.section = Some("pdh.settings/clis".into());
         });
         paint(cx);
         assert!(cx.debug_bounds("settings-page").is_some());
         // CLIs: Log in runs the login in the main session's terminal.
-        let login = cx.debug_bounds("login-claude").expect("Log in");
+        let login = cx.debug_bounds("action-0").expect("Log in");
         cx.simulate_click(login.center(), Modifiers::none());
         assert!(h.sent().contains(&Cmd::TerminalRun {
             session: "m".into(),
@@ -7395,7 +7393,7 @@ mod tests {
         h.root.update(cx, |root, cx| root.open_settings(cx));
         h.root.update(cx, |root, cx| {
             root.apply(Update::SettingsPage(settings_page()), cx);
-            root.prefs.section = 1;
+            root.prefs.section = Some("keys".into());
         });
         paint(cx);
         h.sent();
@@ -7427,55 +7425,18 @@ mod tests {
         let test = cx.debug_bounds("test-anthropic").expect("Test");
         cx.simulate_click(test.center(), Modifiers::none());
         assert!(h.sent().contains(&Cmd::SettingsTest("anthropic".into())));
-        // Plugins: a toggle sends the change; a required one does nothing.
-        h.root.update(cx, |root, _| root.prefs.section = 3);
-        paint(cx);
-        let off = cx
-            .debug_bounds("toggle-plugin-web-search")
-            .expect("its toggle");
-        cx.simulate_click(off.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::SettingsPlugin {
-            slot: "web-search".into(),
-            enabled: false
-        }));
-        let locked = cx
-            .debug_bounds("toggle-plugin-model")
-            .expect("model's toggle");
-        cx.simulate_click(locked.center(), Modifiers::none());
-        assert!(
-            h.sent().is_empty(),
-            "a required plugin can't be switched off"
-        );
         // Escape closes the page.
         cx.simulate_keystrokes("escape");
         assert!(!h.root.read_with(cx, |r, _| r.prefs.open));
     }
 
-    /// ADR 0030: Settings → General sets code mode for new sessions, the
+    /// ADR 0030: the
     /// header chip shows and switches the session's, and `/codemode`
     /// (commands-core's `code_mode` action) switches or sets it.
     #[gpui::test]
-    fn code_mode_chip_and_setting_switch_code_mode(cx: &mut TestAppContext) {
+    fn the_code_mode_chip_switches_code_mode(cx: &mut TestAppContext) {
         let (mut h, cx) = open(cx);
-        let mut page = settings_page();
-        page["general"]["code_mode"] = json!(false);
         h.root.update(cx, |root, cx| {
-            root.open_settings(cx);
-            root.apply(Update::SettingsPage(page), cx);
-            root.prefs.section = 5;
-        });
-        paint(cx);
-        h.sent();
-        let toggle = cx
-            .debug_bounds("toggle-code-mode-default")
-            .expect("Code mode for new sessions");
-        cx.simulate_click(toggle.center(), Modifiers::none());
-        assert!(
-            h.sent()
-                .contains(&Cmd::SettingsGeneral(json!({ "code_mode": true })))
-        );
-        h.root.update(cx, |root, cx| {
-            root.close_settings(cx);
             root.apply(Update::Sessions(vec![session("s")]), cx);
             root.current = Some("s".into());
         });
@@ -7561,9 +7522,8 @@ mod tests {
             root.apply(Update::SettingsPage(settings_page()), cx);
         });
         paint(cx);
-        let nav_id = format!("settings-nav-{}", crate::settings::SECTIONS.len());
         let nav = cx
-            .debug_bounds(Box::leak(nav_id.into_boxed_str()))
+            .debug_bounds("settings-nav-pdh.settings.skills/skills")
             .expect("the plugin section in the nav");
         cx.simulate_click(nav.center(), Modifiers::none());
         paint(cx);
@@ -7579,142 +7539,71 @@ mod tests {
             "a toggle submits to the global host");
     }
 
-    /// ADR 0031 decision 3: each ticked model's compaction limit is shown
-    /// and saved from the Models section; an empty field clears it.
+    /// ADR 0045 phase 4: opening Settings has its views read again what is
+    /// not in settings.toml, a change of theirs is read by this window too
+    /// (once for several views), and without them the page says what still
+    /// works.
     #[gpui::test]
-    fn models_section_shows_and_saves_compaction_limits(cx: &mut TestAppContext) {
+    fn the_settings_views_keep_this_window_up_to_date(cx: &mut TestAppContext) {
         let (mut h, cx) = open(cx);
-        let mut page = settings_page();
-        page["models"] = json!(["claude-plan/claude-opus-5-5", "commandcode/glm"]);
-        page["context_limits"] = json!({ "claude-plan/claude-opus-5-5": 120_000 });
-        page["context_limit_default"] = json!(512_000);
-        page["codemax"] = json!({});
+        h.root.update(cx, |root, cx| root.open_settings(cx));
+        paint(cx);
+        assert!(cx.debug_bounds("settings-nav-keys").is_some());
+        assert!(
+            cx.debug_bounds("settings-nav-pdh.settings/general")
+                .is_none()
+        );
+        h.sent();
+        let drawn = |seq: u64, view: &str| {
+            Update::Event(
+                "g".into(),
+                event(
+                    seq,
+                    "ui.view.updated",
+                    json!({ "plugin": "pdh.settings", "view": view, "region": "settings", "title": view,
+                            "tree": { "type": "text", "text": "hi" } }),
+                ),
+            )
+        };
         h.root.update(cx, |root, cx| {
+            root.apply(Update::Global("g".into()), cx);
+            root.apply(drawn(1, "general"), cx);
+            root.apply(drawn(2, "budgets"), cx);
             root.open_settings(cx);
-            root.apply(Update::SettingsPage(page.clone()), cx);
-            root.prefs.section = 2;
         });
         paint(cx);
-        let placeholder = |cx: &mut gpui::VisualTestContext, id: &str| {
-            h.root.read_with(cx, |root, cx| {
-                root.prefs.inputs[&format!("limit:{id}")]
-                    .read(cx)
-                    .placeholder()
-                    .to_owned()
-            })
-        };
-        assert_eq!(
-            placeholder(cx, "claude-plan/claude-opus-5-5"),
-            "compacts at 120000"
+        assert!(
+            cx.debug_bounds("settings-nav-pdh.settings/general")
+                .is_some()
         );
-        assert_eq!(
-            placeholder(cx, "commandcode/glm"),
-            "compacts at 512000 (default)"
+        let sent = h.sent();
+        assert!(
+            sent.iter()
+                .any(|c| matches!(c, Cmd::UiCommand { plugin, command, .. }
+            if plugin == "pdh.settings" && command == "refresh"))
         );
+        // One for the two views, one for opening the page.
+        let reads = |sent: &[Cmd]| sent.iter().filter(|c| **c == Cmd::SettingsGet).count();
+        assert_eq!(reads(&sent), 2, "{sent:?}");
         h.root.update(cx, |root, cx| {
-            root.prefs.inputs["limit:commandcode/glm"].update(cx, |i, cx| i.set_text("90000", cx));
+            root.apply(Update::SettingsPage(settings_page()), cx);
+            root.apply(drawn(3, "general"), cx);
         });
-        let set = cx
-            .debug_bounds("limit-commandcode/glm")
-            .expect("a Set button per ticked model");
-        cx.simulate_click(set.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::SettingsGeneral(
-            json!({ "context_limits": { "commandcode/glm": "90000" } })
-        )));
-        let set = cx
-            .debug_bounds("limit-claude-plan/claude-opus-5-5")
-            .expect("a Set button per ticked model");
-        cx.simulate_click(set.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::SettingsGeneral(
-            json!({ "context_limits": { "claude-plan/claude-opus-5-5": null } })
-        )));
+        assert_eq!(reads(&h.sent()), 1);
     }
 
-    /// ADR 0025: a provider's Models list ticks models for the pickers,
-    /// the Models section picks codemax's models, and the dialog and the
-    /// header switch codemax.
+    /// ADR 0025: codemax's default reaches the dialog, and the header
+    /// switches a session's.
     #[gpui::test]
-    fn models_are_ticked_and_codemax_is_switched(cx: &mut TestAppContext) {
+    fn the_dialog_and_the_header_follow_codemax(cx: &mut TestAppContext) {
         let (mut h, cx) = open(cx);
         let mut page = settings_page();
-        page["models"] = json!([]);
         page["codemax"] = json!({ "on_by_default": false,
             "plan": "claude-plan/claude-opus-5-5", "implement": "claude-plan/claude-sonnet-5-5" });
         h.root.update(cx, |root, cx| {
             root.open_settings(cx);
             root.apply(Update::SettingsPage(page.clone()), cx);
-            root.prefs.section = 1;
         });
-        paint(cx);
-        h.sent();
-        let models = cx.debug_bounds("models-anthropic").expect("Models");
-        cx.simulate_click(models.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::SettingsModels("anthropic".into())));
-        h.root.update(cx, |root, cx| {
-            root.apply(
-                Update::SettingsResult(
-                    "models:anthropic".into(),
-                    json!({ "ok": true, "models": [{ "id": "anthropic/a" }, { "id": "anthropic/b" }] }),
-                ),
-                cx,
-            )
-        });
-        paint(cx);
-        let tick = cx
-            .debug_bounds("toggle-pick-anthropic/a")
-            .expect("a tick per model");
-        cx.simulate_click(tick.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::SettingsPick {
-            ids: vec!["anthropic/a".into()],
-            on: true
-        }));
-        // Models: codemax on by default, and a plan model.
-        h.root.update(cx, |root, _| root.prefs.section = 2);
-        paint(cx);
-        let on = cx
-            .debug_bounds("toggle-codemax-default")
-            .expect("on by default");
-        cx.simulate_click(on.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::SettingsGeneral(
-            json!({ "codemax": { "on_by_default": true } })
-        )));
-        let haiku = cx
-            .debug_bounds("codemax-plan-claude-plan/claude-haiku-5-5")
-            .expect("a plan model choice");
-        cx.simulate_click(haiku.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::SettingsGeneral(
-            json!({ "codemax": { "plan": "claude-plan/claude-haiku-5-5" } })
-        )));
-        // ADR 0029: the review model, a stage switch, and a threshold under
-        // Advanced.
-        let same = cx
-            .debug_bounds("codemax-review-same")
-            .expect("the review model's same-as-plan choice");
-        cx.simulate_click(same.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::SettingsGeneral(
-            json!({ "codemax": { "review_model": "" } })
-        )));
-        let review = cx
-            .debug_bounds("toggle-codemax-review")
-            .expect("the review stage");
-        cx.simulate_click(review.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::SettingsGeneral(
-            json!({ "codemax": { "review": false } })
-        )));
-        let advanced = cx.debug_bounds("codemax-advanced").expect("Advanced");
-        cx.simulate_click(advanced.center(), Modifiers::none());
-        paint(cx);
-        let up = cx
-            .debug_bounds("codemax-repeat-up")
-            .expect("the repeat threshold");
-        cx.simulate_click(up.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::SettingsGeneral(
-            json!({ "codemax": { "friction": { "repeat": 4 } } })
-        )));
-        assert!(
-            cx.debug_bounds("codemax-stats").is_some(),
-            "the stats table"
-        );
         // The default reaches the dialog.
         page["codemax"]["on_by_default"] = json!(true);
         h.root.update(cx, |root, cx| {

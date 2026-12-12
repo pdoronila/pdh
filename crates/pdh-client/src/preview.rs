@@ -311,6 +311,12 @@ fn lint_paging(p: &pdh_protocol::view::Paging, shown: usize, problem: &mut impl 
 fn lint_open(o: &Open, problem: &mut impl FnMut(String)) {
     let missing = match o.kind.as_str() {
         "file" => o.path.is_empty().then_some("`path`"),
+        "login" => {
+            if crate::settings::login_command(&o.id).is_none() {
+                problem(format!("open login {:?} is not a CLI PDH knows", o.id));
+            }
+            None
+        }
         "session" => o.id.is_empty().then_some("`id`"),
         "view" => (o.plugin.is_empty() || o.view.is_empty()).then_some("`plugin` and `view`"),
         "url" => {
@@ -322,7 +328,7 @@ fn lint_open(o: &Open, problem: &mut impl FnMut(String)) {
         "insert" | "copy" => o.text.is_empty().then_some("`text`"),
         other => {
             problem(format!(
-                "open kind {other:?} is not one of file, session, view, url, insert, copy"
+                "open kind {other:?} is not one of file, session, view, url, insert, copy, login"
             ));
             None
         }

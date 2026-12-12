@@ -1,19 +1,14 @@
-//! The Settings page (ADR 0024): ⚙ in the header or Cmd-,. Agent CLIs
-//! (installed, logged in, Log in in a terminal tab), providers and keys
-//! (saved to the keychain, never shown again; Test lists the models a key
-//! reaches), plugins and patches for new sessions, budgets, and general
-//! choices. Everything but the window's own choices lives in the daemon
-//! (`settings.*`), which answers with the whole page after each change.
-//! Models (ADR 0025): each provider's Models button lists what it reaches;
-//! ticked models are all the model pickers show, and the Models section
-//! holds codemax's card (`settings/codemax.rs`): its models, stages,
-//! limits, friction rules and handback stats (ADR 0029).
+//! The Settings page (ADR 0024): ⚙ in the footer or Cmd-,. Its sections are
+//! the daemon's views (ADR 0045, decision 4: `pdh.settings` on the global
+//! host), drawn like any other. Here are the list of sections and the two
+//! drawn by hand: Providers & keys, so that a key goes straight to the
+//! keychain, and what only this window keeps.
 
 use std::collections::HashMap;
 
 use gpui::{AnyElement, Context, Entity, SharedString, div, prelude::*, px};
-use pdh_client::Region;
 use pdh_client::pdh_protocol as proto;
+use pdh_client::settings;
 use serde_json::{Value, json};
 
 use crate::bridge::Cmd;
@@ -21,34 +16,22 @@ use crate::input::TextInput;
 use crate::theme;
 use crate::window::{Root, button};
 
-mod codemax;
-
-/// The page's own sections, in order. The global host's `settings`-region
-/// views (ADR 0042, decision 9; Skills first) follow them in the nav.
-pub const SECTIONS: [&str; 6] = [
-    "Agent CLIs",
-    "Providers & keys",
-    "Models",
-    "Plugins",
-    "Budgets",
-    "General",
-];
+/// This window's own section, after the shared ones
+/// ([`settings::sections`]).
+const WINDOW: (&str, &str) = ("window", "This window");
 
 /// The window's Settings state.
 #[derive(Default)]
 pub struct SettingsState {
     pub open: bool,
-    pub section: usize,
+    /// The chosen section ([`Section::id`], or [`WINDOW`]'s).
+    pub section: Option<String>,
     /// The page as the daemon last answered (`settings.get`).
     pub page: Option<Value>,
-    /// Checks and tests: `cli:<name>` and `test:<provider>`.
+    /// Tests of a key: `test:<provider>`.
     pub results: HashMap<String, Value>,
     /// Text fields by key, made when first drawn.
     pub inputs: HashMap<String, Entity<TextInput>>,
-    /// The provider whose model list is open under its card.
-    pub models_open: Option<String>,
-    /// Codemax's per-signal thresholds are shown.
-    pub codemax_advanced: bool,
     /// Model rows the custom-provider editor shows.
     pub custom_rows: usize,
 }
@@ -81,7 +64,7 @@ fn provider_fields(id: &str) -> Vec<(&'static str, &'static str, bool)> {
             ),
             (
                 "local.model",
-                "Model id (Models lists what the server has)",
+                "Model id (Settings → Models lists what the server has)",
                 false,
             ),
             (
@@ -103,7 +86,7 @@ fn provider_fields(id: &str) -> Vec<(&'static str, &'static str, bool)> {
             ),
             (
                 "local_anthropic.model",
-                "Model id (Models lists what the server has)",
+                "Model id (Settings → Models lists what the server has)",
                 false,
             ),
             (
@@ -137,7 +120,30 @@ impl Root {
         // Its plugin sections are the global host's views (ADR 0042).
         self.attach_global();
         self.send(Cmd::SettingsGet);
+        self.refresh_settings_views();
         cx.notify();
+    }
+
+    /// The views read what isn't in settings.toml again (logins, …).
+    fn refresh_settings_views(&mut self) {
+        if let Some(session) = self.global.id.clone() {
+            self.send(Cmd::UiCommand {
+                session,
+                plugin: settings::PLUGIN.into(),
+                command: settings::REFRESH.into(),
+                args: json!({}),
+            });
+        }
+    }
+
+    /// The sections in order: (id, title).
+    fn settings_sections(&self) -> Vec<(String, String)> {
+        let global = self.global.id.is_some().then_some(&self.global.transcript);
+        settings::sections(global)
+            .iter()
+            .map(|s| (s.id(), s.title().to_owned()))
+            .chain([(WINDOW.0.to_owned(), WINDOW.1.to_owned())])
+            .collect()
     }
 
     pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
@@ -170,191 +176,12 @@ impl Root {
             .clone()
     }
 
-    /// A filter field: the page redraws as it is typed into.
-    fn filter_field(&mut self, key: &str, cx: &mut Context<Self>) -> Entity<TextInput> {
-        if let Some(f) = self.prefs.inputs.get(key) {
-            return f.clone();
-        }
-        let input = cx.new(|cx| TextInput::new("filter", false, cx));
-        cx.observe(&input, |_, _, cx| cx.notify()).detach();
-        self.prefs.inputs.insert(key.to_owned(), input.clone());
-        input
-    }
-
-    /// Opens (asking the daemon) or closes `provider`'s model list.
-    pub(crate) fn toggle_models(&mut self, provider: &str, cx: &mut Context<Self>) {
-        if self.prefs.models_open.as_deref() == Some(provider) {
-            self.prefs.models_open = None;
-        } else {
-            self.prefs.models_open = Some(provider.to_owned());
-            self.prefs
-                .results
-                .insert(format!("models:{provider}"), json!({ "pending": true }));
-            self.send(Cmd::SettingsModels(provider.to_owned()));
-        }
-        cx.notify();
-    }
-
-    /// The open model list under `provider`'s card: filter, tick all or
-    /// none (of the shown), and a tick per model.
-    fn models_list(
-        &mut self,
-        provider: &str,
-        page: &Value,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::Div> {
-        if self.prefs.models_open.as_deref() != Some(provider) {
-            return None;
-        }
-        let result = self
-            .prefs
-            .results
-            .get(&format!("models:{provider}"))?
-            .clone();
-        if result["pending"] == true {
-            return Some(dim("listing models…"));
-        }
-        if result["ok"] != true {
-            return Some(line(&format!(
-                "✗ {}",
-                result["error"].as_str().unwrap_or("failed")
-            )));
-        }
-        let filter = self.filter_field(&format!("filter:{provider}"), cx);
-        let needle = filter.read(cx).text().trim().to_lowercase();
-        let ticked = picked_ids(page);
-        let shown: Vec<Value> = result["models"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|m| {
-                needle.is_empty()
-                    || m["id"]
-                        .as_str()
-                        .is_some_and(|id| id.to_lowercase().contains(&needle))
-            })
-            .collect();
-        let ids: Vec<String> = shown
-            .iter()
-            .filter_map(|m| m["id"].as_str().map(str::to_owned))
-            .collect();
-        let (all, none) = (ids.clone(), ids);
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_1().child(input_box(filter)))
-                    .child(
-                        button(&format!("tick-all-{provider}"), "Tick all", theme::accent())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.send(Cmd::SettingsPick {
-                                    ids: all.clone(),
-                                    on: true,
-                                });
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        button(
-                            &format!("untick-all-{provider}"),
-                            "Untick all",
-                            theme::dim(),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.send(Cmd::SettingsPick {
-                                ids: none.clone(),
-                                on: false,
-                            });
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .child(dim(&format!(
-                "{} shown · ticked models are all the model pickers show (none ticked: all)",
-                shown.len()
-            )));
-        for m in shown {
-            let id = m["id"].as_str().unwrap_or_default().to_owned();
-            let on = ticked.contains(&id);
-            let pick = id.clone();
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        toggle(&format!("pick-{id}"), on, true).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.send(Cmd::SettingsPick {
-                                    ids: vec![pick.clone()],
-                                    on: !on,
-                                });
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .child(id.clone()),
-                    )
-                    .child(dim(&model_facts(&m))),
-            );
-        }
-        Some(list)
-    }
-
-    /// A Models button for `provider`'s card.
-    fn models_button(
-        &mut self,
-        provider: &str,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let open = self.prefs.models_open.as_deref() == Some(provider);
-        let p = provider.to_owned();
-        button(
-            &format!("models-{provider}"),
-            if open { "Hide models" } else { "Models" },
-            theme::accent(),
-        )
-        .debug_selector({
-            let p = provider.to_owned();
-            move || format!("models-{p}")
-        })
-        .on_click(cx.listener(move |this, _, _, cx| this.toggle_models(&p, cx)))
-    }
-
     /// What `key`'s field holds, then clears it.
     fn take_field(&mut self, key: &str, cx: &mut Context<Self>) -> Option<String> {
         let input = self.prefs.inputs.get(key)?.clone();
         let text = input.read(cx).text().trim().to_owned();
         input.update(cx, |i, cx| i.set_text("", cx));
         (!text.is_empty()).then_some(text)
-    }
-
-    /// Settings → General → Archive: the days typed, as a number.
-    pub(crate) fn save_archive_days(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = self.take_field("archive-after-days", cx) else {
-            return;
-        };
-        match text.trim_end_matches("days").trim().parse::<u64>() {
-            Ok(days) => self.send(Cmd::SettingsGeneral(json!({ "archive_after_days": days }))),
-            Err(_) => {
-                self.note = Some(format!(
-                    "Archive after: {text:?} is not a number of days (0 never)"
-                ));
-            }
-        }
-        cx.notify();
     }
 
     /// Saves a provider card's fields: keys to the keychain, region and
@@ -383,19 +210,6 @@ impl Root {
         cx.notify();
     }
 
-    /// Saves the compaction limit typed for `id` (ADR 0031 decision 3);
-    /// an empty field clears it back to the default.
-    pub(crate) fn save_context_limit(&mut self, id: &str, cx: &mut Context<Self>) {
-        let value = self
-            .take_field(&format!("limit:{id}"), cx)
-            .map_or(Value::Null, |t| json!(t));
-        self.send(Cmd::SettingsGeneral(
-            json!({ "context_limits": { id: value } }),
-        ));
-        self.status = "saved".into();
-        cx.notify();
-    }
-
     /// Removes a provider's saved keys.
     pub(crate) fn remove_provider(&mut self, id: &str, cx: &mut Context<Self>) {
         for (key, _, secret) in provider_fields(id) {
@@ -411,7 +225,11 @@ impl Root {
 
     /// Opens a CLI's login in a terminal tab: the main session's, or the
     /// open session's when there is no main session yet.
-    pub(crate) fn settings_login(&mut self, cmd: &str, cx: &mut Context<Self>) {
+    pub(crate) fn settings_login(&mut self, cli: &str, cx: &mut Context<Self>) {
+        let Some(cmd) = settings::login_command(cli) else {
+            self.status = format!("no login for {cli}");
+            return;
+        };
         let Some(session) = self.main_id().or_else(|| self.current.clone()) else {
             self.status = "open a session first (or Main), then Log in".into();
             cx.notify();
@@ -430,14 +248,12 @@ impl Root {
     }
 
     pub(crate) fn settings_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let section = self.prefs.section;
-        // The page's own sections, then the global host's `settings` views.
-        let plugin_sections = self.region_views(Region::Settings);
-        let names: Vec<String> = SECTIONS
+        let sections = self.settings_sections();
+        let chosen = self.prefs.section.as_deref();
+        let at = sections
             .iter()
-            .map(|s| (*s).to_owned())
-            .chain(plugin_sections.iter().map(|(_, _, t)| t.clone()))
-            .collect();
+            .position(|(id, _)| Some(id.as_str()) == chosen)
+            .unwrap_or(0);
         let nav = div()
             .w(px(190.))
             .flex_none()
@@ -447,56 +263,59 @@ impl Root {
             .p_3()
             .border_r_1()
             .border_color(theme::border())
-            .children(names.iter().enumerate().map(|(i, name)| {
-                let name = name.clone();
+            .children(sections.iter().enumerate().map(|(i, (id, title))| {
+                let (id, key, name) = (id.clone(), id.clone(), title.clone());
                 div()
                     .id(SharedString::from(format!("settings-nav-{i}")))
-                    .debug_selector(move || format!("settings-nav-{i}"))
+                    .debug_selector(move || format!("settings-nav-{key}"))
                     .px_2()
                     .py_1()
                     .rounded_md()
                     .cursor_pointer()
-                    .when(i == section, |d| {
-                        d.bg(theme::raised()).text_color(theme::fg())
-                    })
-                    .when(i != section, |d| d.text_color(theme::dim()))
+                    .when(i == at, |d| d.bg(theme::raised()).text_color(theme::fg()))
+                    .when(i != at, |d| d.text_color(theme::dim()))
                     .hover(|s| s.bg(theme::raised()))
                     .child(name)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.prefs.section = i;
+                        this.prefs.section = Some(id.clone());
                         cx.notify();
                     }))
             }));
-        let body = match self.prefs.page.clone() {
-            None => div()
+        let (id, title) = sections.get(at).cloned().unwrap_or_default();
+        let body = match (id.as_str(), self.prefs.page.clone()) {
+            ("window", _) => self.window_section(cx),
+            ("keys", None) => div()
                 .text_color(theme::dim())
                 .child("Loading settings…")
                 .into_any_element(),
-            Some(page) => match section {
-                0 => self.clis_section(&page, cx),
-                1 => self.providers_section(&page, cx),
-                2 => self.models_section(&page, cx),
-                3 => self.plugins_section(&page, cx),
-                4 => self.budgets_section(&page, cx),
-                5 => self.general_section(&page, cx),
-                i => match plugin_sections.get(i - SECTIONS.len()) {
-                    Some((plugin, view, title)) => {
-                        let body = self
-                            .view_body_with(plugin, view, true, true, cx)
-                            .unwrap_or_else(|| div().into_any_element());
-                        div()
-                            .debug_selector(|| "settings-plugin-section".into())
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(heading(title, ""))
-                            .child(body)
-                            .into_any_element()
-                    }
-                    None => self.general_section(&page, cx),
-                },
-            },
+            ("keys", Some(page)) => self.providers_section(&page, cx),
+            (id, _) => {
+                let (plugin, view) = id.split_once('/').unwrap_or((id, ""));
+                div()
+                    .debug_selector(|| "settings-plugin-section".into())
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(heading(&title, ""))
+                    .children(self.view_body_with(plugin, view, true, true, cx))
+                    .into_any_element()
+            }
         };
+        // Without the daemon's views: why, and what still works.
+        let no_views = !sections.iter().any(|(id, _)| id.contains('/'));
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when(no_views, |d| {
+                let why = self.global.error.clone();
+                d.child(
+                    card("The daemon's settings pages are not here")
+                        .children(why.map(|e| line(&e)))
+                        .child(dim(settings::WAY_BACK)),
+                )
+            })
+            .child(body);
         let sessions: Vec<String> = self
             .ctl
             .sessions
@@ -566,92 +385,6 @@ impl Root {
             .into_any_element()
     }
 
-    fn clis_section(&mut self, page: &Value, cx: &mut Context<Self>) -> AnyElement {
-        let mut col = div().flex().flex_col().gap_3().child(heading(
-            "Agent CLIs",
-            "The command-line agents PDH drives. Log in opens the CLI's own sign-in in a terminal tab.",
-        ));
-        for cli in page["clis"].as_array().cloned().unwrap_or_default() {
-            let name = cli["name"].as_str().unwrap_or_default().to_owned();
-            let cli = self
-                .prefs
-                .results
-                .get(&format!("cli:{name}"))
-                .cloned()
-                .unwrap_or(cli);
-            let installed = cli["installed"] == true;
-            let login = match cli["logged_in"].as_bool() {
-                Some(true) => format!(
-                    "✓ logged in{}",
-                    cli["login_detail"]
-                        .as_str()
-                        .map(|d| format!(" ({d})"))
-                        .unwrap_or_default()
-                ),
-                Some(false) => "✗ not logged in".into(),
-                None if installed => "? can't tell if it is logged in".into(),
-                None => String::new(),
-            };
-            let status = if installed {
-                format!(
-                    "✓ {}{}",
-                    cli["version"].as_str().unwrap_or("installed"),
-                    if login.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · {login}")
-                    }
-                )
-            } else {
-                format!(
-                    "not installed · {}",
-                    cli["install"].as_str().unwrap_or_default()
-                )
-            };
-            let cmd = cli["login_cmd"].as_str().unwrap_or_default().to_owned();
-            let check = name.clone();
-            // Claude Code on your plan is a model provider too (claude-plan).
-            let models = (name == "claude").then(|| self.models_button("claude-plan", cx));
-            let list = if name == "claude" {
-                self.models_list("claude-plan", page, cx)
-            } else {
-                None
-            };
-            col = col.child(
-                card(cli["title"].as_str().unwrap_or(&name))
-                    .child(line(&status))
-                    .child(dim(cli["used_by"].as_str().unwrap_or_default()))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .when(installed, |d| {
-                                d.child(
-                                    button(&format!("login-{name}"), "Log in", theme::accent())
-                                        .debug_selector({
-                                            let n = name.clone();
-                                            move || format!("login-{n}")
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.settings_login(&cmd, cx)
-                                        })),
-                                )
-                            })
-                            .child(
-                                button(&format!("check-{name}"), "Check again", theme::dim())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send(Cmd::SettingsCheck(check.clone()));
-                                        cx.notify();
-                                    })),
-                            )
-                            .children(models),
-                    )
-                    .children(list),
-            );
-        }
-        col.into_any_element()
-    }
-
     fn providers_section(&mut self, page: &Value, cx: &mut Context<Self>) -> AnyElement {
         let mut col = div().flex().flex_col().gap_3().child(heading(
             "Providers & keys",
@@ -698,8 +431,6 @@ impl Root {
                 c = c.child(line(&test_line(result)));
             }
             let (save, remove, test) = (id.clone(), id.clone(), id.clone());
-            let models = self.models_button(&id, cx);
-            let list = self.models_list(&id, page, cx);
             c = c.child(
                 div()
                     .flex()
@@ -728,7 +459,6 @@ impl Root {
                                 cx.notify();
                             })),
                     )
-                    .child(models)
                     .when(stored, |d| {
                         d.child(
                             button(&format!("remove-{id}"), "Remove", theme::red()).on_click(
@@ -739,7 +469,7 @@ impl Root {
                         )
                     }),
             );
-            col = col.child(c.children(list));
+            col = col.child(c);
         }
         col = col.child(self.custom_providers_card(page, cx));
         let web_shown = crate::WEB_ENABLED && page["web"] != "compiled-out";
@@ -750,24 +480,11 @@ impl Root {
         };
         let creds = page["credentials"].as_array().cloned().unwrap_or_default();
         if web_shown {
-            let on = page["web"] != false;
-            let mut web = card("Web search & fetch").child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        toggle("web", on, true).on_click(cx.listener(move |this, _, _, cx| {
-                            this.send(Cmd::SettingsGeneral(json!({ "web": !on })));
-                            cx.notify();
-                        })),
-                    )
-                    .child(dim(if on {
-                        "New sessions can search and fetch the web."
-                    } else {
-                        "Off: new sessions have no web search or fetch."
-                    })),
-            );
+            let mut web = card("Web search & fetch").child(dim(if page["web"] != false {
+                "New sessions can search and fetch the web (General switches it)."
+            } else {
+                "Switched off in General: new sessions have no web search or fetch."
+            }));
             for k in creds.iter().filter(|k| is_web(k)) {
                 web = web.child(self.key_row(k, cx));
             }
@@ -1083,390 +800,23 @@ impl Root {
         cx.notify();
     }
 
-    fn models_section(&mut self, page: &Value, cx: &mut Context<Self>) -> AnyElement {
-        let ticked = picked_ids(page);
-        let mut list = card("Models the pickers show").child(dim(if ticked.is_empty() {
-            "None ticked, so pickers show every model. Tick models from a provider's Models button (Providers & keys, or Claude Code under Agent CLIs)."
-        } else {
-            "Untick one to hide it. A ticked model whose provider a profile lacks brings that provider into new sessions when its key is saved."
-        }));
-        let default_limit = page["context_limit_default"].as_u64().unwrap_or(512_000);
-        for id in &ticked {
-            let un = id.clone();
-            let limit = page["context_limits"][id.as_str()].as_u64();
-            let hint = match limit {
-                Some(n) => format!("compacts at {n}"),
-                None => format!("compacts at {default_limit} (default)"),
-            };
-            let field = self.field(&format!("limit:{id}"), &hint, false, cx);
-            field.update(cx, |f, _| f.set_placeholder(&hint));
-            let set = id.clone();
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .child(id.clone()),
-                    )
-                    .child(div().w(px(220.)).child(input_box(field)))
-                    .child(
-                        button(&format!("limit-{id}"), "Set", theme::accent())
-                            .debug_selector({
-                                let id = id.clone();
-                                move || format!("limit-{id}")
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.save_context_limit(&set, cx);
-                            })),
-                    )
-                    .child(
-                        button(&format!("untick-{id}"), "Untick", theme::dim()).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.send(Cmd::SettingsPick {
-                                    ids: vec![un.clone()],
-                                    on: false,
-                                });
-                                cx.notify();
-                            }),
-                        ),
-                    ),
-            );
-        }
-        let cm = &page["codemax"];
-        let choices = codemax_choices(
-            &ticked,
-            &[
-                cm["plan"].as_str().unwrap_or_default(),
-                cm["implement"].as_str().unwrap_or_default(),
-                cm["review_model"].as_str().unwrap_or_default(),
-            ],
-        );
-        let codemax = self.codemax_card(page, &choices, cx);
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading(
-                "Models",
-                "Which models the model pickers show, when each compacts its context (Set; empty: the default), and codemax's models.",
-            ))
-            .child(list)
-            .child(codemax)
-            .into_any_element()
-    }
-
-    fn plugins_section(&mut self, page: &Value, cx: &mut Context<Self>) -> AnyElement {
-        let mut col = div().flex().flex_col().gap_3().child(heading(
-            "Plugins",
-            &format!(
-                "The {} profile's plugins and patches, for every new session.",
-                page["general"]["default_profile"]
-                    .as_str()
-                    .unwrap_or("default")
-            ),
-        ));
-        let mut plugins = card("Plugins");
-        for p in page["plugins"].as_array().cloned().unwrap_or_default() {
-            let slot = p["slot"].as_str().unwrap_or_default().to_owned();
-            let on = p["enabled"] == true;
-            let required = p["required"] == true;
-            let s = slot.clone();
-            plugins = plugins.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().w(px(150.)).truncate().child(slot.clone()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme::dim())
-                            .child(if required {
-                                format!(
-                                    "{} · needed by every session",
-                                    p["source"].as_str().unwrap_or_default()
-                                )
-                            } else {
-                                p["source"].as_str().unwrap_or_default().to_owned()
-                            }),
-                    )
-                    .child(
-                        toggle(&format!("plugin-{slot}"), on, !required).when(!required, |d| {
-                            d.on_click(cx.listener(move |this, _, _, cx| {
-                                this.send(Cmd::SettingsPlugin {
-                                    slot: s.clone(),
-                                    enabled: !on,
-                                });
-                                cx.notify();
-                            }))
-                        }),
-                    ),
-            );
-        }
-        let mut patches = card("Patches every new session starts with");
-        for p in page["patches"].as_array().cloned().unwrap_or_default() {
-            let name = p["name"].as_str().unwrap_or_default().to_owned();
-            let on = p["on"] == true;
-            let n = name.clone();
-            patches = patches.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().w(px(150.)).truncate().child(name.clone()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme::dim())
-                            .child(p["about"].as_str().unwrap_or_default().to_owned()),
-                    )
-                    .child(
-                        toggle(&format!("patch-{name}"), on, true).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.send(Cmd::SettingsPatch {
-                                    name: n.clone(),
-                                    on: !on,
-                                });
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            );
-        }
-        col = col.child(plugins).child(patches);
-        col.into_any_element()
-    }
-
-    fn budgets_section(&mut self, page: &Value, cx: &mut Context<Self>) -> AnyElement {
-        let b = &page["budgets"];
-        let mut c = card("Budgets for new sessions").child(dim(
-            "Empty means no limit. When a per-session or per-agent budget is spent, PDH asks you before going on; the daily one is a hard stop.",
-        ));
-        for (key, title) in [
-            ("daily_budget", "Per day"),
-            ("session_budget", "Per session"),
-            ("budget", "Per agent run"),
-        ] {
-            let tokens = self.field(&format!("budget:{key}:tokens"), "tokens", false, cx);
-            let dollars = self.field(&format!("budget:{key}:dollars"), "dollars", false, cx);
-            let now = [
-                b[key]["tokens"].as_u64().map(|t| format!("{t} tokens")),
-                b[key]["dollars"].as_f64().map(|d| format!("${d}")),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ");
-            c = c.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().w(px(130.)).child(title))
-                    .child(div().w(px(140.)).child(input_box(tokens)))
-                    .child(div().w(px(110.)).child(input_box(dollars)))
-                    .child(dim(if now.is_empty() { "no limit" } else { &now })),
-            );
-        }
-        let ask = b["ask_to_extend"].as_bool().unwrap_or(true);
-        c = c
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(toggle("budget-ask", ask, true).on_click(cx.listener(move |this, _, _, cx| {
-                        this.send(Cmd::SettingsBudgets(json!({ "ask_to_extend": !ask })));
-                        cx.notify();
-                    })))
-                    .child(line("Ask me to extend a spent budget")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        button("budgets-save", "Save", theme::accent())
-                            .debug_selector(|| "budgets-save".into())
-                            .on_click(cx.listener(|this, _, _, cx| this.save_budgets(cx))),
-                    )
-                    .child(
-                        button("budgets-clear", "Clear all", theme::red()).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.send(Cmd::SettingsBudgets(json!({
-                                    "daily_budget": null, "session_budget": null, "budget": null })));
-                                cx.notify();
-                            },
-                        )),
-                    ),
-            );
-        c.into_any_element()
-    }
-
-    /// Saves the budget fields that were filled in.
-    pub(crate) fn save_budgets(&mut self, cx: &mut Context<Self>) {
-        let mut out = serde_json::Map::new();
-        for key in ["daily_budget", "session_budget", "budget"] {
-            let tokens = self
-                .take_field(&format!("budget:{key}:tokens"), cx)
-                .and_then(|t| t.replace(['_', ','], "").parse::<u64>().ok());
-            let dollars = self
-                .take_field(&format!("budget:{key}:dollars"), cx)
-                .and_then(|d| d.trim_start_matches('$').parse::<f64>().ok());
-            if tokens.is_some() || dollars.is_some() {
-                let mut b = serde_json::Map::new();
-                if let Some(t) = tokens {
-                    b.insert("tokens".into(), json!(t));
-                }
-                if let Some(d) = dollars {
-                    b.insert("dollars".into(), json!(d));
-                }
-                out.insert(key.into(), Value::Object(b));
-            }
-        }
-        if !out.is_empty() {
-            self.send(Cmd::SettingsBudgets(Value::Object(out)));
-        }
-        cx.notify();
-    }
-
-    fn general_section(&mut self, page: &Value, cx: &mut Context<Self>) -> AnyElement {
-        let chosen = page["general"]["default_profile"]
-            .as_str()
-            .unwrap_or("coding")
-            .to_owned();
-        let mut profiles = card("Default profile for new sessions").child(dim(
-            "Also what the New session dialog picks first, and the profile Plugins shows.",
-        ));
-        let mut row = div().flex().flex_wrap().gap_2();
-        for name in page["general"]["profiles"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|p| p.as_str().map(str::to_owned))
-        {
-            let on = name == chosen;
-            let n = name.clone();
-            row = row.child(
-                button(
-                    &format!("profile-{name}"),
-                    &name,
-                    if on { theme::accent() } else { theme::dim() },
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.send(Cmd::SettingsGeneral(json!({ "default_profile": n })));
-                    if let Some(p) = this.profiles.iter().find(|p| p.name == n) {
-                        this.ui.last_profile = Some(p.path.clone());
-                        this.save_ui();
-                    }
-                    cx.notify();
-                })),
-            );
-        }
-        profiles = profiles.child(row);
-        // Code mode (ADR 0030): new sessions start with it; the header's
-        // chip and `/codemode` switch one session.
-        let code_mode = page["general"]["code_mode"] == true;
-        let code = card("Code mode").child(dim(
-            "The agent batches tool calls in one code.run script instead of calling them one by one. Switch it per session with the header's Code mode chip or /codemode.",
-        )).child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(toggle("code-mode-default", code_mode, true).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.send(Cmd::SettingsGeneral(json!({ "code_mode": !code_mode })));
-                        cx.notify();
-                    },
-                )))
-                .child(line("Code mode for new sessions")),
-        );
-        // Automations (ADR 0041): may they approve their own merges?
-        let auto_merge = page["general"]["automation_auto_merge"] == true;
-        let automations = card("Automations").child(dim(
-            "When on, an automation with Auto-merge on approves its own self.merge / task.merge once checks, eval and review pass. self.upgrade, pushes, promotes and budget extensions still ask you.",
-        )).child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(toggle("automation-auto-merge", auto_merge, true).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.send(Cmd::SettingsGeneral(json!({ "automation_auto_merge": !auto_merge })));
-                        cx.notify();
-                    },
-                )))
-                .child(line("Auto-approve merges in automations")),
-        );
-        let hint = page["general"]["agent_step_limit"].as_u64().map_or_else(
-            || "Use profile or agent default".to_owned(),
-            |n| format!("{n} steps"),
-        );
-        let field = self.field("agent-step-limit", &hint, false, cx);
-        field.update(cx, |f, _| f.set_placeholder(&hint));
-        let steps = card("Agent step limit")
-            .child(dim("Steps per turn before asking to continue. Applies to new sessions and when you refresh a session. Leave blank to use profile or agent defaults."))
-            .child(
-                div().flex().items_center().gap_2()
-                    .child(div().w(px(240.)).child(input_box(field)))
-                    .child(button("save-agent-step-limit", "Set", theme::accent()).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            let value = this.take_field("agent-step-limit", cx).map_or(Value::Null, |v| json!(v));
-                            this.send(Cmd::SettingsGeneral(json!({ "agent_step_limit": value })));
-                            cx.notify();
-                        }),
-                    )),
-            );
-        // Archive (ADR 0036): days without activity before a session
-        // archives itself.
-        let days = page["general"]["archive_after_days"].as_u64().unwrap_or(14);
-        let hint = if days == 0 {
-            "Never".to_owned()
-        } else {
-            format!("{days} days")
-        };
-        let field = self.field("archive-after-days", &hint, false, cx);
-        field.update(cx, |f, _| f.set_placeholder(&hint));
-        let archive = card("Archive")
-            .child(dim("Sessions without activity for this many days leave the sidebar for the Archive (never one that is working or waiting); 0 never. They stay on disk: the sidebar's Archive finds, opens and restores them."))
-            .child(
-                div().flex().items_center().gap_2()
-                    .child(div().w(px(240.)).child(input_box(field)))
-                    .child(button("save-archive-after-days", "Set", theme::accent())
-                        .debug_selector(|| "save-archive-after-days".into())
-                        .on_click(cx.listener(|this, _, _, cx| this.save_archive_days(cx))))
-                    .child(button("open-archive-settings", "Open the Archive", theme::dim())
-                        .on_click(cx.listener(|this, _, _, cx| this.open_archive(cx)))),
-            );
+    /// What only this window keeps (gui.json).
+    fn window_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let notify = self.ui.notify;
         let restart = self.ui.auto_restart;
-        let window = card("This window")
+        let window = card("Notifications and updates")
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(toggle("notify", notify, true).on_click(cx.listener(
-                        |this, _, _, cx| {
+                    .child(
+                        toggle("notify", notify).on_click(cx.listener(|this, _, _, cx| {
                             this.ui.notify = !this.ui.notify;
                             this.save_ui();
                             cx.notify();
-                        },
-                    )))
+                        })),
+                    )
                     .child(line("Notify me when an agent finishes or waits for me")),
             )
             .child(
@@ -1474,7 +824,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(toggle("auto-restart", restart, true).on_click(cx.listener(
+                    .child(toggle("auto-restart", restart).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.ui.auto_restart = !this.ui.auto_restart;
                             this.auto_restart = this.ui.auto_restart;
@@ -1484,21 +834,15 @@ impl Root {
                     )))
                     .child(line("Restart into a new build by itself when idle")),
             );
-        let file = card("Where these live").child(dim(&format!(
-            "{} (plugins, patches, budgets, profile) · keys in the keychain · this window's choices in gui.json",
-            page["file"].as_str().unwrap_or("settings.toml")
-        )));
         div()
             .flex()
             .flex_col()
             .gap_3()
-            .child(profiles)
-            .child(code)
-            .child(automations)
-            .child(steps)
-            .child(archive)
+            .child(heading(
+                "This window",
+                "Kept in gui.json, for this Mac only.",
+            ))
             .child(window)
-            .child(file)
             .into_any_element()
     }
 }
@@ -1547,8 +891,8 @@ fn input_box(input: Entity<TextInput>) -> gpui::Div {
         .child(input)
 }
 
-/// On / Off, greyed out when it can't change.
-fn toggle(id: &str, on: bool, enabled: bool) -> gpui::Stateful<gpui::Div> {
+/// On / Off.
+fn toggle(id: &str, on: bool) -> gpui::Stateful<gpui::Div> {
     let key = id.to_owned();
     div()
         .id(SharedString::from(format!("toggle-{id}")))
@@ -1563,53 +907,8 @@ fn toggle(id: &str, on: bool, enabled: bool) -> gpui::Stateful<gpui::Div> {
         .border_color(theme::border())
         .when(on, |d| d.bg(theme::accent()).text_color(theme::bg()))
         .when(!on, |d| d.text_color(theme::dim()))
-        .when(enabled, |d| d.cursor_pointer())
-        .when(!enabled, |d| d.opacity(0.5))
+        .cursor_pointer()
         .child(if on { "On" } else { "Off" })
-}
-
-/// The model ids ticked in Settings.
-fn picked_ids(page: &Value) -> Vec<String> {
-    page["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|m| m.as_str().map(str::to_owned))
-        .collect()
-}
-
-/// What codemax's pickers offer: the ticked models (or Claude's on the
-/// plan when none are), plus the current choices.
-fn codemax_choices(ticked: &[String], current: &[&str]) -> Vec<String> {
-    let mut out: Vec<String> = if ticked.is_empty() {
-        [
-            "claude-plan/claude-opus-5-5",
-            "claude-plan/claude-sonnet-5-5",
-            "claude-plan/claude-haiku-5-5",
-        ]
-        .map(str::to_owned)
-        .to_vec()
-    } else {
-        ticked.to_vec()
-    };
-    for &c in current {
-        if !c.is_empty() && !out.iter().any(|o| o == c) {
-            out.push(c.to_owned());
-        }
-    }
-    out
-}
-
-/// A model's context and prices, as a short line.
-fn model_facts(m: &Value) -> String {
-    let mut parts = Vec::new();
-    if let Some(c) = m["context_window"].as_u64() {
-        parts.push(format!("{}k ctx", c / 1000));
-    }
-    if let (Some(i), Some(o)) = (m["input"].as_f64(), m["output"].as_f64()) {
-        parts.push(format!("${i}/${o} per M"));
-    }
-    parts.join(" · ")
 }
 
 /// A test's answer as one line.
@@ -1654,26 +953,5 @@ mod tests {
             "✗ HTTP 401 invalid key"
         );
         assert_eq!(test_line(&json!({ "pending": true })), "testing…");
-    }
-
-    #[test]
-    fn codemax_offers_the_ticked_models_and_the_current_choices() {
-        assert_eq!(
-            codemax_choices(&[], &["claude-plan/claude-opus-5-5", "openrouter/x", ""]),
-            [
-                "claude-plan/claude-opus-5-5",
-                "claude-plan/claude-sonnet-5-5",
-                "claude-plan/claude-haiku-5-5",
-                "openrouter/x"
-            ]
-        );
-        assert_eq!(
-            codemax_choices(&["a/1".into()], &["a/1", "b/2"]),
-            ["a/1", "b/2"]
-        );
-        assert_eq!(
-            model_facts(&json!({ "context_window": 200000, "input": 3.0, "output": 15.0 })),
-            "200k ctx · $3/$15 per M"
-        );
     }
 }

@@ -168,6 +168,7 @@ impl Children for LocalChildren {
                     })),
                     upgrader: None,
                     orchestrator: None,
+                    settings: None,
                     credentials: spec.credentials,
                 },
             )

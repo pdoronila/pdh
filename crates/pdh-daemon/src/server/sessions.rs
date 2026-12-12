@@ -2117,6 +2117,9 @@ impl Sessions {
                 children: Some(children),
                 upgrader: Some(Arc::new(DaemonUpgrader(self.me.clone()))),
                 orchestrator: Some(Arc::new(DaemonOrchestrator::new(self.me.clone()))),
+                settings: Some(Arc::new(super::settings_page::DaemonSettings(
+                    self.me.clone(),
+                ))),
                 credentials: self.config.credentials.clone(),
             },
         )

@@ -7,7 +7,7 @@
 //!   mode (`config.global`), `automations` (it fires schedules and todo
 //!   agents), `sessions` (for the factory's reviewer and
 //!   pipeline stages), the `settings`-region sections
-//!   (`settings-skills`, ADR 0042), and [`NoTurns`] in the `loop` slot: the session
+//!   (`settings`, ADR 0045; `settings-skills`, ADR 0042), and [`NoTurns`] in the `loop` slot: the session
 //!   driver needs an `agent-loop@1`, and this one never calls a model.
 //! - **Who finds it:** the daemon (`Sessions::global`, `session.global`), by
 //!   the `role` file `global` in its session folder, like the main session's
@@ -59,6 +59,7 @@ pub fn profile(home: &Path, factory: bool) -> Result<String, String> {
         entry("tasks", "tasks", Some(config(Some(factory)))),
         entry("pipeline", "pipeline", Some(config(None))),
         entry("automations", "automations", Some(config(None))),
+        entry("settings", "settings", Some(config(None))),
         entry("settings-skills", "settings-skills", Some(config(None))),
         entry("spend", "spend", Some(config(None))),
     ];
@@ -133,6 +134,7 @@ mod tests {
                 ("tasks", Some("tasks")),
                 ("pipeline", Some("pipeline")),
                 ("automations", Some("automations")),
+                ("settings", Some("settings")),
                 ("settings-skills", Some("settings-skills")),
                 ("spend", Some("spend")),
             ]
