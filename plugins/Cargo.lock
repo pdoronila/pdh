@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-catalog"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "toml",
@@ -1051,7 +1051,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-log"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -1065,14 +1065,14 @@ dependencies = [
 
 [[package]]
 name = "pdh-otel"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "pdh-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pdh-log",
  "serde",

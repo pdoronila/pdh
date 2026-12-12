@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "agent-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -4597,7 +4597,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-bridge"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "rmcp",
@@ -4737,7 +4737,7 @@ dependencies = [
 
 [[package]]
 name = "model-claude-sdk"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -5437,7 +5437,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-catalog"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "toml 1.1.8+spec-1.1.0",
@@ -5445,7 +5445,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5471,7 +5471,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-creator"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "pdh-client",
@@ -5491,7 +5491,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-credentials"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -5505,7 +5505,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-daemon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5550,7 +5550,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-gui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5575,7 +5575,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-index"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pdh-log",
  "rusqlite",
@@ -5586,7 +5586,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-kernel"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "pdh-log",
@@ -5602,7 +5602,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-log"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -5618,7 +5618,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-native"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "pdh-kernel",
@@ -5631,7 +5631,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-otel"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pdh-log",
  "serde_json",
@@ -5639,7 +5639,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-proc-host"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "jsonschema",
  "pdh-kernel",
@@ -5653,7 +5653,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pdh-log",
  "serde",
@@ -5669,7 +5669,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-sandbox"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pdh-kernel",
  "pdh-native",
@@ -5684,11 +5684,11 @@ dependencies = [
 
 [[package]]
 name = "pdh-templates"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "pdh-terminal"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pdh-kernel",
  "pdh-log",
@@ -5704,7 +5704,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-tui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5724,7 +5724,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-vt"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libghostty-vt",
  "serde",
@@ -5736,7 +5736,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-wasm-host"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -5771,7 +5771,7 @@ dependencies = [
 
 [[package]]
 name = "pdh-wit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "wasmtime",
 ]
@@ -10542,7 +10542,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "pdh-templates",
