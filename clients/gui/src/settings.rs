@@ -302,7 +302,9 @@ impl Root {
             }
         };
         // Without the daemon's views: why, and what still works.
-        let no_views = !sections.iter().any(|(id, _)| id.contains('/'));
+        // Not while the first attach is still on its way.
+        let answered = self.global.attached || self.global.error.is_some();
+        let no_views = answered && !sections.iter().any(|(id, _)| id.contains('/'));
         let body = div()
             .flex()
             .flex_col()

@@ -1261,6 +1261,8 @@ impl Root {
             if event.topic.starts_with("ui.view.")
                 && event.payload["plugin"] == pdh_client::settings::PLUGIN
                 && !self.settings_asked
+                // Not at every start: only once it was opened.
+                && (self.prefs.open || self.prefs.page.is_some())
             {
                 self.settings_asked = true;
                 self.send(Cmd::SettingsGet);

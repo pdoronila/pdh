@@ -302,7 +302,7 @@ A client that reconnects calls `log.read` from its last seen `seq`, then resumes
 | Web | Proa on Axum, served by a client plugin; islands for the transcript and approvals | Later, optional |
 | Native | GPUI, possibly through a React-style layer such as pumi (ADR in Phase 6) | Phase 6, second |
 
-**One logic, two renderers (ADR 0045).** Panels are view trees from the daemon or a plugin, client behaviour belongs in `pdh-client`, and the TUI and GUI draw and take input. The shared controller is being built in phases.
+**One logic, two renderers (ADR 0045).** Panels are view trees from the daemon or a plugin, client behaviour belongs in `pdh-client`, and the TUI and GUI draw and take input. The controller and the Settings views are built; Providers & keys is still drawn by hand.
 
 ### Native client: what pumi offers
 

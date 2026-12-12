@@ -17,10 +17,8 @@ View tree gallery
     [ Copy ↗ ]
     [ Gallery view ↗ ]
   [● All] [○ Calls]
-  Auto: [ ]
-    submits as it changes
+  Auto: [ ]  submits as it changes
   Level: Low ▾
-  [ Submit ]
   Name*: a name
   Notes:
 

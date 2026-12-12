@@ -1,6 +1,6 @@
 # 0045. One client logic, two renderers
 
-- Status: accepted, 2026-12-12; phases 1 to 3 built
+- Status: accepted, 2026-12-12; phases 1 to 4 built, Providers & keys still native
 - Builds on: 0007 (view tree), 0014 ("commands describe; clients act"),
   0019 (mode and submit as one step), 0038 (global views), 0040 (read
   before attach), 0042 (richer view tree), 0044 (TUI panes)
@@ -294,6 +294,62 @@ side; a piece of state has one owner at any time.
 - The two drift tests of decision 6 are `crates/pdh-client/tests/drift.rs`.
 - Settings, models, agents, commands and terminals still call the daemon
   from the clients: 28 request types in the GUI, 18 in the TUI.
+
+**Phase 4** (`crates/pdh-daemon/src/settings_views/`,
+`crates/pdh-client/src/settings.rs`):
+
+- `pdh.settings`, one native plugin of the global host, draws General,
+  Agent CLIs, Models, Codemax, Plugins (and patches) and Budgets. Each view
+  is a function of the `settings.get` page. Each command becomes the change
+  the protocol's `settings.*` call makes, through the same code
+  (`SettingsHost`), so what a switch does is in one place.
+- **A form sends all it holds; only what differs is saved.** Otherwise
+  changing the profile would set every session's mode again.
+- The views are drawn again when settings.toml changes, whoever changed it.
+  What isn't in that file (the CLIs, codemax's handbacks, a provider's
+  models) is read when a client opens Settings (its `refresh` command) or a
+  button asks.
+- **Drawing never reads a key.** The global host starts with the daemon,
+  and on macOS a key another build saved can make the keychain ask the
+  person, so the page would wait for an answer with nobody there. These
+  views count a key as saved by its name in the home's index, or the env.
+- `pdh_client::settings` has the sections, their order and the words for
+  when the views don't work (settings.toml, `pdh auth`, `pdh --safe`).
+- **Forms in the TUI can be filled in** (it could only switch and pick):
+  ↑↓ walk the fields, Enter types, and a panel scrolls to what is selected.
+  In the GUI a field takes the value its view draws when that changes, and
+  keeps what is typed otherwise.
+- **`open: {kind: "login", id}`** runs an agent CLI's own sign-in. A view
+  names the CLI, never a command, so a plugin can't put one in a terminal.
+- Moved on the way: ticking a provider's models from its key card to
+  Models, web search's switch to General, and what only a GUI window keeps
+  to a section "This window".
+- `settings.get` no longer has the CLIs or the handbacks: only these views
+  show them.
+- **Not made views after all.** The daemon's details: their rules and rows
+  are shared since phase 3 (`pdh_client::health`), and they matter most when
+  the daemon, which would draw the view, doesn't answer. The archive: its
+  list, search and reading moved to the controller in phase 3, and a view
+  would lose searching as you type.
+- The clients' own requests are down to 22 types in the GUI and 15 in the
+  TUI.
+
+### Open: how a key field names its route (proposed)
+
+Providers & keys is the last page drawn by hand in the GUI; the TUI shows
+which keys are saved and the `pdh auth` command for each. To make it a view:
+
+- A `secret` field may carry `credential: "<ENV_NAME>"`. On submit the
+  client sends its value with `settings.credential` and **leaves the field
+  out of the form's values**, so neither the plugin nor the log sees it. An
+  empty one changes nothing; Remove is a button with its own `confirm`.
+- Only a view of the global host may use it. In any other view the field is
+  drawn disabled and lint reports it: a session's plugin must not be able
+  to replace a key, or to pass a field of its own off as PDH's.
+- The client decides which values are credentials in one tested function in
+  `pdh-client`, used by both renderers.
+
+Not built until this is accepted.
 
 ## Consequences
 
