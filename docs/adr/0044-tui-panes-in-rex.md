@@ -471,6 +471,54 @@ workspace. Checked in Rex: the sidebar and chat closed and reopened
 with the action (twice: the second focused), the trajectory view, the
 shell and the sidebar reopened with `/pane` from a chat pane.
 
+### The GUI's other panels
+
+Each GUI panel now has a pane. Most were already views and only needed a
+name:
+
+| GUI panel | Pane | What it is |
+|---|---|---|
+| Tasks page | `/pane tasks`, `--pane tasks` | `pdh.tasks` on the global host |
+| Spend popup | `/pane spend` | `pdh.spend` on the global host |
+| Automations | `/pane automations` | `pdh.automations` on the global host |
+| Todos tab | `/pane todos` | the session's `pdh.todos` view |
+| Context tab | `/pane context` | the session's `pdh.ui.context` view |
+| Cost tab | `/pane cost` | the session's `pdh.ui.cost-panel` view |
+| Connection light | `/pane daemon`, `--pane daemon` | native |
+| Settings page | `/pane settings`, `--pane settings` | native |
+
+`tasks`, `spend` and `automations` are short names (`rex::GLOBAL_VIEWS`)
+for `<id> global`. The GUI draws the other two itself, so the TUI does
+too (`clients/tui/src/native.rs`). Both are session-less: they open no
+session and follow no group.
+
+- **Daemon**: `daemon.info` every tick (1.5 s) and its round trip; the
+  GUI's health rules (not connected, slower than 1,500 ms, upgrading,
+  another protocol); version, pid, start, sessions loaded, binary and
+  build. R twice restarts the daemon (`pdh daemon stop`; the pane starts
+  a new one when it reconnects, as the GUI's Restart does).
+- **Settings**: `settings.get` as rows in the GUI's sections. General,
+  Agent CLIs, Providers & keys, Models, Plugins, Patches, More. Enter
+  flips what a key can: default mode ask/auto, code mode, auto-approve
+  merges in automations, web search & fetch (`settings.general`), a
+  plugin that isn't required (`settings.plugin`), a patch
+  (`settings.patch`). Each change answers with the page, which redraws.
+  Skills and Spend open as panes. Rows a key can't change (keys, CLI
+  logins, the codemax models) say how instead, e.g. `pdh auth add
+  <provider>`. Entering keys stays in the GUI and `pdh auth`.
+
+PDH: Open Pane… lists Daemon and Settings beside Sidebar, Chat, Log and
+Shell. Checked in Rex: the daemon, settings and tasks panes side by
+side; settings on the user's daemon (read-only) and on a scratch home,
+where Enter flipped the `factory` patch and the row redrew. On that
+home `settings.get` took tens of seconds while macOS asked whether the
+rebuilt debug `pdh` may read the keychain.
+
+A daemon started from a pane in `~` finds no `profiles/coding.toml`
+(`profile::locate` falls back to the working directory). Its Settings
+page then lists no plugins or patches, in the GUI too. This change
+doesn't touch that.
+
 ## Consequences
 
 - The TUI gets the GUI's side-by-side layout, and the global host's views

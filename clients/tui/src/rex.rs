@@ -197,7 +197,29 @@ pub enum PaneSpec {
     Chat,
     Log,
     Shell,
-    View { id: String, global: bool },
+    /// The daemon's health and details (the GUI's connection light).
+    Daemon,
+    /// The Settings page.
+    Settings,
+    View {
+        id: String,
+        global: bool,
+    },
+}
+
+/// Short names for the global host's views (ADR 0038): `/pane tasks`.
+pub const GLOBAL_VIEWS: &[(&str, &str)] = &[
+    ("tasks", "pdh.tasks"),
+    ("spend", "pdh.spend"),
+    ("automations", "pdh.automations"),
+];
+
+/// The global view a short name stands for.
+pub fn global_view(name: &str) -> Option<&'static str> {
+    GLOBAL_VIEWS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, id)| *id)
 }
 
 impl PaneSpec {
@@ -210,6 +232,12 @@ impl PaneSpec {
             ["chat"] => Ok(Self::Chat),
             ["log"] => Ok(Self::Log),
             ["shell"] => Ok(Self::Shell),
+            ["daemon"] => Ok(Self::Daemon),
+            ["settings"] => Ok(Self::Settings),
+            [name] if global_view(name).is_some() => Ok(Self::View {
+                id: global_view(name).unwrap_or(name).to_owned(),
+                global: true,
+            }),
             [id] => Ok(Self::View {
                 id: (*id).to_owned(),
                 global: false,
@@ -219,7 +247,7 @@ impl PaneSpec {
                 global: true,
             }),
             _ => Err(
-                "/pane sidebar | chat | log | shell | <view id> [global] (`pdh views` lists ids)"
+                "/pane sidebar | chat | log | shell | daemon | settings | tasks | spend | automations | todos | context | cost | <view id> [global] (`pdh views` lists ids)"
                     .into(),
             ),
         }
@@ -232,6 +260,8 @@ impl PaneSpec {
             Self::Chat => "pdh:chat".into(),
             Self::Log => "pdh:log".into(),
             Self::Shell => "shell".into(),
+            Self::Daemon => "pdh:daemon".into(),
+            Self::Settings => "pdh:settings".into(),
             Self::View { id, .. } => view_label(id),
         }
     }
@@ -242,7 +272,9 @@ impl PaneSpec {
         match self {
             Self::Sidebar => ("horizontal", "before"),
             Self::Chat => ("horizontal", "after"),
-            Self::Log | Self::Shell | Self::View { .. } => ("vertical", "after"),
+            Self::Log | Self::Shell | Self::Daemon | Self::Settings | Self::View { .. } => {
+                ("vertical", "after")
+            }
         }
     }
 
@@ -255,6 +287,8 @@ impl PaneSpec {
             Self::Sidebar => vec!["--pane", "sidebar"],
             Self::Chat => vec!["--pane", "chat"],
             Self::Log => vec!["--pane", "log"],
+            Self::Daemon => vec!["--pane", "daemon"],
+            Self::Settings => vec!["--pane", "settings"],
             Self::View { id, global } => {
                 let mut a = vec!["--pane", "view", id.as_str()];
                 if *global {
@@ -525,6 +559,32 @@ mod tests {
         );
         assert!(PaneSpec::parse("").is_err());
         assert!(PaneSpec::parse("a b c").is_err());
+        // The GUI's own panels: native panes, and short names for the
+        // global host's views.
+        assert_eq!(PaneSpec::parse("daemon"), Ok(PaneSpec::Daemon));
+        assert_eq!(PaneSpec::parse("settings"), Ok(PaneSpec::Settings));
+        for (name, id) in GLOBAL_VIEWS {
+            assert_eq!(
+                PaneSpec::parse(name),
+                Ok(PaneSpec::View {
+                    id: (*id).into(),
+                    global: true
+                })
+            );
+        }
+        assert_eq!(
+            PaneSpec::parse("todos"),
+            Ok(PaneSpec::View {
+                id: "todos".into(),
+                global: false
+            })
+        );
+        assert_eq!(PaneSpec::Settings.label(), "pdh:settings");
+        let daemon = PaneSpec::Daemon.leaf(Path::new("/b/pdh-tui"), None, None);
+        assert_eq!(
+            daemon["block"]["options"]["command"],
+            json!(["/b/pdh-tui", "--pane", "daemon", "--group", "rex"])
+        );
         assert_eq!(PaneSpec::Sidebar.placement(), ("horizontal", "before"));
         assert_eq!(PaneSpec::Log.label(), "pdh:log");
         let leaf = PaneSpec::View {

@@ -259,7 +259,7 @@ fn start_daemon(endpoint: &Endpoint) -> Result<(), ClientError> {
 }
 
 /// `$PDH_BIN`, else `pdh` next to the current executable, else `pdh` on PATH.
-fn find_pdh() -> PathBuf {
+pub fn find_pdh() -> PathBuf {
     if let Some(bin) = std::env::var_os("PDH_BIN") {
         return PathBuf::from(bin);
     }

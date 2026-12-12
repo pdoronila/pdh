@@ -106,6 +106,11 @@ pub enum Pane {
     Sidebar,
     /// The session's transcript, approvals and composer.
     Chat,
+    /// The daemon's health and details, and Restart (the GUI's connection
+    /// light). Shows no session.
+    Daemon,
+    /// The Settings page (the GUI's Cmd-,). Shows no session.
+    Settings,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,6 +164,12 @@ pub enum Action {
     },
     /// In a Rex pane: `rex open` (the browser on the Rex app's computer).
     RexOpen(String),
+    /// The Settings pane: change one setting, then read the page again.
+    SettingsChange(crate::native::SettingsAct),
+    /// The Settings pane: read the page again.
+    SettingsReload,
+    /// The Daemon pane: stop the daemon; this TUI starts a new one.
+    DaemonRestart,
     Submit {
         session: String,
         text: String,
@@ -478,6 +489,11 @@ pub struct App {
     /// `ui.group.selected`, or this pane's own `ui.group.select`): a
     /// different `current` is announced, this one is not.
     pub announced: Option<String>,
+    /// The Daemon pane's last `daemon.info`.
+    pub daemon_pane: crate::native::DaemonPane,
+    /// The Settings pane's last `settings.get` page, and its selected row.
+    pub settings_page: Option<serde_json::Value>,
+    pub settings_sel: usize,
     ctrl_c: Option<Instant>,
 }
 
@@ -539,6 +555,9 @@ impl App {
             group: None,
             rex: false,
             announced: None,
+            daemon_pane: crate::native::DaemonPane::default(),
+            settings_page: None,
+            settings_sel: 0,
             ctrl_c: None,
         }
     }
@@ -1205,7 +1224,13 @@ impl App {
     /// Whether the group's choice moves this pane: not when `--session`
     /// pins it or it shows the global host.
     pub fn follows_group(&self) -> bool {
-        self.group.is_some() && self.pin.is_none() && !self.pane_global()
+        self.group.is_some() && self.pin.is_none() && !self.pane_global() && !self.session_less()
+    }
+
+    /// Whether this pane shows no session at all (the daemon, Settings):
+    /// it opens none and follows no group.
+    pub fn session_less(&self) -> bool {
+        matches!(self.pane, Some(Pane::Daemon | Pane::Settings))
     }
 
     /// The session to tell the group about, when this pane chose one it
@@ -1559,6 +1584,8 @@ impl App {
             match pane {
                 Pane::View { .. } => return self.panels_key(key),
                 Pane::Log => return self.log_key(key),
+                Pane::Daemon => return self.daemon_key(key),
+                Pane::Settings => return self.settings_key(key),
                 Pane::Sidebar => {
                     let out = self.sessions_key(key);
                     self.focus = Focus::Sessions;
@@ -1964,6 +1991,74 @@ impl App {
                 Vec::new()
             }
         }
+    }
+
+    /// The Daemon pane: R twice restarts the daemon.
+    fn daemon_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        match key.code {
+            KeyCode::Char('R') | KeyCode::Char('r') if self.daemon_pane.armed => {
+                self.daemon_pane.armed = false;
+                self.status = "restarting the daemon…".into();
+                vec![Action::DaemonRestart]
+            }
+            KeyCode::Char('R') | KeyCode::Char('r') => {
+                self.daemon_pane.armed = true;
+                self.status =
+                    "press R again to restart the daemon (running turns stop; sessions resume)"
+                        .into();
+                Vec::new()
+            }
+            _ => {
+                if self.daemon_pane.armed {
+                    self.daemon_pane.armed = false;
+                    self.status = "not restarted".into();
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// The Settings pane: ↑↓ pick a row, Enter or Space changes it, r reads
+    /// the page again.
+    fn settings_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let rows = self
+            .settings_page
+            .as_ref()
+            .map(crate::native::settings_rows)
+            .unwrap_or_default();
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') if !rows.is_empty() => {
+                self.settings_sel = (self.settings_sel + 1).min(rows.len() - 1);
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.settings_sel = self.settings_sel.saturating_sub(1);
+            }
+            KeyCode::PageDown => {
+                self.settings_sel = (self.settings_sel + 10).min(rows.len().saturating_sub(1));
+            }
+            KeyCode::PageUp => self.settings_sel = self.settings_sel.saturating_sub(10),
+            KeyCode::Char('r') => {
+                self.status = "reading Settings…".into();
+                return vec![Action::SettingsReload];
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let Some(row) = rows.get(self.settings_sel) else {
+                    return Vec::new();
+                };
+                match &row.act {
+                    None => {
+                        self.status = row
+                            .note
+                            .clone()
+                            .unwrap_or_else(|| format!("{} is changed in the GUI", row.label));
+                    }
+                    Some(crate::native::SettingsAct::Pane(what)) => return self.open_pane(what),
+                    Some(act) => return vec![Action::SettingsChange(act.clone())],
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
     }
 
     /// Makes `id` the current session (resetting per-session view state).

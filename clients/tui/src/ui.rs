@@ -60,6 +60,8 @@ fn draw_pane(f: &mut Frame, app: &App, pane: &Pane) {
     match pane {
         Pane::Sidebar => return draw_sidebar(f, app),
         Pane::Chat => return draw_chat(f, app),
+        Pane::Daemon => return draw_daemon(f, app),
+        Pane::Settings => return draw_settings(f, app),
         Pane::View { .. } | Pane::Log => {}
     }
     let area = f.area();
@@ -118,6 +120,133 @@ fn draw_pane(f: &mut Frame, app: &App, pane: &Pane) {
     if let Some(modal) = &app.modal {
         draw_modal(f, app, modal, area);
     }
+}
+
+/// `--pane daemon`: the GUI's connection light and its popover.
+fn draw_daemon(f: &mut Frame, app: &App) {
+    use crate::native::Health;
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(f.area());
+    let outer = block("daemon", true);
+    let body = outer.inner(rows[0]);
+    f.render_widget(outer, rows[0]);
+    let (health, why) = app.daemon_pane.health(app.connected);
+    let color = match health {
+        Health::Ok => Color::Green,
+        Health::Warn => Color::Yellow,
+        Health::Down => Color::Red,
+    };
+    let mut lines = vec![Line::from(vec![
+        Span::styled(" ● ", Style::new().fg(color)),
+        Span::styled(health.label(), Style::new().bold()),
+    ])];
+    lines.extend(
+        why.into_iter()
+            .map(|w| Line::from(Span::styled(format!("   · {w}"), DIM))),
+    );
+    lines.push(Line::from(""));
+    for (k, v) in app.daemon_pane.rows() {
+        lines.push(Line::from(vec![
+            Span::styled(format!("   {k:<14}"), DIM),
+            Span::raw(v),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        if app.daemon_pane.armed {
+            "   Press R again to restart the daemon. Any other key cancels."
+        } else {
+            "   R restarts the daemon: running turns stop; sessions resume in the new one."
+        },
+        if app.daemon_pane.armed {
+            Style::new().fg(Color::Yellow)
+        } else {
+            DIM
+        },
+    )));
+    f.render_widget(Paragraph::new(Text::from(lines)), body);
+    pane_status(f, app, rows[1], " R restart · Ctrl-Q quit ");
+}
+
+/// `--pane settings`: the GUI's Settings page as rows; Enter changes the
+/// ones a key can (switches, plugins, patches) or opens a section's pane.
+fn draw_settings(f: &mut Frame, app: &App) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(f.area());
+    let outer = block("settings", true);
+    let body = outer.inner(rows[0]);
+    f.render_widget(outer, rows[0]);
+    let Some(page) = &app.settings_page else {
+        let text = if app.connected {
+            "Reading Settings…"
+        } else {
+            "Connecting to the daemon…"
+        };
+        f.render_widget(Paragraph::new(text).style(DIM), body);
+        pane_status(f, app, rows[1], " Ctrl-Q quit ");
+        return;
+    };
+    let settings = crate::native::settings_rows(page);
+    let mut lines: Vec<Line> = Vec::new();
+    let mut selected_line = 0;
+    let mut section = "";
+    for (i, r) in settings.iter().enumerate() {
+        if r.section != section {
+            if !lines.is_empty() {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(Span::styled(
+                format!(" {}", r.section),
+                Style::new().fg(ACCENT).bold(),
+            )));
+            section = r.section;
+        }
+        let sel = i == app.settings_sel;
+        if sel {
+            selected_line = lines.len();
+        }
+        let value_style = match r.value.as_str() {
+            "on" | "logged in" | "key saved" | "custom · key saved" => {
+                Style::new().fg(Color::Green)
+            }
+            "off" | "not logged in" | "no key" | "not installed" => Style::new().fg(Color::Yellow),
+            _ => Style::new(),
+        };
+        let marker = if sel { "▸ " } else { "  " };
+        let label_style = if sel {
+            Style::new().add_modifier(Modifier::REVERSED)
+        } else if r.act.is_some() {
+            Style::new()
+        } else {
+            DIM
+        };
+        let mut spans = vec![
+            Span::raw(format!(" {marker}")),
+            Span::styled(format!("{:<38}", r.label), label_style),
+            Span::raw(" "),
+            Span::styled(r.value.clone(), value_style),
+        ];
+        if let Some(note) = &r.note {
+            spans.push(Span::styled(format!("   {note}"), DIM));
+        }
+        lines.push(Line::from(spans));
+    }
+    let height = body.height as usize;
+    let scroll = selected_line.saturating_sub(height.saturating_sub(3));
+    f.render_widget(
+        Paragraph::new(Text::from(lines)).scroll((scroll as u16, 0)),
+        body,
+    );
+    pane_status(
+        f,
+        app,
+        rows[1],
+        " ↑↓ select · Enter change/open · r reload · Ctrl-Q quit ",
+    );
 }
 
 /// `--pane sidebar` (ADR 0044): the sessions and the agents; Enter picks
@@ -1104,7 +1233,7 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                 ("log", "j/k · / filter by topic glob · g/G ends"),
                 (
                     "in Rex",
-                    "/pane sidebar|chat|log|shell|<view id> [global]: bring a pane back",
+                    "/pane sidebar|chat|log|shell|daemon|settings|tasks|todos|…: open a pane",
                 ),
                 (
                     "approval",

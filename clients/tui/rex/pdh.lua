@@ -128,10 +128,10 @@ end
 rex.action{
   name = "pdh_open_pane",
   title = "PDH: Open Pane…",
-  description = "Bring back PDH's sidebar, chat, log or shell, or open a view, in a split.",
+  description = "Bring back PDH's sidebar, chat, log or shell, or open the daemon, Settings or a view, in a split.",
   category = "PDH",
-  keywords = "view sidebar chat log shell reopen",
-  -- pane: sidebar | chat | log | shell | view; view: a view id.
+  keywords = "view sidebar chat log shell daemon settings tasks todos context cost spend reopen",
+  -- pane: sidebar | chat | log | shell | daemon | settings | view; view: a view id.
   args = { pane = "string?", view = "string?", global = "boolean?" },
   run = function(ctx, args)
     local pane, id, global = args.pane, args.view, args.global == true
@@ -144,6 +144,8 @@ rex.action{
         { id = "pane:chat", title = "Chat", subtitle = "Transcript, approvals, composer", icon = "terminal" },
         { id = "pane:log", title = "Log", subtitle = "The session's events", icon = "document" },
         { id = "pane:shell", title = "Shell", subtitle = "In the session's workspace", icon = "terminal" },
+        { id = "pane:daemon", title = "Daemon", subtitle = "Health, details, restart", icon = "terminal" },
+        { id = "pane:settings", title = "Settings", subtitle = "Switches, plugins, patches, keys", icon = "terminal" },
       }, {}
       for _, v in ipairs(pdh_json({ "views", "--group", ctx.session_id, "--global", "--json" })) do
         local key = (v.global and "global:" or "session:") .. v.id
@@ -177,10 +179,10 @@ rex.action{
       if global then
         command[#command + 1] = "--global"
       end
-    elseif pane == "sidebar" or pane == "chat" or pane == "log" then
+    elseif pane == "sidebar" or pane == "chat" or pane == "log" or pane == "daemon" or pane == "settings" then
       label, command = "pdh:" .. pane, { PDH_TUI, "--pane", pane }
     else
-      error("unknown pane " .. tostring(pane) .. " (sidebar, chat, log, shell, view)", 0)
+      error("unknown pane " .. tostring(pane) .. " (sidebar, chat, log, shell, daemon, settings, view)", 0)
     end
     local open = block_labelled(label)
     if open ~= nil then

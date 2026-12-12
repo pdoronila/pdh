@@ -2337,6 +2337,21 @@ fn pane_arguments_parse() {
     assert_eq!(ok.session.as_deref(), Some("abc"));
     assert_eq!(ok.home, Some(std::path::PathBuf::from("/h")));
     assert_eq!(crate::parse_args(&[]).unwrap(), crate::Opts::default());
+    assert_eq!(
+        crate::parse_args(&args("--pane daemon")).unwrap().pane,
+        Some(Pane::Daemon)
+    );
+    assert_eq!(
+        crate::parse_args(&args("--pane settings")).unwrap().pane,
+        Some(Pane::Settings)
+    );
+    assert_eq!(
+        crate::parse_args(&args("--pane tasks")).unwrap().pane,
+        Some(Pane::View {
+            id: "pdh.tasks".into(),
+            global: true
+        })
+    );
     for bad in [
         "--pane",
         "--pane view",
@@ -2694,4 +2709,183 @@ fn slash_pane_opens_a_pane() {
             cwd: None
         }]
     );
+}
+
+fn settings_page() -> serde_json::Value {
+    serde_json::json!({
+        "clis": [{"name": "claude", "installed": true, "logged_in": false}],
+        "providers": [{"id": "anthropic", "title": "Anthropic", "stored": true}],
+        "custom_providers": [],
+        "web": true,
+        "plugins": [
+            {"slot": "model", "source": "claude-plan", "enabled": true, "required": true},
+            {"slot": "cost", "source": "cost-panel", "enabled": true, "required": false},
+            {"slot": "web_search", "source": "", "enabled": false, "required": false}
+        ],
+        "patches": [{"name": "factory", "about": "checks and review", "on": false}],
+        "models": [],
+        "codemax": {"plan": "opus", "implement": "sonnet"},
+        "general": {"default_profile": "coding", "default_mode": "ask", "code_mode": false,
+                    "automation_auto_merge": false, "archive_after_days": 14},
+        "file": "/h/settings.toml"
+    })
+}
+
+#[test]
+fn settings_rows_follow_the_gui_page() {
+    use crate::native::{SettingsAct, settings_rows};
+    let rows = settings_rows(&settings_page());
+    let find = |label: &str| rows.iter().find(|r| r.label == label).unwrap().clone();
+    assert_eq!(
+        find("Default mode").act,
+        Some(SettingsAct::General(
+            serde_json::json!({"default_mode": "auto"})
+        ))
+    );
+    assert_eq!(
+        find("Code mode for new sessions").act,
+        Some(SettingsAct::General(serde_json::json!({"code_mode": true})))
+    );
+    // A required plugin can't be switched off; the others flip.
+    assert_eq!(find("model").act, None);
+    assert_eq!(find("model").value, "on (required)");
+    assert_eq!(
+        find("cost").act,
+        Some(SettingsAct::Plugin {
+            slot: "cost".into(),
+            enabled: false
+        })
+    );
+    assert_eq!(
+        find("web_search").act,
+        Some(SettingsAct::Plugin {
+            slot: "web_search".into(),
+            enabled: true
+        })
+    );
+    assert_eq!(
+        find("factory").act,
+        Some(SettingsAct::Patch {
+            name: "factory".into(),
+            on: true
+        })
+    );
+    assert_eq!(find("claude").value, "not logged in");
+    assert!(find("claude").note.unwrap().contains("claude auth login"));
+    assert_eq!(find("Anthropic").value, "key saved");
+    assert_eq!(
+        find("Web search & fetch").act,
+        Some(SettingsAct::General(serde_json::json!({"web": false})))
+    );
+    assert_eq!(
+        find("Skills").act,
+        Some(SettingsAct::Pane("pdh.settings.skills global".into()))
+    );
+    // Sections come in the GUI's order.
+    let mut sections: Vec<&str> = rows.iter().map(|r| r.section).collect();
+    sections.dedup();
+    assert_eq!(
+        sections,
+        [
+            "General",
+            "Agent CLIs",
+            "Providers & keys",
+            "Models",
+            "Plugins",
+            "Patches",
+            "More"
+        ]
+    );
+}
+
+#[test]
+fn the_settings_pane_changes_the_selected_row() {
+    use crate::app::Pane;
+    use crate::native::{SettingsAct, settings_rows};
+    let mut app = App::new("mock", "/ws");
+    app.pane = Some(Pane::Settings);
+    assert!(app.session_less());
+    app.group = Some("rex-1".into());
+    assert!(!app.follows_group(), "settings follows no session");
+    app.settings_page = Some(settings_page());
+    let rows = settings_rows(&settings_page());
+    let cost = rows.iter().position(|r| r.label == "cost").unwrap();
+    for _ in 0..cost {
+        app.on_key(key(KeyCode::Down));
+    }
+    assert_eq!(app.settings_sel, cost);
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        vec![Action::SettingsChange(SettingsAct::Plugin {
+            slot: "cost".into(),
+            enabled: false
+        })]
+    );
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('r'))),
+        vec![Action::SettingsReload]
+    );
+    // A row without an action says how to change it instead.
+    app.settings_sel = 0;
+    assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+    assert!(app.status.contains("Default profile"));
+    // A section drawn as a view opens as a pane.
+    app.settings_sel = rows.iter().position(|r| r.label == "Skills").unwrap();
+    assert!(matches!(
+        app.on_key(key(KeyCode::Enter)).as_slice(),
+        [Action::RexPane {
+            spec: crate::rex::PaneSpec::View { global: true, .. },
+            ..
+        }]
+    ));
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| ui::draw(f, &app)).unwrap();
+    let screen = format!("{:?}", term.backend().buffer());
+    assert!(screen.contains("Providers & keys"));
+    assert!(screen.contains("factory"));
+}
+
+#[test]
+fn the_daemon_pane_restarts_on_a_second_r() {
+    use crate::app::Pane;
+    use crate::native::Health;
+    let mut app = App::new("mock", "/ws");
+    app.pane = Some(Pane::Daemon);
+    assert!(app.on_key(key(KeyCode::Char('R'))).is_empty());
+    assert!(app.daemon_pane.armed);
+    assert!(app.on_key(key(KeyCode::Esc)).is_empty());
+    assert!(!app.daemon_pane.armed, "any other key cancels");
+    app.on_key(key(KeyCode::Char('R')));
+    assert_eq!(
+        app.on_key(key(KeyCode::Char('R'))),
+        vec![Action::DaemonRestart]
+    );
+
+    assert_eq!(app.daemon_pane.health(false).0, Health::Down);
+    assert_eq!(
+        app.daemon_pane.health(true).0,
+        Health::Warn,
+        "no details yet"
+    );
+    app.daemon_pane.status = Some(proto::DaemonStatus {
+        pid: 42,
+        version: "1.2.3".into(),
+        protocol: proto::PROTOCOL_VERSION,
+        binary_hash: None,
+        binary: None,
+        started: "2026-12-11T10:00:00Z".into(),
+        upgraded_from: None,
+        upgrading: false,
+        sessions: 3,
+    });
+    app.daemon_pane.latency_ms = Some(4);
+    assert_eq!(app.daemon_pane.health(true), (Health::Ok, Vec::new()));
+    app.daemon_pane.latency_ms = Some(crate::native::SLOW_MS + 1);
+    assert_eq!(app.daemon_pane.health(true).0, Health::Warn);
+    app.connected = true;
+    let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+    term.draw(|f| ui::draw(f, &app)).unwrap();
+    let screen = format!("{:?}", term.backend().buffer());
+    assert!(screen.contains("1.2.3"));
+    assert!(screen.contains("3 loaded"));
 }

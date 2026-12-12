@@ -10,6 +10,7 @@ pub const WEB_ENABLED: bool = !cfg!(feature = "no-web");
 
 mod app;
 mod input;
+mod native;
 mod notify;
 mod panels;
 mod rex;
@@ -37,7 +38,7 @@ use ratatui::DefaultTerminal;
 
 use crate::app::{Action, App, Pane, Tab};
 
-const USAGE: &str = "usage: pdh tui [--pane sidebar|chat|log | --pane view <id> [--global]] [--group <g> | --session <id>] [--home <dir>] [--no-status] [--no-steal-focus]
+const USAGE: &str = "usage: pdh tui [--pane sidebar|chat|log|daemon|settings|tasks|spend|automations | --pane view <id> [--global]] [--group <g> | --session <id>] [--home <dir>] [--no-status] [--no-steal-focus]
        pdh tui --rex [--workspace <dir>] [--home <dir>]
        pdh tui --rex --install-lua [--home <dir>]
   --rex              build PDH's panes in Rex (this Rex session, or a new one) and exit
@@ -47,6 +48,9 @@ const USAGE: &str = "usage: pdh tui [--pane sidebar|chat|log | --pane view <id> 
   --pane view <id>   one view full-screen: <plugin>/<view>, a plugin or a view name (`pdh views`)
   --global           the view is the daemon's global host's (tasks, pipelines, automations, settings)
   --pane log         the session's events
+  --pane daemon      the daemon's health and details; R twice restarts it
+  --pane settings    the Settings page; Enter flips switches, plugins and patches
+  --pane tasks|spend|automations   the global host's Tasks, Spend or Automations view
   --group <g>        follow (and, sidebar and chat, choose) one session with the other panes of group <g>;
                      `rex`: the Rex session this terminal is in
   --session <id>     the session a pane shows (id, or a unique prefix or suffix); default: the first live one
@@ -88,8 +92,16 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
                     "log" => Pane::Log,
                     "sidebar" => Pane::Sidebar,
                     "chat" => Pane::Chat,
+                    "daemon" => Pane::Daemon,
+                    "settings" => Pane::Settings,
+                    name if rex::global_view(name).is_some() => Pane::View {
+                        id: rex::global_view(name).unwrap_or(name).to_owned(),
+                        global: true,
+                    },
                     other => {
-                        return Err(format!("unknown pane `{other}` (sidebar, chat, view, log)"));
+                        return Err(format!(
+                            "unknown pane `{other}` (sidebar, chat, view, log, daemon, settings, tasks, spend, automations)"
+                        ));
                     }
                 })
             }
@@ -194,6 +206,7 @@ async fn main() -> Result<()> {
             app.focus = app::Focus::Main;
         }
         Some(Pane::Sidebar) => app.focus = app::Focus::Sessions,
+        Some(Pane::Daemon | Pane::Settings) => app.focus = app::Focus::Main,
         Some(Pane::Chat) | None => {}
     }
     app.pane = opts.pane.clone();
@@ -207,7 +220,9 @@ async fn main() -> Result<()> {
         (None, false) => rex_osc::Scope::All,
         (Some(Pane::Chat), false) => rex_osc::Scope::Root,
         (Some(Pane::Sidebar), false) => rex_osc::Scope::Children,
-        (Some(Pane::View { .. } | Pane::Log), false) => rex_osc::Scope::Off,
+        (Some(Pane::View { .. } | Pane::Log | Pane::Daemon | Pane::Settings), false) => {
+            rex_osc::Scope::Off
+        }
     };
     let mut reporter = rex_osc::Reporter::new(scope);
 
@@ -654,6 +669,8 @@ fn pane_title(app: &App) -> String {
         Some(Pane::Sidebar) => Some("sessions".to_owned()),
         Some(Pane::Chat) => Some("chat".to_owned()),
         Some(Pane::Log) => Some("log".to_owned()),
+        Some(Pane::Daemon) => return "PDH · daemon".into(),
+        Some(Pane::Settings) => return "PDH · settings".into(),
         Some(Pane::View { id, .. }) => Some(id.clone()),
     };
     match (pane, session.is_empty()) {
@@ -664,8 +681,35 @@ fn pane_title(app: &App) -> String {
     }
 }
 
+/// `daemon.info` and its round trip, for the Daemon pane.
+fn spawn_daemon_info(client: Arc<Client>, tx: Results) {
+    tokio::spawn(async move {
+        let start = Instant::now();
+        let outcome = match client.call(proto::DaemonInfo {}).await {
+            Ok(status) => Outcome::Daemon(status, start.elapsed().as_millis() as u64),
+            Err(e) => Outcome::Status(format!("daemon.info: {e}")),
+        };
+        let _ = tx.send(outcome);
+    });
+}
+
+/// `settings.get`, for the Settings pane.
+fn spawn_settings(client: Arc<Client>, tx: Results) {
+    tokio::spawn(async move {
+        let outcome = match client.call(proto::SettingsGet {}).await {
+            Ok(page) => Outcome::Settings(page),
+            Err(e) => Outcome::Status(format!("settings: {e}")),
+        };
+        let _ = tx.send(outcome);
+    });
+}
+
 /// Results of requests run in the background.
 enum Outcome {
+    /// The Daemon pane's `daemon.info` and its round trip (ms).
+    Daemon(proto::DaemonStatus, u64),
+    /// The Settings pane's `settings.get` page.
+    Settings(serde_json::Value),
     Connected(Conn),
     ConnectFailed(String),
     Status(String),
@@ -719,6 +763,20 @@ async fn refresh(conn: &mut Option<Conn>, app: &mut App, tx: &Results) {
             *conn = None;
             return;
         }
+    }
+    // The daemon and Settings panes show no session: they read their own.
+    match app.pane {
+        Some(Pane::Daemon) => {
+            spawn_daemon_info(c.client.clone(), tx.clone());
+            return;
+        }
+        Some(Pane::Settings) => {
+            if app.settings_page.is_none() {
+                spawn_settings(c.client.clone(), tx.clone());
+            }
+            return;
+        }
+        _ => {}
     }
     // A pane keeps to its session: `--session`, the global host, or the
     // first live one once it has none.
@@ -1289,6 +1347,74 @@ async fn perform(
             cli.split(&anchor, "horizontal", "after", leaf)?;
             Ok(format!("editing {path}"))
         }),
+        Action::SettingsReload => spawn_settings(client, tx),
+        Action::SettingsChange(act) => {
+            app.status = "saving…".into();
+            tokio::spawn(async move {
+                let r = match &act {
+                    native::SettingsAct::Plugin { slot, enabled } => {
+                        client
+                            .call(proto::SettingsPlugin {
+                                slot: slot.clone(),
+                                enabled: *enabled,
+                            })
+                            .await
+                    }
+                    native::SettingsAct::Patch { name, on } => {
+                        client
+                            .call(proto::SettingsPatch {
+                                name: name.clone(),
+                                on: *on,
+                            })
+                            .await
+                    }
+                    native::SettingsAct::General(general) => {
+                        client
+                            .call(proto::SettingsGeneral {
+                                general: general.clone(),
+                            })
+                            .await
+                    }
+                    native::SettingsAct::Pane(_) => Ok(serde_json::Value::Null),
+                };
+                match r {
+                    Ok(page) => {
+                        let _ = tx.send(Outcome::Status(native::settings_done(&act)));
+                        // Most changes answer with the whole page; the mode
+                        // answers only itself, so read the page again.
+                        if page.get("general").is_some() {
+                            let _ = tx.send(Outcome::Settings(page));
+                        } else {
+                            spawn_settings(client, tx);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Outcome::Status(format!("not saved: {e}")));
+                    }
+                }
+            });
+        }
+        Action::DaemonRestart => {
+            // Stop it: the connection goes and this TUI starts a new daemon
+            // (clients start it on demand), as the GUI's Restart does.
+            let home = rex::HOME.get().cloned().flatten();
+            tokio::task::spawn_blocking(move || {
+                let mut cmd = std::process::Command::new(pdh_client::find_pdh());
+                cmd.args(["daemon", "stop"]);
+                if let Some(home) = home {
+                    cmd.env("PDH_HOME", home);
+                }
+                let status = match cmd.output() {
+                    Ok(o) if o.status.success() => "daemon stopped; starting a new one…".to_owned(),
+                    Ok(o) => format!(
+                        "the daemon did not stop: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ),
+                    Err(e) => format!("the daemon did not stop: {e}"),
+                };
+                let _ = tx.send(Outcome::Status(status));
+            });
+        }
         Action::RexOpen(url) => rex_action(app, &tx, move |cli, _| {
             cli.open(&url)?;
             Ok(format!("opened {url}"))
@@ -1709,6 +1835,15 @@ async fn apply_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome,
         | Outcome::BatchDone { .. }
         | Outcome::BatchFailed { .. } => {}
         Outcome::Status(s) => app.status = s,
+        Outcome::Daemon(status, ms) => {
+            app.daemon_pane.status = Some(status);
+            app.daemon_pane.latency_ms = Some(ms);
+        }
+        Outcome::Settings(page) => {
+            let rows = native::settings_rows(&page).len();
+            app.settings_sel = app.settings_sel.min(rows.saturating_sub(1));
+            app.settings_page = Some(page);
+        }
         Outcome::Plugins(session, list) => {
             if app.current.as_deref() == Some(session.as_str()) {
                 // Slot-bearing plugins first, in slot order.
