@@ -1,6 +1,6 @@
 # 0045. One client logic, two renderers
 
-- Status: accepted, 2026-12-12; phases 1 and 2 built
+- Status: accepted, 2026-12-12; phases 1 to 3 built
 - Builds on: 0007 (view tree), 0014 ("commands describe; clients act"),
   0019 (mode and submit as one step), 0038 (global views), 0040 (read
   before attach), 0042 (richer view tree), 0044 (TUI panes)
@@ -155,13 +155,13 @@ Providers & keys.
 
 - **Compile time:** clients match `Shell` with no `_` arm, so a new effect
   doesn't build until both clients handle it.
-- **No direct daemon calls:** a test scans `clients/*/src` for
-  `.call(proto::…)` and compares with a list of those not moved yet. The
+- **No direct daemon calls:** a test scans `clients/*/src` for request
+  types and compares with a list of those not moved yet. The
   list may only shrink. It is empty when phase 4 is done, apart from
   named exceptions such as `ui.capture.done`.
-- **Both clients offer every intent:** each client has a table from every
-  `Intent` kind to how the user reaches it (key, button, command) or to a
-  reason it doesn't apply. A test checks the table is complete.
+- **Both clients offer every intent:** a test checks that each client's
+  sources use every `Intent`, or that it is on a short list with the reason
+  it doesn't apply.
 - **Tests move up.** Behaviour is tested once, on the controller; client
   tests cover drawing and input.
 
@@ -261,6 +261,39 @@ side; a piece of state has one owner at any time.
   cases.
 - **Checked live** (TUI, a scratch home, the mock model): 21 messages typed
   while the daemon was killed three times arrived once each, in order.
+
+**Phase 3** (`app/lists.rs`, `health.rs`, `sessions::rows`):
+
+- `Controller` holds the sessions, the workspaces, unread marks, the
+  archive, the last search and approvals put off. `Now` is down to the
+  session on screen, the composer's text and the time.
+- **`sessions::rows` is the session list both clients draw:** Main, each
+  workspace with its sessions, their unfolded subagents. What is folded
+  stays the client's (the GUI saves it). So the TUI now groups by workspace
+  and folds subagents too; Space unfolds.
+- **Archiving and deleting** take a session and its subagents off the list
+  at once, and hide them until the daemon answered, so a list asked for
+  earlier doesn't bring them back. `Shell::Gone` says which went and what
+  to open instead: a live session before a stopped one. Without a daemon
+  nothing leaves the list. Main can be neither archived nor deleted here;
+  the daemon would delete it.
+- **Asking first is the client's** (the GUI's second click, the TUI's y/n):
+  the controller carries out what it is told.
+- **An archived session is read in both clients**, never attached, takes
+  no messages, and goes on from where it was read once restored.
+- **Search** covers titles, folders and what was said, archived sessions
+  too, one row per session. Words the index would read as syntax
+  (`foo-bar`) are quoted; before, they failed and found nothing.
+- **Workspaces** are read on connecting, every 30 s, and when a session
+  shows up in a folder no workspace covers. That was the GUI's poller.
+- `Request::run` answers with the session list ahead of what changed it, so
+  a new session is in the list before it is shown.
+- The TUI gained workspaces (w add, r rename, d remove), deleting (d),
+  archiving (a) and renaming from the list, and reading archived sessions.
+  The GUI gained search (Cmd-F, ⌕). It offers no Stop, on purpose.
+- The two drift tests of decision 6 are `crates/pdh-client/tests/drift.rs`.
+- Settings, models, agents, commands and terminals still call the daemon
+  from the clients: 28 request types in the GUI, 18 in the TUI.
 
 ## Consequences
 

@@ -140,22 +140,32 @@ fn subagents_fold_under_their_parent_until_it_is_opened() {
         info("g", Some("c"), SessionState::Idle),
         info("x", None, SessionState::Idle),
     ];
-    let open: BTreeSet<String> = BTreeSet::new();
-    assert_eq!(sessions::descendants(&list, "p"), 2);
-    assert_eq!(sessions::descendants(&list, "x"), 0);
-    let hidden = |open: &BTreeSet<String>| -> Vec<&str> {
-        list.iter()
-            .filter(|s| sessions::folded_away(&list, s, open))
-            .map(|s| s.session_id.as_str())
+    // `id depth subagents` of what shows.
+    let shown = |open: &[&str]| -> Vec<String> {
+        let open: BTreeSet<String> = open.iter().map(|s| (*s).to_owned()).collect();
+        let folds = sessions::Folds {
+            open_sessions: &open,
+            collapsed: &BTreeSet::new(),
+        };
+        sessions::rows(&list, &[], folds)
+            .into_iter()
+            .filter_map(|r| match r {
+                sessions::Row::Session {
+                    info,
+                    depth,
+                    subagents,
+                    ..
+                } => Some(format!("{} {depth} {subagents}", info.session_id)),
+                _ => None,
+            })
             .collect()
     };
-    assert_eq!(hidden(&open), ["c", "g"], "folded by default");
-    let open: BTreeSet<String> = ["p".to_owned()].into();
+    assert_eq!(shown(&[]), ["p 0 2", "x 0 0"], "folded by default");
     assert_eq!(
-        hidden(&open),
-        ["g"],
+        shown(&["p"]),
+        ["p 0 2", "c 1 1", "x 0 0"],
         "its child shows; the grandchild waits for c"
     );
-    let open: BTreeSet<String> = ["p".to_owned(), "c".to_owned()].into();
-    assert!(hidden(&open).is_empty());
+    assert_eq!(shown(&["p", "c"]), ["p 0 2", "c 1 1", "g 2 0", "x 0 0"]);
+    assert_eq!(shown(&["c"]), shown(&[]), "c is out of sight itself");
 }

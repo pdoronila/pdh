@@ -26,7 +26,7 @@ fn fixture() -> Vec<Event> {
 
 fn app_with(events: &[Event]) -> App {
     let mut app = App::new("mock", "/ws");
-    app.sessions = vec![proto::SessionInfo {
+    app.ctl.sessions = vec![proto::SessionInfo {
         session_id: ID.into(),
         title: Some("Fix the failing test".into()),
         profile: None,
@@ -177,12 +177,12 @@ fn a_pending_approval_pops_up_and_y_answers_it() {
     let call_id = events[ask].payload["call_id"].as_str().unwrap().to_owned();
     assert_eq!(
         app.on_key(key(KeyCode::Char('y'))),
-        vec![Action::Approve {
+        vec![Action::Daemon(Request::Approve {
             session: ID.into(),
             call_id: call_id.clone(),
             approved: true,
             stop: false
-        }]
+        })]
     );
     // Esc puts it off; it no longer captures keys.
     app.on_key(key(KeyCode::Esc));
@@ -515,11 +515,11 @@ fn subagent_sessions_nest_under_their_parent() {
         info("g", Some("c1")),
         info("c2", Some("p")),
     ];
-    let nested = crate::app::nest(list);
+    let nested = pdh_client::sessions::nest(list);
     let order: Vec<&str> = nested.iter().map(|s| s.session_id.as_str()).collect();
     assert_eq!(order, ["other", "p", "c1", "g", "c2"]);
-    assert_eq!(crate::app::depth(&nested, &nested[3]), 2);
-    assert_eq!(crate::app::depth(&nested, &nested[0]), 0);
+    assert_eq!(pdh_client::sessions::depth(&nested, &nested[3]), 2);
+    assert_eq!(pdh_client::sessions::depth(&nested, &nested[0]), 0);
 }
 
 #[test]
@@ -557,11 +557,11 @@ fn a_subagent_approval_pops_up_in_its_parent() {
         .unwrap();
     // Nothing is pending in the parent; its subagent is asking.
     let mut app = app_with(&[]);
-    let mut child = app.sessions[0].clone();
+    let mut child = app.ctl.sessions[0].clone();
     child.session_id = CHILD.into();
     child.title = Some("worker".into());
     child.parent = Some(ID.into());
-    app.sessions.push(child);
+    app.ctl.sessions.push(child);
     for e in &events[..=ask] {
         app.apply(CHILD, e);
     }
@@ -571,12 +571,12 @@ fn a_subagent_approval_pops_up_in_its_parent() {
     let call_id = events[ask].payload["call_id"].as_str().unwrap().to_owned();
     assert_eq!(
         app.on_key(key(KeyCode::Char('y'))),
-        vec![Action::Approve {
+        vec![Action::Daemon(Request::Approve {
             session: CHILD.into(),
             call_id,
             approved: true,
             stop: false
-        }]
+        })]
     );
 }
 
@@ -589,11 +589,11 @@ fn a_finished_subagent_is_marked_done_in_the_parent() {
         .position(|e| e.topic == "session.turn.finished")
         .unwrap();
     let mut app = app_with(&events);
-    let mut child = app.sessions[0].clone();
+    let mut child = app.ctl.sessions[0].clone();
     child.session_id = CHILD.into();
     child.title = Some("worker".into());
     child.parent = Some(ID.into());
-    app.sessions.push(child);
+    app.ctl.sessions.push(child);
     // The parent is done; its subagent is still working.
     let ask = events
         .iter()
@@ -607,6 +607,7 @@ fn a_finished_subagent_is_marked_done_in_the_parent() {
     for e in &events[ask..=done] {
         app.apply(CHILD, e);
     }
+    app.open_sessions.insert(ID.into());
     let s = screen(&app, 140, 40);
     assert!(s.contains("✓ subagent worker finished"), "{s}");
     assert!(s.contains("✓ worker"), "{s}");
@@ -614,7 +615,7 @@ fn a_finished_subagent_is_marked_done_in_the_parent() {
     assert!(!s.contains("working"), "{s}");
     // Looking at it clears the mark.
     app.switch_to(CHILD);
-    assert!(app.unread.is_empty());
+    assert!(app.ctl.unread.is_empty());
 }
 
 #[test]
@@ -735,8 +736,8 @@ fn approving_a_plan_is_one_request_and_new_keeps_the_agent() {
     });
     assert_eq!(app.composer.text(), "half a thought");
 
-    app.sessions[0].profile = Some("/p/coding.toml".into());
-    app.sessions[0].workspace = Some("/w".into());
+    app.ctl.sessions[0].profile = Some("/p/coding.toml".into());
+    app.ctl.sessions[0].workspace = Some("/w".into());
     app.answered(Update::Configured {
         session: ID.into(),
         settings: json!({ "mode": "plan", "agent": "planner", "codemax": true }),
@@ -786,11 +787,11 @@ fn while_a_turn_runs_enter_steers_ctrl_l_queues_and_slash_unqueue_works() {
     typed(&mut app, "/send 1");
     assert_eq!(
         app.on_key(key(KeyCode::Enter)),
-        vec![Action::Unqueue {
+        vec![Action::Daemon(Request::Unqueue {
             session: ID.into(),
             id: "q1".into(),
             send: true
-        }]
+        })]
     );
     typed(&mut app, "/unqueue 2");
     assert_eq!(app.on_key(key(KeyCode::Enter)), vec![]);
@@ -822,11 +823,17 @@ fn slash_main_opens_the_main_session_and_agents_show_under_sessions() {
     for c in "/main".chars() {
         app.on_key(key(KeyCode::Char(c)));
     }
-    assert_eq!(app.on_key(key(KeyCode::Enter)), vec![Action::OpenMain]);
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        vec![Action::Daemon(Request::Main(None))]
+    );
     for c in "/main new".chars() {
         app.on_key(key(KeyCode::Char(c)));
     }
-    assert_eq!(app.on_key(key(KeyCode::Enter)), vec![Action::NewMain]);
+    assert_eq!(
+        app.on_key(key(KeyCode::Enter)),
+        vec![Action::Daemon(Request::NewMain(None))]
+    );
     {
         use crate::app::{Slash, parse_slash};
         assert_eq!(parse_slash("/main new"), Some(Slash::MainNew));
@@ -834,17 +841,17 @@ fn slash_main_opens_the_main_session_and_agents_show_under_sessions() {
         assert_eq!(parse_slash("/main old"), None);
     }
     // A delegated session at work shows in the Agents box, from Main.
-    let mut main = app.sessions[0].clone();
+    let mut main = app.ctl.sessions[0].clone();
     main.session_id = "main-1".into();
     main.role = Some("main".into());
-    let mut working = app.sessions[0].clone();
+    let mut working = app.ctl.sessions[0].clone();
     working.session_id = "w-1".into();
     working.title = Some("fix tests".into());
     working.state = proto::SessionState::Running;
     working.doing = Some("cargo.test".into());
     working.delegated_by = Some("main-1".into());
-    app.sessions.push(main);
-    app.sessions.push(working);
+    app.ctl.sessions.push(main);
+    app.ctl.sessions.push(working);
     let screen = screen(&app, 120, 40);
     assert!(screen.contains("Agents"), "{screen}");
     assert!(screen.contains("fix tests"), "{screen}");
@@ -1017,12 +1024,12 @@ fn a_nested_approval_shows_the_script_and_s_denies_and_stops() {
     assert!(s.contains("deny and stop"), "{s}");
     assert_eq!(
         app.on_key(key(KeyCode::Char('s'))),
-        vec![Action::Approve {
+        vec![Action::Daemon(Request::Approve {
             session: ID.into(),
             call_id: "run1:2".into(),
             approved: false,
             stop: true
-        }]
+        })]
     );
 }
 
@@ -1042,7 +1049,7 @@ fn a_plain_approval_has_no_deny_and_stop() {
     assert!(
         !actions
             .iter()
-            .any(|a| matches!(a, Action::Approve { stop: true, .. })),
+            .any(|a| matches!(a, Action::Daemon(Request::Approve { stop: true, .. }))),
         "{actions:?}"
     );
     assert!(
@@ -1059,7 +1066,7 @@ fn typed(app: &mut App, text: &str) -> Vec<Action> {
 }
 
 fn archived(id: &str, title: &str, folder: &str) -> proto::ArchivedSession {
-    let mut info = app_with(&[]).sessions.remove(0);
+    let mut info = app_with(&[]).ctl.sessions.remove(0);
     info.session_id = id.into();
     info.title = Some(title.into());
     info.workspace = Some(format!("/src/{folder}").into());
@@ -1076,24 +1083,27 @@ fn archived(id: &str, title: &str, folder: &str) -> proto::ArchivedSession {
 #[test]
 fn slash_archive_lists_and_unarchives() {
     let mut app = app_with(&fixture());
+    online(&mut app);
     assert_eq!(
         typed(&mut app, "/archive"),
-        vec![Action::Archive(ID.into())]
+        vec![Action::Daemon(Request::Archive(ID.into()))]
     );
+    assert!(app.current.is_none() && app.ctl.sessions.is_empty());
+    app = app_with(&fixture());
     assert_eq!(
         typed(&mut app, "/archived"),
-        vec![Action::ListArchived(String::new())]
+        vec![Action::Daemon(Request::Archived(String::new()))]
     );
     assert_eq!(
         typed(&mut app, "/archived old work"),
-        vec![Action::ListArchived("old work".into())]
+        vec![Action::Daemon(Request::Archived("old work".into()))]
     );
-    app.archived = vec![
+    app.ctl.archive.list = vec![
         archived("01a00000-0000-7000-8000-00000000000a", "Old work", "api"),
         archived("01a00000-0000-7000-8000-00000000000b", "Older work", "web"),
     ];
     assert_eq!(
-        crate::app::archived_summary(&app.archived),
+        crate::app::archived_summary(&app.ctl.archive.list),
         "archived: 1: Old work [api] · 2: Older work [web] · /unarchive <n>"
     );
     assert_eq!(
@@ -1102,15 +1112,15 @@ fn slash_archive_lists_and_unarchives() {
     );
     assert_eq!(
         typed(&mut app, "/unarchive 2"),
-        vec![Action::Unarchive(
+        vec![Action::Daemon(Request::Unarchive(
             "01a00000-0000-7000-8000-00000000000b".into()
-        )]
+        ))]
     );
     assert_eq!(
         typed(&mut app, "/unarchive 01a00000-0000-7000-8000-00000000000a"),
-        vec![Action::Unarchive(
+        vec![Action::Daemon(Request::Unarchive(
             "01a00000-0000-7000-8000-00000000000a".into()
-        )]
+        ))]
     );
     assert!(typed(&mut app, "/unarchive 7").is_empty());
     assert!(
@@ -1118,7 +1128,8 @@ fn slash_archive_lists_and_unarchives() {
         "{}",
         app.status
     );
-    assert_eq!(crate::app::parse_slash("/unarchive"), None);
+    // Alone it restores the archived session on screen: here there is none.
+    assert!(typed(&mut app, "/unarchive").is_empty());
 }
 
 /// A turn with `items` tool calls (ids `c{number}-{i}`).
@@ -1800,10 +1811,10 @@ fn sidebar_and_chat_panes_parse_with_a_group() {
 }
 
 fn second_session(app: &mut App, id: &str, title: &str) {
-    let mut other = app.sessions[0].clone();
+    let mut other = app.ctl.sessions[0].clone();
     other.session_id = id.into();
     other.title = Some(title.into());
-    app.sessions.push(other);
+    app.ctl.sessions.push(other);
 }
 
 /// ADR 0044, decision 3: the sidebar picks a session and the group hears
@@ -1909,7 +1920,7 @@ fn status_scopes_split_the_records_between_chat_and_sidebar() {
     let mut app = app_with(&events);
     // A second session, running, by the session list.
     second_session(&mut app, "busy-session-0001", "Busy");
-    app.sessions[1].state = proto::SessionState::Running;
+    app.ctl.sessions[1].state = proto::SessionState::Running;
     let all = records(&app, false, Scope::All);
     assert_eq!(all.len(), 2, "{all:?}");
     let root = records(&app, false, Scope::Root);
@@ -2031,7 +2042,7 @@ fn slash_pane_opens_a_pane() {
         app.on_key(key(KeyCode::Enter))
     };
     let mut app = app_with(&[]);
-    app.sessions[0].workspace = Some("/ws".into());
+    app.ctl.sessions[0].workspace = Some("/ws".into());
     app.focus = Focus::Composer;
     assert_eq!(
         send(&mut app, "/pane shell"),
@@ -2201,7 +2212,7 @@ fn the_settings_pane_changes_the_selected_row() {
 #[test]
 fn the_daemon_pane_restarts_on_a_second_r() {
     use crate::app::Pane;
-    use crate::native::Health;
+    use pdh_client::health::{self, Health};
     let mut app = App::new("mock", "/ws");
     app.pane = Some(Pane::Daemon);
     assert!(app.on_key(key(KeyCode::Char('R'))).is_empty());
@@ -2220,7 +2231,7 @@ fn the_daemon_pane_restarts_on_a_second_r() {
         Health::Warn,
         "no details yet"
     );
-    app.daemon_pane.status = Some(proto::DaemonStatus {
+    app.daemon_pane.info.status = Some(proto::DaemonStatus {
         pid: 42,
         version: "1.2.3".into(),
         protocol: proto::PROTOCOL_VERSION,
@@ -2231,9 +2242,9 @@ fn the_daemon_pane_restarts_on_a_second_r() {
         upgrading: false,
         sessions: 3,
     });
-    app.daemon_pane.latency_ms = Some(4);
+    app.daemon_pane.info.latency_ms = Some(4);
     assert_eq!(app.daemon_pane.health(true), (Health::Ok, Vec::new()));
-    app.daemon_pane.latency_ms = Some(crate::native::SLOW_MS + 1);
+    app.daemon_pane.info.latency_ms = Some(health::SLOW_MS + 1);
     assert_eq!(app.daemon_pane.health(true).0, Health::Warn);
     app.connected = true;
     let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
@@ -2316,4 +2327,183 @@ fn opening_a_session_shows_until_it_is_open() {
         result: Ok(()),
     });
     assert!(app.status.is_empty(), "{}", app.status);
+}
+
+/// Sessions `a` (with a subagent) and `b` in the workspace `app`, `s`
+/// outside, in the list of a connected TUI that looks at it.
+fn listed() -> App {
+    let mut app = app_with(&[]);
+    let info = |id: &str, folder: &str, parent: Option<&str>| proto::SessionInfo {
+        session_id: id.into(),
+        title: Some(format!("work {id}")),
+        workspace: Some(folder.into()),
+        parent: parent.map(Into::into),
+        ..app.ctl.sessions[0].clone()
+    };
+    let list = vec![
+        info("a", "/w", None),
+        info("a1", "/w", Some("a")),
+        info("b", "/w", None),
+        info("s", "/stray", None),
+    ];
+    online(&mut app);
+    app.current = None;
+    let workspace = serde_json::json!([{ "name": "app", "path": "/w", "added": "" }]);
+    app.answered(Update::Workspaces(serde_json::from_value(workspace).ok()));
+    app.answered(Update::Sessions(list));
+    app.focus = Focus::Sessions;
+    app
+}
+
+/// The first request of `actions`.
+fn request(actions: Vec<Action>) -> Option<Request> {
+    actions.into_iter().find_map(|a| match a {
+        Action::Daemon(r) => Some(r),
+        _ => None,
+    })
+}
+
+/// ADR 0045 phase 3: the list groups sessions by workspace, folds, and
+/// keeps its chosen row while the daemon's order changes.
+#[test]
+fn the_session_list_groups_by_workspace_and_folds() {
+    let mut app = listed();
+    assert_eq!(app.current.as_deref(), Some("a"), "the first live one");
+    let drawn = screen(&app, 120, 40);
+    for text in ["◆ Main", "▾ app  2", "work a ▸ 1", "▾ Other  1", "work s"] {
+        assert!(drawn.contains(text), "{text}: {drawn}");
+    }
+    assert!(!drawn.contains("work a1"), "{drawn}");
+    // Space unfolds a session's subagents, and Enter a workspace.
+    app.on_key(key(KeyCode::Char(' ')));
+    assert!(screen(&app, 120, 40).contains("└ ○ work a1"));
+    app.on_key(key(KeyCode::Char('k')));
+    app.on_key(key(KeyCode::Enter));
+    let drawn = screen(&app, 120, 40);
+    assert!(
+        drawn.contains("▸ app  3") && !drawn.contains("work b"),
+        "{drawn}"
+    );
+    app.on_key(key(KeyCode::Enter));
+    // The chosen row is a session, not a place in the list.
+    for _ in 0..3 {
+        app.on_key(key(KeyCode::Down));
+    }
+    let chosen = |app: &App| app.rows().0[app.rows().1].key();
+    let b = pdh_client::sessions::RowKey::Session("b".into());
+    assert_eq!(chosen(&app), b);
+    let mut list = app.ctl.sessions.clone();
+    list.reverse();
+    app.answered(Update::Sessions(list));
+    assert_eq!(chosen(&app), b);
+}
+
+#[test]
+fn deleting_asks_first_and_opens_the_next_session() {
+    let mut app = listed();
+    assert!(app.on_key(key(KeyCode::Char('d'))).is_empty());
+    let drawn = screen(&app, 120, 40);
+    assert!(
+        drawn.contains("Delete \"work a\" and its subagent?"),
+        "{drawn}"
+    );
+    // Anything but y keeps it.
+    assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+    assert_eq!(app.ctl.sessions.len(), 4);
+    app.on_key(key(KeyCode::Char('d')));
+    let out = app.on_key(key(KeyCode::Char('y')));
+    assert_eq!(request(out), Some(Request::Delete("a".into())));
+    assert_eq!(app.ctl.sessions.len(), 2, "its subagent goes with it");
+    assert_eq!(app.current.as_deref(), Some("b"));
+    // Archiving can be undone, so it doesn't ask.
+    let out = app.on_key(key(KeyCode::Char('a')));
+    assert_eq!(request(out), Some(Request::Archive("b".into())));
+    assert_eq!(app.current.as_deref(), Some("s"));
+    // Main can't be deleted from here.
+    app.row = pdh_client::sessions::RowKey::Main;
+    assert!(app.on_key(key(KeyCode::Char('d'))).is_empty());
+    assert!(app.modal.is_none() && app.status.contains("/main new"));
+}
+
+#[test]
+fn workspaces_are_added_renamed_and_removed() {
+    let mut app = listed();
+    let write = |app: &mut App, text: &str| {
+        for c in text.chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+    };
+    // Only a folder that exists.
+    app.on_key(key(KeyCode::Char('w')));
+    write(&mut app, "/no/such/folder");
+    assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+    assert!(app.modal.is_some() && app.status.starts_with("not a folder"));
+    app.on_key(key(KeyCode::Esc));
+    app.on_key(key(KeyCode::Char('w')));
+    write(&mut app, env!("CARGO_MANIFEST_DIR"));
+    let out = app.on_key(key(KeyCode::Enter));
+    assert_eq!(
+        request(out),
+        Some(Request::AddWorkspace {
+            path: env!("CARGO_MANIFEST_DIR").into(),
+            name: None
+        })
+    );
+    // On its heading: a new session there, r renames, d removes.
+    app.on_key(key(KeyCode::Up));
+    app.on_key(key(KeyCode::Char('n')));
+    assert!(
+        matches!(&app.modal, Some(crate::app::Modal::NewSession { workspace, .. })
+            if workspace.text() == "/w"),
+        "{:?}",
+        app.modal
+    );
+    app.on_key(key(KeyCode::Esc));
+    app.on_key(key(KeyCode::Char('r')));
+    write(&mut app, "2");
+    let out = app.on_key(key(KeyCode::Enter));
+    assert_eq!(
+        request(out),
+        Some(Request::RenameWorkspace {
+            path: "/w".into(),
+            name: "app2".into()
+        })
+    );
+    app.on_key(key(KeyCode::Char('d')));
+    let out = app.on_key(key(KeyCode::Char('y')));
+    assert_eq!(request(out), Some(Request::RemoveWorkspace("/w".into())));
+    assert_eq!(app.ctl.sessions.len(), 4, "its sessions stay");
+}
+
+#[test]
+fn a_search_opens_an_archived_session_to_read() {
+    let mut app = listed();
+    app.on_key(key(KeyCode::Char('/')));
+    let out = typed(&mut app, "parser");
+    assert_eq!(request(out), Some(Request::Search("parser".into())));
+    app.answered(Update::Found {
+        query: "parser".into(),
+        hits: Vec::new(),
+        archived: vec![archived("old", "The parser", "api")],
+    });
+    let drawn = screen(&app, 120, 40);
+    assert!(drawn.contains("The parser  archived · api"), "{drawn}");
+    let out = app.on_key(key(KeyCode::Enter));
+    assert_eq!(request(out), Some(Request::ReadArchived("old".into())));
+    let events = fixture();
+    let count = events.len();
+    app.answered(Update::ArchivedRead {
+        session: "old".into(),
+        events,
+    });
+    assert_eq!(app.current.as_deref(), Some("old"));
+    assert_eq!(app.log_events().len(), count);
+    assert!(app.open_live().is_empty(), "read, never attached");
+    // It takes no messages; what was typed stays. /unarchive restores it.
+    assert!(typed(&mut app, "hello").is_empty());
+    assert_eq!(app.composer.text(), "hello");
+    assert!(app.status.contains("restore it"), "{}", app.status);
+    app.composer.take();
+    let out = typed(&mut app, "/unarchive");
+    assert_eq!(request(out), Some(Request::Unarchive("old".into())));
 }

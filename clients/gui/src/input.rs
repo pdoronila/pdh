@@ -271,7 +271,7 @@ impl TextInput {
         };
         let y = if down { here.y + lh } else { here.y - lh };
         if y < px(0.) || y >= total {
-            if !extend && self.multiline {
+            if !extend {
                 cx.emit(if down {
                     InputEvent::HistoryNext
                 } else {

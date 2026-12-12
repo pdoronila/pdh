@@ -1,5 +1,6 @@
 //! Rendering: a pure function of [`App`].
 
+use pdh_client::sessions::Row as ListRow;
 use pdh_client::{Item, ToolCall, Transcript, TurnStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -35,7 +36,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         .split(rows[0]);
     // Sessions above, Agents below (ADR 0023).
     let agent_rows =
-        pdh_client::agents::agents(&app.sessions, &app.ctl.transcripts, chrono::Utc::now());
+        pdh_client::agents::agents(&app.ctl.sessions, &app.ctl.transcripts, chrono::Utc::now());
     let agents_height = (agent_rows.len() as u16 * 2 + 2).clamp(3, 14);
     let side = Layout::default()
         .direction(Direction::Vertical)
@@ -124,7 +125,7 @@ fn draw_pane(f: &mut Frame, app: &App, pane: &Pane) {
 
 /// `--pane daemon`: the GUI's connection light and its popover.
 fn draw_daemon(f: &mut Frame, app: &App) {
-    use crate::native::Health;
+    use pdh_client::health::Health;
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(3), Constraint::Length(1)])
@@ -258,7 +259,7 @@ fn draw_sidebar(f: &mut Frame, app: &App) {
         .constraints([Constraint::Min(3), Constraint::Length(1)])
         .split(area);
     let agent_rows =
-        pdh_client::agents::agents(&app.sessions, &app.ctl.transcripts, chrono::Utc::now());
+        pdh_client::agents::agents(&app.ctl.sessions, &app.ctl.transcripts, chrono::Utc::now());
     let agents_height = (agent_rows.len() as u16 * 2 + 2).clamp(3, rows[0].height / 2);
     let side = Layout::default()
         .direction(Direction::Vertical)
@@ -266,7 +267,12 @@ fn draw_sidebar(f: &mut Frame, app: &App) {
         .split(rows[0]);
     sessions(f, app, side[0]);
     agents(f, app, &agent_rows, side[1]);
-    pane_status(f, app, rows[1], " ↑↓ · Enter open · n new · Ctrl-Q quit ");
+    pane_status(
+        f,
+        app,
+        rows[1],
+        " Enter open · Space fold · n new · r rename · a archive · d delete · w workspace · / search ",
+    );
     if let Some(modal) = &app.modal {
         draw_modal(f, app, modal, area);
     }
@@ -351,70 +357,100 @@ fn block(title: &str, focused: bool) -> Block<'static> {
 }
 
 fn sessions(f: &mut Frame, app: &App, area: Rect) {
-    let items: Vec<ListItem> = app
-        .sessions
-        .iter()
-        .map(|s| {
-            let (mark, color) = match (app.activity(&s.session_id), app.unread.get(&s.session_id)) {
-                (Activity::Running, _) => ("●", Color::Green),
-                (Activity::Waiting, _) => ("?", Color::Yellow),
-                (_, Some(true)) | (Activity::Failed, _) => ("✗", Color::Red),
-                (_, Some(false)) => ("✓", Color::Green),
-                (Activity::Idle, None) => ("○", Color::Cyan),
-                (Activity::Stopped, None) => ("·", Color::DarkGray),
-            };
-            let current = app.current.as_deref() == Some(s.session_id.as_str());
-            let is_main = s.role.as_deref() == Some("main");
-            let (mark, color) = if is_main && mark == "○" {
-                ("◆", Color::Cyan)
-            } else {
-                (mark, color)
-            };
-            let title = if is_main {
-                "Main".to_owned()
-            } else {
-                s.title.clone().unwrap_or_else(|| "(new session)".into())
-            };
-            let indent = match crate::app::depth(&app.sessions, s) {
-                0 => String::new(),
-                d => format!("{}└ ", "  ".repeat(d - 1)),
-            };
-            let mut line = vec![
-                Span::styled(indent.clone(), DIM),
-                Span::styled(format!("{mark} "), Style::new().fg(color)),
-                Span::styled(
-                    title,
-                    if current {
-                        Style::new().bold()
-                    } else {
-                        Style::new()
-                    },
-                ),
-            ];
-            if s.forked_from.is_some() {
-                line.push(Span::styled(" ⑂", DIM));
-            }
-            let meta = Line::from(Span::styled(
-                format!(
-                    "  {}{} · {} turn{}",
-                    " ".repeat(indent.chars().count()),
-                    short(&s.session_id),
-                    s.turns,
-                    if s.turns == 1 { "" } else { "s" }
-                ),
-                DIM,
-            ));
-            ListItem::new(vec![Line::from(line), meta])
-        })
-        .collect();
+    let (rows, at) = app.rows();
+    let items: Vec<ListItem> = rows.iter().map(|r| session_row(app, r)).collect();
     let mut state = ListState::default();
-    if !app.sessions.is_empty() {
-        state.select(Some(app.session_sel.min(app.sessions.len() - 1)));
-    }
+    state.select(Some(at));
     let list = List::new(items)
         .block(block("Sessions", app.focus == Focus::Sessions))
         .highlight_style(Style::new().bg(Color::Rgb(40, 44, 52)));
     f.render_stateful_widget(list, area, &mut state);
+}
+
+/// ◆ Main, a workspace's heading, or a session on two lines.
+fn session_row(app: &App, row: &ListRow) -> ListItem<'static> {
+    let (s, depth, fold) = match row {
+        ListRow::Main(None) => {
+            return ListItem::new(Line::from(vec![
+                Span::styled("◆ ", Style::new().fg(Color::Cyan)),
+                Span::raw("Main"),
+            ]));
+        }
+        ListRow::Workspace {
+            workspace,
+            rows,
+            folded,
+        } => {
+            let name = workspace.as_ref().map_or("Other", |w| &w.name);
+            let count = match rows {
+                0 => String::new(),
+                n => format!("  {n}"),
+            };
+            return ListItem::new(Line::from(vec![
+                Span::styled(if *folded { "▸ " } else { "▾ " }, DIM),
+                Span::styled(name.to_owned(), Style::new().fg(ACCENT)),
+                Span::styled(count, DIM),
+            ]));
+        }
+        ListRow::Main(Some(s)) => (s, 0, None),
+        ListRow::Session {
+            info,
+            depth,
+            subagents,
+            open,
+        } => {
+            let fold =
+                (*subagents > 0).then(|| format!(" {} {subagents}", if *open { "▾" } else { "▸" }));
+            (info, *depth, fold)
+        }
+    };
+    let is_main = matches!(row, ListRow::Main(_));
+    let (mark, color) = match (
+        app.activity(&s.session_id),
+        app.ctl.unread.get(&s.session_id),
+    ) {
+        (Activity::Running, _) => ("●", Color::Green),
+        (Activity::Waiting, _) => ("?", Color::Yellow),
+        (_, Some(true)) | (Activity::Failed, _) => ("✗", Color::Red),
+        (_, Some(false)) => ("✓", Color::Green),
+        (Activity::Idle, None) if is_main => ("◆", Color::Cyan),
+        (Activity::Idle, None) => ("○", Color::Cyan),
+        (Activity::Stopped, None) => ("·", Color::DarkGray),
+    };
+    let title = if is_main {
+        "Main".to_owned()
+    } else {
+        s.title.clone().unwrap_or_else(|| "(new session)".into())
+    };
+    let current = app.current.as_deref() == Some(s.session_id.as_str());
+    let indent = match depth {
+        0 => String::new(),
+        d => format!("{}└ ", "  ".repeat(d - 1)),
+    };
+    let mut line = vec![
+        Span::styled(indent.clone(), DIM),
+        Span::styled(format!("{mark} "), Style::new().fg(color)),
+        Span::styled(
+            title,
+            if current {
+                Style::new().bold()
+            } else {
+                Style::new()
+            },
+        ),
+    ];
+    if s.forked_from.is_some() {
+        line.push(Span::styled(" ⑂", DIM));
+    }
+    line.extend(fold.map(|f| Span::styled(f, DIM)));
+    let meta = format!(
+        "  {}{} · {} turn{}",
+        " ".repeat(indent.chars().count()),
+        short(&s.session_id),
+        s.turns,
+        if s.turns == 1 { "" } else { "s" }
+    );
+    ListItem::new(vec![Line::from(line), Line::from(Span::styled(meta, DIM))])
 }
 
 /// What is working now and what finished recently, with what each is doing.
@@ -1206,7 +1242,7 @@ fn approval_modal(f: &mut Frame, a: &pdh_client::Approval, from: Option<&str>, a
 fn draw_modal(f: &mut Frame, app: &App, modal: &Modal, area: Rect) {
     match modal {
         Modal::Help => {
-            let r = centered(area, 72, 29);
+            let r = centered(area, 76, 31);
             f.render_widget(Clear, r);
             let keys = [
                 ("Tab / Shift-Tab", "move focus: sessions · view · composer"),
@@ -1229,7 +1265,14 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                     "transcript",
                     "j/k select · Enter expand · f fork at turn · g/Home then Enter: show earlier",
                 ),
-                ("sessions", "j/k · Enter attach/resume · n new · x stop"),
+                (
+                    "sessions",
+                    "j/k · Enter open · Space fold · n new · r rename · x stop",
+                ),
+                (
+                    "",
+                    "a archive · d delete / remove · w add workspace · / search",
+                ),
                 ("plugins", "r reload · u unload · e edit config · l load"),
                 ("log", "j/k · / filter by topic glob · g/G ends"),
                 (
@@ -1295,45 +1338,113 @@ fn draw_modal(f: &mut Frame, app: &App, modal: &Modal, area: Rect) {
             };
             f.set_cursor_position((inner.x + 12 + input.cursor_pos().1 as u16, inner.y + row));
         }
-        Modal::Search {
-            query,
-            hits,
-            selected,
+        Modal::AddWorkspace {
+            folder,
+            name,
+            field,
         } => {
-            let r = centered(area, 90, 22);
+            let r = centered(area, 70, 7);
             f.render_widget(Clear, r);
-            let mut lines = vec![Line::from(vec![
-                Span::styled("search: ", Style::new().fg(ACCENT).bold()),
-                Span::raw(query.text().to_owned()),
-            ])];
-            lines.push(Line::from(Span::styled(
-                if hits.is_empty() {
-                    "Enter to search (FTS5 syntax: words, \"phrases\", prefix*)".to_owned()
+            let line = |label: &str, input: &str, active: bool| {
+                let style = if active {
+                    Style::new().fg(ACCENT).bold()
                 } else {
-                    format!("{} hits · ↑↓ select · Enter open", hits.len())
-                },
-                DIM,
-            )));
-            for (i, h) in hits.iter().enumerate() {
+                    DIM
+                };
+                Line::from(vec![
+                    Span::styled(format!("{label:>10}: "), style),
+                    Span::raw(input.to_owned()),
+                ])
+            };
+            let b = block("Add workspace", true);
+            let inner = b.inner(r);
+            let lines = vec![
+                line("folder", folder.text(), *field == 0),
+                line("name", name.text(), *field == 1),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "no name: the folder's · Tab switch · Enter add · Esc cancel",
+                    DIM,
+                )),
+            ];
+            f.render_widget(Paragraph::new(lines).block(b), r);
+            let input = if *field == 0 { folder } else { name };
+            f.set_cursor_position((
+                inner.x + 12 + input.cursor_pos().1 as u16,
+                inner.y + *field as u16,
+            ));
+        }
+        Modal::Rename { input, .. } => {
+            let r = centered(area, 60, 4);
+            f.render_widget(Clear, r);
+            let b = block("Rename", true);
+            let inner = b.inner(r);
+            let lines = vec![
+                Line::from(input.text().to_owned()),
+                Line::from(Span::styled("Enter rename · Esc cancel", DIM)),
+            ];
+            f.render_widget(Paragraph::new(lines).block(b), r);
+            f.set_cursor_position((inner.x + input.cursor_pos().1 as u16, inner.y));
+        }
+        Modal::Confirm { question, .. } => {
+            let r = centered(area, 60, 6);
+            f.render_widget(Clear, r);
+            let lines = vec![
+                Line::from(question.clone()),
+                Line::from(Span::styled("y yes · any other key no", DIM)),
+            ];
+            let p = Paragraph::new(lines).wrap(Wrap { trim: true });
+            f.render_widget(p.block(block("Sure?", true)), r);
+        }
+        Modal::Search { query, selected } => {
+            let r = centered(area, 90, 24);
+            f.render_widget(Clear, r);
+            let search = &app.ctl.search;
+            let hint = if search.running {
+                "searching…".to_owned()
+            } else if search.query.is_empty() {
+                "Enter searches titles, folders and what was said, archived sessions too".into()
+            } else {
+                match search.found.len() {
+                    0 => format!("nothing found for \"{}\"", search.query),
+                    n => format!("{n} session(s) · ↑↓ choose · Enter open"),
+                }
+            };
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled("search: ", Style::new().fg(ACCENT).bold()),
+                    Span::raw(query.text().to_owned()),
+                ]),
+                Line::from(Span::styled(hint, DIM)),
+            ];
+            let b = block("Search sessions", true);
+            let inner = b.inner(r);
+            // Two lines a row; the chosen one stays in sight.
+            let fits = (usize::from(inner.height).saturating_sub(2) / 2).max(1);
+            let first = (selected + 1).saturating_sub(fits);
+            for (i, found) in search.found.iter().enumerate().skip(first).take(fits) {
                 let style = if i == *selected {
                     Style::new().bg(Color::Rgb(40, 44, 52))
                 } else {
                     Style::new()
                 };
+                let meta = [
+                    found.archived.then(|| "archived".to_owned()),
+                    found.folder.clone(),
+                    (found.hits.len() > 1).then(|| format!("{} matches", found.hits.len())),
+                ];
+                let meta = meta.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                let said = found.hits.first().map(|h| h.snippet.replace('\n', " "));
                 lines.push(
                     Line::from(vec![
-                        Span::styled(
-                            format!("{} ", app.title_of(&h.session_id)),
-                            Style::new().fg(ACCENT),
-                        ),
-                        Span::styled(format!("#{} {} ", h.seq, h.topic), DIM),
-                        Span::raw(truncate(&h.snippet, 60)),
+                        Span::styled(truncate(&found.title, 50), Style::new().fg(ACCENT)),
+                        Span::styled(format!("  {meta}"), DIM),
                     ])
                     .style(style),
                 );
+                let said = truncate(said.as_deref().unwrap_or_default().trim(), 84);
+                lines.push(Line::from(Span::styled(format!("  {said}"), DIM)).style(style));
             }
-            let b = block("Search sessions", true);
-            let inner = b.inner(r);
             f.render_widget(Paragraph::new(lines).block(b), r);
             f.set_cursor_position((inner.x + 8 + query.cursor_pos().1 as u16, inner.y));
         }

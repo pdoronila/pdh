@@ -5,10 +5,9 @@
 //! nothing resumed), Restore lists it again so it continues as before.
 
 use gpui::{AnyElement, Context, Entity, SharedString, Subscription, div, prelude::*, px};
-use pdh_client::Transcript;
-use pdh_client::pdh_protocol::{self as proto, Event};
+use pdh_client::app::Intent;
+use pdh_client::pdh_protocol as proto;
 
-use crate::bridge::Cmd;
 use crate::input::{InputEvent, TextInput};
 use crate::theme;
 use crate::window::{Root, button};
@@ -19,12 +18,6 @@ pub(crate) struct ArchiveState {
     /// The page is showing (in place of the chat, like Settings).
     pub open: bool,
     pub search: Option<(Entity<TextInput>, Subscription)>,
-    /// The query the list answers, and the list.
-    pub query: String,
-    pub list: Vec<proto::ArchivedSession>,
-    pub loaded: bool,
-    /// The archived session shown read-only in the chat.
-    pub reading: Option<String>,
 }
 
 impl Root {
@@ -41,13 +34,13 @@ impl Root {
             let sub = cx.subscribe(&input, |this, input, e: &InputEvent, cx| {
                 if matches!(e, InputEvent::Submit | InputEvent::Changed) {
                     let query = input.read(cx).text().trim().to_owned();
-                    this.send(Cmd::ArchivedList { query });
+                    this.intent(Intent::ListArchive(query), cx);
                 }
             });
             self.archive.search = Some((input, sub));
         }
         let query = self.archive_query(cx);
-        self.send(Cmd::ArchivedList { query });
+        self.intent(Intent::ListArchive(query), cx);
         cx.notify();
     }
 
@@ -64,91 +57,9 @@ impl Root {
             .unwrap_or_default()
     }
 
-    /// `session.archived` answered; a stale query's answer is dropped.
-    pub(crate) fn archived_listed(
-        &mut self,
-        query: String,
-        list: Vec<proto::ArchivedSession>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.archive.search.is_some() && query != self.archive_query(cx) {
-            return;
-        }
-        self.archive.query = query;
-        self.archive.list = list;
-        self.archive.loaded = true;
-        cx.notify();
-    }
-
-    /// Archives a session (sidebar ⊟): off the list now, on the daemon next.
-    pub(crate) fn archive_session(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.send(Cmd::Archive(id.to_owned()));
-        let removed = crate::sidebar::remove_with_subagents(&mut self.sessions, id);
-        for gone in &removed {
-            self.ctl.detached(gone);
-            self.unread.remove(gone);
-        }
-        if self.current.as_ref().is_some_and(|c| removed.contains(c)) {
-            self.live_scroll.borrow_mut().clear();
-            self.current = None;
-            if let Some(next) = self
-                .sessions
-                .iter()
-                .find(|s| s.parent.is_none())
-                .map(|s| s.session_id.clone())
-            {
-                self.switch_to(&next, cx);
-            }
-        }
-        self.status = "session archived".into();
-        cx.notify();
-    }
-
-    /// Open: read the archived session's log and show it in the chat,
-    /// read-only.
-    pub(crate) fn read_archived(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.send(Cmd::ReadArchived(id.to_owned()));
-        self.status = "reading the archived session…".into();
-        cx.notify();
-    }
-
-    /// The archived session's events arrived: its chat, read-only.
-    pub(crate) fn show_archived(&mut self, id: String, events: Vec<Event>, cx: &mut Context<Self>) {
-        self.ctl
-            .transcripts
-            .insert(id.clone(), Transcript::from_events(&events));
-        self.archive.open = false;
-        self.archive.reading = Some(id.clone());
-        self.live_scroll.borrow_mut().clear();
-        self.current = Some(id);
-        self.follow = true;
-        self.scroll.scroll_to_bottom();
-        self.status = "archived: read-only".into();
-        cx.notify();
-    }
-
-    /// Restore: listed again; one being read opens as a session.
-    pub(crate) fn restore_archived(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.send(Cmd::Unarchive(id.to_owned()));
-        self.archive.list.retain(|a| a.info.session_id != id);
-        cx.notify();
-    }
-
-    /// `session.unarchive` answered.
-    pub(crate) fn unarchived(&mut self, id: String, cx: &mut Context<Self>) {
-        self.status = "session restored".into();
-        if self.archive.reading.as_deref() == Some(id.as_str()) {
-            self.archive.reading = None;
-            // The read-only fold ends at the log's head: attaching goes on
-            // from there.
-            self.switch_to(&id, cx);
-        }
-        cx.notify();
-    }
-
     /// The bar in place of the composer while an archived session is read.
     pub(crate) fn archived_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let id = self.archive.reading.clone()?;
+        let id = self.ctl.archive.reading.clone()?;
         if self.current.as_deref() != Some(id.as_str()) {
             return None;
         }
@@ -180,7 +91,7 @@ impl Root {
                             button("archived-restore", "Restore", theme::accent())
                                 .debug_selector(|| "archived-restore".into())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.restore_archived(&id, cx)
+                                    this.intent(Intent::Restore(id.clone()), cx)
                                 })),
                         ),
                 )
@@ -199,17 +110,17 @@ impl Root {
             .overflow_y_scroll()
             .flex_1()
             .min_h_0();
-        if self.archive.list.is_empty() {
-            let empty = if !self.archive.loaded {
+        if self.ctl.archive.list.is_empty() {
+            let empty = if !self.ctl.archive.loaded {
                 "loading…"
-            } else if self.archive.query.is_empty() {
+            } else if self.ctl.archive.query.is_empty() {
                 "Nothing archived. Sessions idle past Settings → General's days archive themselves; ⊟ on a sidebar row archives one now."
             } else {
                 "No archived session matches."
             };
             rows = rows.child(div().text_color(theme::dim()).child(empty));
         }
-        for (i, a) in self.archive.list.iter().enumerate() {
+        for (i, a) in self.ctl.archive.list.iter().enumerate() {
             rows = rows.child(self.archive_row(i, a, cx));
         }
         div()
@@ -306,14 +217,16 @@ impl Root {
             .child(
                 button(&format!("archived-open-{i}"), "Open", theme::fg())
                     .debug_selector(move || format!("archived-open-{i}"))
-                    .on_click(cx.listener(move |this, _, _, cx| this.read_archived(&open_id, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.intent(Intent::Show(open_id.clone()), cx)
+                    })),
             )
             .child(
                 button(&format!("archived-restore-{i}"), "Restore", theme::accent())
                     .debug_selector(move || format!("archived-restore-{i}"))
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.restore_archived(&restore_id, cx)),
-                    ),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.intent(Intent::Restore(restore_id.clone()), cx)
+                    })),
             )
             .into_any_element()
     }

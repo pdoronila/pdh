@@ -24,7 +24,6 @@ fn now(composer: &str) -> Now<'_> {
 fn nowhere() -> Now<'static> {
     Now {
         current: None,
-        sessions: &[],
         composer: "",
         at: Instant::now(),
     }
@@ -138,11 +137,8 @@ fn a_mode_then_send_gives_the_draft_back() {
 #[test]
 fn a_new_session_keeps_the_agent_and_modes() {
     let mut c = Controller::new("pdh-x");
-    let sessions = [info("s")];
-    let here = Now {
-        sessions: &sessions,
-        ..now("")
-    };
+    c.sessions = vec![info("s"), info("t")];
+    let here = now("");
     let new = |c: &mut Controller, here: &Now<'_>| {
         c.update(
             Update::CommandResult(json!({ "action": { "kind": "new", "title": "Next" } })),
@@ -169,10 +165,8 @@ fn a_new_session_keeps_the_agent_and_modes() {
         })]
     );
     // A session whose settings are unknown leaves them to Settings.
-    let sessions = [info("t")];
     let there = Now {
         current: Some("t"),
-        sessions: &sessions,
         ..now("")
     };
     let out = new(&mut c, &there);
@@ -181,6 +175,7 @@ fn a_new_session_keeps_the_agent_and_modes() {
         "{out:?}"
     );
     // No profile known: the client asks.
+    c.sessions.clear();
     let out = new(&mut c, &now(""));
     assert!(out.contains(&Effect::Shell(Shell::NewSession)), "{out:?}");
     assert!(daemon(&out).is_empty());

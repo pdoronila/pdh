@@ -42,6 +42,8 @@ mod panels;
 #[cfg(target_os = "macos")]
 mod persist;
 #[cfg(target_os = "macos")]
+mod search;
+#[cfg(target_os = "macos")]
 mod settings;
 #[cfg(target_os = "macos")]
 mod sidebar;

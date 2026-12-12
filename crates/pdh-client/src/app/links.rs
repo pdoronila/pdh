@@ -47,15 +47,6 @@ pub enum Call {
     },
 }
 
-/// Which sessions a client wants open ([`Controller::open_live`]).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Scope<'a> {
-    /// Every live session, for notifications; else only the current one.
-    pub all: bool,
-    /// A session that is only read (an archived one).
-    pub skip: Option<&'a str>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Link {
     Reading,
@@ -199,6 +190,11 @@ impl Controller {
         self.links.read_ahead = n;
     }
 
+    /// Whether there is a connection.
+    pub(super) fn up(&self) -> bool {
+        self.links.up
+    }
+
     /// Whether `session` is attached on this connection.
     pub fn attached(&self, session: &str) -> bool {
         self.links.open.get(session) == Some(&Link::Attached)
@@ -246,29 +242,31 @@ impl Controller {
         self.links.reset(false);
     }
 
-    /// Opens what `scope` wants and is not open: call it with each session
-    /// list the daemon answers.
-    pub fn open_live(&mut self, scope: Scope<'_>, now: &Now<'_>) -> Vec<Effect> {
+    /// Opens the session on screen and, with `all`, every live one (for
+    /// notifications), unless it is open: call it after each
+    /// [`Update::Sessions`](super::Update::Sessions).
+    pub fn open_live(&mut self, all: bool, now: &Now<'_>) -> Vec<Effect> {
         let mut out = Vec::new();
         if !self.links.up {
             return out;
         }
         self.links.listed = true;
         out.extend(self.undeliverable(now));
+        let reading = self.archive.reading.clone();
         let due = |l: &Links, id: &str| {
-            scope.skip != Some(id)
+            reading.as_deref() != Some(id)
                 && !l.open.contains_key(id)
                 && l.failures.get(id).is_none_or(|f| f.retry_at <= now.at)
         };
         if let Some(current) = now.current
             && due(&self.links, current)
         {
-            self.open(current, now, &mut out);
+            self.open(current, &mut out);
         }
-        for s in now.sessions {
+        for s in &self.sessions {
             let id = &s.session_id;
             // A message waiting for a stopped session resumes it.
-            let wanted = scope.all && s.state != SessionState::Stopped || self.links.held(id) > 0;
+            let wanted = all && s.state != SessionState::Stopped || self.links.held(id) > 0;
             if wanted && due(&self.links, id) && !self.links.queue.contains(id) {
                 self.links.queue.push_back(id.clone());
             }
@@ -285,7 +283,7 @@ impl Controller {
             .outbox
             .iter()
             .filter(|m| !m.sending && !self.links.open.contains_key(&m.session))
-            .filter(|m| now.sessions.iter().all(|s| s.session_id != m.session))
+            .filter(|m| self.sessions.iter().all(|s| s.session_id != m.session))
             .map(|m| m.session.clone())
             .collect();
         let mut out = Vec::new();
@@ -310,25 +308,30 @@ impl Controller {
     }
 
     /// You look at `session`: open it now, whatever failed before.
-    pub(super) fn look_at(&mut self, session: &str, now: &Now<'_>) -> Vec<Effect> {
+    pub(super) fn look_at(&mut self, session: &str) -> Vec<Effect> {
         let mut out = Vec::new();
+        self.unread.remove(session);
+        self.stop_reading(session);
+        if self.archive.reading.is_some() {
+            return out;
+        }
         self.links.failures.remove(session);
         match self.links.open.get(session) {
             // Messages a refusal left behind get another try.
             Some(Link::Attached) => self.send_next(session, &mut out),
             Some(_) => {}
-            None => self.open(session, now, &mut out),
+            None => self.open(session, &mut out),
         }
         out
     }
 
-    fn open(&mut self, session: &str, now: &Now<'_>, out: &mut Vec<Effect>) {
+    fn open(&mut self, session: &str, out: &mut Vec<Effect>) {
         if !self.links.up || self.links.open.contains_key(session) {
             return;
         }
         self.links.queue.retain(|s| s != session);
         if self.transcripts.contains_key(session) {
-            return self.attach(session, now.sessions, out);
+            return self.attach(session, out);
         }
         // Nothing to show yet: read the log first, so the chat draws before
         // the attach's replay.
@@ -345,16 +348,13 @@ impl Controller {
         Effect::Daemon(Request::Call(call))
     }
 
-    fn attach(&mut self, session: &str, list: &[SessionInfo], out: &mut Vec<Effect>) {
+    fn attach(&mut self, session: &str, out: &mut Vec<Effect>) {
         self.links.open.insert(session.to_owned(), Link::Attaching);
         out.push(
             self.call(Call::Attach {
                 conn: self.links.conn,
                 session: session.to_owned(),
-                profile: list
-                    .iter()
-                    .find(|s| s.session_id == session)
-                    .and_then(|s| s.profile.clone()),
+                profile: self.session(session).and_then(|s| s.profile.clone()),
                 from_seq: self
                     .transcripts
                     .get(session)
@@ -378,13 +378,13 @@ impl Controller {
             let Some(next) = self.links.queue.pop_front() else {
                 return;
             };
-            self.open(&next, now, out);
+            self.open(&next, out);
         }
     }
 
     /// A [`Call::Read`] answered and the client folded it (a failed one
     /// folded nothing: the attach starts from the beginning).
-    pub(super) fn read_done(&mut self, conn: u64, session: &str, now: &Now<'_>) -> Vec<Effect> {
+    pub(super) fn read_done(&mut self, conn: u64, session: &str) -> Vec<Effect> {
         let mut out = Vec::new();
         if conn != self.links.conn || !self.links.up {
             return out;
@@ -393,7 +393,7 @@ impl Controller {
             self.links.reading_ahead = None;
         }
         if self.links.open.get(session) == Some(&Link::Reading) {
-            self.attach(session, now.sessions, &mut out);
+            self.attach(session, &mut out);
         }
         self.next_read_ahead(&mut out);
         out
@@ -474,9 +474,11 @@ impl Controller {
         text: String,
         images: Vec<Image>,
         when: When,
-        now: &Now<'_>,
     ) -> Vec<Effect> {
         let mut out = Vec::new();
+        if let Some(why) = self.read_only(&session) {
+            return vec![Effect::Shell(Shell::GiveBack { text, images }), why];
+        }
         let ready = self.attached(&session);
         self.links.next_id += 1;
         self.links.outbox.push(Message {
@@ -497,7 +499,7 @@ impl Controller {
         } else {
             "not connected: sending when the daemon is back…"
         }));
-        out.extend(self.look_at(&session, now));
+        out.extend(self.look_at(&session));
         out
     }
 
@@ -615,7 +617,7 @@ impl Controller {
             return;
         }
         l.ahead_done = true;
-        let mut recent: Vec<&SessionInfo> = now
+        let mut recent: Vec<&SessionInfo> = self
             .sessions
             .iter()
             .filter(|s| s.parent.is_none())

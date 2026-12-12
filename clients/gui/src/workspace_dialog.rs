@@ -8,7 +8,8 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 
-use crate::bridge::Cmd;
+use pdh_client::app::Intent;
+
 use crate::input::{InputEvent, TextInput};
 use crate::theme;
 use crate::window::{Root, button};
@@ -76,14 +77,14 @@ impl NewWorkspace {
     }
 
     /// The `workspace.add` this dialog describes, if the folder exists.
-    pub fn add(&self, cx: &App) -> Option<Cmd> {
+    pub fn add(&self, cx: &App) -> Option<Intent> {
         let path = PathBuf::from(self.folder.read(cx).text().trim());
         if !path.is_dir() {
             return None;
         }
         let path = std::path::absolute(&path).unwrap_or(path);
         let name = self.name.read(cx).text().trim().to_owned();
-        Some(Cmd::AddWorkspace {
+        Some(Intent::AddWorkspace {
             path,
             name: (!name.is_empty()).then_some(name),
         })
@@ -94,7 +95,6 @@ impl Root {
     pub(crate) fn open_new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ws_dialog.is_none() {
             self.ws_dialog = Some(NewWorkspace::new(window, cx));
-            self.send(Cmd::ListWorkspaces);
         }
         cx.notify();
     }
@@ -114,12 +114,12 @@ impl Root {
     }
 
     pub(crate) fn add_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(cmd) = self.ws_dialog.as_ref().and_then(|d| d.add(cx)) else {
+        let Some(add) = self.ws_dialog.as_ref().and_then(|d| d.add(cx)) else {
             self.status = "pick an existing folder".into();
             cx.notify();
             return;
         };
-        self.send(cmd);
+        self.intent(add, cx);
         self.ws_dialog = None;
         self.focus_composer(window, cx);
         cx.notify();

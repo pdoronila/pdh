@@ -5,7 +5,8 @@
 use gpui::{AnyElement, ClipboardItem, Context, SharedString, div, prelude::*, px};
 use pdh_client::{Item, ToolCall, Turn, TurnStatus};
 
-use crate::bridge::Cmd;
+use pdh_client::app::Intent;
+
 use crate::markdown;
 use crate::theme;
 use crate::window::{Root, button};
@@ -68,11 +69,14 @@ impl Root {
                         )
                         .debug_selector(move || format!("queued-send-{i}"))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.send(Cmd::Unqueue {
-                                session: s1.clone(),
-                                id: send_id.clone(),
-                                send: true,
-                            });
+                            this.intent(
+                                Intent::Unqueue {
+                                    session: s1.clone(),
+                                    id: send_id.clone(),
+                                    send: true,
+                                },
+                                cx,
+                            );
                             cx.notify();
                         })),
                     )
@@ -84,11 +88,14 @@ impl Root {
                             .cursor_pointer()
                             .child("✕")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.send(Cmd::Unqueue {
-                                    session: s2.clone(),
-                                    id: drop_id.clone(),
-                                    send: false,
-                                });
+                                this.intent(
+                                    Intent::Unqueue {
+                                        session: s2.clone(),
+                                        id: drop_id.clone(),
+                                        send: false,
+                                    },
+                                    cx,
+                                );
                                 cx.notify();
                             })),
                     ),

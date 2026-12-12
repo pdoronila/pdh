@@ -33,6 +33,7 @@ impl Ui {
             at: Instant::now(),
             out: Vec::new(),
         };
+        ui.c.sessions = ui.list.clone();
         ui.update(Update::Connected);
         ui
     }
@@ -42,7 +43,6 @@ impl Ui {
             &mut self.c,
             &Now {
                 current: self.current.as_deref(),
-                sessions: &self.list,
                 composer: "",
                 at: self.at,
             },
@@ -60,11 +60,8 @@ impl Ui {
     }
 
     fn list(&mut self) {
-        let all = Scope {
-            all: true,
-            skip: None,
-        };
-        let out = self.with(|c, now| c.open_live(all, now));
+        self.update(Update::Sessions(self.list.clone()));
+        let out = self.with(|c, now| c.open_live(true, now));
         self.out.extend(out);
     }
 
@@ -184,7 +181,7 @@ fn opening_reads_then_attaches_the_one_on_screen_first() {
     assert_eq!(ui.asked(), ["attach new 0"]);
     // Only the current one, for a pane.
     let mut pane = Ui::new(&["a", "b"]);
-    let out = pane.with(|c, now| c.open_live(Scope::default(), now));
+    let out = pane.with(|c, now| c.open_live(false, now));
     pane.out.extend(out);
     assert_eq!(pane.asked(), ["read a"]);
 }

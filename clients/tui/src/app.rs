@@ -3,13 +3,14 @@
 //! whole thing is testable without a terminal.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use pdh_client::app::{self, Controller, Effect, Intent, NewSession, Now, Request, Scope, Shell};
+use pdh_client::app::{self, Controller, Effect, Intent, NewSession, Now, Request, Shell};
 use pdh_client::pdh_protocol::view::{Field, FieldKind};
 use pdh_client::pdh_protocol::{self as proto, Event};
-use pdh_client::sessions;
+use pdh_client::sessions::{self, Folds, Row, RowKey};
 use pdh_client::{Transcript, Turn};
 
 use crate::input::TextInput;
@@ -121,10 +122,26 @@ pub enum Modal {
         workspace: TextInput,
         field: usize,
     },
+    /// Over every session; what it found is in `ctl.search`.
     Search {
         query: TextInput,
-        hits: Vec<proto::SearchHit>,
         selected: usize,
+    },
+    /// A folder to remember (ADR 0039).
+    AddWorkspace {
+        folder: TextInput,
+        name: TextInput,
+        field: usize,
+    },
+    /// A new name for a session or workspace.
+    Rename {
+        row: RowKey,
+        input: TextInput,
+    },
+    /// y does it, any other key doesn't.
+    Confirm {
+        question: String,
+        intent: Intent,
     },
     /// `slot source` where source is `wasm:<dir>`, `process:<dir>` or
     /// `native:<name>`.
@@ -169,36 +186,10 @@ pub enum Action {
     SettingsReload,
     /// The Daemon pane: stop the daemon; this TUI starts a new one.
     DaemonRestart,
-    /// Opens the main session (`session.main`), creating it on first use.
-    OpenMain,
-    /// `/main new`: starts a fresh main session (`session.main.new`) and
-    /// opens it.
-    NewMain,
     /// `/settings`: shows a summary of the Settings page in the status line.
     ShowSettings,
-    /// `/archive`: archives the session (ADR 0036).
-    Archive(String),
-    /// `/archived [query]`: lists archived sessions in the status line.
-    ListArchived(String),
-    /// `/unarchive <n|id>`: brings one back to the list.
-    Unarchive(String),
-    /// Takes a queued message back, or (`send`) sends it now.
-    Unqueue {
-        session: String,
-        id: String,
-        send: bool,
-    },
-    Approve {
-        session: String,
-        call_id: String,
-        approved: bool,
-        /// With `approved: false`: deny and stop the calling script.
-        stop: bool,
-    },
     /// From the dialog: the profile may be a name, the paths start with ~.
     Create(NewSession),
-    Close(String),
-    Search(String),
     RefreshPlugins(String),
     Reload {
         session: String,
@@ -260,7 +251,8 @@ pub enum Slash {
     Archive,
     /// `/archived [query]`.
     Archived(String),
-    /// `/unarchive <n|id>`: the n-th of the last `/archived`, or an id.
+    /// `/unarchive <n|id>`: the n-th of the last `/archived`, or an id; with
+    /// neither the archived session on screen.
     Unarchive(String),
     /// `/pane <name>` (ADR 0044): in Rex, bring a PDH pane back (or
     /// forward): sidebar, chat, log, shell or a view.
@@ -305,7 +297,7 @@ pub fn parse_slash(text: &str) -> Option<Slash> {
         ("/codemode", "off") => Some(Slash::CodeMode(Some(false))),
         ("/archive", "") => Some(Slash::Archive),
         ("/archived", q) => Some(Slash::Archived(q.to_owned())),
-        ("/unarchive", which) if !which.is_empty() => Some(Slash::Unarchive(which.to_owned())),
+        ("/unarchive", which) => Some(Slash::Unarchive(which.to_owned())),
         ("/pane", what) => Some(Slash::Pane(what.to_owned())),
         ("/unqueue", n) => n.parse().ok().map(|n| Slash::Unqueue(n, false)),
         ("/send", n) => n.parse().ok().map(|n| Slash::Unqueue(n, true)),
@@ -326,7 +318,6 @@ pub enum Pick {
 const OPENING: &str = "opening the session…";
 
 pub struct App {
-    pub sessions: Vec<proto::SessionInfo>,
     pub logs: HashMap<String, VecDeque<Event>>,
     pub current: Option<String>,
     pub tab: Tab,
@@ -364,21 +355,18 @@ pub struct App {
     /// Views to ask for whole (`ui.resync`): (session, plugin, view).
     pub resync: Vec<(String, String, String)>,
     pub log_filter: String,
-    pub session_sel: usize,
-    /// Approvals the user put off with Esc (shown again on next request).
-    pub deferred: BTreeSet<String>,
+    /// The chosen row of the session list.
+    pub row: RowKey,
+    /// Sessions whose subagents show in it, and workspaces folded away.
+    pub open_sessions: BTreeSet<String>,
+    pub collapsed: BTreeSet<PathBuf>,
     pub status: String,
-    /// The last `/archived` answer (ADR 0036), for `/unarchive <n>`.
-    pub archived: Vec<proto::ArchivedSession>,
     /// What both clients do alike (ADR 0045); it holds each session's
     /// transcript, agent, model and settings, and the messages on their way.
     pub ctl: Controller,
     pub connected: bool,
     pub focused: bool,
     pub defaults: (String, String),
-    /// Sessions whose turn ended while you were looking elsewhere, and
-    /// how (`true` = failed). Cleared when you switch to them.
-    pub unread: BTreeMap<String, bool>,
     /// `--pane` (ADR 0044); `None` is the whole TUI.
     pub pane: Option<Pane>,
     /// `--session`: the session a pane shows (id or unique prefix/suffix),
@@ -406,7 +394,6 @@ pub use pdh_client::sessions::Activity;
 impl App {
     pub fn new(profile: &str, workspace: &str) -> Self {
         Self {
-            sessions: Vec::new(),
             logs: HashMap::new(),
             current: None,
             tab: Tab::Transcript,
@@ -429,15 +416,14 @@ impl App {
             global: None,
             resync: Vec::new(),
             log_filter: String::new(),
-            session_sel: 0,
-            deferred: BTreeSet::new(),
+            row: RowKey::Main,
+            open_sessions: BTreeSet::new(),
+            collapsed: BTreeSet::new(),
             status: String::new(),
-            archived: Vec::new(),
             ctl: Controller::new("pdh-tui"),
             connected: false,
             focused: true,
             defaults: (profile.to_owned(), workspace.to_owned()),
-            unread: BTreeMap::new(),
             pane: None,
             pin: None,
             group: None,
@@ -457,7 +443,6 @@ impl App {
             &mut self.ctl,
             &Now {
                 current: self.current.as_deref(),
-                sessions: &self.sessions,
                 composer: self.composer.text(),
                 at: Instant::now(),
             },
@@ -491,13 +476,58 @@ impl App {
                 self.apply(session, event);
             }
         }
-        self.decide(|ctl, now| ctl.update(update, now))
+        // Its events are the Log tab's too.
+        if let app::Update::ArchivedRead { session, events } = &update {
+            let log = events.iter().rev().take(LOG_CAP).rev().cloned();
+            self.logs.insert(session.clone(), log.collect());
+        }
+        let listed = matches!(update, app::Update::Sessions(_));
+        let archive = matches!(update, app::Update::Archived { .. });
+        if matches!(update, app::Update::Created(_) | app::Update::Forked(_)) {
+            self.focus = Focus::Composer;
+        }
+        let mut out = self.decide(|ctl, now| ctl.update(update, now));
+        if listed {
+            out.extend(self.listed());
+        }
+        if archive {
+            self.status = archived_summary(&self.ctl.archive.list);
+        }
+        out
     }
 
     /// The session list came: opens what this TUI shows or watches.
+    fn listed(&mut self) -> Vec<Action> {
+        // The daemon and Settings panes show no session.
+        if self.session_less() {
+            return Vec::new();
+        }
+        // A pane keeps to its session: `--session`, the global host, or the
+        // first live one once it has none.
+        match (self.pinned(), &self.pin) {
+            (Some(pinned), _) => {
+                if self.current.as_deref() != Some(pinned.as_str()) {
+                    self.switch_to(&pinned);
+                }
+            }
+            (None, Some(pin)) => self.status = format!("no session {pin} (or more than one)"),
+            (None, None) if self.current.is_none() && !self.pane_global() => {
+                let live = |s: &&proto::SessionInfo| s.state != proto::SessionState::Stopped;
+                let first = self.ctl.sessions.iter().find(live);
+                if let Some(id) = first.map(|s| s.session_id.clone()) {
+                    self.switch_to(&id);
+                }
+            }
+            (None, None) => {}
+        }
+        self.open_live()
+    }
+
+    /// Opens the session on screen, and where every one shows, every live
+    /// one (for notifications).
     pub fn open_live(&mut self) -> Vec<Action> {
         let all = self.attaches_all();
-        self.decide(|ctl, now| ctl.open_live(Scope { all, skip: None }, now))
+        self.decide(|ctl, now| ctl.open_live(all, now))
     }
 
     /// Shows `id`, opening it now.
@@ -556,6 +586,26 @@ impl App {
             Shell::Settled { session, .. } => {
                 if self.current.as_deref() == Some(session.as_str()) && self.status == OPENING {
                     self.status.clear();
+                }
+            }
+            Shell::Gone {
+                sessions,
+                next,
+                deleted,
+            } => {
+                if deleted {
+                    for gone in &sessions {
+                        self.logs.remove(gone);
+                        self.shown_steps.remove(gone);
+                    }
+                }
+                if self.current.take_if(|c| sessions.contains(c)).is_some()
+                    && let Some(next) = next
+                {
+                    let word = std::mem::take(&mut self.status);
+                    let out = self.open(&next);
+                    self.status = word;
+                    return out;
                 }
             }
             Shell::Status(s) => self.status = s,
@@ -690,7 +740,7 @@ impl App {
     /// starts or ends with it.
     pub fn pinned(&self) -> Option<String> {
         let pin = self.pin.as_deref()?;
-        let ids = self.sessions.iter().map(|s| s.session_id.as_str());
+        let ids = self.ctl.sessions.iter().map(|s| s.session_id.as_str());
         if let Some(id) = ids.clone().find(|id| *id == pin) {
             return Some(id.to_owned());
         }
@@ -719,7 +769,7 @@ impl App {
         } else {
             None
         };
-        let folded = self.ctl.event(session, event);
+        let folded = self.ctl.event(session, event, current);
         // A patch that didn't fit: its view is asked for whole (ADR 0042).
         for (plugin, view) in folded.stale {
             self.resync.push((session.to_owned(), plugin, view));
@@ -745,7 +795,6 @@ impl App {
         if let Some(failed) = ended
             && !current
         {
-            self.unread.insert(session.to_owned(), failed);
             let (mark, what) = if failed {
                 ("✗", "failed")
             } else {
@@ -764,7 +813,7 @@ impl App {
     /// Whether `session` is an `agent.run` child (at any depth) of
     /// `ancestor`.
     pub fn descends_from(&self, session: &str, ancestor: &str) -> bool {
-        pdh_client::sessions::descends_from(&self.sessions, session, ancestor)
+        pdh_client::sessions::descends_from(&self.ctl.sessions, session, ancestor)
     }
 
     fn is_subagent_of_current(&self, session: &str) -> bool {
@@ -776,7 +825,7 @@ impl App {
     /// What `session` is doing: from its live transcript when attached,
     /// else from the daemon's session list.
     pub fn activity(&self, session: &str) -> Activity {
-        pdh_client::sessions::activity(&self.sessions, &self.ctl.transcripts, session)
+        pdh_client::sessions::activity(&self.ctl.sessions, &self.ctl.transcripts, session)
     }
 
     /// The current session's subagents (any depth) that are still working.
@@ -784,14 +833,14 @@ impl App {
         let Some(cur) = self.current.as_deref() else {
             return Vec::new();
         };
-        pdh_client::sessions::busy_subagents(&self.sessions, &self.ctl.transcripts, cur)
+        pdh_client::sessions::busy_subagents(&self.ctl.sessions, &self.ctl.transcripts, cur)
             .into_iter()
             .map(|s| self.title_of(&s.session_id))
             .collect()
     }
 
     pub fn title_of(&self, session: &str) -> String {
-        pdh_client::sessions::title_of(&self.sessions, session)
+        self.ctl.title(session)
     }
 
     /// The approval to show: the oldest pending one in the current session
@@ -805,12 +854,7 @@ impl App {
     /// depth), whose turns the current one is waiting on.
     pub fn approval_in(&self) -> Option<(&str, &pdh_client::Approval)> {
         let current = self.current.as_deref()?;
-        pdh_client::sessions::approval_in(
-            &self.sessions,
-            &self.ctl.transcripts,
-            current,
-            &self.deferred,
-        )
+        self.ctl.approval(current)
     }
 
     /// A call, then (while it is expanded) the calls its script made.
@@ -1027,33 +1071,32 @@ impl App {
         {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    return vec![Action::Approve {
+                    return self.intent(Intent::Approve {
                         session,
                         call_id: approval.call_id,
                         approved: true,
                         stop: false,
-                    }];
+                    });
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') => {
-                    return vec![Action::Approve {
+                    return self.intent(Intent::Approve {
                         session,
                         call_id: approval.call_id,
                         approved: false,
                         stop: false,
-                    }];
+                    });
                 }
                 // Deny and stop: only for a call a script made.
                 KeyCode::Char('s') | KeyCode::Char('S') if approval.parent.is_some() => {
-                    return vec![Action::Approve {
+                    return self.intent(Intent::Approve {
                         session,
                         call_id: approval.call_id,
                         approved: false,
                         stop: true,
-                    }];
+                    });
                 }
                 KeyCode::Esc => {
-                    self.deferred.insert(approval.call_id);
-                    return Vec::new();
+                    return self.intent(Intent::Defer(approval.call_id));
                 }
                 _ => {}
             }
@@ -1064,11 +1107,7 @@ impl App {
                 return Vec::new();
             }
             KeyCode::Char('f') if ctrl => {
-                self.modal = Some(Modal::Search {
-                    query: TextInput::default(),
-                    hits: Vec::new(),
-                    selected: 0,
-                });
+                self.open_search();
                 return Vec::new();
             }
             KeyCode::Char('t') if ctrl => {
@@ -1151,9 +1190,24 @@ impl App {
     }
 
     pub fn open_new_session(&mut self) {
+        self.open_new_session_in(None);
+    }
+
+    /// The last search is still there.
+    fn open_search(&mut self) {
+        self.modal = Some(Modal::Search {
+            query: TextInput::new(&self.ctl.search.query),
+            selected: 0,
+        });
+    }
+
+    fn open_new_session_in(&mut self, folder: Option<&Path>) {
         self.modal = Some(Modal::NewSession {
             profile: TextInput::new(&self.defaults.0),
-            workspace: TextInput::new(&self.defaults.1),
+            workspace: match folder {
+                Some(f) => TextInput::new(&f.to_string_lossy()),
+                None => TextInput::new(&self.defaults.1),
+            },
             field: 0,
         });
     }
@@ -1199,11 +1253,8 @@ impl App {
                                 self.status = format!("no queued message {n} (/queue lists them)");
                                 return Vec::new();
                             };
-                            return vec![Action::Unqueue {
-                                session,
-                                id: id.clone(),
-                                send,
-                            }];
+                            let id = id.clone();
+                            return self.intent(Intent::Unqueue { session, id, send });
                         }
                         Slash::Tasks => {
                             self.tab = Tab::Panels;
@@ -1211,12 +1262,10 @@ impl App {
                             return Vec::new();
                         }
                         Slash::Main => {
-                            self.status = "opening the main session…".into();
-                            return vec![Action::OpenMain];
+                            return self.intent(Intent::OpenMain { profile: None });
                         }
                         Slash::MainNew => {
-                            self.status = "starting a fresh main session…".into();
-                            return vec![Action::NewMain];
+                            return self.intent(Intent::NewMain { profile: None });
                         }
                         Slash::Settings => {
                             self.status = "reading settings…".into();
@@ -1225,16 +1274,15 @@ impl App {
                         Slash::Codemax(on) => return self.intent(Intent::Codemax(on)),
                         Slash::CodeMode(on) => return self.intent(Intent::CodeMode(on)),
                         Slash::Archive => {
-                            self.status = "archiving…".into();
-                            return vec![Action::Archive(session)];
+                            return self.intent(Intent::Archive(session));
                         }
                         Slash::Archived(query) => {
                             self.status = "reading the archive…".into();
-                            return vec![Action::ListArchived(query)];
+                            return self.intent(Intent::ListArchive(query));
                         }
                         Slash::Unarchive(which) => {
                             return match self.archived_id(&which) {
-                                Some(id) => vec![Action::Unarchive(id)],
+                                Some(id) => self.intent(Intent::Restore(id)),
                                 None => {
                                     self.status = format!(
                                         "no archived session {which} (/archived lists them)"
@@ -1327,37 +1375,145 @@ impl App {
         }
     }
 
+    /// The session list as it is drawn, and which row is chosen. A session
+    /// folded away or gone gives its place to the one on screen.
+    pub fn rows(&self) -> (Vec<Row>, usize) {
+        let rows = sessions::rows(
+            &self.ctl.sessions,
+            &self.ctl.workspaces,
+            Folds {
+                open_sessions: &self.open_sessions,
+                collapsed: &self.collapsed,
+            },
+        );
+        let at = |key: &RowKey| rows.iter().position(|r| r.key() == *key);
+        let current = || at(&RowKey::Session(self.current.clone()?));
+        let row = at(&self.row).or_else(current).unwrap_or(0);
+        (rows, row)
+    }
+
     fn sessions_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        let n = self.sessions.len();
+        let (rows, at) = self.rows();
+        let Some(row) = rows.get(at) else {
+            return Vec::new();
+        };
         match key.code {
-            KeyCode::Down | KeyCode::Char('j') if n > 0 => {
-                self.session_sel = (self.session_sel + 1).min(n - 1);
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.row = rows[(at + 1).min(rows.len() - 1)].key();
             }
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.session_sel = self.session_sel.saturating_sub(1)
-            }
-            KeyCode::Enter => {
-                if let Some(s) = self.sessions.get(self.session_sel) {
-                    let id = s.session_id.clone();
+            KeyCode::Up | KeyCode::Char('k') => self.row = rows[at.saturating_sub(1)].key(),
+            KeyCode::Enter => match row {
+                Row::Main(_) => {
                     self.focus = Focus::Composer;
-                    return self.open(&id);
+                    return self.intent(Intent::OpenMain { profile: None });
                 }
-            }
-            KeyCode::Char('n') => self.open_new_session(),
-            KeyCode::Char('x') => {
-                if let Some(s) = self.sessions.get(self.session_sel) {
-                    return vec![Action::Close(s.session_id.clone())];
+                Row::Workspace { .. } => self.fold(row),
+                Row::Session { info, .. } => {
+                    self.focus = Focus::Composer;
+                    return self.open(&info.session_id.clone());
                 }
+            },
+            KeyCode::Char(' ') => self.fold(row),
+            KeyCode::Char('n') => {
+                let folder = match row {
+                    Row::Main(_) => None,
+                    Row::Workspace { workspace, .. } => workspace.as_ref().map(|w| w.path.clone()),
+                    Row::Session { info, .. } => info.workspace.clone(),
+                };
+                self.open_new_session_in(folder.as_deref());
             }
-            KeyCode::Char('/') => {
-                self.modal = Some(Modal::Search {
-                    query: TextInput::default(),
-                    hits: Vec::new(),
-                    selected: 0,
+            KeyCode::Char('w') => {
+                self.modal = Some(Modal::AddWorkspace {
+                    folder: TextInput::default(),
+                    name: TextInput::default(),
+                    field: 0,
                 })
             }
+            KeyCode::Char('r') => {
+                let name = match row {
+                    Row::Session { info, .. } => info.title.clone().unwrap_or_default(),
+                    Row::Workspace {
+                        workspace: Some(w), ..
+                    } => w.name.clone(),
+                    _ => return self.not_for(row),
+                };
+                self.modal = Some(Modal::Rename {
+                    row: row.key(),
+                    input: TextInput::new(&name),
+                });
+            }
+            KeyCode::Char('d') => {
+                let (question, intent) = match row {
+                    Row::Session {
+                        info, subagents, ..
+                    } => {
+                        let title = self.title_of(&info.session_id);
+                        let with = match subagents {
+                            0 => String::new(),
+                            1 => " and its subagent".into(),
+                            n => format!(" and its {n} subagents"),
+                        };
+                        (
+                            format!("Delete \"{title}\"{with}? This can't be undone."),
+                            Intent::Delete(info.session_id.clone()),
+                        )
+                    }
+                    Row::Workspace {
+                        workspace: Some(w), ..
+                    } => (
+                        format!("Remove the workspace {}? Its sessions stay.", w.name),
+                        Intent::RemoveWorkspace(w.path.clone()),
+                    ),
+                    _ => return self.not_for(row),
+                };
+                self.modal = Some(Modal::Confirm { question, intent });
+            }
+            KeyCode::Char('a') => match row {
+                Row::Session { info, .. } => {
+                    return self.intent(Intent::Archive(info.session_id.clone()));
+                }
+                _ => return self.not_for(row),
+            },
+            KeyCode::Char('x') => match row {
+                Row::Session { info, .. } | Row::Main(Some(info)) => {
+                    return self.intent(Intent::Stop(info.session_id.clone()));
+                }
+                _ => return self.not_for(row),
+            },
+            KeyCode::Char('/') => self.open_search(),
             _ => {}
         }
+        Vec::new()
+    }
+
+    /// Folds or unfolds a workspace, or a session's subagents.
+    fn fold(&mut self, row: &Row) {
+        match row {
+            Row::Main(_) => {}
+            Row::Workspace { workspace, .. } => {
+                let key = workspace.as_ref().map(|w| w.path.clone());
+                let key = key.unwrap_or_default();
+                if !self.collapsed.remove(&key) {
+                    self.collapsed.insert(key);
+                }
+            }
+            Row::Session { info, .. } => {
+                if !self.open_sessions.remove(&info.session_id) {
+                    self.open_sessions.insert(info.session_id.clone());
+                }
+            }
+        }
+    }
+
+    fn not_for(&mut self, row: &Row) -> Vec<Action> {
+        self.status = match row {
+            Row::Main(_) => "not for Main: /main new starts a fresh one",
+            Row::Workspace {
+                workspace: None, ..
+            } => "Other is not a workspace: it holds sessions in no listed folder",
+            _ => "only for a session",
+        }
+        .into();
         Vec::new()
     }
 
@@ -1367,7 +1523,8 @@ impl App {
         match crate::rex::PaneSpec::parse(what) {
             Ok(spec) => {
                 let cwd = self.current.as_deref().and_then(|id| {
-                    self.sessions
+                    self.ctl
+                        .sessions
                         .iter()
                         .find(|s| s.session_id == id)
                         .and_then(|s| s.workspace.as_ref())
@@ -1452,7 +1609,7 @@ impl App {
 
     /// Makes `id` the current session (resetting per-session view state).
     pub fn switch_to(&mut self, id: &str) {
-        self.unread.remove(id);
+        self.ctl.unread.remove(id);
         if self.current.as_deref() != Some(id) {
             self.current = Some(id.to_owned());
             self.pick = 0;
@@ -1461,9 +1618,10 @@ impl App {
             self.plugin_sel = 0;
             self.log_sel = 0;
         }
-        if let Some(i) = self.sessions.iter().position(|s| s.session_id == id) {
-            self.session_sel = i;
-        }
+        self.row = match self.ctl.main_id() {
+            Some(main) if main == id => RowKey::Main,
+            _ => RowKey::Session(id.to_owned()),
+        };
     }
 
     fn transcript_key(&mut self, key: KeyEvent) -> Vec<Action> {
@@ -1887,32 +2045,77 @@ impl App {
                     input.handle(key, false);
                 }
             },
-            Modal::Search {
-                query,
-                hits,
-                selected,
-            } => match key.code {
-                KeyCode::Enter => {
-                    // A typed query runs; Enter again on a hit jumps to it.
-                    if let Some(hit) = hits.get(*selected).filter(|_| query.is_empty()) {
-                        let id = hit.session_id.clone();
-                        self.modal = None;
-                        return self.open(&id);
-                    }
-                    let q = query.take();
-                    return vec![Action::Search(q)];
+            Modal::Confirm { intent, .. } => {
+                let intent = intent.clone();
+                self.modal = None;
+                if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    return self.intent(intent);
                 }
-                KeyCode::Down if !hits.is_empty() => {
-                    *selected = (*selected + 1).min(hits.len() - 1)
+                self.status = "cancelled".into();
+            }
+            Modal::Rename { row, input } => match key.code {
+                KeyCode::Enter => {
+                    let title = input.take();
+                    let intent = match row.clone() {
+                        RowKey::Session(session) => Intent::Rename { session, title },
+                        RowKey::Workspace(Some(path)) => {
+                            Intent::RenameWorkspace { path, name: title }
+                        }
+                        RowKey::Main | RowKey::Workspace(None) => return Vec::new(),
+                    };
+                    self.modal = None;
+                    return self.intent(intent);
+                }
+                _ => {
+                    input.handle(key, false);
+                }
+            },
+            Modal::AddWorkspace {
+                folder,
+                name,
+                field,
+            } => match key.code {
+                KeyCode::Tab | KeyCode::Down | KeyCode::Up | KeyCode::BackTab => {
+                    *field = 1 - *field
+                }
+                KeyCode::Enter => {
+                    let path = PathBuf::from(crate::shellexpand(folder.text().trim()));
+                    if !path.is_dir() {
+                        self.status = format!("not a folder: {}", path.display());
+                        return Vec::new();
+                    }
+                    let path = std::path::absolute(&path).unwrap_or(path);
+                    let name = Some(name.text().trim().to_owned()).filter(|n| !n.is_empty());
+                    self.modal = None;
+                    return self.intent(Intent::AddWorkspace { path, name });
+                }
+                _ => {
+                    let input = if *field == 0 { folder } else { name };
+                    input.handle(key, false);
+                }
+            },
+            Modal::Search { query, selected } => match key.code {
+                // Searches for what is typed, or opens the chosen row once
+                // that was searched for.
+                KeyCode::Enter => {
+                    let typed = query.text().trim().to_owned();
+                    let found = &self.ctl.search.found;
+                    if typed == self.ctl.search.query
+                        && let Some(f) = found.get(*selected)
+                    {
+                        let id = f.session.clone();
+                        self.modal = None;
+                        self.focus = Focus::Composer;
+                        return self.intent(Intent::Show(id));
+                    }
+                    *selected = 0;
+                    return self.intent(Intent::Search(typed));
+                }
+                KeyCode::Down => {
+                    let last = self.ctl.search.found.len().saturating_sub(1);
+                    *selected = (*selected + 1).min(last)
                 }
                 KeyCode::Up => *selected = selected.saturating_sub(1),
-                KeyCode::Right if query.is_empty() => {
-                    if let Some(hit) = hits.get(*selected) {
-                        let id = hit.session_id.clone();
-                        self.modal = None;
-                        return self.open(&id);
-                    }
-                }
                 _ => {
                     query.handle(key, false);
                 }
@@ -1977,7 +2180,20 @@ impl App {
                     workspace.insert_str(text)
                 }
             }
+            Some(Modal::AddWorkspace {
+                folder,
+                name,
+                field,
+            }) => {
+                if *field == 0 {
+                    folder.insert_str(text)
+                } else {
+                    name.insert_str(text)
+                }
+            }
             Some(Modal::Search { query, .. }) => query.insert_str(text),
+            Some(Modal::Rename { input, .. }) => input.insert_str(text),
+            Some(Modal::Confirm { .. }) => {}
             Some(Modal::LoadPlugin { input } | Modal::LogFilter { input }) => {
                 input.insert_str(text)
             }
@@ -2002,8 +2218,6 @@ fn parse_load(text: &str) -> Option<(String, proto::PluginSource)> {
 
 pub use pdh_client::sessions::short;
 
-pub use pdh_client::sessions::{depth, nest};
-
 /// `/settings` in one line: each CLI's login, keys saved, plugins off. Full
 /// editing is the GUI's Settings page (Cmd-,).
 /// The codemax stage in the status line (ADR 0029 decision 8).
@@ -2021,13 +2235,18 @@ impl App {
     /// `/unarchive <which>`: the n-th (from 1) of the last `/archived`, or
     /// a session id (a prefix of one listed is enough).
     pub fn archived_id(&self, which: &str) -> Option<String> {
+        if which.is_empty() {
+            return self.ctl.archive.reading.clone();
+        }
         if let Ok(n) = which.parse::<usize>() {
             return n
                 .checked_sub(1)
-                .and_then(|i| self.archived.get(i))
+                .and_then(|i| self.ctl.archive.list.get(i))
                 .map(|a| a.info.session_id.clone());
         }
-        self.archived
+        self.ctl
+            .archive
+            .list
             .iter()
             .map(|a| &a.info.session_id)
             .find(|id| id.starts_with(which))

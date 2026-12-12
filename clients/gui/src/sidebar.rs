@@ -7,26 +7,17 @@
 use chrono::Utc;
 use gpui::{Context, Focusable, Hsla, SharedString, div, prelude::*, px, relative};
 use pdh_client::agents::{AgentRow, State};
-use pdh_client::app::Request;
-use pdh_client::pdh_protocol::SessionInfo;
-use pdh_client::sessions::{self, Activity};
+use pdh_client::app::Intent;
+use pdh_client::sessions::{self, Activity, Folds, Row};
 
-use crate::bridge::Cmd;
 use crate::input::{InputEvent, TextInput};
 use crate::theme;
 use crate::window::Root;
 
 impl Root {
     pub(crate) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let main_id = self.main_id();
-        let listed: Vec<SessionInfo> = self
-            .sessions
-            .iter()
-            .filter(|s| Some(s.session_id.as_str()) != main_id.as_deref())
-            .filter(|s| !sessions::folded_away(&self.sessions, s, &self.ui.open_sessions))
-            .cloned()
-            .collect();
-        let agents = pdh_client::agents::agents(&self.sessions, &self.ctl.transcripts, Utc::now());
+        let agents =
+            pdh_client::agents::agents(&self.ctl.sessions, &self.ctl.transcripts, Utc::now());
         let working = agents
             .iter()
             .filter(|a| matches!(a.state, State::Working | State::Waiting))
@@ -44,8 +35,15 @@ impl Root {
             .overflow_y_scroll()
             .flex_1()
             .min_h_0();
-        let groups = sessions::by_workspace(&listed, &self.workspaces);
-        if groups.is_empty() {
+        let rows = sessions::rows(
+            &self.ctl.sessions,
+            &self.ctl.workspaces,
+            Folds {
+                open_sessions: &self.ui.open_sessions,
+                collapsed: &self.ui.collapsed_workspaces,
+            },
+        );
+        if rows.len() == 1 {
             sessions_box = sessions_box.child(
                 div()
                     .px_2()
@@ -57,25 +55,42 @@ impl Root {
                     ),
             );
         }
-        for (i, (w, rows)) in groups.into_iter().enumerate() {
-            let key = w.as_ref().map(|w| w.path.clone()).unwrap_or_default();
-            let folded = self.ui.collapsed_workspaces.contains(&key);
-            sessions_box = sessions_box.child(self.workspace_header(i, w, rows.len(), folded, cx));
-            if folded {
-                continue;
-            }
-            if rows.is_empty() {
-                sessions_box = sessions_box.child(
-                    div()
-                        .px_2()
-                        .pb_1()
-                        .text_xs()
-                        .text_color(theme::dim())
-                        .child("No sessions yet. + starts one."),
-                );
-            }
-            for s in &rows {
-                sessions_box = sessions_box.child(self.row(s, cx));
+        for (i, row) in rows.into_iter().enumerate() {
+            match row {
+                // Above both sections.
+                Row::Main(_) => {}
+                Row::Workspace {
+                    workspace,
+                    rows,
+                    folded,
+                } => {
+                    // Main is row 0, so the first heading is 0.
+                    sessions_box = sessions_box.child(self.workspace_header(
+                        i - 1,
+                        workspace,
+                        rows,
+                        folded,
+                        cx,
+                    ));
+                    if rows == 0 && !folded {
+                        sessions_box = sessions_box.child(
+                            div()
+                                .px_2()
+                                .pb_1()
+                                .text_xs()
+                                .text_color(theme::dim())
+                                .child("No sessions yet. + starts one."),
+                        );
+                    }
+                }
+                Row::Session {
+                    info,
+                    depth,
+                    subagents,
+                    open,
+                } => {
+                    sessions_box = sessions_box.child(self.row(&info, depth, (subagents, open), cx))
+                }
             }
         }
         let mut agents_box = div()
@@ -166,6 +181,17 @@ impl Root {
                 ),
             )
             .child(
+                small("open-search", "⌕".into(), self.search.is_some(), false)
+                    .tooltip(|_, cx| {
+                        cx.new(|_| crate::dialog::Tip {
+                            text: "Search sessions (Cmd-F)".into(),
+                            detail: None,
+                        })
+                        .into()
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx))),
+            )
+            .child(
                 small(
                     "open-automations",
                     "⏱ Automations".into(),
@@ -189,24 +215,14 @@ impl Root {
 
     /// The main session's id, once the session list has it.
     pub(crate) fn main_id(&self) -> Option<String> {
-        self.sessions
-            .iter()
-            .find(|s| s.role.as_deref() == Some("main"))
-            .map(|s| s.session_id.clone())
+        self.ctl.main_id().map(str::to_owned)
     }
 
-    /// Opens the main session, asking the daemon for it (created on first
-    /// use) unless the list already has it.
+    /// Opens the main session, started on first use.
     pub(crate) fn open_main(&mut self, cx: &mut Context<Self>) {
-        match self.main_id() {
-            Some(id) => self.switch_to(&id, cx),
-            None => {
-                let profile = self.main_profile();
-                self.status = "starting the main session…".into();
-                self.send(Cmd::OpenMain { profile });
-                cx.notify();
-            }
-        }
+        let profile = self.main_profile();
+        self.intent(Intent::OpenMain { profile }, cx);
+        cx.notify();
     }
 
     /// The `main` profile's path, if the window knows it.
@@ -217,7 +233,7 @@ impl Root {
             .map(|p| p.path.clone())
     }
 
-    /// ↻ on ◆ Main asks first; "Start fresh" sends [`Cmd::NewMain`].
+    /// ↻ on ◆ Main asks first; "Start fresh" is [`Intent::NewMain`].
     pub(crate) fn new_main_clicked(&mut self, cx: &mut Context<Self>) {
         self.confirm_new_main = true;
         cx.notify();
@@ -227,10 +243,8 @@ impl Root {
     pub(crate) fn new_main_answered(&mut self, start: bool, cx: &mut Context<Self>) {
         self.confirm_new_main = false;
         if start {
-            self.status = "starting a fresh main session…".into();
-            self.send(Cmd::NewMain {
-                profile: self.main_profile(),
-            });
+            let profile = self.main_profile();
+            self.intent(Intent::NewMain { profile }, cx);
         }
         cx.notify();
     }
@@ -242,19 +256,22 @@ impl Root {
         let current = id.is_some() && self.current == id;
         let (mark, color) = match id.as_deref() {
             Some(id) => mark_of(sessions::activity(
-                &self.sessions,
+                &self.ctl.sessions,
                 &self.ctl.transcripts,
                 id,
             )),
             None => ("◆", theme::accent()),
         };
         let doing = id.as_deref().and_then(|id| {
-            self.sessions
+            self.ctl
+                .sessions
                 .iter()
                 .find(|s| s.session_id == id)
                 .and_then(|s| s.doing.clone())
         });
-        let unread = id.as_deref().and_then(|id| self.unread.get(id).copied());
+        let unread = id
+            .as_deref()
+            .and_then(|id| self.ctl.unread.get(id).copied());
         let exists = id.is_some();
         let confirming = exists && self.confirm_new_main;
         let card = div()
@@ -560,10 +577,7 @@ impl Root {
         if self.confirm_remove_ws.as_deref() == Some(path) {
             self.confirm_remove_ws = None;
             self.hovered_ws = None;
-            self.workspaces.retain(|w| w.path != path);
-            self.send(Cmd::RemoveWorkspace {
-                path: path.to_owned(),
-            });
+            self.intent(Intent::RemoveWorkspace(path.to_owned()), cx);
         } else {
             self.confirm_remove_ws = Some(path.to_owned());
         }
@@ -577,6 +591,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let name = self
+            .ctl
             .workspaces
             .iter()
             .find(|w| w.path == path)
@@ -594,12 +609,8 @@ impl Root {
             move |this, input, e: &InputEvent, window, cx| {
                 if let InputEvent::Submit = e {
                     let name = input.read(cx).text().trim().to_owned();
-                    if !name.is_empty() {
-                        this.send(Cmd::RenameWorkspace {
-                            path: target.clone(),
-                            name,
-                        });
-                    }
+                    let path = target.clone();
+                    this.intent(Intent::RenameWorkspace { path, name }, cx);
                     this.renaming_ws = None;
                     this.focus_composer(window, cx);
                     cx.notify();
@@ -673,11 +684,12 @@ impl Root {
     fn row(
         &self,
         s: &pdh_client::pdh_protocol::SessionInfo,
+        depth: usize,
+        subagents: (usize, bool),
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = s.session_id.clone();
-        let depth = sessions::depth(&self.sessions, s);
-        let activity = sessions::activity(&self.sessions, &self.ctl.transcripts, &id);
+        let activity = sessions::activity(&self.ctl.sessions, &self.ctl.transcripts, &id);
         let (mark, color) = mark_of(activity);
         let current = self.current.as_deref() == Some(id.as_str());
         let hovered = self.hovered_row.as_deref() == Some(id.as_str());
@@ -690,7 +702,7 @@ impl Root {
         .flatten()
         .collect::<Vec<_>>()
         .join(" · ");
-        let unread = self.unread.get(&id).copied();
+        let unread = self.ctl.unread.get(&id).copied();
         let renaming = self
             .renaming
             .as_ref()
@@ -726,7 +738,7 @@ impl Root {
                 cx.notify();
             }))
             .on_click(cx.listener(move |this, _, _, cx| this.switch_to(&click_id, cx)))
-            .children(self.fold_toggle(&id, cx))
+            .children(self.fold_toggle(&id, subagents, cx))
             .child(div().pt(px(1.)).text_color(color).child(mark))
             .child(
                 div()
@@ -788,7 +800,7 @@ impl Root {
                         .child("⊟")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.archive_session(&archive_id, cx);
+                            this.intent(Intent::Archive(archive_id.clone()), cx);
                         })),
                 )
                 .child(
@@ -809,12 +821,15 @@ impl Root {
     }
 
     /// ▸ 3 / ▾ 3 on a session with subagents: shows or hides them.
-    fn fold_toggle(&self, id: &str, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let n = sessions::descendants(&self.sessions, id);
+    fn fold_toggle(
+        &self,
+        id: &str,
+        (n, open): (usize, bool),
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
         if n == 0 {
             return None;
         }
-        let open = self.ui.open_sessions.contains(id);
         let key = id.to_owned();
         Some(
             div()
@@ -845,51 +860,53 @@ impl Root {
     pub(crate) fn delete_clicked(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.confirm_delete.as_deref() == Some(id) {
             self.confirm_delete = None;
-            self.delete_session(id, cx);
+            self.intent(Intent::Delete(id.to_owned()), cx);
         } else {
             self.confirm_delete = Some(id.to_owned());
             cx.notify();
         }
     }
 
-    /// Deletes a session on the daemon and drops it (and its subagents)
-    /// from the list right away, without waiting for the refresh.
-    pub(crate) fn delete_session(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.send(Cmd::Delete(id.to_owned()));
-        let removed = remove_with_subagents(&mut self.sessions, id);
-        for gone in &removed {
-            self.unread.remove(gone);
-            self.ctl.forget(gone);
-            self.drafts.remove(gone);
-            if self.ui.last_session.as_deref() == Some(gone.as_str()) {
-                self.ui.last_session = None;
+    /// Sessions that were archived or deleted: what the window kept of them
+    /// goes, and the next one opens if one of them was on screen.
+    pub(crate) fn gone(
+        &mut self,
+        gone: &[String],
+        next: Option<String>,
+        deleted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(left) = self.current.take_if(|c| gone.contains(c)) {
+            // Live boxes belong to the session that went.
+            self.live_scroll.borrow_mut().clear();
+            let text = self.composer.read(cx).text().to_owned();
+            if !text.is_empty() {
+                self.drafts.insert(left, text);
+            }
+            let draft = next.as_ref().and_then(|n| self.drafts.remove(n));
+            self.composer
+                .update(cx, |c, cx| c.set_text(&draft.unwrap_or_default(), cx));
+            if let Some(next) = next {
+                self.switch_to(&next, cx);
             }
         }
-        if self.hovered_row.as_deref() == Some(id) {
+        if self.hovered_row.as_ref().is_some_and(|h| gone.contains(h)) {
             self.hovered_row = None;
         }
-        let was_current = self.current.as_ref().is_some_and(|c| removed.contains(c));
-        if was_current {
-            // Live boxes belong to the deleted session.
-            self.live_scroll.borrow_mut().clear();
-            self.current = None;
-            let next = self
-                .sessions
-                .iter()
-                .find(|s| s.parent.is_none())
-                .map(|s| s.session_id.clone());
-            match next {
-                Some(next) => self.switch_to(&next, cx),
-                None => self.composer.update(cx, |c, cx| c.set_text("", cx)),
+        if deleted {
+            for session in gone {
+                self.drafts.remove(session);
+                if self.ui.last_session.as_ref() == Some(session) {
+                    self.ui.last_session = None;
+                }
             }
+            self.save_ui();
         }
-        self.save_ui();
-        self.status = "session deleted".into();
         cx.notify();
     }
 
     fn start_rename(&mut self, id: &str, window: &mut gpui::Window, cx: &mut Context<Self>) {
-        let title = sessions::title_of(&self.sessions, id);
+        let title = sessions::title_of(&self.ctl.sessions, id);
         let input = cx.new(|cx| {
             let mut i = TextInput::new("Title", false, cx);
             i.set_text(&title, cx);
@@ -902,10 +919,8 @@ impl Root {
             move |this, input, e: &InputEvent, window, cx| {
                 if let InputEvent::Submit = e {
                     let title = input.read(cx).text().trim().to_owned();
-                    this.send(Cmd::Daemon(Request::Rename {
-                        session: session.clone(),
-                        title,
-                    }));
+                    let session = session.clone();
+                    this.intent(Intent::Rename { session, title }, cx);
                     this.renaming = None;
                     this.focus_composer(window, cx);
                     cx.notify();
@@ -916,18 +931,6 @@ impl Root {
         self.renaming = Some((id.to_owned(), input, sub));
         cx.notify();
     }
-}
-
-/// Removes `id` and its subagent sessions (any depth) from `list`; the ids
-/// removed, `id` first if it was there.
-pub(crate) fn remove_with_subagents(list: &mut Vec<SessionInfo>, id: &str) -> Vec<String> {
-    let doomed: Vec<String> = list
-        .iter()
-        .filter(|s| s.session_id == id || sessions::descends_from(list, &s.session_id, id))
-        .map(|s| s.session_id.clone())
-        .collect();
-    list.retain(|s| !doomed.contains(&s.session_id));
-    doomed
 }
 
 /// "3m", "2h", "5d" since an RFC 3339 time.
@@ -957,47 +960,7 @@ fn mark_of(activity: Activity) -> (&'static str, Hsla) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ago, remove_with_subagents};
-    use pdh_client::pdh_protocol::{SessionInfo, SessionState};
-
-    fn info(id: &str, parent: Option<&str>) -> SessionInfo {
-        SessionInfo {
-            session_id: id.into(),
-            title: None,
-            profile: None,
-            workspace: None,
-            state: SessionState::Stopped,
-            head: None,
-            updated: None,
-            turns: 0,
-            forked_from: None,
-            parent: parent.map(str::to_owned),
-            doing: None,
-            ended: None,
-            outcome: None,
-            role: None,
-            delegated_by: None,
-        }
-    }
-
-    #[test]
-    fn deleting_a_session_drops_its_subagents_too() {
-        let mut list = vec![
-            info("a", None),
-            info("a1", Some("a")),
-            info("a11", Some("a1")),
-            info("b", None),
-            info("b1", Some("b")),
-        ];
-        let removed = remove_with_subagents(&mut list, "a");
-        assert_eq!(removed, ["a", "a1", "a11"]);
-        let left: Vec<_> = list.iter().map(|s| s.session_id.as_str()).collect();
-        assert_eq!(left, ["b", "b1"]);
-        // A subagent alone leaves its parent; an unknown id changes nothing.
-        assert_eq!(remove_with_subagents(&mut list, "b1"), ["b1"]);
-        assert!(remove_with_subagents(&mut list, "zz").is_empty());
-        assert_eq!(list.len(), 1);
-    }
+    use super::ago;
 
     #[test]
     fn ages_are_short() {

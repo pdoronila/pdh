@@ -575,8 +575,9 @@ async fn run(
                         app.status = format!("connected to daemon {version}");
                         // What was open on the old connection is not on this
                         // one: the list that follows opens it again.
-                        app.answered(Update::Connected);
+                        let actions = app.answered(Update::Connected);
                         c.number = app.ctl.conn();
+                        dispatch(&c, actions, &result_tx);
                         conn = Some(c);
                         // A pane in a group follows its session (ADR 0044).
                         if let (Some(group), Some(c)) = (app.group.clone(), conn.as_ref()) {
@@ -611,7 +612,7 @@ async fn run(
                         connecting = false;
                     }
                     Some(outcome) => {
-                        for action in handle_outcome(app, &mut conn, outcome, &result_tx).await {
+                        for action in handle_outcome(app, outcome) {
                             perform(app, &mut conn, action, &result_tx).await;
                         }
                     }
@@ -707,7 +708,6 @@ enum Outcome {
     ConnectFailed(String),
     Status(String),
     Plugins(String, Vec<proto::PluginInfo>),
-    Hits(Vec<proto::SearchHit>),
     /// An answer `pdh_client::app` decides on (ADR 0045).
     App(Update),
 }
@@ -716,55 +716,23 @@ enum Outcome {
 /// attached (backfilling from what this TUI has already seen).
 async fn refresh(conn: &mut Option<Conn>, app: &mut App, tx: &Results) {
     let Some(c) = conn.as_mut() else { return };
-    match c.client.call(proto::SessionList {}).await {
-        Ok(list) => app.sessions = app::nest(list),
+    let actions = match c.client.call(proto::SessionList {}).await {
+        Ok(list) => app.answered(Update::Sessions(list)),
         Err(_) => {
             *conn = None;
             app.answered(Update::Disconnected);
             return;
         }
-    }
+    };
+    dispatch(c, actions, tx);
     // The daemon and Settings panes show no session: they read their own.
     match app.pane {
-        Some(Pane::Daemon) => {
-            spawn_daemon_info(c.client.clone(), tx.clone());
-            return;
-        }
-        Some(Pane::Settings) => {
-            if app.settings_page.is_none() {
-                spawn_settings(c.client.clone(), tx.clone());
-            }
-            return;
+        Some(Pane::Daemon) => spawn_daemon_info(c.client.clone(), tx.clone()),
+        Some(Pane::Settings) if app.settings_page.is_none() => {
+            spawn_settings(c.client.clone(), tx.clone());
         }
         _ => {}
     }
-    // A pane keeps to its session: `--session`, the global host, or the
-    // first live one once it has none.
-    if let Some(pinned) = app.pinned()
-        && app.current.as_deref() != Some(pinned.as_str())
-    {
-        app.switch_to(&pinned);
-    } else if app.pin.is_some() && app.pinned().is_none() {
-        app.status = format!(
-            "no session {} (or more than one)",
-            app.pin.as_deref().unwrap_or_default()
-        );
-    }
-    if app.current.is_none()
-        && !app.pane_global()
-        && app.pin.is_none()
-        && let Some(first) = app
-            .sessions
-            .iter()
-            .find(|s| s.state != proto::SessionState::Stopped)
-    {
-        let id = first.session_id.clone();
-        app.switch_to(&id);
-    }
-    // The session on screen first, then every live one (for notifications);
-    // a pane only its own.
-    let actions = app.open_live();
-    dispatch(c, actions, tx);
 }
 
 /// Carries out what opening a session asks for, off the main loop.
@@ -811,56 +779,6 @@ async fn perform(
     let client = c.client.clone();
     let tx = results.clone();
     match action {
-        Action::Archive(id) => match client.call(proto::SessionArchive { session_id: id }).await {
-            Ok(change) => {
-                app.status = format!(
-                    "archived {} session(s) (/archived lists them)",
-                    change.sessions.len()
-                );
-                for gone in &change.sessions {
-                    app.ctl.detached(gone);
-                }
-                if let Ok(list) = client.call(proto::SessionList {}).await {
-                    app.sessions = app::nest(list);
-                }
-                if app
-                    .current
-                    .as_ref()
-                    .is_some_and(|cur| change.sessions.contains(cur))
-                {
-                    app.current = None;
-                }
-            }
-            Err(e) => app.status = format!("not archived: {e}"),
-        },
-        Action::ListArchived(query) => match client
-            .call(proto::SessionArchivedList {
-                query: Some(query).filter(|q| !q.is_empty()),
-                limit: None,
-            })
-            .await
-        {
-            Ok(list) => {
-                app.status = crate::app::archived_summary(&list);
-                app.archived = list;
-            }
-            Err(e) => app.status = format!("archive: {e}"),
-        },
-        Action::Unarchive(id) => match client
-            .call(proto::SessionUnarchive {
-                session_id: id.clone(),
-            })
-            .await
-        {
-            Ok(_) => {
-                app.archived.retain(|a| a.info.session_id != id);
-                if let Ok(list) = client.call(proto::SessionList {}).await {
-                    app.sessions = app::nest(list);
-                }
-                app.status = format!("restored {}", pdh_client::sessions::short(&id));
-            }
-            Err(e) => app.status = format!("not restored: {e}"),
-        },
         Action::ShowSettings => {
             let summary = match client.call(proto::SettingsGet {}).await {
                 Ok(page) => crate::app::settings_summary(&page),
@@ -881,34 +799,6 @@ async fn perform(
                 Err(_) => app.status = summary,
             }
         }
-        Action::OpenMain => match client.call(proto::SessionMain { profile: None }).await {
-            Ok(main) => {
-                let id = main.session_id;
-                let actions = app.open(&id);
-                dispatch(c, actions, &tx);
-                app.status = "main session".into();
-            }
-            Err(e) => app.status = format!("the main session could not start: {e}"),
-        },
-        Action::NewMain => match client.call(proto::SessionMainNew { profile: None }).await {
-            Ok(rotated) => {
-                let id = rotated.session_id;
-                // The archived one leaves the list, the new one joins it.
-                if let Ok(list) = client.call(proto::SessionList {}).await {
-                    app.sessions = app::nest(list);
-                }
-                let actions = app.open(&id);
-                dispatch(c, actions, &tx);
-                app.status = match rotated.previous {
-                    Some(old) => format!(
-                        "fresh main session; {} is archived",
-                        pdh_client::sessions::short(&old)
-                    ),
-                    None => "main session".into(),
-                };
-            }
-            Err(e) => app.status = format!("no fresh main session: {e}"),
-        },
         // Awaited, not spawned: what follows must reach the daemon after it.
         Action::Daemon(request) if request.in_order() => {
             for update in request.run(&client, c.number).await {
@@ -965,40 +855,6 @@ async fn perform(
                     }
                     Err(e) => format!("model.list failed: {e}"),
                 }));
-            });
-        }
-        Action::Unqueue { session, id, send } => {
-            tokio::spawn(async move {
-                let r = client
-                    .call(proto::TurnUnqueue {
-                        session_id: session,
-                        id,
-                        send,
-                    })
-                    .await;
-                if let Err(e) = r {
-                    let _ = tx.send(Outcome::Status(format!("unqueue failed: {e}")));
-                }
-            });
-        }
-        Action::Approve {
-            session,
-            call_id,
-            approved,
-            stop,
-        } => {
-            tokio::spawn(async move {
-                let r = client
-                    .call(proto::ApprovalRespond {
-                        session_id: session,
-                        call_id,
-                        approved,
-                        stop,
-                    })
-                    .await;
-                if let Err(e) = r {
-                    let _ = tx.send(Outcome::Status(format!("approval failed: {e}")));
-                }
             });
         }
         Action::RunCommand {
@@ -1125,29 +981,6 @@ async fn perform(
             });
             spawn_request(c, request, &tx);
         }
-        Action::Close(session) => {
-            app.ctl.detached(&session);
-            tokio::spawn(async move {
-                let r = client
-                    .call(proto::SessionClose {
-                        session_id: session,
-                    })
-                    .await;
-                let _ = tx.send(Outcome::Status(match r {
-                    Ok(_) => "session stopped".into(),
-                    Err(e) => format!("stop failed: {e}"),
-                }));
-            });
-        }
-        Action::Search(query) => {
-            tokio::spawn(async move {
-                let r = client.call(proto::SessionSearch { query, limit: 50 }).await;
-                let _ = tx.send(match r {
-                    Ok(hits) => Outcome::Hits(hits),
-                    Err(e) => Outcome::Status(format!("search failed: {e}")),
-                });
-            });
-        }
         Action::RefreshPlugins(session) => spawn_plugins(client, session, tx),
         Action::Reload { session, slot } => {
             tokio::spawn(async move {
@@ -1253,21 +1086,9 @@ fn spawn_plugins(
 
 /// Applies a background result; returns the actions it leads to (a
 /// command's result, or what to do in a fork a command made).
-async fn handle_outcome(
-    app: &mut App,
-    conn: &mut Option<Conn>,
-    outcome: Outcome,
-    tx: &Results,
-) -> Vec<Action> {
+fn handle_outcome(app: &mut App, outcome: Outcome) -> Vec<Action> {
     match outcome {
-        Outcome::App(update) => {
-            if matches!(update, Update::Created(_) | Update::Forked(_)) {
-                // In the list before it is shown.
-                refresh(conn, app, tx).await;
-                app.focus = app::Focus::Composer;
-            }
-            app.answered(update)
-        }
+        Outcome::App(update) => app.answered(update),
         other => {
             apply_outcome(app, other);
             Vec::new()
@@ -1279,8 +1100,10 @@ fn apply_outcome(app: &mut App, outcome: Outcome) {
     match outcome {
         Outcome::Status(s) => app.status = s,
         Outcome::Daemon(status, ms) => {
-            app.daemon_pane.status = Some(status);
-            app.daemon_pane.latency_ms = Some(ms);
+            app.daemon_pane.info = pdh_client::health::Daemon {
+                status: Some(status),
+                latency_ms: Some(ms),
+            };
         }
         Outcome::Settings(page) => {
             let rows = native::settings_rows(&page).len();
@@ -1300,15 +1123,6 @@ fn apply_outcome(app: &mut App, outcome: Outcome) {
                 });
                 app.plugins = list;
                 app.plugin_sel = app.plugin_sel.min(app.plugins.len().saturating_sub(1));
-            }
-        }
-        Outcome::Hits(hits) => {
-            if let Some(app::Modal::Search {
-                hits: h, selected, ..
-            }) = app.modal.as_mut()
-            {
-                *h = hits;
-                *selected = 0;
             }
         }
         // Handled where they arrive.

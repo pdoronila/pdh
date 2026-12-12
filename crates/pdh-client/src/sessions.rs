@@ -4,6 +4,7 @@
 //! native client behave the same.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 
 use pdh_protocol::{Event, SessionInfo, SessionState, WorkspaceInfo};
 
@@ -202,32 +203,116 @@ pub fn by_workspace(
     out
 }
 
-/// How many subagent sessions (any depth) `id` has.
-pub fn descendants(list: &[SessionInfo], id: &str) -> usize {
-    list.iter()
-        .filter(|s| descends_from(list, &s.session_id, id))
-        .count()
+/// The main session (ADR 0023).
+pub fn main_of(sessions: &[SessionInfo]) -> Option<&SessionInfo> {
+    sessions.iter().find(|s| s.role.as_deref() == Some("main"))
 }
 
-/// Whether `s` sits under a parent (at any depth) that is folded: only the
-/// sessions in `open` show their subagents.
-pub fn folded_away(
-    list: &[SessionInfo],
-    s: &SessionInfo,
-    open: &std::collections::BTreeSet<String>,
-) -> bool {
-    let mut parent = s.parent.clone();
-    for _ in 0..8 {
-        let Some(p) = parent else { return false };
-        let Some(x) = list.iter().find(|x| x.session_id == p) else {
-            return false;
-        };
-        if !open.contains(&p) {
-            return true;
+/// A row of the session list, as both clients show it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Row {
+    /// ◆ Main, on top; `None` until it was started once.
+    Main(Option<SessionInfo>),
+    /// A workspace's heading; `None` is Other (sessions in no workspace).
+    Workspace {
+        workspace: Option<WorkspaceInfo>,
+        /// The rows under it when it is open.
+        rows: usize,
+        folded: bool,
+    },
+    Session {
+        info: SessionInfo,
+        depth: usize,
+        /// Subagents (any depth) it can unfold, and whether it did.
+        subagents: usize,
+        open: bool,
+    },
+}
+
+/// What a [`Row`] is of, however the list moves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowKey {
+    Main,
+    /// The folder; `None` is Other.
+    Workspace(Option<PathBuf>),
+    Session(String),
+}
+
+impl Row {
+    pub fn key(&self) -> RowKey {
+        match self {
+            Row::Main(_) => RowKey::Main,
+            Row::Workspace { workspace, .. } => {
+                RowKey::Workspace(workspace.as_ref().map(|w| w.path.clone()))
+            }
+            Row::Session { info, .. } => RowKey::Session(info.session_id.clone()),
         }
-        parent = x.parent.clone();
     }
-    false
+}
+
+/// What is folded in the session list. Sessions hide their subagents until
+/// opened; workspaces show theirs until collapsed (Other is the empty path).
+#[derive(Debug, Clone, Copy)]
+pub struct Folds<'a> {
+    pub open_sessions: &'a BTreeSet<String>,
+    pub collapsed: &'a BTreeSet<PathBuf>,
+}
+
+/// The session list (ADR 0039): Main, then each workspace with its sessions
+/// and their unfolded subagents. `sessions` is [`nest`]ed.
+pub fn rows(sessions: &[SessionInfo], workspaces: &[WorkspaceInfo], folds: Folds<'_>) -> Vec<Row> {
+    let main = main_of(sessions);
+    let by_id: HashMap<&str, &SessionInfo> = sessions
+        .iter()
+        .map(|s| (s.session_id.as_str(), s))
+        .collect();
+    // The listed sessions above `s`, the nearest first.
+    let above = |s: &SessionInfo| {
+        let mut ids = Vec::new();
+        let mut at = s.parent.as_deref().and_then(|p| by_id.get(p));
+        while let Some(p) = at.filter(|_| ids.len() < 8) {
+            ids.push(p.session_id.as_str());
+            at = p.parent.as_deref().and_then(|p| by_id.get(p));
+        }
+        ids
+    };
+    let mut below: HashMap<&str, usize> = HashMap::new();
+    let mut depths: HashMap<&str, usize> = HashMap::new();
+    let mut listed = Vec::new();
+    for s in sessions {
+        let parents = above(s);
+        for p in &parents {
+            *below.entry(p).or_default() += 1;
+        }
+        depths.insert(&s.session_id, parents.len());
+        let shown = parents.iter().all(|p| folds.open_sessions.contains(*p));
+        if shown && main.is_none_or(|m| m.session_id != s.session_id) {
+            listed.push(s.clone());
+        }
+    }
+    let mut out = vec![Row::Main(main.cloned())];
+    for (workspace, group) in by_workspace(&listed, workspaces) {
+        let key = workspace.as_ref().map(|w| w.path.clone());
+        let folded = folds.collapsed.contains(&key.unwrap_or_default());
+        out.push(Row::Workspace {
+            workspace,
+            rows: group.len(),
+            folded,
+        });
+        if folded {
+            continue;
+        }
+        out.extend(group.into_iter().map(|info| {
+            let id = info.session_id.as_str();
+            Row::Session {
+                depth: depths.get(id).copied().unwrap_or(0),
+                subagents: below.get(id).copied().unwrap_or(0),
+                open: folds.open_sessions.contains(id),
+                info,
+            }
+        }));
+    }
+    out
 }
 
 pub fn depth(list: &[SessionInfo], s: &SessionInfo) -> usize {

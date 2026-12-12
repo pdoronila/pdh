@@ -14,19 +14,6 @@ use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
-    /// workspace.list (ADR 0039).
-    ListWorkspaces,
-    AddWorkspace {
-        path: PathBuf,
-        name: Option<String>,
-    },
-    RenameWorkspace {
-        path: PathBuf,
-        name: String,
-    },
-    RemoveWorkspace {
-        path: PathBuf,
-    },
     /// A request `pdh_client::app` made (ADR 0045).
     Daemon(Request),
     /// The Settings page (ADR 0024).
@@ -68,16 +55,6 @@ pub enum Cmd {
     /// Re-reads every listed session's profile (Settings' "Apply to open
     /// sessions").
     RefreshAll(Vec<String>),
-    /// Opens the main session (ADR 0023), creating it on first use with
-    /// `profile` (the listed `main` profile, if the window knows it).
-    OpenMain {
-        profile: Option<PathBuf>,
-    },
-    /// Starts a fresh main session (`session.main.new`): the current one
-    /// moves to the Archive with a handoff. Answers [`Update::Main`].
-    NewMain {
-        profile: Option<PathBuf>,
-    },
     /// Finds the daemon's global host (ADR 0038, `session.global`): it
     /// answers [`Update::Global`].
     FindGlobal,
@@ -86,19 +63,6 @@ pub enum Cmd {
     AttachGlobal {
         session: String,
         from_seq: u64,
-    },
-    /// Takes a queued message back, or (`send`) sends it now.
-    Unqueue {
-        session: String,
-        id: String,
-        send: bool,
-    },
-    Approve {
-        session: String,
-        call_id: String,
-        approved: bool,
-        /// With `approved: false`: deny and stop the calling script.
-        stop: bool,
     },
     UiCommand {
         session: String,
@@ -118,18 +82,6 @@ pub enum Cmd {
         plugin: String,
         view: String,
     },
-    /// Stop the session and remove it (and its subagents) from disk.
-    Delete(String),
-    /// Archive a session (ADR 0036): it leaves the list, stays on disk.
-    Archive(String),
-    /// Bring an archived session back to the list.
-    Unarchive(String),
-    /// The archived sessions matching `query` (all for an empty one).
-    ArchivedList {
-        query: String,
-    },
-    /// An archived session's events, folded, to read without resuming it.
-    ReadArchived(String),
     ListProfiles {
         workspace: Option<PathBuf>,
     },
@@ -196,20 +148,6 @@ pub enum Update {
     Disconnected(String),
     Sessions(Vec<proto::SessionInfo>),
     Event(String, Box<Event>),
-    /// `session.archived` answered (for the query it was asked with).
-    Archived {
-        query: String,
-        list: Vec<proto::ArchivedSession>,
-    },
-    /// An archived session's compact log, to show read-only.
-    ArchivedEvents {
-        session: String,
-        events: Vec<Event>,
-    },
-    /// `session.unarchive` succeeded: the session is listed again.
-    Unarchived(String),
-    /// The main session's id (`session.main`).
-    Main(String),
     /// The global host's id (`session.global`, ADR 0038).
     Global(String),
     /// `session.global` failed: why (the Tasks page shows it, and looks
@@ -232,8 +170,6 @@ pub enum Update {
     /// An answer `pdh_client::app` decides on (ADR 0045).
     App(app::Update),
     Profiles(Vec<proto::ProfileInfo>),
-    /// The remembered workspaces (ADR 0039).
-    Workspaces(Vec<proto::WorkspaceInfo>),
     Agents(Vec<proto::AgentInfo>),
     /// `provider/model` ids.
     Models(Vec<String>),
@@ -347,13 +283,6 @@ async fn run(
                 let mut tick = tokio::time::interval(Duration::from_millis(1500));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let mut n: u64 = 0;
-                // Workspaces change rarely: fetched on the first poll, then
-                // every WORKSPACES_EVERY polls, or when a session sits in a
-                // folder no known workspace covers (a new one). Adding,
-                // renaming, removing and creating refresh them on their own.
-                let mut ws_polls = WORKSPACES_EVERY;
-                let mut known: Vec<PathBuf> = Vec::new();
-                let mut seen_unmatched = std::collections::BTreeSet::new();
                 loop {
                     tick.tick().await;
                     // Spend every 30 s, on its own: the first read of a
@@ -364,48 +293,10 @@ async fn run(
                     }
                     n += 1;
                     let asked = std::time::Instant::now();
-                    // The first poll asks for both lists at once: the
-                    // sidebar needs both.
-                    let first = if n == 1 {
-                        let (list, ws) = tokio::join!(
-                            client.call(proto::SessionList {}),
-                            client.call(proto::WorkspaceList {})
-                        );
-                        if let Ok(ws) = ws {
-                            if let Ok(list) = &list {
-                                known = ws.iter().map(|w| w.path.clone()).collect();
-                                seen_unmatched = unmatched_folders(list, &known);
-                                ws_polls = 0;
-                            }
-                            let _ = up.send(Update::Workspaces(ws));
-                        }
-                        Some(list)
-                    } else {
-                        None
-                    };
-                    let answer = match first {
-                        Some(list) => list,
-                        None => client.call(proto::SessionList {}).await,
-                    };
-                    match answer {
+                    match client.call(proto::SessionList {}).await {
                         Ok(list) => {
                             let ms = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
                             let _ = up.send(Update::Latency(ms));
-                            ws_polls += 1;
-                            let unmatched = unmatched_folders(&list, &known);
-                            let due = ws_polls >= WORKSPACES_EVERY
-                                || !unmatched.is_subset(&seen_unmatched);
-                            if due {
-                                // Also on failure: retry at the normal cadence.
-                                ws_polls = 0;
-                                if let Ok(ws) = client.call(proto::WorkspaceList {}).await {
-                                    known = ws.iter().map(|w| w.path.clone()).collect();
-                                    seen_unmatched = unmatched_folders(&list, &known);
-                                    let _ = up.send(Update::Workspaces(ws));
-                                } else {
-                                    seen_unmatched = unmatched;
-                                }
-                            }
                             let _ = up.send(Update::Sessions(list));
                         }
                         Err(_) => {
@@ -482,26 +373,6 @@ async fn run(
 /// Session-list polls (1.5 s each) between spend polls.
 const SPEND_EVERY: u64 = 20;
 
-/// Session-list polls between workspace.list calls (30 s).
-const WORKSPACES_EVERY: u64 = 20;
-
-/// The folders of top-level sessions that no workspace in `known` covers.
-/// A new one means the workspace list changed behind our back.
-fn unmatched_folders(
-    sessions: &[proto::SessionInfo],
-    known: &[PathBuf],
-) -> std::collections::BTreeSet<PathBuf> {
-    let known: Vec<PathBuf> = known.iter().map(|p| proto::clean_path(p)).collect();
-    sessions
-        .iter()
-        .filter(|s| s.parent.is_none())
-        .filter(|s| !matches!(s.role.as_deref(), Some("main" | "global")))
-        .filter_map(|s| s.workspace.as_deref())
-        .map(proto::clean_path)
-        .filter(|p| p.is_absolute() && !known.contains(p))
-        .collect()
-}
-
 /// Asks for `spend.summary` and hands on the answer or why it failed.
 async fn spend(client: &Client, up: &mpsc::UnboundedSender<Update>) {
     let answer = client
@@ -509,13 +380,6 @@ async fn spend(client: &Client, up: &mpsc::UnboundedSender<Update>) {
         .await
         .map_err(|e| reason(&e));
     let _ = up.send(Update::Spend(answer));
-}
-
-/// Asks for workspace.list and hands on the answer.
-async fn refresh_workspaces(client: &Client, up: &mpsc::UnboundedSender<Update>) {
-    if let Ok(list) = client.call(proto::WorkspaceList {}).await {
-        let _ = up.send(Update::Workspaces(list));
-    }
 }
 
 /// Carries out `cmd` on connection `conn` ([`app::Controller::conn`]).
@@ -531,16 +395,11 @@ async fn perform(client: &Client, conn: u64, cmd: Cmd, up: &mpsc::UnboundedSende
     match cmd {
         Cmd::Daemon(request) => {
             for update in request.run(client, conn).await {
-                let made = matches!(update, app::Update::Created(_) | app::Update::Forked(_));
-                // In the sidebar before it is shown, not on the next poll.
-                if made && let Ok(list) = client.call(proto::SessionList {}).await {
-                    let _ = up.send(Update::Sessions(list));
-                }
-                let _ = up.send(Update::App(update));
-                if made {
-                    // The daemon may have added its folder as a workspace.
-                    refresh_workspaces(client, up).await;
-                }
+                // The window does more with a list than the controller.
+                let _ = up.send(match update {
+                    app::Update::Sessions(list) => Update::Sessions(list),
+                    update => Update::App(update),
+                });
             }
         }
         Cmd::TerminalList { session } => terminal_list(client, session, up).await,
@@ -579,36 +438,6 @@ async fn perform(client: &Client, conn: u64, cmd: Cmd, up: &mpsc::UnboundedSende
         Cmd::TerminalClose { session, tab } => {
             if let Err(e) = pdh_client::terminal::close(client, &session, &tab).await {
                 terminal_failed(up, session, "closing the terminal", &e);
-            }
-        }
-        Cmd::Unqueue { session, id, send } => {
-            if let Err(e) = client
-                .call(proto::TurnUnqueue {
-                    session_id: session,
-                    id,
-                    send,
-                })
-                .await
-            {
-                note(format!("The queued message was not sent: {}", reason(&e)));
-            }
-        }
-        Cmd::Approve {
-            session,
-            call_id,
-            approved,
-            stop,
-        } => {
-            if let Err(e) = client
-                .call(proto::ApprovalRespond {
-                    session_id: session,
-                    call_id,
-                    approved,
-                    stop,
-                })
-                .await
-            {
-                status(format!("approval failed: {e}"));
             }
         }
         Cmd::UiResync {
@@ -774,117 +603,6 @@ async fn perform(client: &Client, conn: u64, cmd: Cmd, up: &mpsc::UnboundedSende
             }
             let _ = up.send(Update::GlobalAttached { session, result });
         }
-        Cmd::OpenMain { profile } => match client.call(proto::SessionMain { profile }).await {
-            Ok(main) => {
-                let _ = up.send(Update::Main(main.session_id));
-            }
-            Err(e) => note(format!("The main session could not start: {}", reason(&e))),
-        },
-        Cmd::NewMain { profile } => match client.call(proto::SessionMainNew { profile }).await {
-            Ok(rotated) => {
-                // The new one in the list (and the archived one gone) before
-                // the window switches, so ◆ Main finds it.
-                if let Ok(list) = client.call(proto::SessionList {}).await {
-                    let _ = up.send(Update::Sessions(list));
-                }
-                let _ = up.send(Update::Main(rotated.session_id));
-            }
-            Err(e) => note(format!("No fresh main session: {}", reason(&e))),
-        },
-        Cmd::Delete(session) => {
-            match client
-                .call(proto::SessionDelete {
-                    session_id: session,
-                })
-                .await
-            {
-                Ok(true) => {
-                    if let Ok(list) = client.call(proto::SessionList {}).await {
-                        let _ = up.send(Update::Sessions(list));
-                    }
-                }
-                Ok(false) => status("delete failed: no such session".into()),
-                Err(e) => status(format!("delete failed: {e}")),
-            }
-        }
-        Cmd::Archive(session) => match client
-            .call(proto::SessionArchive {
-                session_id: session,
-            })
-            .await
-        {
-            Ok(change) => {
-                if let Ok(list) = client.call(proto::SessionList {}).await {
-                    let _ = up.send(Update::Sessions(list));
-                }
-                status(format!("archived {} session(s)", change.sessions.len()));
-            }
-            Err(e) => note(format!("Not archived: {e}")),
-        },
-        Cmd::Unarchive(session) => match client
-            .call(proto::SessionUnarchive {
-                session_id: session.clone(),
-            })
-            .await
-        {
-            Ok(_) => {
-                if let Ok(list) = client.call(proto::SessionList {}).await {
-                    let _ = up.send(Update::Sessions(list));
-                }
-                let _ = up.send(Update::Unarchived(session));
-            }
-            Err(e) => note(format!("Not restored: {e}")),
-        },
-        Cmd::ArchivedList { query } => match client
-            .call(proto::SessionArchivedList {
-                query: Some(query.clone()).filter(|q| !q.trim().is_empty()),
-                limit: None,
-            })
-            .await
-        {
-            Ok(list) => {
-                let _ = up.send(Update::Archived { query, list });
-            }
-            Err(e) => status(format!("archive: {e}")),
-        },
-        Cmd::ReadArchived(session) => match client
-            .call(proto::LogRead {
-                session_id: session.clone(),
-                from_seq: 0,
-                limit: None,
-                topics: Vec::new(),
-                compact: true,
-            })
-            .await
-        {
-            Ok(page) => {
-                let _ = up.send(Update::ArchivedEvents {
-                    session,
-                    events: page.events,
-                });
-            }
-            Err(e) => note(format!("Could not read the session: {e}")),
-        },
-        Cmd::ListWorkspaces => refresh_workspaces(client, up).await,
-        Cmd::AddWorkspace { path, name } => {
-            match client.call(proto::WorkspaceAdd { path, name }).await {
-                Ok(w) => {
-                    status(format!("workspace {} added", w.name));
-                    refresh_workspaces(client, up).await;
-                }
-                Err(e) => note(format!("Workspace not added: {e}")),
-            }
-        }
-        Cmd::RenameWorkspace { path, name } => {
-            match client.call(proto::WorkspaceRename { path, name }).await {
-                Ok(_) => refresh_workspaces(client, up).await,
-                Err(e) => note(format!("Workspace not renamed: {e}")),
-            }
-        }
-        Cmd::RemoveWorkspace { path } => match client.call(proto::WorkspaceRemove { path }).await {
-            Ok(_) => refresh_workspaces(client, up).await,
-            Err(e) => note(format!("Workspace not removed: {e}")),
-        },
         Cmd::ListProfiles { workspace } => {
             match client.call(proto::ProfileList { workspace }).await {
                 Ok(list) => {
@@ -1059,30 +777,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    fn listed(id: &str, ws: &str, parent: Option<&str>, role: Option<&str>) -> proto::SessionInfo {
-        serde_json::from_value(json!({
-            "session_id": id, "workspace": ws, "state": "stopped", "turns": 0,
-            "parent": parent, "role": role,
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn workspace_unmatched_folders_only_counts_new_top_level_folders() {
-        let known = [PathBuf::from("/p/app")];
-        let sessions = [
-            listed("a", "/p/app/", None, None),
-            listed("b", "/p/other/", None, None),
-            listed("c", "/wt/sub", Some("a"), None),
-            listed("d", "/home/main", None, Some("main")),
-        ];
-        let un = unmatched_folders(&sessions, &known);
-        assert_eq!(un.len(), 1);
-        assert!(un.contains(&PathBuf::from("/p/other")));
-        assert!(unmatched_folders(&sessions[..1], &known).is_empty());
-    }
 
     #[test]
     fn a_session_without_the_terminal_plugin_says_how_to_add_it() {

@@ -3,97 +3,25 @@
 //! (the GUI's Settings page, Cmd-,). Rows are built here from the daemon's
 //! answers so the drawing in `ui.rs` and the keys in `app.rs` stay small.
 
-use pdh_client::pdh_protocol as proto;
+use pdh_client::health::{self, Health};
 use serde_json::{Value, json};
-
-/// A `daemon.info` answer slower than this is a warning (the GUI's too).
-pub const SLOW_MS: u64 = 1500;
 
 /// The Daemon pane: the last `daemon.info`, its round trip, and whether
 /// Restart was pressed once (a second press restarts).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct DaemonPane {
-    pub status: Option<proto::DaemonStatus>,
-    pub latency_ms: Option<u64>,
+    pub info: health::Daemon,
     pub armed: bool,
 }
 
-/// The light: up and well, up with warnings, or down.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Health {
-    Ok,
-    Warn,
-    Down,
-}
-
-impl Health {
-    pub fn label(self) -> &'static str {
-        match self {
-            Health::Ok => "Daemon running",
-            Health::Warn => "Daemon running, with warnings",
-            Health::Down => "Daemon not reachable",
-        }
-    }
-}
-
 impl DaemonPane {
-    /// The light and what is off, as the GUI's `health()` reads it.
     pub fn health(&self, connected: bool) -> (Health, Vec<String>) {
-        if !connected {
-            return (Health::Down, vec!["not connected".into()]);
-        }
-        let mut off = Vec::new();
-        if let Some(ms) = self.latency_ms.filter(|ms| *ms > SLOW_MS) {
-            off.push(format!("the daemon is slow to answer ({ms} ms)"));
-        }
-        match &self.status {
-            None => off.push("waiting for the daemon's details".into()),
-            Some(d) => {
-                if d.upgrading {
-                    off.push("the daemon is upgrading".into());
-                }
-                if d.protocol != proto::PROTOCOL_VERSION {
-                    off.push(format!(
-                        "protocol {} (this TUI speaks {})",
-                        d.protocol,
-                        proto::PROTOCOL_VERSION
-                    ));
-                }
-            }
-        }
-        if off.is_empty() {
-            (Health::Ok, off)
-        } else {
-            (Health::Warn, off)
-        }
+        self.info.health(connected, "this TUI", None)
     }
 
     /// The detail rows: `(label, value)`.
     pub fn rows(&self) -> Vec<(&'static str, String)> {
-        let mut out = Vec::new();
-        if let Some(d) = &self.status {
-            out.push(("Version", d.version.clone()));
-            out.push(("Protocol", d.protocol.to_string()));
-            out.push(("Pid", d.pid.to_string()));
-            out.push(("Started", d.started.clone()));
-            out.push(("Sessions", format!("{} loaded", d.sessions)));
-            if let Some(b) = &d.binary {
-                out.push(("Binary", b.display().to_string()));
-            }
-            if let Some(h) = &d.binary_hash {
-                out.push(("Build", h.chars().take(12).collect()));
-            }
-            if let Some(from) = &d.upgraded_from {
-                let v = from["version"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| from.to_string());
-                out.push(("Upgraded from", v));
-            }
-        }
-        if let Some(ms) = self.latency_ms {
-            out.push(("Answers in", format!("{ms} ms")));
-        }
+        let mut out = self.info.rows();
         out.push(("This TUI", env!("CARGO_PKG_VERSION").to_owned()));
         out
     }

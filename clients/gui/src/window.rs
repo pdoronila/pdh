@@ -20,7 +20,8 @@ use gpui::{
 use pdh_client::pdh_protocol::{self as proto};
 
 use crate::chat::{ChatPane, Tick};
-use pdh_client::app::{self, Controller, Intent, Request, Scope};
+use pdh_client::app::{self, Controller, Intent, Request};
+use pdh_client::health::{self, Health};
 use pdh_client::sessions;
 use pdh_client::view_model::Action;
 use pdh_client::{Endpoint, Transcript, attach};
@@ -50,6 +51,7 @@ actions!(
         ShowChat,
         ShowMainView,
         OpenSettings,
+        OpenSearch,
     ]
 );
 
@@ -116,36 +118,15 @@ pub fn older_than_daemon(daemon: &Path, me: &ExeStamp) -> bool {
     }
 }
 
+fn light(health: Health) -> gpui::Hsla {
+    match health {
+        Health::Ok => theme::green(),
+        Health::Warn => theme::yellow(),
+        Health::Down => theme::red(),
+    }
+}
+
 /// The note for a GUI built before its daemon.
-/// A poll slower than this turns the connection light yellow.
-pub const SLOW_MS: u64 = 1500;
-
-/// The connection light's states.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Health {
-    Ok,
-    Warn,
-    Down,
-}
-
-impl Health {
-    pub fn color(self) -> gpui::Hsla {
-        match self {
-            Self::Ok => theme::green(),
-            Self::Warn => theme::yellow(),
-            Self::Down => theme::red(),
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Ok => "Connected to the daemon",
-            Self::Warn => "Connected, but something is off",
-            Self::Down => "Not connected to the daemon",
-        }
-    }
-}
-
 pub const OLDER_THAN_DAEMON: &str = "This pdh-gui was built before the daemon it's connected \
     to, so some buttons and commands may do nothing. Rebuild it (`cargo build -p pdh-gui`) \
     and restart; once it's rebuilt, **New build · Restart** appears.";
@@ -321,6 +302,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-1", ShowChat, c),
         KeyBinding::new("cmd-2", ShowMainView, c),
         KeyBinding::new("cmd-,", OpenSettings, c),
+        KeyBinding::new("cmd-f", OpenSearch, c),
     ]);
 }
 
@@ -342,8 +324,6 @@ pub enum Picker {
 pub struct Root {
     pub(crate) home: PathBuf,
     cmds: mpsc::UnboundedSender<Cmd>,
-    /// Nested (subagents under parents), newest first otherwise.
-    pub(crate) sessions: Vec<proto::SessionInfo>,
     /// Each session's events as received (peeks, snapshots, then live),
     /// for the transcript snapshots; dropped above [`snapshot::CAP`].
     stores: HashMap<String, snapshot::Store>,
@@ -363,8 +343,7 @@ pub struct Root {
     pub(crate) connected: bool,
     /// What `daemon.info` last said, the last poll's round trip (ms), and
     /// whether the connection light's popover is open.
-    pub(crate) daemon_status: Option<proto::DaemonStatus>,
-    pub(crate) latency: Option<u64>,
+    pub(crate) daemon_info: health::Daemon,
     pub(crate) daemon_open: bool,
     /// Expanded tool calls and thinking rows.
     pub(crate) expanded: BTreeSet<String>,
@@ -385,8 +364,6 @@ pub struct Root {
     /// What both clients do alike (ADR 0045); it holds each session's
     /// agent, model and settings.
     pub(crate) ctl: Controller,
-    /// Sessions with news since you last looked: true if a turn failed.
-    pub(crate) unread: HashMap<String, bool>,
     pub(crate) ui: GuiState,
     pub(crate) composer: Entity<TextInput>,
     pub(crate) images: Vec<proto::Image>,
@@ -396,10 +373,9 @@ pub struct Root {
     /// Text and images typed before a session existed, sent once it does.
     pub(crate) held: Option<(String, Vec<proto::Image>)>,
     pub(crate) dialog: Option<NewSession>,
-    /// The remembered workspaces (ADR 0039).
-    pub(crate) workspaces: Vec<proto::WorkspaceInfo>,
     /// The New workspace dialog.
     pub(crate) ws_dialog: Option<NewWorkspace>,
+    pub(crate) search: Option<crate::search::SearchDialog>,
     /// A workspace being renamed in the sidebar.
     pub(crate) renaming_ws: Option<(PathBuf, Entity<TextInput>, Subscription)>,
     /// The workspace whose X was clicked once: a second click removes it.
@@ -550,7 +526,7 @@ impl Root {
             if this.focused
                 && let Some(c) = this.current.clone()
             {
-                this.unread.remove(&c);
+                this.ctl.unread.remove(&c);
             }
             cx.notify();
         }));
@@ -608,7 +584,6 @@ impl Root {
             view_scroll: Default::default(),
             home,
             cmds,
-            sessions: Vec::new(),
             stores: HashMap::new(),
             store_lru: Vec::new(),
             viewed: Vec::new(),
@@ -617,8 +592,7 @@ impl Root {
             global: Default::default(),
             status: "connecting to the daemon…".into(),
             connected: false,
-            daemon_status: None,
-            latency: None,
+            daemon_info: health::Daemon::default(),
             daemon_open: false,
             expanded: BTreeSet::new(),
             shown_steps: HashMap::new(),
@@ -633,7 +607,6 @@ impl Root {
                 ctl.set_read_ahead(PREFETCH);
                 ctl
             },
-            unread: HashMap::new(),
             ui,
             composer,
             images: Vec::new(),
@@ -642,8 +615,8 @@ impl Root {
             draft: String::new(),
             held: None,
             dialog: None,
-            workspaces: Vec::new(),
             ws_dialog: None,
+            search: None,
             renaming_ws: None,
             confirm_remove_ws: None,
             hovered_ws: None,
@@ -720,6 +693,7 @@ impl Root {
     fn animate(&mut self, cx: &mut Context<Self>) {
         let busy = self.ctl.transcripts.values().any(Transcript::running)
             || self
+                .ctl
                 .sessions
                 .iter()
                 .any(|s| s.state == proto::SessionState::Running);
@@ -740,7 +714,7 @@ impl Root {
     }
 
     pub(crate) fn info(&self, id: &str) -> Option<&proto::SessionInfo> {
-        self.sessions.iter().find(|s| s.session_id == id)
+        self.ctl.sessions.iter().find(|s| s.session_id == id)
     }
 
     /// Starts the new build's GUI and quits this one; sessions and layout
@@ -877,6 +851,7 @@ impl Root {
             && self.new_build.is_some()
             && self.dialog.is_none()
             && self.ws_dialog.is_none()
+            && self.search.is_none()
             && self.renaming.is_none()
             && self.renaming_ws.is_none()
             && self.picker.is_none()
@@ -897,11 +872,19 @@ impl Root {
         if self.live_list {
             return;
         }
-        self.sessions = sessions::nest(cached_sessions(&cache.sessions));
-        self.workspaces = cache.workspaces.clone();
+        self.ctl.sessions = sessions::nest(cached_sessions(&cache.sessions));
+        self.ctl.workspaces = cache.workspaces.clone();
         self.agents = cache.agents.clone();
         self.profiles = cache.profiles.clone();
         self.boot_cache = cache;
+    }
+
+    pub(crate) fn cache_workspaces(&mut self, list: &[proto::WorkspaceInfo]) {
+        if self.boot_cache.workspaces != list {
+            self.boot_cache.workspaces = list.to_vec();
+            self.cache_dirty = true;
+        }
+        self.save_cache(false);
     }
 
     /// Writes gui-cache.json if it changed, at most every
@@ -958,7 +941,7 @@ impl Root {
             }
         }
         ids.into_iter()
-            .filter(|id| self.archive.reading.as_deref() != Some(id.as_str()))
+            .filter(|id| self.ctl.archive.reading.as_deref() != Some(id.as_str()))
             .filter_map(|id| {
                 let store = self.stores.get(id)?;
                 let next = store.events.last()?.seq + 1;
@@ -1084,16 +1067,15 @@ impl Root {
                 }
                 self.daemon = Some(daemon);
             }
-            Update::DaemonStatus(status) => self.daemon_status = Some(status),
-            Update::Latency(ms) => self.latency = Some(ms),
+            Update::DaemonStatus(status) => self.daemon_info.status = Some(status),
+            Update::Latency(ms) => self.daemon_info.latency_ms = Some(ms),
             Update::Spend(answer) => self.spend = Some(answer),
             Update::Disconnected(why) => {
                 self.connected = false;
                 self.answered(app::Update::Disconnected, cx);
                 self.global.attached = false;
                 self.global.attaching = false;
-                self.latency = None;
-                self.daemon_status = None;
+                self.daemon_info = health::Daemon::default();
                 self.status = why;
             }
             Update::Sessions(list) => {
@@ -1106,28 +1088,19 @@ impl Root {
                     self.cache_dirty = true;
                 }
                 self.save_cache(false);
-                self.sessions = sessions::nest(list);
+                self.answered(app::Update::Sessions(list), cx);
                 if self.current.is_none() {
                     let last = self.ui.last_session.clone();
                     self.current = last.filter(|l| self.info(l).is_some()).or_else(|| {
-                        self.sessions
+                        self.ctl
+                            .sessions
                             .iter()
                             .find(|s| s.parent.is_none())
                             .map(|s| s.session_id.clone())
                     });
                     self.ensure_terminal();
                 }
-                let skip = self.archive.reading.clone();
-                self.decide(
-                    |ctl, now| {
-                        let scope = Scope {
-                            all: true,
-                            skip: skip.as_deref(),
-                        };
-                        ctl.open_live(scope, now)
-                    },
-                    cx,
-                );
+                self.decide(|ctl, now| ctl.open_live(true, now), cx);
                 // No attach of the current session to wait for (none, or
                 // archived, or failed before): the global host now.
                 if self.global_pending
@@ -1137,9 +1110,6 @@ impl Root {
                 }
             }
             Update::Event(session, event) => self.on_event(session, &event, cx),
-            Update::Archived { query, list } => self.archived_listed(query, list, cx),
-            Update::ArchivedEvents { session, events } => self.show_archived(session, events, cx),
-            Update::Unarchived(id) => self.unarchived(id, cx),
             Update::SettingsPage(page) => {
                 let cm = &page["codemax"];
                 let on = cm["on_by_default"] == true;
@@ -1163,10 +1133,6 @@ impl Root {
             Update::SettingsResult(key, value) => {
                 self.prefs.results.insert(key, value);
             }
-            Update::Main(id) => {
-                self.status = "main session".into();
-                self.switch_to(&id, cx);
-            }
             Update::Global(id) => self.global_found(id),
             Update::Capture {
                 request_id,
@@ -1179,14 +1145,6 @@ impl Root {
             Update::Status(s) => self.status = s,
             Update::Note(note) => self.note = Some(note),
             Update::App(update) => self.answered(update, cx),
-            Update::Workspaces(list) => {
-                if self.boot_cache.workspaces != list {
-                    self.boot_cache.workspaces = list.clone();
-                    self.cache_dirty = true;
-                }
-                self.save_cache(false);
-                self.workspaces = list;
-            }
             Update::Profiles(list) => {
                 if let Some(d) = self.dialog.as_mut() {
                     d.profiles_loaded(&list, &self.ui);
@@ -1245,7 +1203,7 @@ impl Root {
     pub(crate) fn fold(&mut self, session: &str, events: &[proto::Event]) {
         self.ctl.transcripts.entry(session.to_owned()).or_default();
         for e in events {
-            self.ctl.event(session, e);
+            self.ctl.event(session, e, true);
         }
         let store = self.stores.entry(session.to_owned()).or_default();
         if !store.extend(events) {
@@ -1280,7 +1238,8 @@ impl Root {
             }
             return;
         }
-        let folded = self.ctl.event(&session, event);
+        let watching = self.focused && self.current.as_deref() == Some(session.as_str());
+        let folded = self.ctl.event(&session, event, watching);
         for (plugin, view) in folded.stale {
             self.send(Cmd::UiResync {
                 session: session.clone(),
@@ -1317,13 +1276,7 @@ impl Root {
         if current && self.follow {
             self.scroll.scroll_to_bottom();
         }
-        let watching = self.focused && current;
-        if let Some(failed) = sessions::turn_ended(event)
-            && !watching
-        {
-            self.unread.insert(session.clone(), failed);
-        }
-        let title = sessions::title_of(&self.sessions, &session);
+        let title = sessions::title_of(&self.ctl.sessions, &session);
         if self.notify
             && self.ui.notify
             && let Some(text) = sessions::notification(event, &title, watching)
@@ -1350,12 +1303,6 @@ impl Root {
             self.composer.update(cx, |c, cx| c.set_text(&next, cx));
         }
         self.pending_scroll = None;
-        if self.archive.reading.as_deref().is_some_and(|r| r != id) {
-            // Leaving an archived session: it was only read.
-            if let Some(read) = self.archive.reading.take() {
-                self.ctl.transcripts.remove(&read);
-            }
-        }
         self.archive.open = false;
         self.tasks.open = false;
         self.automations.open = false;
@@ -1365,22 +1312,23 @@ impl Root {
             self.viewed(id);
             self.save_snapshots(cx);
         }
-        self.unread.remove(id);
         self.ui.last_session = Some(id.to_owned());
         self.save_ui();
         self.follow = true;
         self.scroll.scroll_to_bottom();
         self.picker = None;
-        // An archived session is read, not attached (ADR 0036).
-        if self.archive.reading.as_deref() != Some(id) {
-            self.intent(Intent::Open(id.to_owned()), cx);
-        }
+        self.intent(Intent::Open(id.to_owned()), cx);
         self.ensure_terminal();
         cx.notify();
     }
 
     fn step_session(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let roots: Vec<String> = self.sessions.iter().map(|s| s.session_id.clone()).collect();
+        let roots: Vec<String> = self
+            .ctl
+            .sessions
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect();
         if roots.is_empty() {
             return;
         }
@@ -1607,44 +1555,19 @@ impl Root {
     /// The connection light: green when the daemon answers promptly, yellow
     /// when something is off, red when disconnected; and why.
     pub(crate) fn health(&self) -> (Health, Vec<String>) {
-        if !self.connected {
-            let why = if self.status.is_empty() {
-                "not connected".into()
-            } else {
-                self.status.clone()
-            };
-            return (Health::Down, vec![why]);
-        }
-        let mut off = Vec::new();
-        if let Some(ms) = self.latency.filter(|ms| *ms > SLOW_MS) {
-            off.push(format!("the daemon is slow to answer ({ms} ms)"));
-        }
-        match &self.daemon_status {
-            None => off.push("waiting for the daemon's details".into()),
-            Some(d) => {
-                if d.upgrading {
-                    off.push("the daemon is upgrading".into());
-                }
-                if d.protocol != proto::PROTOCOL_VERSION {
-                    off.push(format!(
-                        "protocol {} (this window speaks {})",
-                        d.protocol,
-                        proto::PROTOCOL_VERSION
-                    ));
-                }
-            }
-        }
+        let mut also = Vec::new();
         if self.new_build.is_some() {
-            off.push("a new build is ready: restart into it".into());
+            also.push("a new build is ready: restart into it".into());
         }
         if self.note.as_deref() == Some(OLDER_THAN_DAEMON) {
-            off.push("this window is older than the daemon".into());
+            also.push("this window is older than the daemon".into());
         }
-        if off.is_empty() {
-            (Health::Ok, Vec::new())
-        } else {
-            (Health::Warn, off)
+        let (health, mut why) = self.daemon_info.health(self.connected, "this window", also);
+        // Why it is down is in the status line.
+        if health == Health::Down && !self.status.is_empty() {
+            why = vec![self.status.clone()];
         }
+        (health, why)
     }
 
     pub(crate) fn daemon_light(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1655,13 +1578,7 @@ impl Root {
             .flex_none()
             .p_1()
             .cursor_pointer()
-            .child(
-                div()
-                    .w(px(10.))
-                    .h(px(10.))
-                    .rounded_full()
-                    .bg(health.color()),
-            )
+            .child(div().w(px(10.)).h(px(10.)).rounded_full().bg(light(health)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.daemon_open = !this.daemon_open;
@@ -1714,13 +1631,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .w(px(10.))
-                            .h(px(10.))
-                            .rounded_full()
-                            .bg(health.color()),
-                    )
+                    .child(div().w(px(10.)).h(px(10.)).rounded_full().bg(light(health)))
                     .child(div().text_sm().child(health.label())),
             )
             .children(why.into_iter().map(|w| {
@@ -1729,21 +1640,8 @@ impl Root {
                     .text_color(theme::dim())
                     .child(format!("· {w}"))
             }));
-        if let Some(d) = &self.daemon_status {
-            card = card
-                .child(row("Version", d.version.clone()))
-                .child(row("Protocol", d.protocol.to_string()))
-                .child(row("Pid", d.pid.to_string()))
-                .child(row("Started", d.started.clone()))
-                .child(row("Sessions", format!("{} loaded", d.sessions)))
-                .children(
-                    d.binary
-                        .as_ref()
-                        .map(|b| row("Binary", b.display().to_string())),
-                );
-        }
-        if let Some(ms) = self.latency {
-            card = card.child(row("Answers in", format!("{ms} ms")));
+        for (label, value) in self.daemon_info.rows() {
+            card = card.child(row(label, value));
         }
         card = card.child(row("This window", env!("CARGO_PKG_VERSION").to_owned()));
         card = card.child(
@@ -1878,7 +1776,7 @@ impl Root {
                     && let Some(ws) = self
                         .current
                         .as_ref()
-                        .and_then(|id| self.sessions.iter().find(|s| s.session_id == *id))
+                        .and_then(|id| self.ctl.sessions.iter().find(|s| s.session_id == *id))
                         .and_then(|s| s.workspace.clone())
                 {
                     path = ws.join(path);
@@ -1917,25 +1815,22 @@ impl Root {
     /// The approval to show: the current session's, then its subagents'.
     pub(crate) fn approval(&self) -> Option<(String, pdh_client::Approval)> {
         let current = self.current.as_deref()?;
-        sessions::approval_in(
-            &self.sessions,
-            &self.ctl.transcripts,
-            current,
-            &BTreeSet::new(),
-        )
-        .map(|(s, a)| (s.to_owned(), a.clone()))
+        self.ctl
+            .approval(current)
+            .map(|(s, a)| (s.to_owned(), a.clone()))
     }
 
     /// Answers the shown approval; `stop` (with a deny) also ends the
     /// script that made the call.
-    pub(crate) fn answer(&mut self, approved: bool, stop: bool) {
+    pub(crate) fn answer(&mut self, approved: bool, stop: bool, cx: &mut Context<Self>) {
         if let Some((session, a)) = self.approval() {
-            self.send(Cmd::Approve {
+            let answer = Intent::Approve {
                 session,
                 call_id: a.call_id,
                 approved,
-                stop: stop && !approved,
-            });
+                stop,
+            };
+            self.intent(answer, cx);
         }
     }
 
@@ -1954,6 +1849,10 @@ impl Root {
         self.ui.sidebar_open = !self.ui.sidebar_open;
         self.save_ui();
         cx.notify();
+    }
+
+    fn on_search(&mut self, _: &OpenSearch, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_search(window, cx);
     }
 
     fn on_show_chat(&mut self, _: &ShowChat, _: &mut Window, cx: &mut Context<Self>) {
@@ -1998,7 +1897,9 @@ impl Root {
             cx.notify();
             return;
         }
-        if self.prefs.open {
+        if self.search.take().is_some() {
+            self.focus_composer(window, cx);
+        } else if self.prefs.open {
             self.close_settings(cx);
             self.focus_composer(window, cx);
         } else if self.archive.open {
@@ -2057,6 +1958,7 @@ impl Root {
         }
         if self.dialog.is_none()
             && self.ws_dialog.is_none()
+            && self.search.is_none()
             && self.renaming.is_none()
             && self.renaming_ws.is_none()
             && self.popover_keys(k, cx)
@@ -2068,6 +1970,7 @@ impl Root {
         // Shift-Tab cycles the session's mode: ask → auto → plan.
         if self.dialog.is_none()
             && self.ws_dialog.is_none()
+            && self.search.is_none()
             && self.renaming.is_none()
             && self.renaming_ws.is_none()
             && k.key == "tab"
@@ -2083,6 +1986,7 @@ impl Root {
         }
         if self.dialog.is_some()
             || self.ws_dialog.is_some()
+            || self.search.is_some()
             || self.renaming.is_some()
             || self.renaming_ws.is_some()
             || k.modifiers.platform
@@ -2094,8 +1998,8 @@ impl Root {
             return;
         }
         match k.key.as_str() {
-            "y" => self.answer(true, false),
-            "n" => self.answer(false, false),
+            "y" => self.answer(true, false, cx),
+            "n" => self.answer(false, false, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -2143,7 +2047,7 @@ impl Root {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::boot::mark(crate::boot::Mark::FirstFrame);
-        if !self.sessions.is_empty() {
+        if !self.ctl.sessions.is_empty() {
             crate::boot::mark(crate::boot::Mark::SidebarPopulated);
         }
         // A handed-over scroll position, once there is enough transcript.
@@ -2227,6 +2131,7 @@ impl Render for Root {
             .then(|| self.daemon_view(m.daemon.progress(now), cx));
         let dialog = self.dialog_view(m.dialog.progress(now), window, cx);
         let ws_dialog = self.workspace_dialog_view(cx);
+        let search = self.search_view(cx);
         div()
             .id("root")
             .key_context(ROOT)
@@ -2256,6 +2161,7 @@ impl Render for Root {
             .on_action(cx.listener(Self::on_prev))
             .on_action(cx.listener(Self::on_next))
             .on_action(cx.listener(Self::on_show_chat))
+            .on_action(cx.listener(Self::on_search))
             .on_action(cx.listener(Self::on_show_main_view))
             .capture_key_down(cx.listener(Self::on_key_capture))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.on_drop(paths, cx)))
@@ -2335,6 +2241,7 @@ impl Render for Root {
             .children(daemon)
             .children(dialog)
             .children(ws_dialog)
+            .children(search)
     }
 }
 
@@ -2556,7 +2463,7 @@ impl Root {
                         .when(from_subagent, |d| {
                             d.child(div().text_color(theme::dim()).child(format!(
                                 "in subagent {}",
-                                sessions::title_of(&self.sessions, &session)
+                                sessions::title_of(&self.ctl.sessions, &session)
                             )))
                         })
                         .when(a.guarded, |d| {
@@ -2587,7 +2494,7 @@ impl Root {
                         .gap_2()
                         .child(button("approve", "Approve (Y)", theme::green()).on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.answer(true, false);
+                                this.answer(true, false, cx);
                                 cx.notify();
                             }),
                         ))
@@ -2595,7 +2502,7 @@ impl Root {
                             button("deny", "Deny (N)", theme::red())
                                 .debug_selector(|| "approval-deny".into())
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.answer(false, false);
+                                    this.answer(false, false, cx);
                                     cx.notify();
                                 })),
                         )
@@ -2604,7 +2511,7 @@ impl Root {
                                 button("deny-stop", "Deny and stop", theme::red())
                                     .debug_selector(|| "approval-deny-stop".into())
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.answer(false, true);
+                                        this.answer(false, true, cx);
                                         cx.notify();
                                     })),
                             )
@@ -2966,6 +2873,18 @@ mod tests {
 
     use super::*;
 
+    /// `session.main` answered.
+    fn main_is(id: &str) -> Update {
+        Update::App(app::Update::Main {
+            session: id.into(),
+            previous: None,
+        })
+    }
+
+    fn workspaces(list: Vec<proto::WorkspaceInfo>) -> Update {
+        Update::App(app::Update::Workspaces(Some(list)))
+    }
+
     #[test]
     fn a_daemon_from_another_build_offers_its_gui() {
         let dir = tempfile_dir();
@@ -3247,8 +3166,8 @@ mod tests {
         });
         paint(cx);
         h.root.read_with(cx, |r, _| {
-            assert_eq!(r.sessions.len(), 1, "sidebar before any session list");
-            assert_eq!(r.sessions[0].state, proto::SessionState::Stopped);
+            assert_eq!(r.ctl.sessions.len(), 1, "sidebar before any session list");
+            assert_eq!(r.ctl.sessions[0].state, proto::SessionState::Stopped);
             assert!(r.current.is_none(), "nothing opened from the cache");
             assert!(!r.live_list);
         });
@@ -3866,16 +3785,16 @@ mod tests {
         assert_eq!(
             h.sent(),
             [
-                Cmd::Unqueue {
+                Cmd::Daemon(Request::Unqueue {
                     session: "s".into(),
                     id: "q1".into(),
                     send: true
-                },
-                Cmd::Unqueue {
+                }),
+                Cmd::Daemon(Request::Unqueue {
                     session: "s".into(),
                     id: "q1".into(),
                     send: false
-                }
+                })
             ]
         );
         h.root.update(cx, |root, cx| {
@@ -3918,12 +3837,12 @@ mod tests {
         cx.simulate_keystrokes("y");
         assert_eq!(
             h.sent(),
-            [Cmd::Approve {
+            [Cmd::Daemon(Request::Approve {
                 session: "s".into(),
                 call_id: "c1".into(),
                 approved: true,
                 stop: false
-            }]
+            })]
         );
         assert!(
             h.root.read_with(cx, |r, cx| r.composer.read(cx).is_empty()),
@@ -4515,7 +4434,7 @@ mod tests {
             let mut s = session("s");
             s.profile = Some("/p/coding.toml".into());
             s.workspace = Some("/w".into());
-            root.sessions = vec![s];
+            root.ctl.sessions = vec![s];
             root.apply(
                 Update::App(app::Update::Configured {
                     session: "s".into(),
@@ -5358,10 +5277,14 @@ mod tests {
             .debug_bounds("archive-s")
             .expect("the ⊟ on a hovered row");
         cx.simulate_click(archive.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::Archive("s".into())));
+        assert!(
+            h.sent()
+                .contains(&Cmd::Daemon(Request::Archive("s".into())))
+        );
         let (ids, current) = h.root.read_with(cx, |r, _| {
             (
-                r.sessions
+                r.ctl
+                    .sessions
                     .iter()
                     .map(|s| s.session_id.clone())
                     .collect::<Vec<_>>(),
@@ -5387,15 +5310,16 @@ mod tests {
             .debug_bounds("open-archive")
             .expect("the sidebar's Archive");
         cx.simulate_click(link.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::ArchivedList {
-            query: String::new()
-        }));
+        assert!(
+            h.sent()
+                .contains(&Cmd::Daemon(Request::Archived(String::new())))
+        );
         h.root.update(cx, |root, cx| {
             root.apply(
-                Update::Archived {
+                Update::App(app::Update::Archived {
                     query: String::new(),
                     list: vec![archived("a", "Old work"), archived("b", "Older work")],
-                },
+                }),
                 cx,
             );
         });
@@ -5417,16 +5341,23 @@ mod tests {
         cx.run_until_parked();
         h.root.update(cx, |root, cx| {
             root.apply(
-                Update::Archived {
+                Update::App(app::Update::Archived {
                     query: String::new(),
                     list: vec![archived("a", "Old work")],
-                },
+                }),
                 cx,
             );
-            root.archived_listed("older".into(), vec![archived("b", "Older work")], cx);
+            root.apply(
+                Update::App(app::Update::Archived {
+                    query: "older".into(),
+                    list: vec![archived("b", "Older work")],
+                }),
+                cx,
+            );
         });
         assert_eq!(
             h.root.read_with(cx, |r, _| r
+                .ctl
                 .archive
                 .list
                 .iter()
@@ -5438,14 +5369,17 @@ mod tests {
         h.sent();
         let open = cx.debug_bounds("archived-open-0").expect("Open");
         cx.simulate_click(open.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::ReadArchived("b".into())));
+        assert!(
+            h.sent()
+                .contains(&Cmd::Daemon(Request::ReadArchived("b".into())))
+        );
         let events: Vec<Event> = fixture().into_iter().take(40).collect();
         h.root.update(cx, |root, cx| {
             root.apply(
-                Update::ArchivedEvents {
+                Update::App(app::Update::ArchivedRead {
                     session: "b".into(),
                     events,
-                },
+                }),
                 cx,
             );
         });
@@ -5465,17 +5399,20 @@ mod tests {
         );
         let restore = cx.debug_bounds("archived-restore").expect("Restore");
         cx.simulate_click(restore.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::Unarchive("b".into())));
+        assert!(
+            h.sent()
+                .contains(&Cmd::Daemon(Request::Unarchive("b".into())))
+        );
         h.root.update(cx, |root, cx| {
             root.apply(Update::Sessions(vec![session("o"), session("b")]), cx);
-            root.apply(Update::Unarchived("b".into()), cx);
+            root.apply(Update::App(app::Update::Unarchived("b".into())), cx);
         });
         let sent = h.sent();
         assert!(
             attaches(&sent).contains(&"b".to_owned()),
             "restored, it attaches: {sent:?}"
         );
-        assert!(h.root.read_with(cx, |r, _| r.archive.reading.is_none()));
+        assert!(h.root.read_with(cx, |r, _| r.ctl.archive.reading.is_none()));
     }
 
     /// ADR 0036: Settings → General → Archive sends the days as a number.
@@ -5846,12 +5783,12 @@ mod tests {
         cx.simulate_click(stop.center(), Modifiers::none());
         assert_eq!(
             h.sent(),
-            [Cmd::Approve {
+            [Cmd::Daemon(Request::Approve {
                 session: "s".into(),
                 call_id: "run1:2".into(),
                 approved: false,
                 stop: true
-            }]
+            })]
         );
     }
 
@@ -5972,7 +5909,8 @@ mod tests {
                 .read_with(cx, |r, _| r.live_scroll.borrow().contains_key("c1"))
         );
         // The only session goes, so nothing is switched to.
-        h.root.update(cx, |root, cx| root.delete_session("s", cx));
+        h.root
+            .update(cx, |root, cx| root.intent(Intent::Delete("s".into()), cx));
         assert!(h.root.read_with(cx, |r, _| r.current.is_none()
             && r.live_scroll.borrow().is_empty()));
     }
@@ -6956,19 +6894,27 @@ mod tests {
         h.sent();
         let row = cx.debug_bounds("main-session").expect("the Main row");
         cx.simulate_click(row.center(), Modifiers::none());
-        assert!(h.sent().iter().any(|c| matches!(c, Cmd::OpenMain { .. })));
+        assert!(
+            h.sent()
+                .iter()
+                .any(|c| matches!(c, Cmd::Daemon(Request::Main(_))))
+        );
         h.root.update(cx, |root, cx| {
             root.apply(
                 Update::Sessions(vec![main.clone(), working.clone(), session("s")]),
                 cx,
             );
-            root.apply(Update::Main("m".into()), cx);
+            root.apply(main_is("m"), cx);
             assert_eq!(root.current.as_deref(), Some("m"));
         });
         paint(cx);
         // The working agent is listed, from Main, with what it is doing.
         let rows = h.root.update(cx, |root, _| {
-            pdh_client::agents::agents(&root.sessions, &root.ctl.transcripts, chrono::Utc::now())
+            pdh_client::agents::agents(
+                &root.ctl.sessions,
+                &root.ctl.transcripts,
+                chrono::Utc::now(),
+            )
         });
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].from.as_deref(), Some("Main"));
@@ -7032,18 +6978,22 @@ mod tests {
         let sent = h.sent();
         assert_eq!(
             sent.iter()
-                .filter(|c| matches!(c, Cmd::NewMain { .. }))
+                .filter(|c| matches!(c, Cmd::Daemon(Request::NewMain(_))))
                 .count(),
             1,
             "{sent:?}"
         );
-        assert!(!sent.iter().any(|c| matches!(c, Cmd::OpenMain { .. })));
+        assert!(
+            !sent
+                .iter()
+                .any(|c| matches!(c, Cmd::Daemon(Request::Main(_))))
+        );
         // The new one opens.
         let mut fresh = session("m2");
         fresh.role = Some("main".into());
         h.root.update(cx, |root, cx| {
             root.apply(Update::Sessions(vec![fresh, session("s")]), cx);
-            root.apply(Update::Main("m2".into()), cx);
+            root.apply(main_is("m2"), cx);
             assert_eq!(root.main_id().as_deref(), Some("m2"));
             assert_eq!(root.current.as_deref(), Some("m2"));
         });
@@ -7058,7 +7008,7 @@ mod tests {
         h.root.update(cx, |root, cx| {
             root.ui.terminal_open = true;
             root.apply(Update::Sessions(vec![main.clone()]), cx);
-            root.apply(Update::Main("m".into()), cx);
+            root.apply(main_is("m"), cx);
             assert!(root.ctl.opening("m"));
             // The terminal list raced ahead of the attach: not an error.
             root.apply(
@@ -7139,21 +7089,7 @@ mod tests {
             "its working agent shows"
         );
         // The subagent is folded under s0 until ▸ opens it.
-        let root = h.root.clone();
-        let rows = |cx: &mut VisualTestContext| {
-            root.update(cx, |root, _| {
-                root.sessions
-                    .iter()
-                    .filter(|s| {
-                        !pdh_client::sessions::folded_away(
-                            &root.sessions,
-                            s,
-                            &root.ui.open_sessions,
-                        )
-                    })
-                    .any(|s| s.session_id == "child")
-            })
-        };
+        let rows = |cx: &mut VisualTestContext| cx.debug_bounds("session-child").is_some();
         assert!(!rows(cx), "folded by default");
         h.root.update(cx, |root, cx| root.switch_to("s5", cx));
         h.sent();
@@ -8309,7 +8245,7 @@ mod tests {
             r.apply(Update::DaemonStatus(status.clone()), cx);
             r.apply(Update::Latency(40), cx);
             assert_eq!(r.health(), (Health::Ok, vec![]));
-            r.apply(Update::Latency(SLOW_MS + 1), cx);
+            r.apply(Update::Latency(health::SLOW_MS + 1), cx);
             assert_eq!(r.health().0, Health::Warn);
             r.apply(Update::Latency(40), cx);
         });
@@ -8346,7 +8282,7 @@ mod tests {
         h.root.update(cx, |root, cx| {
             root.apply(Update::Sessions(vec![session("s"), elsewhere]), cx);
             root.apply(
-                Update::Workspaces(vec![
+                workspaces(vec![
                     workspace("sample", "/tmp/sample-repo"),
                     workspace("empty", "/tmp/empty-ws"),
                 ]),
@@ -8371,7 +8307,7 @@ mod tests {
         h.root.update(cx, |root, cx| {
             root.apply(Update::Sessions(vec![session("s")]), cx);
             root.apply(
-                Update::Workspaces(vec![workspace("sample", "/tmp/sample-repo")]),
+                workspaces(vec![workspace("sample", "/tmp/sample-repo")]),
                 cx,
             );
         });
@@ -8400,7 +8336,6 @@ mod tests {
             .update_in(cx, |r, window, cx| r.open_new_workspace(window, cx));
         paint(cx);
         assert!(cx.debug_bounds("new-workspace-dialog").is_some());
-        assert!(h.sent().contains(&Cmd::ListWorkspaces));
         let text = |h: &Harness, cx: &mut VisualTestContext| {
             h.root.read_with(cx, |r, cx| {
                 r.ws_dialog.as_ref().map(|d| {
@@ -8426,7 +8361,7 @@ mod tests {
         set_folder(&h, cx, &dir.display().to_string());
         let (_, name, add) = text(&h, cx).unwrap();
         assert_eq!(name, "my-project");
-        assert!(matches!(add, Some(Cmd::AddWorkspace { .. })));
+        assert!(matches!(add, Some(Intent::AddWorkspace { .. })));
         // A typed name sticks.
         h.root.update(cx, |r, cx| {
             if let Some(d) = r.ws_dialog.as_ref() {
@@ -8441,9 +8376,99 @@ mod tests {
         let sent = h.sent();
         assert!(sent.iter().any(|c| matches!(
             c,
-            Cmd::AddWorkspace { name: Some(n), .. } if n == "mine"
+            Cmd::Daemon(Request::AddWorkspace { name: Some(n), .. }) if n == "mine"
         )));
         assert!(h.root.read_with(cx, |r, _| r.ws_dialog.is_none()));
+    }
+
+    /// ADR 0045 phase 3: Cmd-F searches every session; Enter searches, then
+    /// opens the chosen row, an archived one to read.
+    #[gpui::test]
+    fn search_finds_and_opens_sessions(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s"), session("t")]), cx);
+        });
+        paint(cx);
+        cx.simulate_keystrokes("cmd-f");
+        paint(cx);
+        assert!(cx.debug_bounds("search-dialog").is_some());
+        let type_ = |h: &Harness, text: &str, cx: &mut VisualTestContext| {
+            h.root.update(cx, |r, cx| {
+                let input = r.search.as_ref().unwrap().input.clone();
+                input.update(cx, |i, cx| i.set_text(text, cx));
+            });
+        };
+        type_(&h, "parser", cx);
+        h.sent();
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            h.sent(),
+            [Cmd::Daemon(Request::Search("parser".into()))],
+            "nothing to open yet"
+        );
+        let hit = |id: &str| proto::SearchHit {
+            session_id: id.into(),
+            seq: 1,
+            topic: "t".into(),
+            ts: String::new(),
+            snippet: "the parser".into(),
+            rank: -1.0,
+        };
+        h.root.update(cx, |root, cx| {
+            root.apply(
+                Update::App(app::Update::Found {
+                    query: "parser".into(),
+                    hits: vec![hit("t"), hit("old")],
+                    archived: vec![archived("old", "Old work")],
+                }),
+                cx,
+            );
+        });
+        paint(cx);
+        assert!(cx.debug_bounds("found-1").is_some());
+        cx.simulate_keystrokes("down enter");
+        assert!(
+            h.sent()
+                .contains(&Cmd::Daemon(Request::ReadArchived("old".into())))
+        );
+        assert!(h.root.read_with(cx, |r, _| r.search.is_none()));
+        // Opened again it still has the rows; a click opens one.
+        cx.simulate_keystrokes("cmd-f");
+        paint(cx);
+        let row = cx.debug_bounds("found-0").expect("the last results");
+        cx.simulate_click(row.center(), Modifiers::none());
+        assert_eq!(
+            h.root.read_with(cx, |r, _| r.current.clone()).as_deref(),
+            Some("t")
+        );
+        cx.simulate_keystrokes("cmd-f");
+        cx.simulate_keystrokes("escape");
+        assert!(h.root.read_with(cx, |r, _| r.search.is_none()));
+    }
+
+    /// The next session's draft takes the composer, and an archived
+    /// session's is kept for when it is restored.
+    #[gpui::test]
+    fn leaving_the_list_keeps_drafts_apart(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let text = |r: &Root, cx: &App| r.composer.read(cx).text().to_owned();
+        h.root.update(cx, |r, cx| {
+            let all = ["s", "t", "u"].map(session).to_vec();
+            r.apply(Update::Sessions(all), cx);
+            r.switch_to("t", cx);
+            r.composer.update(cx, |c, cx| c.set_text("for t", cx));
+            r.switch_to("s", cx);
+            r.composer.update(cx, |c, cx| c.set_text("for s", cx));
+            r.intent(Intent::Archive("s".into()), cx);
+            assert_eq!(r.current.as_deref(), Some("t"));
+            assert_eq!(text(r, cx), "for t");
+            assert_eq!(r.drafts.get("s").map(String::as_str), Some("for s"));
+            r.intent(Intent::Delete("t".into()), cx);
+            assert_eq!(r.current.as_deref(), Some("u"));
+            assert_eq!(text(r, cx), "");
+            assert!(!r.drafts.contains_key("t"));
+        });
     }
 
     /// Folding a workspace hides its rows (and remembers it).
@@ -8453,7 +8478,7 @@ mod tests {
         h.root.update(cx, |root, cx| {
             root.apply(Update::Sessions(vec![session("s")]), cx);
             root.apply(
-                Update::Workspaces(vec![
+                workspaces(vec![
                     workspace("sample", "/tmp/sample-repo"),
                     workspace("later", "/tmp/later"),
                 ]),

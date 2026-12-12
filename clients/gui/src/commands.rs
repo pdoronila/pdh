@@ -210,7 +210,6 @@ impl Root {
             &mut self.ctl,
             &Now {
                 current: self.current.as_deref(),
-                sessions: &self.sessions,
                 composer: &composer,
                 at: std::time::Instant::now(),
             },
@@ -243,6 +242,9 @@ impl Root {
         } = &update
         {
             self.fold(session, events);
+        }
+        if let app::Update::Workspaces(Some(list)) = &update {
+            self.cache_workspaces(list);
         }
         let created = match &update {
             app::Update::Created(id) => Some(id.clone()),
@@ -306,6 +308,11 @@ impl Root {
                 self.status = format!("opened {path}");
             }
             Shell::SwitchTo(id) => self.switch_to(&id, cx),
+            Shell::Gone {
+                sessions,
+                next,
+                deleted,
+            } => self.gone(&sessions, next, deleted, cx),
             // The dialog needs the window, which an answer doesn't have.
             Shell::NewSession => {
                 self.status = "use + New: this session's profile is unknown".into()

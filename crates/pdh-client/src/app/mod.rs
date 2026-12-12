@@ -2,24 +2,26 @@
 //! a state machine with no I/O and no toolkit. A client hands it an
 //! [`Intent`] or an [`Update`] and carries out the [`Effect`]s, in order.
 //!
-//! It holds what has moved here so far: each session's transcript, agent,
+//! It holds the sessions and workspaces, each session's transcript, agent,
 //! model and settings, which sessions are open, and what is on its way to
-//! them. The rest of a client's state is still the client's, so calls take
-//! what they need of it as [`Now`].
+//! them. What a client keeps itself (the session on screen, the composer)
+//! calls take as [`Now`].
 //!
 //! [`Request::run`] carries out what it asks of the daemon.
 
 mod links;
+mod lists;
 mod request;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use pdh_protocol::{Event, Image, SessionInfo, When};
+use pdh_protocol::{ArchivedSession, Event, Image, SearchHit, SessionInfo, When, WorkspaceInfo};
 use serde_json::{Value, json};
 
-pub use links::{Call, Scope};
+pub use links::Call;
+pub use lists::{Archive, Found, Search};
 pub use request::{Change, Set};
 
 use crate::sessions::{self, Label, SessionSettings};
@@ -30,7 +32,6 @@ use crate::{Item, Transcript};
 pub struct Now<'a> {
     /// The session on screen.
     pub current: Option<&'a str>,
-    pub sessions: &'a [SessionInfo],
     /// The composer's text.
     pub composer: &'a str,
     pub at: Instant,
@@ -54,6 +55,61 @@ pub enum Intent {
         images: Vec<Image>,
         when: When,
     },
+    /// Takes a queued message back, or (`send`) sends it now.
+    Unqueue {
+        session: String,
+        id: String,
+        send: bool,
+    },
+    /// Answers an approval; `stop` (with a deny) also ends the script that
+    /// made the call.
+    Approve {
+        session: String,
+        call_id: String,
+        approved: bool,
+        stop: bool,
+    },
+    /// Puts an approval off: it isn't shown until asked again.
+    Defer(String),
+    /// A new title for a session.
+    Rename {
+        session: String,
+        title: String,
+    },
+    /// Unloads a session; it stays in the list.
+    Stop(String),
+    /// Off the list with its subagents, kept on disk (ADR 0036). The client
+    /// asked the person first for [`Intent::Delete`], which has no way back.
+    Archive(String),
+    Delete(String),
+    /// The archived sessions matching a query, all for an empty one.
+    ListArchive(String),
+    /// Brings an archived session back to the list.
+    Restore(String),
+    /// Opens a session, an archived one read-only.
+    Show(String),
+    /// Searches every session, archived ones too; an empty query clears.
+    Search(String),
+    /// The main session (ADR 0023), started on first use with `profile`
+    /// (the daemon's `main` without one).
+    OpenMain {
+        profile: Option<PathBuf>,
+    },
+    /// A fresh main session; the old one is archived.
+    NewMain {
+        profile: Option<PathBuf>,
+    },
+    /// Remembers a folder (ADR 0039); named after it without a `name`.
+    AddWorkspace {
+        path: PathBuf,
+        name: Option<String>,
+    },
+    RenameWorkspace {
+        path: PathBuf,
+        name: String,
+    },
+    /// Forgets a folder; its sessions stay.
+    RemoveWorkspace(PathBuf),
 }
 
 /// What the daemon answered.
@@ -93,6 +149,38 @@ pub enum Update {
     Unanswered(u64),
     /// The message was never asked of the daemon.
     NeverLeft(u64),
+    /// `session.list`. Call [`Controller::open_live`] after it.
+    Sessions(Vec<SessionInfo>),
+    /// `workspace.list`; `None` when it failed (an older daemon).
+    Workspaces(Option<Vec<WorkspaceInfo>>),
+    /// The daemon answered a [`Request::Archive`] or [`Request::Delete`],
+    /// yes or no.
+    Left(String),
+    Archived {
+        query: String,
+        list: Vec<ArchivedSession>,
+    },
+    /// An archived session's log.
+    ArchivedRead {
+        session: String,
+        events: Vec<Event>,
+    },
+    /// Listed again.
+    Unarchived(String),
+    Found {
+        query: String,
+        hits: Vec<SearchHit>,
+        /// Every archived session, for their titles.
+        archived: Vec<ArchivedSession>,
+    },
+    SearchFailed(String),
+    /// The main session; `previous` when it replaced one.
+    Main {
+        session: String,
+        previous: Option<String>,
+    },
+    /// Something didn't work, and a person must see it.
+    Failed(String),
     /// A [`Request::Create`] made this session (in the client's list by now).
     Created(String),
     CreateFailed(String),
@@ -155,6 +243,39 @@ pub enum Request {
         model: Option<String>,
     },
     Cancel(String),
+    Unqueue {
+        session: String,
+        id: String,
+        send: bool,
+    },
+    Approve {
+        session: String,
+        call_id: String,
+        approved: bool,
+        stop: bool,
+    },
+    Stop(String),
+    /// Answered with [`Update::Left`] and the list as it is then.
+    Archive(String),
+    Delete(String),
+    Unarchive(String),
+    /// The archived sessions matching a query.
+    Archived(String),
+    ReadArchived(String),
+    Search(String),
+    Main(Option<PathBuf>),
+    NewMain(Option<PathBuf>),
+    /// Reads the workspaces; so do the three below when they are done.
+    Workspaces,
+    AddWorkspace {
+        path: PathBuf,
+        name: Option<String>,
+    },
+    RenameWorkspace {
+        path: PathBuf,
+        name: String,
+    },
+    RemoveWorkspace(PathBuf),
     /// Reads a session's settings.
     Settings(String),
     Change(Change),
@@ -204,6 +325,13 @@ pub enum Shell {
     Settled {
         session: String,
         opened: bool,
+    },
+    /// These sessions left the list: drop what is kept of them (drafts only
+    /// when `deleted`), and if one is on screen open `next` instead.
+    Gone {
+        sessions: Vec<String>,
+        next: Option<String>,
+        deleted: bool,
     },
     /// A word in the status line.
     Status(String),
@@ -256,6 +384,19 @@ pub struct Controller {
     binary: &'static str,
     /// Each session's transcript, as far as it was read.
     pub transcripts: HashMap<String, Transcript>,
+    /// As the daemon lists them, subagents after their parents.
+    pub sessions: Vec<SessionInfo>,
+    pub workspaces: Vec<WorkspaceInfo>,
+    /// Sessions whose turn ended unseen, and whether it failed; until you
+    /// open them.
+    pub unread: BTreeMap<String, bool>,
+    pub archive: Archive,
+    pub search: Search,
+    /// Approvals put off.
+    deferred: BTreeSet<String>,
+    /// Sessions on their way out, and the one they leave with.
+    leaving: HashMap<String, String>,
+    workspace_poll: lists::WorkspacePoll,
     links: links::Links,
     settings: HashMap<String, SessionSettings>,
     agent: HashMap<String, String>,
@@ -313,6 +454,14 @@ impl Controller {
         Self {
             binary,
             transcripts: HashMap::new(),
+            sessions: Vec::new(),
+            workspaces: Vec::new(),
+            unread: BTreeMap::new(),
+            archive: Archive::default(),
+            search: Search::default(),
+            deferred: BTreeSet::new(),
+            leaving: HashMap::new(),
+            workspace_poll: lists::WorkspacePoll::default(),
             links: links::Links::default(),
             settings: HashMap::new(),
             agent: HashMap::new(),
@@ -356,16 +505,24 @@ impl Controller {
         self.settings.remove(session);
         self.agent.remove(session);
         self.model.remove(session);
+        self.unread.remove(session);
         self.sending.retain(|s| s.session != session);
     }
 
     /// Folds a session event into its transcript and what else it says.
-    pub fn event(&mut self, session: &str, event: &Event) -> Folded {
+    /// `watched`: the person sees the session, so a turn that ends leaves
+    /// no unread mark.
+    pub fn event(&mut self, session: &str, event: &Event, watched: bool) -> Folded {
         let t = self.transcripts.entry(session.to_owned()).or_default();
         let new = t.apply(event);
         let stale = t.take_stale_views();
         if new {
             self.label(session, event);
+            if let Some(failed) = sessions::turn_ended(event)
+                && !watched
+            {
+                self.unread.insert(session.to_owned(), failed);
+            }
         }
         Folded { new, stale }
     }
@@ -420,23 +577,61 @@ impl Controller {
 
     /// The user did something.
     pub fn intent(&mut self, intent: Intent, now: &Now<'_>) -> Vec<Effect> {
-        let intent = match intent {
-            Intent::Open(session) => return self.look_at(&session, now),
+        let ask = |request| vec![Effect::Daemon(request)];
+        let here = now.current.ok_or_else(|| vec![status("no session yet")]);
+        match intent {
+            Intent::Open(session) => self.look_at(&session),
             Intent::Submit {
                 session,
                 text,
                 images,
                 when,
-            } => return self.submit(session, text, images, when, now),
-            other => other,
-        };
-        let Some(session) = now.current else {
-            return vec![status("no session yet")];
-        };
-        match intent {
-            Intent::Open(_) | Intent::Submit { .. } => Vec::new(),
-            Intent::CycleMode => self.cycle_mode(session),
+            } => self.submit(session, text, images, when),
+            Intent::Unqueue { session, id, send } => ask(Request::Unqueue { session, id, send }),
+            Intent::Approve {
+                session,
+                call_id,
+                approved,
+                stop,
+            } => ask(Request::Approve {
+                session,
+                call_id,
+                approved,
+                stop: stop && !approved,
+            }),
+            Intent::Defer(call_id) => {
+                self.deferred.insert(call_id);
+                Vec::new()
+            }
+            Intent::Rename { session, title } => {
+                self.rename(title, |title| Request::Rename { session, title })
+            }
+            Intent::Stop(session) => {
+                self.detached(&session);
+                ask(Request::Stop(session))
+            }
+            Intent::Archive(session) => self.leave(&session, false),
+            Intent::Delete(session) => self.leave(&session, true),
+            Intent::ListArchive(query) => self.list_archive(query),
+            Intent::Restore(session) => ask(Request::Unarchive(session)),
+            Intent::Show(session) => self.show(session),
+            Intent::Search(query) => self.start_search(query),
+            Intent::OpenMain { profile } => self.open_main(profile),
+            Intent::NewMain { profile } => vec![
+                status("starting a fresh main session…"),
+                Effect::Daemon(Request::NewMain(profile)),
+            ],
+            Intent::AddWorkspace { path, name } => ask(Request::AddWorkspace { path, name }),
+            Intent::RenameWorkspace { path, name } => {
+                self.rename(name, |name| Request::RenameWorkspace { path, name })
+            }
+            Intent::RemoveWorkspace(path) => self.remove_workspace(path),
+            Intent::CycleMode => here.map_or_else(|e| e, |session| self.cycle_mode(session)),
             Intent::Codemax(on) => {
+                let session = match here {
+                    Ok(session) => session,
+                    Err(e) => return e,
+                };
                 let on = on.unwrap_or(!self.codemax(session));
                 vec![
                     status(if on {
@@ -448,6 +643,10 @@ impl Controller {
                 ]
             }
             Intent::CodeMode(on) => {
+                let session = match here {
+                    Ok(session) => session,
+                    Err(e) => return e,
+                };
                 let on = on.unwrap_or(!self.code_mode(session));
                 vec![
                     status(if on {
@@ -500,13 +699,13 @@ impl Controller {
             }
             Update::Connected => {
                 self.connected();
-                Vec::new()
+                self.ask_workspaces()
             }
             Update::Disconnected => {
                 self.disconnected();
                 Vec::new()
             }
-            Update::Read { conn, session, .. } => self.read_done(conn, &session, now),
+            Update::Read { conn, session, .. } => self.read_done(conn, &session),
             Update::Attached {
                 conn,
                 session,
@@ -519,13 +718,26 @@ impl Controller {
             Update::Created(id) => {
                 // Brand new: nothing to read before attaching it.
                 self.transcripts.entry(id.clone()).or_default();
-                vec![
+                let mut out = vec![
                     Effect::Shell(Shell::SwitchTo(id)),
                     status("session started"),
-                ]
+                ];
+                // The daemon may have added its folder as a workspace.
+                out.extend(self.ask_workspaces());
+                out
             }
             Update::CreateFailed(why) => failed(format!("The session could not start: {why}")),
             Update::Said(s) => vec![status(s)],
+            Update::Failed(why) => failed(why),
+            list @ (Update::Sessions(_)
+            | Update::Workspaces(_)
+            | Update::Left(_)
+            | Update::Archived { .. }
+            | Update::ArchivedRead { .. }
+            | Update::Unarchived(_)
+            | Update::Found { .. }
+            | Update::SearchFailed(_)
+            | Update::Main { .. }) => self.list_effects(list),
             Update::Forked(id) => {
                 let mut out = vec![Effect::Shell(Shell::SwitchTo(id.clone())), status("forked")];
                 match self.after_fork.take() {
@@ -707,7 +919,7 @@ impl Controller {
         match kind {
             "new" | "clear" => {
                 // Same workspace, profile, agent and modes as this one.
-                let info = now.sessions.iter().find(|s| s.session_id == session);
+                let info = self.session(&session);
                 let Some((profile, workspace)) =
                     info.and_then(|s| Some((s.profile.clone()?, s.workspace.clone()?)))
                 else {
@@ -808,5 +1020,7 @@ fn no_session(text: &str, out: &mut Vec<Effect>) {
 
 #[cfg(test)]
 mod links_tests;
+#[cfg(test)]
+mod lists_tests;
 #[cfg(test)]
 mod tests;

@@ -256,7 +256,7 @@ pub fn records(app: &App, done: bool, scope: Scope) -> Vec<Record> {
             msg: None,
         }),
     }
-    for s in app.sessions.iter().filter(|_| children) {
+    for s in app.ctl.sessions.iter().filter(|_| children) {
         let id = s.session_id.as_str();
         // The sidebar's children cover every session, the shown one too.
         if (root && Some(id) == current) || Some(id) == app.global.as_deref() {

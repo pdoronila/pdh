@@ -498,6 +498,7 @@ impl Root {
             },
         };
         let sessions: Vec<String> = self
+            .ctl
             .sessions
             .iter()
             .filter(|s| s.state != proto::SessionState::Stopped)
