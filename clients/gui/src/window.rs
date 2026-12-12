@@ -20,7 +20,8 @@ use gpui::{
 use pdh_client::pdh_protocol::{self as proto};
 
 use crate::chat::{ChatPane, Tick};
-use pdh_client::sessions::{self, Label};
+use pdh_client::app::{self, Controller, Intent};
+use pdh_client::sessions;
 use pdh_client::view_model::Action;
 use pdh_client::{Endpoint, Transcript, attach};
 use tokio::sync::mpsc;
@@ -401,17 +402,16 @@ pub struct Root {
     pub(crate) capturing: bool,
     /// Views' open `details`, chosen tabs and table sorts (ADR 0042).
     pub(crate) view_local: pdh_client::view_model::Local,
-    pub(crate) agent: HashMap<String, String>,
-    pub(crate) model: HashMap<String, String>,
-    /// Each session's settings (mode, patches), from its events.
-    pub(crate) settings: HashMap<String, sessions::SessionSettings>,
+    /// What both clients do alike (ADR 0045); it holds each session's
+    /// agent, model and settings.
+    pub(crate) ctl: Controller,
     /// Sessions with news since you last looked: true if a turn failed.
     pub(crate) unread: HashMap<String, bool>,
     pub(crate) ui: GuiState,
     pub(crate) composer: Entity<TextInput>,
     pub(crate) images: Vec<proto::Image>,
-    history: Vec<String>,
-    history_pos: Option<usize>,
+    pub(crate) history: Vec<String>,
+    pub(crate) history_pos: Option<usize>,
     draft: String,
     /// Text and images typed before a session existed, sent once it does.
     held: Option<(String, Vec<proto::Image>)>,
@@ -457,8 +457,6 @@ pub struct Root {
     pub(crate) popover_closed: Option<String>,
     /// A command's note, shown above the composer.
     pub(crate) note: Option<String>,
-    /// What to do in a fork once it exists: (submit, insert).
-    pub(crate) after_fork: Option<(Option<String>, Option<String>)>,
     focused: bool,
     /// Desktop notifications (off in tests).
     notify: bool,
@@ -659,9 +657,7 @@ impl Root {
             captures: std::collections::VecDeque::new(),
             capturing: false,
             view_local: Default::default(),
-            agent: HashMap::new(),
-            model: HashMap::new(),
-            settings: HashMap::new(),
+            ctl: Controller::new("pdh-gui"),
             unread: HashMap::new(),
             ui,
             composer,
@@ -697,7 +693,6 @@ impl Root {
             popover_sel: 0,
             popover_closed: None,
             note: None,
-            after_fork: None,
             focused: true,
             notify,
             persist: true,
@@ -1215,25 +1210,7 @@ impl Root {
             }
             Update::Status(s) => self.status = s,
             Update::Note(note) => self.note = Some(note),
-            Update::Settings { session, settings } => {
-                let st = sessions::SessionSettings::from_json(&settings);
-                self.agent.insert(session.clone(), st.agent.clone());
-                self.settings.insert(session, st);
-            }
-            Update::Submitted { session, text } => {
-                // A mode-then-send went through: let go of its text.
-                if self.current.as_deref() == Some(session.as_str()) {
-                    if self.composer.read(cx).text().trim() == text.trim() {
-                        self.composer.update(cx, |c, cx| c.set_text("", cx));
-                        self.history_pos = None;
-                    }
-                    if self.history.last() != Some(&text) {
-                        self.history.push(text);
-                    }
-                    self.follow = true;
-                    self.scroll.scroll_to_bottom();
-                }
-            }
+            Update::App(update) => self.answered(update, cx),
             Update::Workspaces(list) => {
                 if self.boot_cache.workspaces != list {
                     self.boot_cache.workspaces = list.clone();
@@ -1273,7 +1250,7 @@ impl Root {
                 self.completions = list;
                 self.completion_query = Some(query);
             }
-            Update::CommandResult(result) => self.command_result(result, cx),
+            Update::CommandResult(result) => self.answered(app::Update::CommandResult(result), cx),
             Update::AttachFailed { session, reason } => {
                 self.attach_answered(&session);
                 self.attach_failed(&session, reason);
@@ -1315,13 +1292,7 @@ impl Root {
             Update::Forked(id) => {
                 self.status = "forked".into();
                 self.switch_to(&id, cx);
-                match self.after_fork.take() {
-                    Some((Some(text), _)) => self.submit_now(id, text, Vec::new(), None, cx),
-                    Some((None, Some(text))) => {
-                        self.composer.update(cx, |c, cx| c.set_text(&text, cx));
-                    }
-                    _ => {}
-                }
+                self.answered(app::Update::Forked(id), cx);
             }
         }
     }
@@ -1544,19 +1515,7 @@ impl Root {
             None => {}
         }
         self.terminal_event(&session, event);
-        match sessions::label(event) {
-            Some(Label::Agent(a)) => {
-                self.agent.insert(session.clone(), a);
-            }
-            Some(Label::Model(m)) => {
-                self.model.insert(session.clone(), m);
-            }
-            Some(Label::Settings(st)) => {
-                self.agent.insert(session.clone(), st.agent.clone());
-                self.settings.insert(session.clone(), st);
-            }
-            None => {}
-        }
+        self.ctl.event(&session, event);
         let current = self.current.as_deref() == Some(session.as_str());
         if current {
             crate::boot::mark(crate::boot::Mark::ChatPopulated);
@@ -1822,18 +1781,32 @@ impl Root {
             Some(rest) => format!("/{rest}"),
             None => text,
         };
-        let when = self.running().then_some(when);
         let images = std::mem::take(&mut self.images);
+        self.deliver(session, text, images, when, cx);
+        self.composer.update(cx, |c, cx| c.set_text("", cx));
+        self.history_pos = None;
+    }
+
+    /// Sends a message to `session`, or holds it while the session opens.
+    /// `when` counts only while a turn runs there.
+    pub(crate) fn deliver(
+        &mut self,
+        session: String,
+        text: String,
+        images: Vec<proto::Image>,
+        when: proto::When,
+        cx: &mut Context<Self>,
+    ) {
         if self.opening(&session) {
             self.held_attach.push((session, text, images));
             self.status = "sending when the session is ready…".into();
-            self.composer.update(cx, |c, cx| c.set_text("", cx));
-            self.history_pos = None;
             return;
         }
-        self.submit_now(session, text, images, when, cx);
-        self.composer.update(cx, |c, cx| c.set_text("", cx));
-        self.history_pos = None;
+        let running = self
+            .transcripts
+            .get(&session)
+            .is_some_and(Transcript::running);
+        self.submit_now(session, text, images, running.then_some(when), cx);
     }
 
     fn submit_now(
@@ -1860,10 +1833,7 @@ impl Root {
 
     /// The current session's mode (`ask` until its settings say).
     pub(crate) fn mode(&self) -> &str {
-        self.current
-            .as_deref()
-            .and_then(|c| self.settings.get(c))
-            .map_or("ask", |s| s.mode.as_str())
+        self.current.as_deref().map_or("ask", |c| self.ctl.mode(c))
     }
 
     /// The connection light: green when the daemon answers promptly, yellow
@@ -2035,10 +2005,7 @@ impl Root {
 
     /// Whether the current session is codemaxing (ADR 0025).
     pub(crate) fn codemax_on(&self) -> bool {
-        self.current
-            .as_deref()
-            .and_then(|c| self.settings.get(c))
-            .is_some_and(|s| s.codemax)
+        self.current.as_deref().is_some_and(|c| self.ctl.codemax(c))
     }
 
     /// The header chip (ADR 0029 decision 8): the stage and the model
@@ -2055,35 +2022,22 @@ impl Root {
     }
 
     /// Turns codemax on (entering plan mode) or off for the current session.
-    pub(crate) fn toggle_codemax(&mut self) {
-        let Some(session) = self.current.clone() else {
-            return;
-        };
+    pub(crate) fn toggle_codemax(&mut self, cx: &mut Context<Self>) {
         let on = !self.codemax_on();
-        self.status = if on {
-            format!(
+        self.intent(Intent::Codemax(Some(on)), cx);
+        if on && self.current.is_some() {
+            self.status = format!(
                 "codemax on: plans on {}, implements on {}",
                 self.codemax_models.0, self.codemax_models.1
-            )
-        } else {
-            "codemax off".into()
-        };
-        self.send(Cmd::Configure {
-            session,
-            mode: None,
-            toggle_patch: None,
-            refresh: false,
-            codemax: Some(on),
-            code_mode: None,
-        });
+            );
+        }
     }
 
     /// Whether the current session is in code mode (ADR 0030).
     pub(crate) fn code_mode_on(&self) -> bool {
         self.current
             .as_deref()
-            .and_then(|c| self.settings.get(c))
-            .is_some_and(|s| s.code_mode)
+            .is_some_and(|c| self.ctl.code_mode(c))
     }
 
     /// The header's Code mode chip.
@@ -2093,51 +2047,6 @@ impl Root {
         } else {
             "code mode: off"
         }
-    }
-
-    /// Turns code mode on or off for the current session (the header chip,
-    /// `/codemode`); `None` switches it.
-    pub(crate) fn set_code_mode(&mut self, on: Option<bool>) {
-        let Some(session) = self.current.clone() else {
-            return;
-        };
-        let on = on.unwrap_or(!self.code_mode_on());
-        self.status = if on {
-            "code mode on: tool calls batch in code.run".into()
-        } else {
-            "code mode off".into()
-        };
-        self.send(Cmd::Configure {
-            session,
-            mode: None,
-            toggle_patch: None,
-            refresh: false,
-            codemax: None,
-            code_mode: Some(on),
-        });
-    }
-
-    /// Switches the current session to the next mode (Shift-Tab, the chip).
-    pub(crate) fn cycle_mode(&mut self) {
-        let Some(session) = self.current.clone() else {
-            return;
-        };
-        let next = sessions::next_mode(self.mode()).to_owned();
-        self.status = format!("mode → {next}");
-        // Ask and auto are for every session (open ones switch when idle,
-        // new ones start in it); plan is this session's alone.
-        if next != "plan" {
-            self.status = format!("mode → {next} for every session");
-            self.send(Cmd::DefaultMode(next.clone()));
-        }
-        self.send(Cmd::Configure {
-            session,
-            mode: Some(next),
-            toggle_patch: None,
-            refresh: false,
-            codemax: None,
-            code_mode: None,
-        });
     }
 
     pub(crate) fn stop(&mut self) {
@@ -2394,7 +2303,7 @@ impl Root {
             && !k.modifiers.control
             && !k.modifiers.alt
         {
-            self.cycle_mode();
+            self.intent(Intent::CycleMode, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -2667,11 +2576,7 @@ impl Root {
         let mut empty = "loading…";
         let (title, items): (&str, Vec<(String, String, String)>) = match picker {
             Picker::Agent => {
-                let on = self
-                    .agent
-                    .get(&session)
-                    .cloned()
-                    .unwrap_or_else(|| "default".into());
+                let on = self.ctl.agent(&session).unwrap_or("default").to_owned();
                 let row = |a: &proto::AgentInfo| {
                     let mark = if a.name == on { "✓ " } else { "" };
                     (
@@ -2694,7 +2599,7 @@ impl Root {
                 if self.models_loaded {
                     empty = "No models: tick some in Settings → Models";
                 }
-                let on = self.model.get(&session).cloned().unwrap_or_default();
+                let on = self.ctl.model(&session).unwrap_or_default().to_owned();
                 (
                     "Switch model",
                     self.models
@@ -2998,8 +2903,14 @@ impl Root {
     /// the left; the model, and Send or Stop, on the right.
     fn prompt_controls(&self, running: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.current.clone();
-        let agent = current.as_deref().and_then(|c| self.agent.get(c)).cloned();
-        let model = current.as_deref().and_then(|c| self.model.get(c)).cloned();
+        let agent = current
+            .as_deref()
+            .and_then(|c| self.ctl.agent(c))
+            .map(str::to_owned);
+        let model = current
+            .as_deref()
+            .and_then(|c| self.ctl.model(c))
+            .map(str::to_owned);
         div()
             .id("prompt-controls")
             .debug_selector(|| "prompt-controls".into())
@@ -3026,7 +2937,7 @@ impl Root {
                     chip("mode-chip", &format!("mode: {} ⇧⇥", self.mode()))
                         .debug_selector(|| "mode-chip".into())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.cycle_mode();
+                            this.intent(Intent::CycleMode, cx);
                             cx.notify();
                         })),
                 )
@@ -3034,7 +2945,7 @@ impl Root {
                     chip("codemax-chip", &self.codemax_chip())
                         .debug_selector(|| "codemax-chip".into())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_codemax();
+                            this.toggle_codemax(cx);
                             cx.notify();
                         })),
                 )
@@ -3042,7 +2953,7 @@ impl Root {
                     chip("code-mode-chip", self.code_mode_chip())
                         .debug_selector(|| "code-mode-chip".into())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_code_mode(None);
+                            this.intent(Intent::CodeMode(None), cx);
                             cx.notify();
                         })),
                 )
@@ -3277,6 +3188,8 @@ mod tests {
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use pdh_client::pdh_protocol::Event;
     use serde_json::json;
+
+    use pdh_client::app::{Change, Set};
 
     use super::*;
 
@@ -4761,18 +4674,11 @@ mod tests {
                 cx,
             );
             assert_eq!(root.mode(), "plan");
-            assert_eq!(root.settings["s"].patches.len(), 1);
+            assert_eq!(root.ctl.settings("s").unwrap().patches.len(), 1);
             // Shift-Tab / the chip: plan → ask.
-            root.cycle_mode();
+            root.intent(Intent::CycleMode, cx);
         });
-        let configure = |mode: &str| Cmd::Configure {
-            session: "s".into(),
-            mode: Some(mode.into()),
-            toggle_patch: None,
-            refresh: false,
-            codemax: None,
-            code_mode: None,
-        };
+        let configure = |mode: &str| Cmd::Change(Change::configure("s", Set::Mode(mode.into())));
         assert!(h.sent().contains(&configure("ask")));
         // A plan's Approve: the mode and the plan as one step, nothing else.
         h.root.update(cx, |root, cx| {
@@ -4786,11 +4692,11 @@ mod tests {
         });
         assert_eq!(
             h.sent(),
-            [Cmd::ModeSubmit {
+            [Cmd::Change(Change::ModeSubmit {
                 session: "s".into(),
                 mode: "auto".into(),
                 text: "The plan is approved.".into(),
-            }]
+            })]
         );
         // The text waits in the composer until the daemon took it.
         let composer = |h: &Harness, cx: &mut VisualTestContext| {
@@ -4800,23 +4706,71 @@ mod tests {
         assert_eq!(composer(&h, cx), "The plan is approved.");
         h.root.update(cx, |root, cx| {
             root.apply(
-                Update::Settings {
+                Update::App(app::Update::Configured {
                     session: "s".into(),
                     settings: json!({ "mode": "auto", "patches": [], "agent": "default" }),
-                },
+                }),
                 cx,
             );
             root.apply(
-                Update::Submitted {
+                Update::App(app::Update::Submitted {
                     session: "s".into(),
                     text: "The plan is approved.".into(),
-                },
+                }),
                 cx,
             );
             assert_eq!(root.mode(), "auto");
         });
         assert_eq!(composer(&h, cx), "");
         paint(cx);
+    }
+
+    /// ADR 0045 phase 1, as the TUI's test of the same name.
+    #[gpui::test]
+    fn approving_a_plan_keeps_the_draft_and_new_keeps_the_agent(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        running(&h.root, cx);
+        let plan = "The plan is approved.";
+        h.root.update(cx, |root, cx| {
+            root.composer
+                .update(cx, |c, cx| c.set_text("half a thought", cx));
+            root.apply(
+                Update::CommandResult(json!([
+                    { "action": { "kind": "mode", "mode": "auto" } },
+                    { "submit": plan }
+                ])),
+                cx,
+            );
+            assert_eq!(root.composer.read(cx).text(), plan);
+            root.apply(
+                Update::App(app::Update::Submitted {
+                    session: "s".into(),
+                    text: plan.into(),
+                }),
+                cx,
+            );
+            assert_eq!(root.composer.read(cx).text(), "half a thought");
+            let mut s = session("s");
+            s.profile = Some("/p/coding.toml".into());
+            s.workspace = Some("/w".into());
+            root.sessions = vec![s];
+            root.apply(
+                Update::App(app::Update::Configured {
+                    session: "s".into(),
+                    settings: json!({ "mode": "plan", "agent": "planner", "codemax": true }),
+                }),
+                cx,
+            );
+            root.apply(
+                Update::CommandResult(json!({ "action": { "kind": "new", "title": "Next" } })),
+                cx,
+            );
+        });
+        let sent = h.sent();
+        assert!(
+            sent.iter().any(|c| matches!(c, Cmd::Create { agent: Some(a), title: Some(t), codemax: Some(true), code_mode: Some(false), .. } if a == "planner" && t == "Next")),
+            "{sent:?}"
+        );
     }
 
     #[gpui::test]
@@ -4839,26 +4793,24 @@ mod tests {
         let sent = h.sent();
         let mode_submits = sent
             .iter()
-            .filter(|c| matches!(c, Cmd::ModeSubmit { .. }))
+            .filter(|c| matches!(c, Cmd::Change(Change::ModeSubmit { .. })))
             .count();
         assert_eq!(mode_submits, 1, "{sent:?}");
         assert!(!sent.iter().any(|c| matches!(c, Cmd::Submit { .. })));
         // What the bridge sends when session.mode_submit fails.
         h.root.update(cx, |root, cx| {
             root.apply(
-                Update::Status("A turn is running: press Stop, then approve again.".into()),
-                cx,
-            );
-            root.apply(
-                Update::Note(
-                    "A turn is running: press Stop, then approve again. Nothing was sent.".into(),
-                ),
+                Update::App(app::Update::NotSubmitted {
+                    session: "s".into(),
+                    text: "go".into(),
+                    why: "A turn is running: stop it, then approve again.".into(),
+                }),
                 cx,
             );
         });
         h.root.read_with(cx, |r, cx| {
-            assert!(r.note.as_deref().unwrap().contains("press Stop"));
-            assert!(r.status.contains("press Stop"));
+            assert!(r.note.as_deref().unwrap().contains("stop it"));
+            assert!(r.status.contains("stop it"));
             assert_eq!(r.composer.read(cx).text(), "go", "nothing is lost");
             assert_eq!(r.mode(), "ask", "the mode didn't change");
         });
@@ -4882,25 +4834,25 @@ mod tests {
         });
         let sent = h.sent();
         assert!(
-            sent.contains(&Cmd::Configure {
-                session: "s".into(),
-                mode: Some("auto".into()),
-                toggle_patch: None,
-                refresh: false,
-                codemax: None,
-                code_mode: None,
-            }),
+            sent.contains(&Cmd::Change(Change::configure(
+                "s",
+                Set::Mode("auto".into())
+            ))),
             "{sent:?}"
         );
-        assert!(!sent.iter().any(|c| matches!(c, Cmd::ModeSubmit { .. })));
+        assert!(
+            !sent
+                .iter()
+                .any(|c| matches!(c, Cmd::Change(Change::ModeSubmit { .. })))
+        );
         // The reply, before any session.settings.changed arrives.
         h.root.update(cx, |root, cx| {
             assert_eq!(root.mode(), "ask");
             root.apply(
-                Update::Settings {
+                Update::App(app::Update::Configured {
                     session: "s".into(),
                     settings: json!({ "mode": "auto", "patches": [], "agent": "default", "source": null }),
-                },
+                }),
                 cx,
             );
             assert_eq!(root.mode(), "auto");
@@ -6644,9 +6596,13 @@ mod tests {
         assert!(cx.debug_bounds("global-panel").is_some(), "the panel stays");
         // Shift-Tab to auto: for every session.
         h.sent();
-        h.root.update(cx, |root, _| root.cycle_mode());
+        h.root
+            .update(cx, |root, cx| root.intent(Intent::CycleMode, cx));
         let sent = h.sent();
-        assert!(sent.contains(&Cmd::DefaultMode("auto".into())), "{sent:?}");
+        assert!(
+            sent.contains(&Cmd::Change(Change::DefaultMode("auto".into()))),
+            "{sent:?}"
+        );
     }
 
     /// ADR 0032: the Suggested section (the golden tree) on the Tasks page:
@@ -7765,14 +7721,7 @@ mod tests {
         });
         paint(cx);
         h.sent();
-        let configure = |on: bool| Cmd::Configure {
-            session: "s".into(),
-            mode: None,
-            toggle_patch: None,
-            refresh: false,
-            codemax: None,
-            code_mode: Some(on),
-        };
+        let configure = |on: bool| Cmd::Change(Change::configure("s", Set::CodeMode(on)));
         assert_eq!(
             h.root.read_with(cx, |r, _| r.code_mode_chip()),
             "code mode: off"
@@ -7785,10 +7734,10 @@ mod tests {
         // The daemon's answer turns the chip on; a click turns it off.
         h.root.update(cx, |root, cx| {
             root.apply(
-                Update::Settings {
+                Update::App(app::Update::Configured {
                     session: "s".into(),
                     settings: json!({ "mode": "ask", "patches": [], "code_mode": true }),
-                },
+                }),
                 cx,
             )
         });
@@ -7804,11 +7753,17 @@ mod tests {
         assert!(h.sent().contains(&configure(false)));
         // `/codemode`: no `on` switches it, `on` sets it.
         h.root.update(cx, |root, cx| {
-            root.command_result(json!({ "action": { "kind": "code_mode" } }), cx);
+            root.apply(
+                Update::CommandResult(json!({ "action": { "kind": "code_mode" } })),
+                cx,
+            );
         });
         assert!(h.sent().contains(&configure(false)));
         h.root.update(cx, |root, cx| {
-            root.command_result(json!({ "action": { "kind": "code_mode", "on": true } }), cx);
+            root.apply(
+                Update::CommandResult(json!({ "action": { "kind": "code_mode", "on": true } })),
+                cx,
+            );
         });
         assert!(h.sent().contains(&configure(true)));
     }
@@ -8011,14 +7966,10 @@ mod tests {
         h.sent();
         let chip = cx.debug_bounds("codemax-chip").expect("the Codemax chip");
         cx.simulate_click(chip.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::Configure {
-            session: "s".into(),
-            mode: None,
-            toggle_patch: None,
-            refresh: false,
-            codemax: Some(true),
-            code_mode: None,
-        }));
+        assert!(
+            h.sent()
+                .contains(&Cmd::Change(Change::configure("s", Set::Codemax(true))))
+        );
         assert_eq!(short_model("claude-plan/claude-opus-5-5"), "Opus 5.5");
         let models = ("Opus 5.5".to_owned(), "inkling".to_owned());
         let opus = "claude-plan/claude-opus-5-5".to_owned();

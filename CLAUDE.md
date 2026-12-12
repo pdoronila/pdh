@@ -14,6 +14,12 @@ Read docs/design.md before changing architecture. Decisions live in docs/adr/.
   Kernel budget: 5,000 lines excluding tests. New kernel features need an ADR.
 - Every side effect a plugin performs goes through Context and is recorded in its Scope.
 - Every bus event is written to the log before dispatch. Never bypass the bus.
+- UI features are written once, for the GUI and the TUI together (ADR 0045). A panel, page, list,
+  form or Settings section is a view tree (a native view in crates/pdh-daemon or a UI plugin), with
+  no client code. Other client behaviour and state goes in `crates/pdh-client`, tested there;
+  clients/gui and clients/tui only draw it and map keys and clicks to it. A view that needs more
+  than the tree can say gets a node kind in both renderers and the gallery (ADR 0042). Native code
+  in one client only for what ADR 0045 decision 5 lists; otherwise the same change does both.
 - No unwrap/expect outside tests and main. Errors use thiserror in libraries, anyhow in binaries.
 - Platform: macOS (Apple silicon) first. Keep Linux compiling in CI; no Windows work yet.
 - Async runtime: tokio. Logging: tracing. Serialization: serde_json.

@@ -34,6 +34,8 @@ You are running inside the program you are about to change. Every change goes th
 
 ## GUI changes
 
+A UI feature is for the GUI and the TUI both. Before adding code to `clients/`, read CLAUDE.md's rule on UI features and ADR 0045: panels are view trees, behaviour goes in `crates/pdh-client`, and the clients only draw. Say in your summary how each client reaches the feature.
+
 The native client is `clients/gui` (GPUI, macOS). `self.check` runs its GPUI tests when the change touches `pdh-gui` or a crate it depends on (or runs the whole workspace); add tests there for behaviour. To see how a change looks, call `ui.screenshot {worktree}` with the worktree's path: it builds that worktree's `pdh-gui`, opens it with `--preview` on the running daemon showing a session (default: the calling one; `session`, `size` and `wait_s` change it), and returns the window as an image. Preview mode writes no `gui.json` and sends no notifications, so it never disturbs the human's own window. Compare against a screenshot taken before the change, and say what you saw in your summary.
 
 After `self.upgrade`, the build's `pdh-gui` and `pdh-tui` are kept next to its `pdh`, and the human's running GUI shows **New build · Restart**; tell them to click it (sessions and layout carry over).

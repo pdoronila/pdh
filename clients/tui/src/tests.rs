@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use pdh_client::app::{Change, Set, Update};
 use pdh_client::pdh_protocol::{self as proto, Event};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -590,14 +591,14 @@ fn plugin_commands_run_and_their_results_become_actions() {
     // /retry's result: fork before the turn, then resend it in the fork.
     let fork = serde_json::json!({ "action": { "kind": "fork", "turn": 0, "submit": "Fix the failing test" } });
     assert_eq!(
-        app.command_result(&fork),
+        app.answered(Update::CommandResult(fork)),
         vec![Action::Fork {
             session: ID.into(),
             turn: 0
         }]
     );
     assert_eq!(
-        app.forked("fork-id"),
+        app.answered(Update::Forked("fork-id".into())),
         vec![Action::Submit {
             session: "fork-id".into(),
             text: "Fix the failing test".into(),
@@ -607,11 +608,15 @@ fn plugin_commands_run_and_their_results_become_actions() {
     );
     // Insert fills the composer; a note shows in the status line.
     assert!(
-        app.command_result(&serde_json::json!({ "insert": "Hello, there!" }))
-            .is_empty()
+        app.answered(Update::CommandResult(
+            serde_json::json!({ "insert": "Hello, there!" })
+        ))
+        .is_empty()
     );
     assert_eq!(app.composer.text(), "Hello, there!");
-    app.command_result(&serde_json::json!({ "note": "**Commands**\n\n- `/new`: start" }));
+    app.answered(Update::CommandResult(
+        serde_json::json!({ "note": "**Commands**\n\n- `/new`: start" }),
+    ));
     assert_eq!(app.status, "Commands · /new: start");
     // `//` sends a literal slash; /agent keeps its built-in handling.
     app.composer = crate::input::TextInput::new("//etc/hosts");
@@ -629,6 +634,59 @@ fn plugin_commands_run_and_their_results_become_actions() {
         Some(("title".into(), "Calc fix".into()))
     );
     assert_eq!(crate::app::parse_command("//x"), None);
+}
+
+/// ADR 0045 phase 1: a plan's Approve is one request, and what was typed
+/// meanwhile comes back; `/new` keeps the agent and modes.
+#[test]
+fn approving_a_plan_is_one_request_and_new_keeps_the_agent() {
+    use serde_json::json;
+    let mut app = app_with(&fixture());
+    app.composer = crate::input::TextInput::new("half a thought");
+    let approve = || {
+        Update::CommandResult(json!([
+            { "action": { "kind": "mode", "mode": "auto" } },
+            { "submit": "The plan is approved." }
+        ]))
+    };
+    let mode_submit = Action::Change(Change::ModeSubmit {
+        session: ID.into(),
+        mode: "auto".into(),
+        text: "The plan is approved.".into(),
+    });
+    assert_eq!(app.answered(approve()), vec![mode_submit.clone()]);
+    // Refused: no turn is submitted, the text and the reason are there.
+    let refused = app.answered(Update::NotSubmitted {
+        session: ID.into(),
+        text: "The plan is approved.".into(),
+        why: "A turn is running: stop it.".into(),
+    });
+    assert_eq!(refused, vec![]);
+    assert!(app.status.contains("A turn is running"), "{}", app.status);
+    assert!(app.composer.text().starts_with("The plan is approved."));
+    // Again, and taken: the draft is back.
+    assert_eq!(app.answered(approve()), vec![mode_submit]);
+    app.answered(Update::Submitted {
+        session: ID.into(),
+        text: "The plan is approved.".into(),
+    });
+    assert_eq!(app.composer.text(), "half a thought");
+
+    app.sessions[0].profile = Some("/p/coding.toml".into());
+    app.sessions[0].workspace = Some("/w".into());
+    app.answered(Update::Configured {
+        session: ID.into(),
+        settings: json!({ "mode": "plan", "agent": "planner", "codemax": true }),
+    });
+    let actions = app.answered(Update::CommandResult(
+        json!({ "action": { "kind": "new", "title": "Next" } }),
+    ));
+    let [Action::Create(new)] = &actions[..] else {
+        panic!("{actions:?}")
+    };
+    assert_eq!(new.agent.as_deref(), Some("planner"));
+    assert_eq!(new.title.as_deref(), Some("Next"));
+    assert_eq!((new.codemax, new.code_mode), (Some(true), Some(false)));
 }
 
 #[test]
@@ -695,9 +753,9 @@ fn slash_tasks_shows_the_panels_and_open_session_attaches() {
     }
     assert_eq!(app.on_key(key(KeyCode::Enter)), vec![]);
     assert_eq!(app.tab, Tab::Panels);
-    let actions = app.command_result(
-        &serde_json::json!({ "action": { "kind": "open-session", "session": "child-1" } }),
-    );
+    let actions = app.answered(Update::CommandResult(
+        serde_json::json!({ "action": { "kind": "open-session", "session": "child-1" } }),
+    ));
     assert_eq!(actions, vec![Action::Attach("child-1".into())]);
     assert_eq!(app.current.as_deref(), Some("child-1"));
     assert_eq!(app.tab, Tab::Transcript);
@@ -794,14 +852,7 @@ fn slash_codemode_switches_code_mode() {
         Some(crate::app::Slash::CodeMode(None))
     );
     assert_eq!(crate::app::parse_slash("/codemode maybe"), None);
-    let configure = |on: bool| Action::Configure {
-        session: ID.into(),
-        mode: None,
-        toggle_patch: None,
-        codemax: None,
-        code_mode: Some(on),
-        refresh: false,
-    };
+    let configure = |on: bool| Action::Change(Change::configure(ID, Set::CodeMode(on)));
     let mut app = app_with(&fixture());
     let send = |app: &mut App, text: &str| {
         for c in text.chars() {
@@ -821,11 +872,15 @@ fn slash_codemode_switches_code_mode() {
     assert_eq!(send(&mut app, "/codemode"), vec![configure(false)]);
     assert_eq!(send(&mut app, "/codemode on"), vec![configure(true)]);
     assert_eq!(
-        app.command_result(&json!({ "action": { "kind": "code_mode" } })),
+        app.answered(Update::CommandResult(
+            json!({ "action": { "kind": "code_mode" } })
+        )),
         vec![configure(false)]
     );
     assert_eq!(
-        app.command_result(&json!({ "action": { "kind": "code_mode", "on": true } })),
+        app.answered(Update::CommandResult(
+            json!({ "action": { "kind": "code_mode", "on": true } })
+        )),
         vec![configure(true)]
     );
 }
@@ -1066,8 +1121,10 @@ fn a_failed_attach_sends_nothing_and_gives_the_message_back() {
     // A background session keeps its message for the next attach.
     app.composer.take();
     app.attach_started("bg");
-    app.after_fork = Some((Some("resend".into()), None));
-    assert_eq!(app.forked("bg"), vec![]);
+    app.answered(Update::CommandResult(serde_json::json!({
+        "action": { "kind": "fork", "turn": 0, "submit": "resend" }
+    })));
+    assert_eq!(app.answered(Update::Forked("bg".into())), vec![]);
     app.attach_failed("bg", "boom");
     assert_eq!(app.pending_submits.len(), 1);
     assert!(app.status.contains("not sent"), "{}", app.status);

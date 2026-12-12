@@ -1075,17 +1075,17 @@ fn status(f: &mut Frame, app: &App, area: Rect) {
     let msg = Span::styled(format!(" {}", app.status), Style::new().fg(Color::Yellow));
     let mut spans = vec![conn];
     if let Some(cur) = app.current.as_deref() {
-        let agent = app.agent.get(cur).map(String::as_str).unwrap_or("default");
-        let mode = app.mode.get(cur).map(String::as_str).unwrap_or("ask");
+        let agent = app.ctl.agent(cur).unwrap_or("default");
+        let mode = app.ctl.mode(cur);
         let model = app
-            .model
-            .get(cur)
+            .ctl
+            .model(cur)
             .map_or(String::new(), |m| format!(" · {m}"));
         spans.push(Span::styled(
             format!(" [{mode}] {agent}{model} "),
             Style::new().fg(Color::Cyan),
         ));
-        if app.codemax.get(cur).copied().unwrap_or(false) {
+        if app.ctl.codemax(cur) {
             let driver = app
                 .transcripts
                 .get(cur)
@@ -1096,7 +1096,7 @@ fn status(f: &mut Frame, app: &App, area: Rect) {
                 Style::new().fg(Color::Yellow),
             ));
         }
-        if app.code_mode.get(cur).copied().unwrap_or(false) {
+        if app.ctl.code_mode(cur) {
             spans.push(Span::styled("[code mode] ", Style::new().fg(Color::Yellow)));
         }
         if let Some((text, tone)) = app.transcripts.get(cur).and_then(context_meter) {

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use pdh_client::app;
 use pdh_client::pdh_protocol::{self as proto, Event, Notice};
 use pdh_client::{Client, ClientError, Endpoint};
 use serde_json::Value;
@@ -63,9 +64,6 @@ pub enum Cmd {
     DaemonInfo,
     /// `spend.summary` now (opening the spend popup; ADR 0034).
     Spend,
-    /// The header's mode for every session (ask or auto): the default for
-    /// new ones; open ones switch when idle.
-    DefaultMode(String),
     /// Stops the daemon; the bridge reconnects, which starts a new one.
     RestartDaemon,
     /// A provider's whole model list (`models:<provider>` result).
@@ -178,25 +176,8 @@ pub enum Cmd {
         session: String,
         name: String,
     },
-    /// `session.configure`: a mode, a patch to toggle, or a refresh.
-    Configure {
-        session: String,
-        mode: Option<String>,
-        toggle_patch: Option<String>,
-        /// Codemax on or off (ADR 0025).
-        codemax: Option<bool>,
-        /// Code mode on or off (ADR 0030).
-        code_mode: Option<bool>,
-        refresh: bool,
-    },
-    /// `session.mode_submit`: set the mode, then send `text`, as one step
-    /// (approving a plan). Falls back to Configure then Submit on daemons
-    /// without it; the text is sent only once the mode is set.
-    ModeSubmit {
-        session: String,
-        mode: String,
-        text: String,
-    },
+    /// A change of settings, or a mode-then-send (ADR 0045).
+    Change(app::Change),
     SetModel {
         session: String,
         provider: String,
@@ -307,18 +288,8 @@ pub enum Update {
     /// Something went wrong that a person must see: the note banner above
     /// the composer (like a command's `{note}`), not just the status line.
     Note(String),
-    /// A session's settings as `session.configure` answered them (the mode
-    /// chip updates before `session.settings.changed` arrives).
-    Settings {
-        session: String,
-        settings: serde_json::Value,
-    },
-    /// `text` was sent as a turn by a [`Cmd::ModeSubmit`]: the composer
-    /// can let go of it.
-    Submitted {
-        session: String,
-        text: String,
-    },
+    /// An answer `pdh_client::app` decides on (ADR 0045).
+    App(app::Update),
     Profiles(Vec<proto::ProfileInfo>),
     /// The remembered workspaces (ADR 0039).
     Workspaces(Vec<proto::WorkspaceInfo>),
@@ -559,7 +530,8 @@ async fn run(
                     // Keystrokes must reach the shell in the order typed.
                     if matches!(
                         cmd,
-                        Cmd::Configure { .. } | Cmd::ModeSubmit { .. } | Cmd::TerminalInput { .. }
+                        Cmd::Change(app::Change::Configure { .. } | app::Change::ModeSubmit { .. })
+                            | Cmd::TerminalInput { .. }
                     ) {
                         perform(&client, cmd, &up).await;
                         continue;
@@ -662,10 +634,10 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 })
                 .await
             {
-                let _ = up.send(Update::Settings {
+                let _ = up.send(Update::App(app::Update::Settings {
                     session: session.clone(),
                     settings,
-                });
+                }));
             }
             // Which tabs are still alive: the replay may hold tabs of a
             // daemon that has since restarted.
@@ -811,15 +783,9 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 .await
             {
                 // A button may ask for what a command can (ADR 0018).
-                Ok(result) if pdh_client::sessions::is_command_result(&result) => {
-                    let _ = up.send(Update::CommandResult(result));
+                Ok(result) => {
+                    let _ = up.send(Update::App(app::Update::ButtonAnswer { command, result }));
                 }
-                Ok(result) if asks_for_nothing(&result) => {}
-                Ok(result) => note(format!(
-                    "This window doesn't understand what the `{command}` button answered \
-                     (`{}`). {STALE_GUI}",
-                    short(&result)
-                )),
                 Err(e) => note(format!("`{command}` failed: {}", reason(&e))),
             }
         }
@@ -854,19 +820,6 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                     let _ = up.send(Update::SettingsResult(key, v));
                 }
                 Err(e) => note(format!("The test failed: {}", reason(&e))),
-            }
-        }
-        Cmd::DefaultMode(mode) => {
-            if let Err(e) = client
-                .call(proto::SettingsGeneral {
-                    general: serde_json::json!({ "default_mode": mode }),
-                })
-                .await
-            {
-                note(format!(
-                    "Setting the mode for every session failed: {}",
-                    reason(&e)
-                ));
             }
         }
         Cmd::Spend => spend(client, up).await,
@@ -1178,70 +1131,9 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                 Err(e) => status(format!("listing models failed: {e}")),
             }
         }
-        Cmd::Configure {
-            session,
-            mode,
-            toggle_patch,
-            codemax,
-            code_mode,
-            refresh,
-        } => match client
-            .call(proto::SessionConfigure {
-                session_id: session.clone(),
-                mode,
-                toggle_patch,
-                codemax,
-                code_mode,
-                refresh,
-                ..Default::default()
-            })
-            .await
-        {
-            Ok(settings) => settings_changed(up, session, settings),
-            Err(e) => note(settings_failed(&e)),
-        },
-        Cmd::ModeSubmit {
-            session,
-            mode,
-            text,
-        } => {
-            let call = proto::SessionModeSubmit {
-                session_id: session.clone(),
-                mode: mode.clone(),
-                text: text.clone(),
-            };
-            match client.call(call).await {
-                Ok(done) => {
-                    settings_changed(up, session.clone(), done.settings);
-                    let _ = up.send(Update::Submitted { session, text });
-                }
-                Err(ClientError::Rpc(e))
-                    if e.is_unknown_method(<proto::SessionModeSubmit as proto::Method>::NAME) =>
-                {
-                    // An older daemon: the mode, and only then the text.
-                    let configure = proto::SessionConfigure {
-                        session_id: session.clone(),
-                        mode: Some(mode),
-                        ..Default::default()
-                    };
-                    match client.call(configure).await {
-                        Ok(settings) => settings_changed(up, session.clone(), settings),
-                        Err(e) => return note(mode_submit_failed(&e)),
-                    }
-                    let submit = proto::TurnSubmit {
-                        session_id: session.clone(),
-                        text: text.clone(),
-                        images: Vec::new(),
-                        when: None,
-                    };
-                    match client.call(submit).await {
-                        Ok(_) => {
-                            let _ = up.send(Update::Submitted { session, text });
-                        }
-                        Err(e) => note(mode_submit_failed(&e)),
-                    }
-                }
-                Err(e) => note(mode_submit_failed(&e)),
+        Cmd::Change(change) => {
+            for update in change.run(client).await {
+                let _ = up.send(Update::App(update));
             }
         }
         Cmd::SetAgent { session, name } => {
@@ -1281,7 +1173,9 @@ async fn perform(client: &Client, cmd: Cmd, up: &mpsc::UnboundedSender<Update>) 
                     }
                     let _ = up.send(Update::Forked(c.session_id));
                 }
-                Err(e) => status(format!("fork failed: {e}")),
+                Err(e) => {
+                    let _ = up.send(Update::App(app::Update::ForkFailed(reason(&e))));
+                }
             }
         }
         Cmd::ListCommands { session } => {
@@ -1399,10 +1293,6 @@ pub fn terminal_message(doing: &str, e: &ClientError) -> String {
     }
 }
 
-/// Said when this window gets something it can't carry out.
-pub const STALE_GUI: &str = "pdh-gui may be older than the daemon: rebuild it \
-    (`cargo build -p pdh-gui`) and restart.";
-
 /// The daemon's message without the `daemon: ` prefix.
 fn reason(e: &ClientError) -> String {
     match e {
@@ -1411,67 +1301,8 @@ fn reason(e: &ClientError) -> String {
     }
 }
 
-fn busy(e: &ClientError) -> bool {
-    matches!(e, ClientError::Rpc(r) if r.code == proto::code::BUSY)
-}
-
-fn settings_failed(e: &ClientError) -> String {
-    if busy(e) {
-        "A turn is running, and settings change between turns: press Stop (or wait for it \
-         to finish), then try again."
-            .into()
-    } else {
-        format!("The settings didn't change: {}", reason(e))
-    }
-}
-
-/// Why approving (mode, then send) failed; the text stays in the composer.
-fn mode_submit_failed(e: &ClientError) -> String {
-    if busy(e) {
-        "A turn is running: press Stop, then approve again. Nothing was sent.".into()
-    } else {
-        format!(
-            "Nothing was sent: {}. The text is still in the composer.",
-            reason(e)
-        )
-    }
-}
-
-/// Raises the new settings (the mode chip) and says so in the status line.
-fn settings_changed(up: &mpsc::UnboundedSender<Update>, session: String, s: serde_json::Value) {
-    let _ = up.send(Update::Status(format!(
-        "mode {} · {} patch(es)",
-        s["mode"].as_str().unwrap_or("?"),
-        s["patches"].as_array().map_or(0, Vec::len)
-    )));
-    let _ = up.send(Update::Settings {
-        session,
-        settings: s,
-    });
-}
-
-/// A UI command answer that asks for nothing (`null`, `{}`, `[]`, a flag).
-pub fn asks_for_nothing(v: &serde_json::Value) -> bool {
-    use serde_json::Value;
-    match v {
-        Value::Object(o) => o.is_empty(),
-        Value::Array(a) => a.is_empty(),
-        Value::String(_) => false,
-        Value::Null | Value::Bool(_) | Value::Number(_) => true,
-    }
-}
-
 fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or_default().to_owned()
-}
-
-/// A JSON value cut short for a message.
-fn short(v: &serde_json::Value) -> String {
-    let s = v.to_string();
-    match s.char_indices().nth(80) {
-        Some((i, _)) => format!("{}…", &s[..i]),
-        None => s,
-    }
 }
 
 /// A settings call whose answer is the whole page.
@@ -1515,27 +1346,6 @@ mod tests {
         assert_eq!(un.len(), 1);
         assert!(un.contains(&PathBuf::from("/p/other")));
         assert!(unmatched_folders(&sessions[..1], &known).is_empty());
-    }
-
-    #[test]
-    fn empty_answers_ask_for_nothing() {
-        for v in [json!(null), json!({}), json!([]), json!(true), json!(1)] {
-            assert!(asks_for_nothing(&v), "{v}");
-        }
-        for v in [json!({ "open_url": "x" }), json!([{ "x": 1 }]), json!("hi")] {
-            assert!(!asks_for_nothing(&v), "{v}");
-        }
-    }
-
-    #[test]
-    fn failures_say_what_to_do() {
-        let busy = ClientError::Rpc(proto::RpcError::new(proto::code::BUSY, "a turn is running"));
-        assert!(mode_submit_failed(&busy).contains("press Stop, then approve again"));
-        assert!(settings_failed(&busy).contains("press Stop"));
-        let bad = ClientError::Rpc(proto::RpcError::new(proto::code::FAILED, "unknown mode"));
-        let text = mode_submit_failed(&bad);
-        assert!(text.contains("unknown mode") && text.contains("still in the composer"));
-        assert_eq!(short(&json!("x".repeat(200))).chars().count(), 81);
     }
 
     #[test]

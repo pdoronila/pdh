@@ -855,8 +855,7 @@ impl Root {
         for gone in &removed {
             self.transcripts.remove(gone);
             self.unread.remove(gone);
-            self.agent.remove(gone);
-            self.model.remove(gone);
+            self.ctl.forget(gone);
             self.drafts.remove(gone);
             if self.ui.last_session.as_deref() == Some(gone.as_str()) {
                 self.ui.last_session = None;

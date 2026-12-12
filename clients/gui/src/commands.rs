@@ -1,16 +1,13 @@
 //! Composer commands and completions from the session's `command@1`
-//! plugins (docs/adr/0014): `/` lists commands, `@` asks for completions,
-//! and a command's result is carried out here (send, insert, note, or an
-//! action a person could take). A mode action followed by a submit (a
-//! plan's Approve, `/plan task`) goes out as one `session.mode_submit`, so
-//! the text is never sent when the mode didn't change.
+//! plugins (docs/adr/0014): `/` lists commands, `@` asks for completions.
+//! What a command's result means is `pdh_client::app`'s (ADR 0045); its
+//! effects are carried out here.
 
 use gpui::{AnyElement, ClipboardItem, Context, SharedString, div, prelude::*, px};
-use pdh_client::Item;
+use pdh_client::app::{self, Effect, Intent, Now, Request, Shell};
 use pdh_client::pdh_protocol as proto;
-use serde_json::{Value, json};
 
-use crate::bridge::{Cmd, STALE_GUI};
+use crate::bridge::Cmd;
 use crate::markdown;
 use crate::theme;
 use crate::window::{Picker, Root};
@@ -49,14 +46,6 @@ pub enum Accept {
     Fill(String),
     /// Replace the last word with this.
     ReplaceWord(String),
-}
-
-/// The mode a `{action: {kind: "mode", mode}}` result asks for.
-fn mode_action(result: &Value) -> Option<&str> {
-    let action = result.get("action")?;
-    (action["kind"] == "mode")
-        .then(|| action["mode"].as_str())
-        .flatten()
 }
 
 /// The trigger in `text`, if any.
@@ -199,7 +188,7 @@ impl Root {
         let Some(session) = self.current.clone() else {
             return;
         };
-        let context = self.command_context();
+        let context = self.ctl.command_context(&session, self.transcript());
         self.status = format!("/{name}");
         self.send(Cmd::RunCommand {
             session,
@@ -209,212 +198,130 @@ impl Root {
         });
     }
 
-    /// What commands get to know: the turns and the last answer.
-    fn command_context(&self) -> Value {
-        let Some(t) = self.transcript() else {
-            return json!({});
-        };
-        let turns: Vec<Value> = t
-            .turns
-            .iter()
-            .filter(|t| t.number > 0)
-            .map(|t| json!({ "number": t.number, "user": t.user }))
-            .collect();
-        let last_answer = t
-            .turns
-            .iter()
-            .rev()
-            .flat_map(|t| t.items.iter().rev())
-            .find_map(|i| match i {
-                Item::Text { text, .. } if !text.is_empty() => Some(text.clone()),
-                _ => None,
-            });
-        let current = self.current.as_deref().unwrap_or_default();
-        json!({
-            "session": current,
-            "turns": turns,
-            "last_answer": last_answer,
-            "agent": self.agent.get(current),
-            "model": self.model.get(current),
-        })
+    /// The user did something `pdh_client::app` decides on.
+    pub(crate) fn intent(&mut self, intent: Intent, cx: &mut Context<Self>) {
+        let composer = self.composer.read(cx).text().to_owned();
+        let running = self.running();
+        let effects = self.ctl.intent(
+            intent,
+            &Now {
+                current: self.current.as_deref(),
+                sessions: &self.sessions,
+                running,
+                composer: &composer,
+            },
+        );
+        self.carry_out(effects, cx);
     }
 
-    /// Carries out a command's result.
-    pub(crate) fn command_result(&mut self, result: Value, cx: &mut Context<Self>) {
-        // A list of results is carried out in order; "this mode, then
-        // send this" is one step.
-        if let Value::Array(list) = result {
-            let mut items = list.into_iter().peekable();
-            while let Some(r) = items.next() {
-                let text = items.peek().and_then(|n| n["submit"].as_str());
-                if let (Some(mode), Some(text)) = (mode_action(&r), text) {
-                    let (mode, text) = (mode.to_owned(), text.to_owned());
-                    items.next();
-                    self.mode_submit(mode, text, cx);
-                    continue;
-                }
-                self.command_result(r, cx);
+    /// The daemon answered something `pdh_client::app` decides on.
+    pub(crate) fn answered(&mut self, update: app::Update, cx: &mut Context<Self>) {
+        let composer = self.composer.read(cx).text().to_owned();
+        let running = self.running();
+        let effects = self.ctl.update(
+            update,
+            &Now {
+                current: self.current.as_deref(),
+                sessions: &self.sessions,
+                running,
+                composer: &composer,
+            },
+        );
+        self.carry_out(effects, cx);
+    }
+
+    fn carry_out(&mut self, effects: Vec<Effect>, cx: &mut Context<Self>) {
+        for effect in effects {
+            match effect {
+                Effect::Daemon(request) => self.request(request),
+                Effect::Shell(shell) => self.shell(shell, cx),
             }
-            cx.notify();
-            return;
-        }
-        if let Some(text) = result["submit"].as_str() {
-            let text = text.to_owned();
-            self.composer.update(cx, |c, cx| c.set_text(&text, cx));
-            // While a turn runs, a command's message waits its turn.
-            self.submit_as(proto::When::Queue, cx);
-        } else if let Some(text) = result["insert"].as_str() {
-            let text = text.to_owned();
-            self.composer.update(cx, |c, cx| c.set_text(&text, cx));
-        } else if let Some(note) = result["note"].as_str() {
-            self.note = Some(note.to_owned());
-        } else if let Some(action) = result.get("action") {
-            self.command_action(action, cx);
         }
         cx.notify();
     }
 
-    /// Sets the mode, then sends `text`. The text waits in the composer
-    /// until the daemon took it (`Update::Submitted`), so a failure loses
-    /// nothing.
-    fn mode_submit(&mut self, mode: String, text: String, cx: &mut Context<Self>) {
-        let Some(session) = self.current.clone() else {
-            return;
-        };
-        self.composer.update(cx, |c, cx| c.set_text(&text, cx));
-        self.status = format!("mode → {mode}, sending…");
-        self.send(Cmd::ModeSubmit {
-            session,
-            mode,
-            text,
+    fn request(&mut self, request: Request) {
+        self.send(match request {
+            Request::Create(new) => Cmd::Create {
+                profile: new.profile,
+                workspace: new.workspace,
+                agent: new.agent,
+                title: new.title,
+                patches: Vec::new(),
+                codemax: new.codemax,
+                code_mode: new.code_mode,
+            },
+            Request::Fork { session, turn } => Cmd::Fork { session, turn },
+            Request::Rename { session, title } => Cmd::Rename { session, title },
+            Request::SetAgent { session, name } => Cmd::SetAgent { session, name },
+            Request::SetModel {
+                session,
+                provider,
+                model,
+            } => Cmd::SetModel {
+                session,
+                provider,
+                model,
+            },
+            Request::Cancel(session) => Cmd::Cancel(session),
+            Request::Change(change) => Cmd::Change(change),
         });
     }
 
-    fn command_action(&mut self, a: &Value, cx: &mut Context<Self>) {
-        let text = |k: &str| a[k].as_str().map(str::to_owned);
-        // A task's session (ADR 0022), also from the Tasks page with no
-        // session open (ADR 0038).
-        if a["kind"] == "open-session" {
-            if let Some(id) = text("session") {
-                self.switch_to(&id, cx);
+    fn shell(&mut self, shell: Shell, cx: &mut Context<Self>) {
+        match shell {
+            Shell::Submit {
+                session,
+                text,
+                when,
+            } => {
+                // What was attached for the command goes with its message.
+                let images = if self.composer.read(cx).text().trim().is_empty() {
+                    std::mem::take(&mut self.images)
+                } else {
+                    Vec::new()
+                };
+                self.deliver(session, text, images, when, cx);
             }
-            return;
-        }
-        let Some(session) = self.current.clone() else {
-            return;
-        };
-        match a["kind"].as_str().unwrap_or_default() {
-            "new" | "clear" => {
-                // Same workspace and profile as this session.
-                let info = self.info(&session).cloned();
-                match info.and_then(|s| Some((s.profile?, s.workspace?))) {
-                    Some((profile, workspace)) => {
-                        self.send(Cmd::Create {
-                            profile,
-                            workspace,
-                            agent: self.agent.get(&session).cloned(),
-                            title: text("title"),
-                            patches: Vec::new(),
-                            codemax: self.settings.get(&session).map(|s| s.codemax),
-                            code_mode: self.settings.get(&session).map(|s| s.code_mode),
-                        });
-                        self.status = "starting a new session…".into();
+            Shell::Sent { session, text } => {
+                if self.current.as_deref() == Some(session.as_str()) {
+                    if self.history.last() != Some(&text) {
+                        self.history.push(text);
                     }
-                    None => self.status = "use + New: this session's profile is unknown".into(),
+                    self.history_pos = None;
+                    self.follow = true;
+                    self.scroll.scroll_to_bottom();
                 }
             }
-            "fork" => {
-                let turn = a["turn"].as_u64().unwrap_or(0);
-                self.after_fork = Some((text("submit"), text("insert")));
-                self.send(Cmd::Fork { session, turn });
-                self.status = format!("forking at turn {turn}…");
+            Shell::SetComposer(text) => self.composer.update(cx, |c, cx| c.set_text(&text, cx)),
+            Shell::Status(s) => self.status = s,
+            Shell::Note(note) => self.note = Some(note),
+            Shell::Copy(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.status = "copied".into();
             }
-            "rename" => {
-                if let Some(title) = text("title") {
-                    self.send(Cmd::Rename { session, title });
-                }
+            Shell::OpenFile(path) => {
+                cx.open_with_system(std::path::Path::new(&path));
+                self.status = format!("opened {path}");
             }
-            "agent" => match text("name") {
-                Some(name) => self.send(Cmd::SetAgent { session, name }),
-                None => {
-                    self.picker = Some(Picker::Agent);
-                    self.send(Cmd::ListAgents {
-                        session: Some(session),
-                    });
-                }
-            },
-            "model" => match text("provider") {
-                Some(provider) => self.send(Cmd::SetModel {
-                    session,
-                    provider,
-                    model: text("model"),
-                }),
-                None => {
-                    self.picker = Some(Picker::Model);
-                    self.send(Cmd::ListModels { session });
-                }
-            },
-            "cancel" => self.stop(),
-            "copy" => {
-                if let Some(t) = text("text") {
-                    cx.write_to_clipboard(ClipboardItem::new_string(t));
-                    self.status = "copied".into();
-                }
+            Shell::SwitchTo(id) => self.switch_to(&id, cx),
+            // The dialog needs the window, which an answer doesn't have.
+            Shell::NewSession => {
+                self.status = "use + New: this session's profile is unknown".into()
             }
-            "panel" => {
+            Shell::PickAgent { session } => {
+                self.picker = Some(Picker::Agent);
+                self.send(Cmd::ListAgents {
+                    session: Some(session),
+                });
+            }
+            Shell::PickModel { session } => {
+                self.picker = Some(Picker::Model);
+                self.send(Cmd::ListModels { session });
+            }
+            Shell::Panels => {
                 self.ui.panels_open = !self.ui.panels_open;
                 self.save_ui();
-            }
-            "mode" => match text("mode") {
-                Some(mode) => self.send(Cmd::Configure {
-                    session,
-                    mode: Some(mode),
-                    toggle_patch: None,
-                    refresh: false,
-                    codemax: None,
-                    code_mode: None,
-                }),
-                None => self.cycle_mode(),
-            },
-            "patch" => match text("name") {
-                Some(name) => self.send(Cmd::Configure {
-                    session,
-                    mode: None,
-                    toggle_patch: Some(name),
-                    refresh: false,
-                    codemax: None,
-                    code_mode: None,
-                }),
-                // Agents pick their patches (ADR 0034): no picker.
-                None => {
-                    self.note = Some(
-                        "Agents pick their own patches now (`patches = [...]` in the agent). \
-                         `/patch <name>` still switches one for this session."
-                            .into(),
-                    );
-                }
-            },
-            "refresh" => self.send(Cmd::Configure {
-                session,
-                mode: None,
-                toggle_patch: None,
-                refresh: true,
-                codemax: None,
-                code_mode: None,
-            }),
-            // `/codemode [on|off]` (ADR 0030); no `on` switches it.
-            "code_mode" => self.set_code_mode(a["on"].as_bool()),
-            "open" => {
-                if let Some(path) = text("path") {
-                    cx.open_with_system(std::path::Path::new(&path));
-                    self.status = format!("opened {path}");
-                }
-            }
-            other => {
-                self.status = format!("unknown command action {other:?}");
-                self.note = Some(format!(
-                    "This window doesn't understand the `{other}` action. {STALE_GUI}"
-                ));
             }
         }
     }

@@ -302,6 +302,8 @@ A client that reconnects calls `log.read` from its last seen `seq`, then resumes
 | Web | Proa on Axum, served by a client plugin; islands for the transcript and approvals | Later, optional |
 | Native | GPUI, possibly through a React-style layer such as pumi (ADR in Phase 6) | Phase 6, second |
 
+**One logic, two renderers (ADR 0045).** Panels are view trees from the daemon or a plugin, client behaviour belongs in `pdh-client`, and the TUI and GUI draw and take input. The shared controller is being built in phases.
+
 ### Native client: what pumi offers
 
 [pumi](https://github.com/pumi-dev/pumi) is a Rust workspace for running coding agents side by side, built on the same split PDH uses. Its server, `pumid`, owns sessions and terminals so they survive the window closing; the app draws the window and runs plugins written in TypeScript on Bun, rendered with React. Its renderer, `pumi-gpuix`, and its protocol, `pumi-ui-proto`, are Apache-2.0 like the server crates; the app and its plugins are GPL-3.0-or-later. Terminals take Ghostty-syntax config, plugins reload on save, and they are not sandboxed. It is very young: v0.47.0 shipped 30 Oct 2026, with about 100 commits and 14 stars at the time of writing.

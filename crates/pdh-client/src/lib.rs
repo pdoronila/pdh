@@ -7,8 +7,11 @@
 //! - [`Transcript`] folds session events into what a UI shows; the same fold
 //!   serves backlog and live events, so a reattached client rebuilds exactly
 //!   the screen it had.
+//! - [`app`] is what both clients do when the user acts or the daemon
+//!   answers (ADR 0045).
 
 pub mod agents;
+pub mod app;
 pub mod attach;
 pub mod highlight;
 #[cfg(feature = "text")]

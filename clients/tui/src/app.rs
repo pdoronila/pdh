@@ -6,9 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use pdh_client::app::{self, Change, Controller, Effect, Intent, NewSession, Now, Request, Shell};
 use pdh_client::pdh_protocol::view::{Field, FieldKind};
 use pdh_client::pdh_protocol::{self as proto, Event};
-use pdh_client::sessions::{self, Label};
+use pdh_client::sessions;
 use pdh_client::{Transcript, Turn};
 
 use crate::input::TextInput;
@@ -216,10 +217,8 @@ pub enum Action {
     },
     Cancel(String),
     Attach(String),
-    Create {
-        profile: String,
-        workspace: String,
-    },
+    /// The profile may be a name.
+    Create(NewSession),
     Fork {
         session: String,
         turn: u64,
@@ -254,17 +253,8 @@ pub enum Action {
     PasteImage,
     /// `/agents`, or `/agent` without a name.
     ListAgents(String),
-    /// `/mode`, `/patch`, `/refresh`: `session.configure`.
-    Configure {
-        session: String,
-        mode: Option<String>,
-        toggle_patch: Option<String>,
-        /// Codemax on or off (ADR 0025).
-        codemax: Option<bool>,
-        /// Code mode on or off (ADR 0030).
-        code_mode: Option<bool>,
-        refresh: bool,
-    },
+    /// A change of settings, or a mode-then-send (ADR 0045).
+    Change(Change),
     /// `/agent <name>`.
     SwitchAgent {
         session: String,
@@ -432,23 +422,15 @@ pub struct App {
     pub status: String,
     /// The last `/archived` answer (ADR 0036), for `/unarchive <n>`.
     pub archived: Vec<proto::ArchivedSession>,
-    /// The current session's agent and last routed model (status bar).
-    pub agent: BTreeMap<String, String>,
-    pub model: BTreeMap<String, String>,
-    /// Each session's mode (`ask`, `auto`, `plan`), from its settings events.
-    pub mode: BTreeMap<String, String>,
-    /// Sessions codemaxing (ADR 0025).
-    pub codemax: BTreeMap<String, bool>,
-    /// Sessions in code mode (ADR 0030).
-    pub code_mode: BTreeMap<String, bool>,
+    /// What both clients do alike (ADR 0045); it holds each session's
+    /// agent, model and settings.
+    pub ctl: Controller,
     pub connected: bool,
     pub focused: bool,
     pub defaults: (String, String),
     /// Sessions whose turn ended while you were looking elsewhere, and
     /// how (`true` = failed). Cleared when you switch to them.
     pub unread: BTreeMap<String, bool>,
-    /// What to do in a command's fork once it exists: (submit, insert).
-    pub after_fork: Option<(Option<String>, Option<String>)>,
     /// Sessions being opened (read, then attached): a message sent to one
     /// waits in [`App::pending_submits`] until the attach answers.
     pub opening: BTreeSet<String>,
@@ -531,16 +513,11 @@ impl App {
             deferred: BTreeSet::new(),
             status: String::new(),
             archived: Vec::new(),
-            agent: BTreeMap::new(),
-            mode: BTreeMap::new(),
-            codemax: BTreeMap::new(),
-            code_mode: BTreeMap::new(),
-            model: BTreeMap::new(),
+            ctl: Controller::new("pdh-tui"),
             connected: false,
             focused: true,
             defaults: (profile.to_owned(), workspace.to_owned()),
             unread: BTreeMap::new(),
-            after_fork: None,
             opening: BTreeSet::new(),
             pending_submits: Vec::new(),
             batch_in_flight: BTreeSet::new(),
@@ -562,180 +539,134 @@ impl App {
         }
     }
 
-    /// What a command gets to know: the turns and the last answer.
-    pub fn command_context(&self) -> serde_json::Value {
-        let Some(t) = self.transcript() else {
-            return serde_json::json!({});
-        };
-        let turns: Vec<_> = t
-            .turns
-            .iter()
-            .filter(|t| t.number > 0)
-            .map(|t| serde_json::json!({ "number": t.number, "user": t.user }))
-            .collect();
-        let last_answer = t
-            .turns
-            .iter()
-            .rev()
-            .flat_map(|t| t.items.iter().rev())
-            .find_map(|i| match i {
-                pdh_client::Item::Text { text, .. } if !text.is_empty() => Some(text.clone()),
-                _ => None,
-            });
-        serde_json::json!({ "turns": turns, "last_answer": last_answer })
-    }
-
-    /// Carries out a command's result (docs/adr/0014): the actions to run.
-    pub fn command_result(&mut self, result: &serde_json::Value) -> Vec<Action> {
-        // A list of results is carried out in order.
-        if let Some(list) = result.as_array() {
-            return list.iter().flat_map(|r| self.command_result(r)).collect();
-        }
-        let Some(session) = self.current.clone() else {
-            return Vec::new();
-        };
-        if let Some(text) = result["submit"].as_str() {
-            // While a turn runs, a command's message waits its turn.
-            let when = self
-                .transcript()
-                .is_some_and(Transcript::running)
-                .then_some(proto::When::Queue);
-            return self.submit(session, text.to_owned(), Vec::new(), when);
-        }
-        if let Some(text) = result["insert"].as_str() {
-            self.composer = TextInput::new(text);
-            self.focus = Focus::Composer;
-            return Vec::new();
-        }
-        if let Some(note) = result["note"].as_str() {
-            self.status = note
-                .lines()
-                .map(|l| {
-                    l.trim_start_matches(['-', '*', ' '])
-                        .replace(['*', '`'], "")
-                })
-                .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            return Vec::new();
-        }
-        let a = &result["action"];
-        let text = |k: &str| a[k].as_str().map(str::to_owned);
-        match a["kind"].as_str().unwrap_or_default() {
-            "new" | "clear" => {
-                let info = self.sessions.iter().find(|s| s.session_id == session);
-                match info.and_then(|s| Some((s.profile.clone()?, s.workspace.clone()?))) {
-                    Some((profile, workspace)) => vec![Action::Create {
-                        profile: profile.display().to_string(),
-                        workspace: workspace.display().to_string(),
-                    }],
-                    None => {
-                        self.open_new_session();
-                        Vec::new()
-                    }
-                }
-            }
-            "fork" => {
-                self.after_fork = Some((text("submit"), text("insert")));
-                vec![Action::Fork {
-                    session,
-                    turn: a["turn"].as_u64().unwrap_or(0),
-                }]
-            }
-            "rename" => text("title")
-                .map(|title| vec![Action::Rename { session, title }])
-                .unwrap_or_default(),
-            "agent" => vec![match text("name") {
-                Some(name) => Action::SwitchAgent { session, name },
-                None => Action::ListAgents(session),
-            }],
-            "model" => vec![match text("provider") {
-                Some(provider) => Action::SelectModel {
-                    session,
-                    provider,
-                    model: text("model"),
-                },
-                None => Action::ListModels(session),
-            }],
-            "cancel" => vec![Action::Cancel(session)],
-            "copy" => text("text")
-                .map(|t| vec![Action::Copy(t)])
-                .unwrap_or_default(),
-            "panel" => {
-                self.tab = Tab::Panels;
-                Vec::new()
-            }
-            // A task's session (ADR 0022).
-            "open-session" => match text("session") {
-                Some(id) => {
-                    self.switch_to(&id);
-                    self.tab = Tab::Transcript;
-                    vec![Action::Attach(id)]
-                }
-                None => Vec::new(),
+    /// The user did something `pdh_client::app` decides on.
+    fn intent(&mut self, intent: Intent) -> Vec<Action> {
+        let composer = self.composer.text().to_owned();
+        let running = self.transcript().is_some_and(Transcript::running);
+        let effects = self.ctl.intent(
+            intent,
+            &Now {
+                current: self.current.as_deref(),
+                sessions: &self.sessions,
+                running,
+                composer: &composer,
             },
-            "mode" => {
-                let current = self.mode.get(&session).map_or("ask", String::as_str);
-                let mode = text("mode").unwrap_or_else(|| sessions::next_mode(current).to_owned());
-                vec![Action::Configure {
-                    session,
-                    mode: Some(mode),
-                    toggle_patch: None,
-                    refresh: false,
-                    codemax: None,
-                    code_mode: None,
-                }]
-            }
-            "patch" => text("name")
-                .map(|name| {
-                    vec![Action::Configure {
-                        session,
-                        mode: None,
-                        toggle_patch: Some(name),
-                        refresh: false,
-                        codemax: None,
-                        code_mode: None,
-                    }]
-                })
-                .unwrap_or_default(),
-            "refresh" => vec![Action::Configure {
-                session,
-                mode: None,
-                toggle_patch: None,
-                refresh: true,
-                codemax: None,
-                code_mode: None,
-            }],
-            // `/codemode` from commands-core (ADR 0030).
-            "code_mode" => self.set_code_mode(session, a["on"].as_bool()),
-            "open" => {
-                self.status = format!("open {}", a["path"].as_str().unwrap_or("?"));
-                Vec::new()
-            }
-            other => {
-                self.status = format!("unknown command action {other:?}");
-                Vec::new()
-            }
-        }
+        );
+        self.carry_out(effects)
     }
 
-    /// `/codemode [on|off]` (ADR 0030): code mode on or off for `session`;
-    /// `None` switches it.
-    fn set_code_mode(&mut self, session: String, on: Option<bool>) -> Vec<Action> {
-        let on = on.unwrap_or_else(|| !self.code_mode.get(&session).copied().unwrap_or(false));
-        self.status = if on {
-            "code mode on: tool calls batch in code.run".into()
-        } else {
-            "code mode off".into()
+    /// The daemon answered something `pdh_client::app` decides on.
+    pub fn answered(&mut self, update: app::Update) -> Vec<Action> {
+        let composer = self.composer.text().to_owned();
+        let running = self.transcript().is_some_and(Transcript::running);
+        let effects = self.ctl.update(
+            update,
+            &Now {
+                current: self.current.as_deref(),
+                sessions: &self.sessions,
+                running,
+                composer: &composer,
+            },
+        );
+        self.carry_out(effects)
+    }
+
+    fn carry_out(&mut self, effects: Vec<Effect>) -> Vec<Action> {
+        effects
+            .into_iter()
+            .flat_map(|effect| match effect {
+                Effect::Daemon(request) => vec![match request {
+                    Request::Create(new) => Action::Create(new),
+                    Request::Fork { session, turn } => Action::Fork { session, turn },
+                    Request::Rename { session, title } => Action::Rename { session, title },
+                    Request::SetAgent { session, name } => Action::SwitchAgent { session, name },
+                    Request::SetModel {
+                        session,
+                        provider,
+                        model,
+                    } => Action::SelectModel {
+                        session,
+                        provider,
+                        model,
+                    },
+                    Request::Cancel(session) => Action::Cancel(session),
+                    Request::Change(change) => Action::Change(change),
+                }],
+                Effect::Shell(shell) => self.shell(shell),
+            })
+            .collect()
+    }
+
+    fn shell(&mut self, shell: Shell) -> Vec<Action> {
+        match shell {
+            Shell::Submit {
+                session,
+                text,
+                when,
+            } => {
+                let running = self
+                    .transcripts
+                    .get(&session)
+                    .is_some_and(Transcript::running);
+                // What was attached for the command goes with its message.
+                let images = if self.composer.text().trim().is_empty() {
+                    std::mem::take(&mut self.images)
+                } else {
+                    Vec::new()
+                };
+                return self.submit(session, text, images, running.then_some(when));
+            }
+            Shell::Sent { session, .. } => {
+                if self.current.as_deref() == Some(session.as_str()) {
+                    self.scroll = 0;
+                }
+            }
+            Shell::SetComposer(text) => {
+                if !text.is_empty() {
+                    self.focus = Focus::Composer;
+                }
+                self.composer = TextInput::new(&text);
+            }
+            Shell::Status(s) => self.status = s,
+            // The status line is all there is for it: markdown on one line.
+            Shell::Note(note) => {
+                self.status = note
+                    .lines()
+                    .map(|l| {
+                        l.trim_start_matches(['-', '*', ' '])
+                            .replace(['*', '`'], "")
+                    })
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+            }
+            Shell::Copy(text) => return vec![Action::Copy(text)],
+            Shell::OpenFile(path) => return self.open_file(path, None),
+            Shell::SwitchTo(id) => {
+                self.switch_to(&id);
+                self.tab = Tab::Transcript;
+                return vec![Action::Attach(id)];
+            }
+            Shell::NewSession => self.open_new_session(),
+            Shell::PickAgent { session } => return vec![Action::ListAgents(session)],
+            Shell::PickModel { session } => return vec![Action::ListModels(session)],
+            Shell::Panels => self.tab = Tab::Panels,
+        }
+        Vec::new()
+    }
+
+    /// A file: the editor beside this pane in Rex. Elsewhere the TUI has no
+    /// editor, so it shows the path and copies it.
+    fn open_file(&mut self, path: String, line: Option<u64>) -> Vec<Action> {
+        if self.rex && !path.is_empty() {
+            return vec![Action::RexEdit { path, line }];
+        }
+        let at = match line {
+            Some(l) => format!("{path}:{l}"),
+            None => path,
         };
-        vec![Action::Configure {
-            session,
-            mode: None,
-            toggle_patch: None,
-            codemax: None,
-            code_mode: Some(on),
-            refresh: false,
-        }]
+        self.status = format!("{at} (copied)");
+        vec![Action::Copy(at)]
     }
 
     /// A message for `session`: sent now, or held while the session is
@@ -1177,18 +1108,6 @@ impl App {
         out
     }
 
-    /// After a command's fork exists: resend or prefill.
-    pub fn forked(&mut self, id: &str) -> Vec<Action> {
-        match self.after_fork.take() {
-            Some((Some(text), _)) => self.submit(id.to_owned(), text, Vec::new(), None),
-            Some((None, Some(text))) => {
-                self.composer = TextInput::new(&text);
-                Vec::new()
-            }
-            _ => Vec::new(),
-        }
-    }
-
     pub fn transcript(&self) -> Option<&Transcript> {
         self.transcripts.get(self.current.as_deref()?)
     }
@@ -1308,21 +1227,7 @@ impl App {
         if log.len() > LOG_CAP {
             log.pop_front();
         }
-        match sessions::label(event) {
-            Some(Label::Agent(a)) => {
-                self.agent.insert(session.to_owned(), a);
-            }
-            Some(Label::Model(m)) => {
-                self.model.insert(session.to_owned(), m);
-            }
-            Some(Label::Settings(st)) => {
-                self.agent.insert(session.to_owned(), st.agent);
-                self.mode.insert(session.to_owned(), st.mode);
-                self.codemax.insert(session.to_owned(), st.codemax);
-                self.code_mode.insert(session.to_owned(), st.code_mode);
-            }
-            None => {}
-        }
+        self.ctl.event(session, event);
         let current = self.current.as_deref() == Some(session);
         let watching = self.focused && current;
         let title = self.title_of(session);
@@ -1807,25 +1712,8 @@ impl App {
                             self.status = "reading settings…".into();
                             return vec![Action::ShowSettings];
                         }
-                        Slash::Codemax(on) => {
-                            let on = on.unwrap_or_else(|| {
-                                !self.codemax.get(&session).copied().unwrap_or(false)
-                            });
-                            self.status = if on {
-                                "codemax on: plan mode on the plan model".into()
-                            } else {
-                                "codemax off".into()
-                            };
-                            return vec![Action::Configure {
-                                session,
-                                mode: None,
-                                toggle_patch: None,
-                                codemax: Some(on),
-                                code_mode: None,
-                                refresh: false,
-                            }];
-                        }
-                        Slash::CodeMode(on) => return self.set_code_mode(session, on),
+                        Slash::Codemax(on) => return self.intent(Intent::Codemax(on)),
+                        Slash::CodeMode(on) => return self.intent(Intent::CodeMode(on)),
                         Slash::Archive => {
                             self.status = "archiving…".into();
                             return vec![Action::Archive(session)];
@@ -1874,7 +1762,7 @@ impl App {
                 }
                 if let Some((name, args)) = parse_command(self.composer.text()) {
                     self.composer.take();
-                    let context = self.command_context();
+                    let context = self.ctl.command_context(&session, self.transcript());
                     self.status = format!("/{name}");
                     return vec![Action::RunCommand {
                         session,
@@ -2380,10 +2268,6 @@ impl App {
                 Some(url) => out.push(Action::RexOpen(url.to_owned())),
                 None => self.status = "not an http(s) link".into(),
             },
-            "file" if self.rex && !open.path.is_empty() => out.push(Action::RexEdit {
-                path: open.path.clone(),
-                line: open.line,
-            }),
             "url" => match open.safe_url() {
                 Some(url) => {
                     self.status = format!("{url} (copied)");
@@ -2391,15 +2275,7 @@ impl App {
                 }
                 None => self.status = "not an http(s) link".into(),
             },
-            // The TUI has no editor: it shows the path and copies it.
-            "file" => {
-                let at = match open.line {
-                    Some(l) => format!("{}:{l}", open.path),
-                    None => open.path.clone(),
-                };
-                self.status = format!("{at} (copied)");
-                out.push(Action::Copy(at));
-            }
+            "file" => out.extend(self.open_file(open.path.clone(), open.line)),
             other => self.status = format!("can't open {other:?}"),
         }
         out
@@ -2493,10 +2369,14 @@ impl App {
                     *field = 1 - *field
                 }
                 KeyCode::Enter => {
-                    let action = Action::Create {
-                        profile: profile.text().trim().to_owned(),
-                        workspace: workspace.text().trim().to_owned(),
-                    };
+                    let action = Action::Create(NewSession {
+                        profile: profile.text().trim().into(),
+                        workspace: workspace.text().trim().into(),
+                        agent: None,
+                        title: None,
+                        codemax: None,
+                        code_mode: None,
+                    });
                     self.defaults = (profile.text().to_owned(), workspace.text().to_owned());
                     self.modal = None;
                     return vec![action];

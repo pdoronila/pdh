@@ -32,8 +32,9 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use futures_util::StreamExt;
+use pdh_client::app::{Change, Update};
 use pdh_client::pdh_protocol::{self as proto, Notice};
-use pdh_client::{Client, Endpoint, Notices, attach};
+use pdh_client::{Client, ClientError, Endpoint, Notices, attach};
 use ratatui::DefaultTerminal;
 
 use crate::app::{Action, App, Pane, Tab};
@@ -716,7 +717,10 @@ enum Outcome {
     Plugins(String, Vec<proto::PluginInfo>),
     Hits(Vec<proto::SearchHit>),
     Created(String),
-    CommandResult(serde_json::Value),
+    /// A fork was made (its id).
+    Forked(String),
+    /// An answer `pdh_client::app` decides on (ADR 0045).
+    App(Update),
     /// A background open read `id` (`None`: no read, or it failed). The
     /// main loop folds the events and answers with the `from_seq` to
     /// attach from, or `None` when `id` needs no attach any more.
@@ -1106,35 +1110,19 @@ async fn perform(
                 }));
             });
         }
-        Action::Configure {
-            session,
-            mode,
-            toggle_patch,
-            codemax,
-            code_mode,
-            refresh,
-        } => {
-            // Awaited, not spawned: a following Submit (plan approval: mode,
-            // then the plan) must reach the daemon after the change.
-            let r = client
-                .call(proto::SessionConfigure {
-                    session_id: session,
-                    mode,
-                    toggle_patch,
-                    codemax,
-                    code_mode,
-                    refresh,
-                    ..Default::default()
-                })
-                .await;
-            let _ = tx.send(Outcome::Status(match r {
-                Ok(s) => format!(
-                    "mode {} · patches {}",
-                    s["mode"].as_str().unwrap_or("?"),
-                    s["patches"].as_array().map_or(0, Vec::len)
-                ),
-                Err(e) => format!("settings: {e}"),
-            }));
+        // Every session's mode: nothing waits for it.
+        Action::Change(change @ Change::DefaultMode(_)) => {
+            tokio::spawn(async move {
+                for update in change.run(&client).await {
+                    let _ = tx.send(Outcome::App(update));
+                }
+            });
+        }
+        // Awaited, not spawned: what follows must reach the daemon after it.
+        Action::Change(change) => {
+            for update in change.run(&client).await {
+                let _ = tx.send(Outcome::App(update));
+            }
         }
         Action::SwitchAgent { session, name } => {
             tokio::spawn(async move {
@@ -1311,7 +1299,7 @@ async fn perform(
                     })
                     .await;
                 let _ = tx.send(match r {
-                    Ok(result) => Outcome::CommandResult(result),
+                    Ok(result) => Outcome::App(Update::CommandResult(result)),
                     Err(e) => Outcome::Status(format!("/{name}: {e}")),
                 });
             });
@@ -1439,9 +1427,9 @@ async fn perform(
                 }));
             });
         }
-        Action::Create { profile, workspace } => {
-            let profile_path = locate_profile(&profile, &client.info.home);
-            let workspace = PathBuf::from(shellexpand(&workspace));
+        Action::Create(new) => {
+            let profile_path = locate_profile(&new.profile.to_string_lossy(), &client.info.home);
+            let workspace = PathBuf::from(shellexpand(&new.workspace.to_string_lossy()));
             let env = pdh_client::granted_env(&profile_path);
             app.status = "starting session…".into();
             tokio::spawn(async move {
@@ -1451,12 +1439,12 @@ async fn perform(
                         profile: profile_path,
                         workspace,
                         env,
-                        title: None,
+                        title: new.title,
                         patches: Vec::new(),
                         safe: std::env::var("PDH_SAFE").is_ok_and(|v| v == "1"),
-                        agent: None,
-                        codemax: None,
-                        code_mode: None,
+                        agent: new.agent,
+                        codemax: new.codemax,
+                        code_mode: new.code_mode,
                     })
                     .await;
                 let _ = tx.send(match r {
@@ -1476,8 +1464,11 @@ async fn perform(
                     })
                     .await;
                 let _ = tx.send(match r {
-                    Ok(created) => Outcome::Created(created.session_id),
-                    Err(e) => Outcome::Status(format!("fork failed: {e}")),
+                    Ok(created) => Outcome::Forked(created.session_id),
+                    Err(e) => Outcome::App(Update::ForkFailed(match e {
+                        ClientError::Rpc(r) => r.message,
+                        other => other.to_string(),
+                    })),
                 });
             });
         }
@@ -1571,16 +1562,15 @@ async fn perform(
                     .call(proto::UiCommand {
                         session_id: session,
                         plugin,
-                        command,
+                        command: command.clone(),
                         args,
                     })
                     .await;
                 match r {
                     // A button may ask for what a command can (ADR 0018).
-                    Ok(result) if pdh_client::sessions::is_command_result(&result) => {
-                        let _ = tx.send(Outcome::CommandResult(result));
+                    Ok(result) => {
+                        let _ = tx.send(Outcome::App(Update::ButtonAnswer { command, result }));
                     }
-                    Ok(_) => {}
                     Err(e) => {
                         let _ = tx.send(Outcome::Status(format!("command failed: {e}")));
                     }
@@ -1724,7 +1714,7 @@ async fn handle_outcome(
     tx: &Results,
 ) -> Vec<Action> {
     match outcome {
-        Outcome::CommandResult(result) => app.command_result(&result),
+        Outcome::App(update) => app.answered(update),
         Outcome::Peeked {
             client,
             id,
@@ -1816,9 +1806,9 @@ async fn handle_outcome(
             }
             Vec::new()
         }
-        Outcome::Created(id) => {
+        Outcome::Forked(id) => {
             apply_outcome(app, conn, Outcome::Created(id.clone()), tx).await;
-            app.forked(&id)
+            app.answered(Update::Forked(id))
         }
         other => {
             apply_outcome(app, conn, other, tx).await;
@@ -1829,7 +1819,8 @@ async fn handle_outcome(
 
 async fn apply_outcome(app: &mut App, conn: &mut Option<Conn>, outcome: Outcome, tx: &Results) {
     match outcome {
-        Outcome::CommandResult(_)
+        Outcome::App(_)
+        | Outcome::Forked(_)
         | Outcome::Peeked { .. }
         | Outcome::Attached { .. }
         | Outcome::BatchDone { .. }
