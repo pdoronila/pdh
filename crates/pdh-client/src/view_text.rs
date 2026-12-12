@@ -12,6 +12,20 @@ use ratatui::text::{Line, Span};
 use crate::view_model::{self, Block, Local};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
+/// What is selected; nothing else is drawn on this background
+/// ([`selected_line`]).
+const SELECTED: Style = Style::new()
+    .bg(Color::Cyan)
+    .fg(Color::Black)
+    .add_modifier(Modifier::BOLD);
+
+/// The line the selected action or field is on, so a client can scroll to
+/// it.
+pub fn selected_line(lines: &[Line<'_>]) -> Option<usize> {
+    lines
+        .iter()
+        .position(|l| l.spans.iter().any(|s| s.style.bg == SELECTED.bg))
+}
 
 /// Draws a terminal node's text (the TUI renders ANSI through its VT).
 pub type TerminalFn<'a> = &'a dyn Fn(&str, u16, u16) -> Vec<Line<'static>>;
@@ -24,6 +38,9 @@ pub struct Opts<'a> {
     /// The action to highlight (`view_model` order, counted across the
     /// views drawn with the same counter).
     pub selected: Option<usize>,
+    /// The field to highlight when `selected` is a form (its submit button
+    /// from the number of fields on). Without it, the submit button.
+    pub field: Option<usize>,
     /// The view's name, for field keys.
     pub view: &'a str,
     /// Field values typed but not submitted, by [`Field::key`].
@@ -39,6 +56,7 @@ impl<'a> Opts<'a> {
         Opts {
             width,
             selected: self.selected,
+            field: self.field,
             view: self.view,
             values: self.values,
             terminal: self.terminal,
@@ -502,6 +520,7 @@ fn node(
         NodeKind::Form {
             fields,
             submit_label,
+            submit_on,
             ..
         } => {
             let value_of = |f: &Field| {
@@ -509,19 +528,22 @@ fn node(
                     .and_then(|v| v.get(&f.key(opts.view)).cloned())
                     .unwrap_or_else(|| f.value.clone())
             };
-            for f in fields {
-                field(out, &pad, f, &value_of(f), inner);
+            let selected = take(action);
+            let on = opts.field.filter(|_| selected);
+            for (i, f) in fields.iter().enumerate() {
+                field(out, &pad, f, &value_of(f), inner, on == Some(i));
             }
             let missing = !view_model::missing_required(fields, value_of).is_empty();
-            let selected = take(action);
-            out.push(button(
-                &pad,
-                submit_label,
-                selected,
-                disabled || missing,
-                tone,
-                false,
-            ));
+            if view_model::has_submit(fields, *submit_on) {
+                out.push(button(
+                    &pad,
+                    submit_label,
+                    selected && on.is_none_or(|i| i >= fields.len()),
+                    disabled || missing,
+                    tone,
+                    false,
+                ));
+            }
         }
         NodeKind::Timeline { lanes, total_ms } => {
             let total = (*total_ms).max(1);
@@ -676,7 +698,7 @@ fn node(
             let mut spans = vec![Span::raw(pad.clone())];
             for item in items {
                 let style = if take(action) {
-                    Style::new().bg(Color::Cyan).fg(Color::Black).bold()
+                    SELECTED
                 } else if disabled {
                     DIM
                 } else if item.on {
@@ -727,9 +749,16 @@ fn more(
 
 /// One form field: its label and value as its kind draws it, then its help
 /// and error lines.
-fn field(out: &mut Vec<Line<'static>>, pad: &str, f: &Field, value: &str, inner: usize) {
+fn field(
+    out: &mut Vec<Line<'static>>,
+    pad: &str,
+    f: &Field,
+    value: &str,
+    inner: usize,
+    selected: bool,
+) {
     let label = format!(
-        "{pad}{}{}: ",
+        "{}{}:",
         if f.label.is_empty() {
             &f.name
         } else {
@@ -737,6 +766,16 @@ fn field(out: &mut Vec<Line<'static>>, pad: &str, f: &Field, value: &str, inner:
         },
         if f.required { "*" } else { "" }
     );
+    let label = [
+        Span::raw(pad.to_owned()),
+        Span::styled(label, if selected { SELECTED } else { DIM }),
+        Span::raw(" "),
+    ];
+    let line = |rest: Vec<Span<'static>>| {
+        let mut spans = label.to_vec();
+        spans.extend(rest);
+        Line::from(spans)
+    };
     let placeholder = |v: &str| -> Span<'static> {
         if v.is_empty() {
             Span::styled(f.placeholder.clone(), DIM)
@@ -747,10 +786,10 @@ fn field(out: &mut Vec<Line<'static>>, pad: &str, f: &Field, value: &str, inner:
     match f.kind {
         FieldKind::Toggle => {
             let on = matches!(f.typed(value), serde_json::Value::Bool(true));
-            out.push(Line::from(vec![
-                Span::styled(label, DIM),
-                Span::styled(if on { "[x]" } else { "[ ]" }, Style::new().fg(Color::Cyan)),
-            ]));
+            out.push(line(vec![Span::styled(
+                if on { "[x]" } else { "[ ]" },
+                Style::new().fg(Color::Cyan),
+            )]));
         }
         FieldKind::Select => {
             let shown = f
@@ -759,21 +798,14 @@ fn field(out: &mut Vec<Line<'static>>, pad: &str, f: &Field, value: &str, inner:
                 .find(|o| o.value == value)
                 .map(|o| Field::option_label(o).to_owned())
                 .unwrap_or_else(|| value.to_owned());
-            out.push(Line::from(vec![
-                Span::styled(label, DIM),
-                placeholder(&shown),
-                Span::styled(" ▾", DIM),
-            ]));
+            out.push(line(vec![placeholder(&shown), Span::styled(" ▾", DIM)]));
         }
         FieldKind::Secret => {
             let masked = "•".repeat(value.chars().count().min(12));
-            out.push(Line::from(vec![
-                Span::styled(label, DIM),
-                placeholder(&masked),
-            ]));
+            out.push(line(vec![placeholder(&masked)]));
         }
         FieldKind::Multiline => {
-            out.push(Line::from(Span::styled(label, DIM)));
+            out.push(line(Vec::new()));
             if value.is_empty() {
                 out.push(Line::from(vec![
                     Span::raw(format!("{pad}  ")),
@@ -787,10 +819,7 @@ fn field(out: &mut Vec<Line<'static>>, pad: &str, f: &Field, value: &str, inner:
             }
         }
         FieldKind::Text | FieldKind::Number | FieldKind::Path => {
-            out.push(Line::from(vec![
-                Span::styled(label, DIM),
-                placeholder(value),
-            ]));
+            out.push(line(vec![placeholder(value)]));
         }
     }
     if !f.help.is_empty() {

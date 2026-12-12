@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use pdh_protocol::view::{Cell, Field, FieldKind, Node, NodeKind, Open, Paging};
+use pdh_protocol::view::{Cell, Field, FieldKind, Node, NodeKind, Open, Paging, SubmitOn};
 use serde_json::{Map, Value};
 
 /// Something the user can trigger in a view (a button, a form submit, a
@@ -39,6 +39,16 @@ pub struct Action {
 }
 
 impl Action {
+    /// For a form: whether it draws a submit button ([`has_submit`]).
+    pub fn has_submit(&self) -> bool {
+        let on = if self.live {
+            SubmitOn::Change
+        } else {
+            SubmitOn::default()
+        };
+        has_submit(&self.fields, on)
+    }
+
     /// Whether triggering it does anything.
     pub fn enabled(&self) -> bool {
         !self.disabled && (!self.command.is_empty() || self.open.is_some() || self.local.is_some())
@@ -470,6 +480,15 @@ pub fn form_args(fields: &[Field], value: impl Fn(&Field) -> String) -> Value {
         .map(|f| (f.name.clone(), f.typed(&value(f))))
         .collect();
     Value::Object(args)
+}
+
+/// Whether a form has a submit button: not when its toggles and selects
+/// submit as they change and there is nothing to type.
+pub fn has_submit(fields: &[Field], submit_on: SubmitOn) -> bool {
+    submit_on != SubmitOn::Change
+        || fields
+            .iter()
+            .any(|f| !matches!(f.kind, FieldKind::Toggle | FieldKind::Select))
 }
 
 /// The labels of required fields that are still empty (submit stays

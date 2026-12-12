@@ -354,6 +354,9 @@ pub struct Root {
     pub(crate) form_inputs: std::cell::RefCell<HashMap<String, Entity<crate::input::TextInput>>>,
     /// Toggle and select form fields' values (ADR 0042), by `Field::key`.
     pub(crate) form_values: std::cell::RefCell<HashMap<String, String>>,
+    /// Every form field's value as its view last drew it: when the view
+    /// draws another one, that replaces what the field holds.
+    pub(crate) form_drawn: std::cell::RefCell<HashMap<String, String>>,
     /// The view action armed by a first click on a `confirm` one.
     pub(crate) armed: Option<String>,
     /// `ui.capture` requests waiting for the one being drawn (ADR 0042).
@@ -598,6 +601,7 @@ impl Root {
             shown_steps: HashMap::new(),
             form_inputs: Default::default(),
             form_values: Default::default(),
+            form_drawn: Default::default(),
             armed: None,
             captures: std::collections::VecDeque::new(),
             capturing: false,
@@ -5969,6 +5973,58 @@ mod tests {
             cleared, "",
             "a field that started empty clears after submitting"
         );
+    }
+
+    /// ADR 0045 phase 4: a field shows what its view draws now, also when
+    /// another client changed it; what is typed survives any other redraw.
+    #[gpui::test]
+    fn a_form_field_follows_the_value_its_view_draws(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let draw = |seq: u64, on: &str, days: &str, note: &str| {
+            Update::Event(
+                "g".into(),
+                event(
+                    seq,
+                    "ui.view.updated",
+                    json!({ "plugin": "pdh.tasks", "view": "tasks", "region": "global", "title": "Tasks",
+                            "tree": { "type": "panel", "children": [
+                                { "type": "text", "text": note },
+                                { "type": "form", "submit": "set", "submit_on": "change", "fields": [
+                                    { "name": "on", "kind": "toggle", "value": on }] },
+                                { "type": "form", "submit": "save", "fields": [
+                                    { "name": "days", "kind": "number", "value": days }] }] } }),
+                ),
+            )
+        };
+        let holds = |h: &Harness, cx: &mut gpui::VisualTestContext| {
+            h.root.read_with(cx, |r, cx| {
+                (
+                    r.form_values.borrow()["pdh.tasks/tasks/on"].clone(),
+                    r.form_inputs.borrow()["pdh.tasks/tasks/days"]
+                        .read(cx)
+                        .text()
+                        .to_owned(),
+                )
+            })
+        };
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Global("g".into()), cx);
+            root.apply(draw(1, "false", "14", "a"), cx);
+            root.open_tasks(cx);
+        });
+        paint(cx);
+        assert_eq!(holds(&h, cx), ("false".into(), "14".into()));
+        h.root.update(cx, |root, cx| {
+            let days = root.form_inputs.borrow()["pdh.tasks/tasks/days"].clone();
+            days.update(cx, |t, cx| t.set_text("30", cx));
+            root.apply(draw(2, "true", "14", "b"), cx);
+        });
+        paint(cx);
+        assert_eq!(holds(&h, cx), ("true".into(), "30".into()));
+        h.root
+            .update(cx, |root, cx| root.apply(draw(3, "true", "7", "b"), cx));
+        paint(cx);
+        assert_eq!(holds(&h, cx), ("true".into(), "7".into()));
     }
 
     /// ADR 0042: the gallery draws, and a typed value survives a redraw

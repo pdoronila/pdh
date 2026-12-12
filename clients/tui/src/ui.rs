@@ -96,8 +96,7 @@ fn draw_pane(f: &mut Frame, app: &App, pane: &Pane) {
             body,
         ),
         (Pane::View { .. }, Some(_)) => {
-            let lines = crate::panels::lines(app, body.width);
-            f.render_widget(Paragraph::new(Text::from(lines)), body);
+            crate::panels::draw(f, app, body);
         }
         (_, Some(_)) => log(f, app, body),
     }
@@ -544,8 +543,7 @@ fn main(f: &mut Frame, app: &App, area: Rect) {
     match app.tab {
         Tab::Transcript => transcript(f, app, t, body),
         Tab::Panels => {
-            let lines = crate::panels::lines(app, body.width);
-            f.render_widget(Paragraph::new(Text::from(lines)), body);
+            crate::panels::draw(f, app, body);
         }
         Tab::Plugins => plugins(f, app, t, body),
         Tab::Log => log(f, app, body),

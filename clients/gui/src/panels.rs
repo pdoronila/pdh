@@ -90,6 +90,7 @@ impl Root {
             depth: 0,
             armed: self.armed.clone(),
             values: &self.form_values,
+            drawn: &self.form_drawn,
             local: &self.view_local,
         };
         Some(render_node(tree, &mut draw, cx))
@@ -122,6 +123,7 @@ impl Root {
             depth: 0,
             armed: None,
             values: &self.form_values,
+            drawn: &self.form_drawn,
             local: &self.view_local,
         };
         render_node(tree, &mut draw, cx)
@@ -256,6 +258,7 @@ impl Root {
             depth: 1,
             armed: self.armed.clone(),
             values: &self.form_values,
+            drawn: &self.form_drawn,
             local: &self.view_local,
         };
         let key = view_scroll_key(
@@ -737,6 +740,8 @@ pub struct Draw<'a> {
     pub armed: Option<String>,
     /// Toggle and select fields' chosen values (`Root::form_values`).
     pub values: &'a std::cell::RefCell<std::collections::HashMap<String, String>>,
+    /// Each field's value as the view last drew it (`Root::form_drawn`).
+    pub drawn: &'a std::cell::RefCell<std::collections::HashMap<String, String>>,
     /// Open `details`, chosen tabs, sorts (`Root::view_local`).
     pub local: &'a view_model::Local,
 }
@@ -1920,20 +1925,31 @@ fn render_form(
     let mut inputs: Vec<FormInput> = Vec::new();
     for f in fields {
         let key = f.key(&d.view);
+        // The view drew another value than last time (it was saved, or
+        // changed elsewhere): that one shows, not what was here before.
+        let changed = d.drawn.borrow().get(&key) != Some(&f.value);
+        if changed {
+            d.drawn.borrow_mut().insert(key.clone(), f.value.clone());
+        }
         let entity = match f.kind {
             FieldKind::Toggle | FieldKind::Select => {
-                d.values
-                    .borrow_mut()
-                    .entry(key)
-                    .or_insert_with(|| f.value.clone());
+                let mut values = d.values.borrow_mut();
+                if changed || !values.contains_key(&key) {
+                    values.insert(key, f.value.clone());
+                }
                 None
             }
-            _ => Some(
-                d.inputs
-                    .borrow_mut()
-                    .entry(key)
-                    .or_insert_with(|| {
-                        cx.new(|cx| {
+            _ => {
+                let known = d.inputs.borrow().get(&key).cloned();
+                Some(match known {
+                    Some(input) => {
+                        if changed {
+                            input.update(cx, |t, cx| t.set_text(&f.value, cx));
+                        }
+                        input
+                    }
+                    None => {
+                        let input = cx.new(|cx| {
                             let hint = if f.placeholder.is_empty() {
                                 &f.label
                             } else {
@@ -1948,10 +1964,12 @@ fn render_form(
                             };
                             t.set_text(&f.value, cx);
                             t
-                        })
-                    })
-                    .clone(),
-            ),
+                        });
+                        d.inputs.borrow_mut().insert(key, input.clone());
+                        input
+                    }
+                })
+            }
         };
         inputs.push((f.clone(), entity));
     }
@@ -2066,6 +2084,31 @@ fn render_form(
                 .into_any_element(),
             (_, None) => div().into_any_element(),
         };
+        // A switch reads as one line: its state, its name, what it does.
+        if f.kind == FieldKind::Toggle {
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .child(div().flex_none().w(px(42.)).child(control))
+                    .child(div().flex_none().child(label))
+                    .when(!f.help.is_empty(), |e| {
+                        e.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(theme::dim())
+                                .child(f.help.clone()),
+                        )
+                    })
+                    .when(!f.error.is_empty(), |e| {
+                        e.child(div().text_color(theme::red()).child(f.error.clone()))
+                    }),
+            );
+            continue;
+        }
         col = col.child(
             div()
                 .flex()
@@ -2091,8 +2134,7 @@ fn render_form(
                 }),
         );
     }
-    let text_fields = inputs.iter().any(|(_, e)| e.is_some());
-    if live && !text_fields {
+    if !view_model::has_submit(fields, submit_on) {
         return col.into_any_element();
     }
     let armed = is_armed(d, i);

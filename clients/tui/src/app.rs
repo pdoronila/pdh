@@ -346,8 +346,12 @@ pub struct App {
     /// Form values changed in the Panels tab, by `Field::key`, until the
     /// form is submitted.
     pub panel_values: HashMap<String, String>,
-    /// The field of the selected form that Space changes (←/→ move it).
+    /// The field of the selected form the keys act on; its submit button
+    /// from the number of fields on.
     pub panel_field: usize,
+    /// The text field being typed into (by `Field::key`), until Enter
+    /// keeps it or Esc drops it.
+    pub panel_edit: Option<(String, TextInput)>,
     /// The daemon's global host (ADR 0038), once `/settings` opened it:
     /// its Panels tab holds the Settings sections (ADR 0042). It takes no
     /// turns.
@@ -413,6 +417,7 @@ impl App {
             panel_local: Default::default(),
             panel_values: HashMap::new(),
             panel_field: 0,
+            panel_edit: None,
             global: None,
             resync: Vec::new(),
             log_filter: String::new(),
@@ -1101,6 +1106,9 @@ impl App {
                 _ => {}
             }
         }
+        if self.panel_edit.is_some() && self.focus == Focus::Main && self.tab == Tab::Panels {
+            return self.panels_key(key);
+        }
         match key.code {
             KeyCode::Char('n') if ctrl => {
                 self.open_new_session();
@@ -1617,6 +1625,9 @@ impl App {
             self.plugins.clear();
             self.plugin_sel = 0;
             self.log_sel = 0;
+            self.panel_sel = 0;
+            self.panel_field = 0;
+            self.panel_edit = None;
         }
         self.row = match self.ctl.main_id() {
             Some(main) if main == id => RowKey::Main,
@@ -1703,51 +1714,97 @@ impl App {
             .get(self.panel_sel)
             .filter(|a| !a.fields.is_empty())
             .cloned();
+        if let Some((editing, mut input)) = self.panel_edit.take() {
+            let field = form.as_ref().and_then(|a| {
+                let f = a.fields.get(self.panel_field)?;
+                (f.key(&view_key(a)) == editing).then(|| (a.clone(), f.kind))
+            });
+            // The view changed under it: the field is gone.
+            let Some((a, kind)) = field else {
+                self.status = "that field is gone".into();
+                return Vec::new();
+            };
+            match key.code {
+                KeyCode::Esc => self.status = "not changed".into(),
+                // Alt-Enter is a new line in a multiline field.
+                KeyCode::Enter if !key.modifiers.contains(KeyModifiers::ALT) => {
+                    self.panel_values.insert(editing, input.take());
+                    let last = self.panel_field + 1 >= a.fields.len();
+                    if a.live {
+                        return self.run_panel_action(a);
+                    }
+                    // On to the next field, or Submit after the last.
+                    self.panel_field += 1;
+                    self.status = if last {
+                        format!("Enter: {}", a.label)
+                    } else {
+                        String::new()
+                    };
+                }
+                _ => {
+                    input.handle(key, kind == FieldKind::Multiline);
+                    self.panel_edit = Some((editing, input));
+                }
+            }
+            return Vec::new();
+        }
+        // A form's stops: its fields, then its submit button (if drawn).
+        let stops =
+            |a: &pdh_client::view_model::Action| a.fields.len() + usize::from(a.has_submit());
         match key.code {
-            // Hidden actions (a closed `details`, another tab) are skipped.
+            // Through a form's fields, then on to the next action. Hidden
+            // ones (a closed `details`, another tab) are skipped.
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab if !actions.is_empty() => {
+                if let Some(a) = &form
+                    && self.panel_field + 1 < stops(a)
+                {
+                    self.panel_field += 1;
+                    self.describe_field(a);
+                    return Vec::new();
+                }
                 if let Some(i) = (self.panel_sel + 1..actions.len()).find(|&i| !actions[i].hidden) {
                     self.panel_sel = i;
                     self.panel_field = 0;
+                    self.describe_selected(&actions);
                 }
-                self.panel_tooltip(&actions);
             }
             KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(a) = &form
+                    && self.panel_field > 0
+                {
+                    self.panel_field = self.panel_field.min(stops(a)) - 1;
+                    self.describe_field(a);
+                    return Vec::new();
+                }
                 if let Some(i) = (0..self.panel_sel.min(actions.len()))
                     .rev()
                     .find(|&i| !actions[i].hidden)
                 {
                     self.panel_sel = i;
-                    self.panel_field = 0;
-                }
-                self.panel_tooltip(&actions);
-            }
-            // A form's fields (ADR 0042): ←/→ pick one, Space changes a
-            // toggle or select; a live form submits as it changes.
-            KeyCode::Left | KeyCode::Right | KeyCode::Char('h') | KeyCode::Char('l')
-                if form.is_some() =>
-            {
-                let n = form.as_ref().map_or(1, |a| a.fields.len()).max(1);
-                self.panel_field = match key.code {
-                    KeyCode::Left | KeyCode::Char('h') => (self.panel_field + n - 1) % n,
-                    _ => (self.panel_field + 1) % n,
-                };
-                if let Some(a) = &form {
-                    self.describe_field(a);
+                    // Into a form from below: its last stop.
+                    self.panel_field = stops(&actions[i]).saturating_sub(1);
+                    self.describe_selected(&actions);
                 }
             }
-            KeyCode::Char(' ')
-                if form.as_ref().is_some_and(|a| {
-                    a.fields
+            // A form's fields (ADR 0042): Space or Enter changes a toggle or
+            // a select (←/→ too) and types into the others; a live form
+            // submits as it changes.
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('h') | KeyCode::Char('l') => {
+                let back = matches!(key.code, KeyCode::Left | KeyCode::Char('h'));
+                if let Some(a) = form
+                    && a.fields
                         .get(self.panel_field)
                         .is_some_and(|f| matches!(f.kind, FieldKind::Toggle | FieldKind::Select))
-                }) =>
-            {
-                if let Some(a) = form {
-                    return self.change_field(a);
+                {
+                    return self.change_field(a, back);
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(a) = &form
+                    && self.panel_field < a.fields.len()
+                {
+                    return self.edit_field(a.clone());
+                }
                 if let Some(a) = actions.get(self.panel_sel) {
                     if !a.enabled() {
                         self.status = format!("{} is disabled", a.label);
@@ -1766,40 +1823,67 @@ impl App {
 
     /// A form field's value in the Panels tab: changed here, else drawn.
     fn field_value(&self, a: &pdh_client::view_model::Action, f: &Field) -> String {
-        let key = f.key(&format!("{}/{}", a.plugin, a.view));
         self.panel_values
-            .get(&key)
+            .get(&f.key(&view_key(a)))
             .cloned()
             .unwrap_or_else(|| f.value.clone())
     }
 
-    /// Names the form's chosen field on the status line.
+    /// Says what the keys do on the form's chosen field.
     fn describe_field(&mut self, a: &pdh_client::view_model::Action) {
-        if let Some(f) = a.fields.get(self.panel_field) {
-            let label = if f.label.is_empty() {
-                &f.name
-            } else {
-                &f.label
-            };
-            let value = self.field_value(a, f);
-            self.status = match f.kind {
-                FieldKind::Toggle => format!(
-                    "{label}: {} (Space switches, ←/→ fields)",
-                    if f.typed(&value) == serde_json::Value::Bool(true) {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                ),
-                FieldKind::Select => format!("{label}: {value} (Space: next, ←/→ fields)"),
-                _ => format!("{label}: {value} (edit it in the GUI; Enter submits)"),
-            };
+        let Some(f) = a.fields.get(self.panel_field) else {
+            self.status = format!("Enter: {}", a.label);
+            return;
+        };
+        let label = if f.label.is_empty() {
+            &f.name
+        } else {
+            &f.label
+        };
+        self.status = match f.kind {
+            FieldKind::Toggle => format!("{label}: Space switches it"),
+            FieldKind::Select => format!("{label}: ←/→ or Space pick"),
+            _ => format!("{label}: Enter types into it"),
+        };
+    }
+
+    /// What the selection came to: a form's field, or a tooltip.
+    fn describe_selected(&mut self, actions: &[pdh_client::view_model::Action]) {
+        let Some(a) = actions.get(self.panel_sel) else {
+            return;
+        };
+        if !a.fields.is_empty() {
+            self.describe_field(a);
+        } else if !a.tooltip.is_empty() {
+            self.status = a.tooltip.clone();
         }
     }
 
-    /// Space on a toggle or select: the next value; a live form
-    /// (`submit_on: "change"`) is submitted with it.
-    fn change_field(&mut self, a: pdh_client::view_model::Action) -> Vec<Action> {
+    /// Space or Enter on a field: the next value, or typing into it.
+    fn edit_field(&mut self, a: pdh_client::view_model::Action) -> Vec<Action> {
+        let Some(f) = a.fields.get(self.panel_field).cloned() else {
+            return Vec::new();
+        };
+        if matches!(f.kind, FieldKind::Toggle | FieldKind::Select) {
+            return self.change_field(a, false);
+        }
+        if !a.enabled() {
+            self.status = format!("{} is disabled", a.label);
+            return Vec::new();
+        }
+        let value = self.field_value(&a, &f);
+        self.panel_edit = Some((f.key(&view_key(&a)), TextInput::new(&value)));
+        self.status = if f.kind == FieldKind::Multiline {
+            "Enter keeps it · Ctrl-J new line · Esc drops the change".into()
+        } else {
+            "Enter keeps it · Esc drops the change".into()
+        };
+        Vec::new()
+    }
+
+    /// The next value of a toggle or select (`back`: the one before); a
+    /// live form (`submit_on: "change"`) is submitted with it.
+    fn change_field(&mut self, a: pdh_client::view_model::Action, back: bool) -> Vec<Action> {
         let Some(f) = a.fields.get(self.panel_field).cloned() else {
             return Vec::new();
         };
@@ -1817,29 +1901,23 @@ impl App {
                 }
             }
             _ => {
+                let n = f.options.len().max(1);
                 let at = f.options.iter().position(|o| o.value == value);
-                let i = at.map_or(0, |i| (i + 1) % f.options.len().max(1));
+                let i = match (at, back) {
+                    (Some(i), true) => (i + n - 1) % n,
+                    (Some(i), false) => (i + 1) % n,
+                    (None, _) => 0,
+                };
                 f.options
                     .get(i)
                     .map_or_else(|| value.clone(), |o| o.value.clone())
             }
         };
-        let key = f.key(&format!("{}/{}", a.plugin, a.view));
-        self.panel_values.insert(key, next);
-        self.describe_field(&a);
+        self.panel_values.insert(f.key(&view_key(&a)), next);
         if a.live {
             return self.run_panel_action(a);
         }
         Vec::new()
-    }
-
-    /// Shows the selected action's tooltip on the status line.
-    fn panel_tooltip(&mut self, actions: &[pdh_client::view_model::Action]) {
-        if let Some(a) = actions.get(self.panel_sel)
-            && !a.tooltip.is_empty()
-        {
-            self.status = a.tooltip.clone();
-        }
     }
 
     /// Runs a view action: its command (through `ui.command`), then what
@@ -1861,7 +1939,7 @@ impl App {
             } else {
                 let args =
                     pdh_client::view_model::form_args(&a.fields, |f| self.field_value(&a, f));
-                let view = format!("{}/{}", a.plugin, a.view);
+                let view = view_key(&a);
                 for f in &a.fields {
                     self.panel_values.remove(&f.key(&view));
                 }
@@ -2168,6 +2246,10 @@ impl App {
         if self.focus == Focus::Composer && is_image && path.is_file() {
             return Some(path);
         }
+        if let (None, Some((_, input))) = (&self.modal, &mut self.panel_edit) {
+            input.insert_str(text);
+            return None;
+        }
         match self.modal.as_mut() {
             Some(Modal::NewSession {
                 profile,
@@ -2201,6 +2283,11 @@ impl App {
         }
         None
     }
+}
+
+/// The view a form is in, for `Field::key`.
+fn view_key(a: &pdh_client::view_model::Action) -> String {
+    format!("{}/{}", a.plugin, a.view)
 }
 
 fn parse_load(text: &str) -> Option<(String, proto::PluginSource)> {

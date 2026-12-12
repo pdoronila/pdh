@@ -343,6 +343,7 @@ pub fn text(
 ) -> String {
     let opts = view_text::Opts {
         width,
+        field: None,
         selected: None,
         view,
         values: Some(values),

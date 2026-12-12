@@ -21,6 +21,12 @@ impl TextInput {
         &self.text
     }
 
+    /// The text with `mark` where the cursor is.
+    pub fn with_cursor(&self, mark: char) -> String {
+        let (before, after) = self.text.split_at(self.cursor);
+        format!("{before}{mark}{after}")
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }

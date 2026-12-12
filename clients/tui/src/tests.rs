@@ -1544,7 +1544,7 @@ fn gallery_layout_stacks_when_narrow_and_details_open_with_enter() {
 }
 
 /// ADR 0042 decision 9: a `settings`-region view (Skills) in the global
-/// host's Panels tab: ←/→ pick a toggle, Space switches it and the live
+/// host's Panels tab: ↑↓ pick a toggle, Space switches it and the live
 /// form submits; the host takes no turns.
 #[test]
 fn settings_view_toggles_submit_as_they_change() {
@@ -1580,9 +1580,9 @@ fn settings_view_toggles_submit_as_they_change() {
             args: serde_json::json!({ "grilling": true, "tdd": true }),
         }]
     );
-    // → then Space: the second one, switched off.
-    app.on_key(key(KeyCode::Right));
-    assert!(app.status.starts_with("tdd: on"), "{}", app.status);
+    // ↓ then Space: the second one, switched off.
+    app.on_key(key(KeyCode::Down));
+    assert!(app.status.starts_with("tdd:"), "{}", app.status);
     let sent = app.on_key(key(KeyCode::Char(' ')));
     assert!(
         matches!(&sent[..], [Action::UiCommand { args, .. }]
@@ -1595,6 +1595,78 @@ fn settings_view_toggles_submit_as_they_change() {
             .is_empty()
     );
     assert!(app.status.contains("takes no turns"), "{}", app.status);
+}
+
+/// ADR 0045 phase 4: ↑↓ walk a form's fields and its submit button, Enter
+/// types into a field, Esc drops what was typed, and the panel scrolls to
+/// what is selected.
+#[test]
+fn a_form_is_filled_in_with_the_keys() {
+    let mut events = fixture();
+    let last = events.last().unwrap().clone();
+    let long: Vec<serde_json::Value> = (0..60)
+        .map(|i| serde_json::json!({ "type": "text", "text": format!("line {i}") }))
+        .collect();
+    let mut children = long;
+    children.push(serde_json::json!({ "type": "form", "submit": "save", "submit_label": "Save", "fields": [
+        { "name": "dollars", "label": "Dollars", "kind": "number", "value": "5" },
+        { "name": "how", "label": "How", "kind": "select", "value": "b", "options": ["a", "b", "c"] },
+        { "name": "key", "label": "Key", "kind": "secret" }] }));
+    children.push(serde_json::json!({ "type": "button", "label": "After", "command": "after" }));
+    let mut e = view_event(
+        &last,
+        "zz",
+        "form",
+        serde_json::json!({ "type": "panel", "children": children }),
+    );
+    e.seq = last.seq + 1;
+    events.push(e);
+    let mut app = app_with(&events);
+    app.tab = Tab::Panels;
+    app.focus = Focus::Main;
+    app.panel_sel = pdh_client::view_model::actions(&app.transcript().unwrap().views)
+        .iter()
+        .position(|a| a.plugin == "zz")
+        .unwrap();
+    let s = screen(&app, 100, 24);
+    assert!(s.contains("Dollars: 5") && !s.contains("line 1 "), "{s}");
+
+    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Backspace));
+    for c in "7.5jq".chars() {
+        app.on_key(key(KeyCode::Char(c)));
+    }
+    assert!(screen(&app, 100, 24).contains("Dollars: 7.5jq▏"));
+    app.on_key(key(KeyCode::Esc));
+    assert!(screen(&app, 100, 24).contains("Dollars: 5"), "Esc drops it");
+    app.on_key(key(KeyCode::Enter));
+    app.on_key(key(KeyCode::Backspace));
+    app.on_key(key(KeyCode::Char('9')));
+    app.on_key(key(KeyCode::Enter));
+    // On the select now: ← goes back one.
+    app.on_key(key(KeyCode::Left));
+    app.on_key(key(KeyCode::Down));
+    app.on_key(key(KeyCode::Enter));
+    app.on_paste("s3cret");
+    let s = screen(&app, 100, 24);
+    assert!(s.contains("••••") && !s.contains("s3cret"), "{s}");
+    assert!(!app.status.contains("s3cret"));
+    assert!(app.on_key(key(KeyCode::Enter)).is_empty());
+    // On Save: the button, not a field, is what Enter runs.
+    let sent = app.on_key(key(KeyCode::Enter));
+    assert!(
+        matches!(&sent[..], [Action::UiCommand { command, args, .. }] if command == "save"
+            && *args == serde_json::json!({ "dollars": 9, "how": "a", "key": "s3cret" })),
+        "{sent:?}"
+    );
+    // ↓ leaves the form; ↑ comes back to its button, then its fields.
+    app.on_key(key(KeyCode::Down));
+    let sent = app.on_key(key(KeyCode::Enter));
+    assert!(matches!(&sent[..], [Action::UiCommand { command, .. }] if command == "after"));
+    app.on_key(key(KeyCode::Up));
+    assert_eq!(app.panel_field, 3);
+    app.on_key(key(KeyCode::Up));
+    assert!(app.status.starts_with("Key:"), "{}", app.status);
 }
 
 /// A view event for `plugin`/`view` with `tree`.
