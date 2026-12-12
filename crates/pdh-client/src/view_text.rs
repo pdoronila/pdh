@@ -41,6 +41,8 @@ pub struct Opts<'a> {
     /// The field to highlight when `selected` is a form (its submit button
     /// from the number of fields on). Without it, the submit button.
     pub field: Option<usize>,
+    /// The views are the global host's: their key fields can be filled in.
+    pub own: bool,
     /// The view's name, for field keys.
     pub view: &'a str,
     /// Field values typed but not submitted, by [`Field::key`].
@@ -57,6 +59,7 @@ impl<'a> Opts<'a> {
             width,
             selected: self.selected,
             field: self.field,
+            own: self.own,
             view: self.view,
             values: self.values,
             terminal: self.terminal,
@@ -532,6 +535,10 @@ fn node(
             let on = opts.field.filter(|_| selected);
             for (i, f) in fields.iter().enumerate() {
                 field(out, &pad, f, &value_of(f), inner, on == Some(i));
+                if !f.credential.is_empty() && !opts.own {
+                    let why = format!("{pad}  {}", view_model::NOT_OWN);
+                    out.push(Line::from(Span::styled(why, DIM)));
+                }
             }
             let missing = !view_model::missing_required(fields, value_of).is_empty();
             if view_model::has_submit(fields, *submit_on) {

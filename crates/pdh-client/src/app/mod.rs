@@ -279,6 +279,8 @@ pub enum Request {
     /// Reads a session's settings.
     Settings(String),
     Change(Change),
+    /// A key for the keychain (`None` removes it); its Debug hides it.
+    Credential(pdh_protocol::SettingsCredential),
     Call(Call),
 }
 

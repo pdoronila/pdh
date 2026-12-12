@@ -688,9 +688,8 @@ fn spawn_daemon_info(client: Arc<Client>, tx: Results) {
 }
 
 /// Settings opened (or `r`): its views read what isn't in settings.toml
-/// again (logins, …), and so does the section drawn here.
+/// again (logins, which keys exist, …).
 fn refresh_settings(client: &Arc<Client>, global: &str, tx: &Results) {
-    spawn_settings(client.clone(), tx.clone());
     let request = proto::UiCommand {
         session_id: global.to_owned(),
         plugin: pdh_client::settings::PLUGIN.into(),
@@ -705,17 +704,6 @@ fn refresh_settings(client: &Arc<Client>, global: &str, tx: &Results) {
     });
 }
 
-/// `settings.get`, for the Settings section drawn here.
-fn spawn_settings(client: Arc<Client>, tx: Results) {
-    tokio::spawn(async move {
-        let outcome = match client.call(proto::SettingsGet {}).await {
-            Ok(page) => Outcome::Settings(page),
-            Err(e) => Outcome::Status(format!("settings: {e}")),
-        };
-        let _ = tx.send(outcome);
-    });
-}
-
 /// Where background tasks send their results.
 type Results = tokio::sync::mpsc::UnboundedSender<Outcome>;
 
@@ -723,8 +711,6 @@ type Results = tokio::sync::mpsc::UnboundedSender<Outcome>;
 enum Outcome {
     /// The Daemon pane's `daemon.info` and its round trip (ms).
     Daemon(proto::DaemonStatus, u64),
-    /// The Settings pane's `settings.get` page.
-    Settings(serde_json::Value),
     Connected(Conn),
     ConnectFailed(String),
     Status(String),
@@ -899,10 +885,12 @@ async fn perform(
             cli.split(&anchor, "horizontal", "after", leaf)?;
             Ok(format!("editing {path}"))
         }),
-        Action::SettingsReload => match &app.global {
-            Some(global) => refresh_settings(&client, global, &tx),
-            None => spawn_settings(client, tx),
-        },
+        Action::SettingsReload => {
+            if let Some(global) = &app.global {
+                refresh_settings(&client, global, &tx);
+            }
+            app.status.clear();
+        }
         Action::RexLogin(cmd) => rex_action(app, &tx, move |cli, anchor| {
             let words = cmd.split_whitespace().map(str::to_owned).collect();
             let leaf = rex::shell_block(words, None, &format!("login:{cmd}"));
@@ -1072,12 +1060,6 @@ fn apply_outcome(app: &mut App, outcome: Outcome) {
                 status: Some(status),
                 latency_ms: Some(ms),
             };
-        }
-        Outcome::Settings(page) => {
-            app.settings_page = Some(page);
-            if app.status.starts_with("reading") {
-                app.status.clear();
-            }
         }
         Outcome::Plugins(session, list) => {
             if app.current.as_deref() == Some(session.as_str()) {

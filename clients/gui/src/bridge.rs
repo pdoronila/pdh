@@ -18,12 +18,6 @@ pub enum Cmd {
     Daemon(Request),
     /// The Settings page (ADR 0024).
     SettingsGet,
-    /// A key for the keychain (its Debug never shows the value).
-    SettingsCredential(proto::SettingsCredential),
-    SettingsGeneral(Value),
-    /// List a provider's models with its saved key.
-    SettingsTest(String),
-    SettingsCustomProvider(proto::SettingsCustomProvider),
     /// `daemon.info` again (opening the connection light's popover).
     DaemonInfo,
     /// `spend.summary` now (opening the spend popup; ADR 0034).
@@ -146,8 +140,6 @@ pub enum Update {
     SettingsPage(Value),
     /// Not read or not changed: why.
     SettingsFailed(String),
-    /// One check or test's answer: `("cli:claude" | "test:openrouter", …)`.
-    SettingsResult(String, Value),
     Status(String),
     /// Something went wrong that a person must see: the note banner above
     /// the composer (like a command's `{note}`), not just the status line.
@@ -476,20 +468,6 @@ async fn perform(client: &Client, conn: u64, cmd: Cmd, up: &mpsc::UnboundedSende
             }
         }
         Cmd::SettingsGet => settings(client, proto::SettingsGet {}, up).await,
-        Cmd::SettingsCredential(req) => settings(client, req, up).await,
-        Cmd::SettingsCustomProvider(req) => settings(client, req, up).await,
-        Cmd::SettingsGeneral(general) => {
-            settings(client, proto::SettingsGeneral { general }, up).await
-        }
-        Cmd::SettingsTest(provider) => {
-            let key = format!("test:{provider}");
-            match client.call(proto::SettingsTest { provider }).await {
-                Ok(v) => {
-                    let _ = up.send(Update::SettingsResult(key, v));
-                }
-                Err(e) => note(format!("The test failed: {}", reason(&e))),
-            }
-        }
         Cmd::Spend => spend(client, up).await,
         Cmd::DaemonInfo => {
             if let Ok(info) = client.call(proto::DaemonInfo {}).await {

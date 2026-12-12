@@ -1,6 +1,6 @@
 //! The Settings page both clients draw (ADR 0045 phase 4): the global
-//! host's `settings`-region views, and between them the sections that stay
-//! native. Each client draws the list and the chosen section.
+//! host's `settings`-region views. Each client draws the list and the
+//! chosen section.
 
 use crate::transcript::{Region, Transcript};
 
@@ -26,32 +26,18 @@ pub fn login_command(cli: &str) -> Option<&'static str> {
     LOGINS.iter().find(|(c, _)| *c == cli).map(|(_, cmd)| *cmd)
 }
 
-/// One section of the page.
+/// One section of the page: a view of the global host.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Section {
-    View {
-        plugin: String,
-        view: String,
-        title: String,
-    },
-    /// Providers & keys: native, so a key goes straight to the keychain.
-    Keys,
+pub struct Section {
+    pub plugin: String,
+    pub view: String,
+    pub title: String,
 }
 
 impl Section {
     /// What a client remembers as the chosen one.
     pub fn id(&self) -> String {
-        match self {
-            Section::View { plugin, view, .. } => format!("{plugin}/{view}"),
-            Section::Keys => "keys".into(),
-        }
-    }
-
-    pub fn title(&self) -> &str {
-        match self {
-            Section::View { title, .. } => title,
-            Section::Keys => "Providers & keys",
-        }
+        format!("{}/{}", self.plugin, self.view)
     }
 }
 
@@ -59,7 +45,7 @@ impl Section {
 const ORDER: [&str; 9] = [
     "pdh.settings/general",
     "pdh.settings/clis",
-    "keys",
+    "pdh.settings/keys",
     "pdh.settings/models",
     "pdh.settings/codemax",
     "pdh.settings/plugins",
@@ -70,22 +56,26 @@ const ORDER: [&str; 9] = [
 
 /// The sections `global` (the global host's transcript) shows.
 pub fn sections(global: Option<&Transcript>) -> Vec<Section> {
-    let mut out = vec![Section::Keys];
-    if let Some(t) = global {
-        out.extend(t.views.keys().filter_map(|key| {
+    let Some(t) = global else {
+        return Vec::new();
+    };
+    let mut out: Vec<Section> = t
+        .views
+        .keys()
+        .filter_map(|key| {
             let meta = t.view_meta.get(key)?;
-            (meta.region == Region::Settings).then(|| Section::View {
+            (meta.region == Region::Settings).then(|| Section {
                 plugin: key.0.clone(),
                 view: key.1.clone(),
                 title: meta.title.clone(),
             })
-        }));
-    }
+        })
+        .collect();
     out.sort_by_key(|s| {
         let id = s.id();
         (
             ORDER.iter().position(|o| *o == id).unwrap_or(ORDER.len()),
-            s.title().to_owned(),
+            s.title.clone(),
         )
     });
     out
@@ -123,13 +113,10 @@ mod tests {
         t.views
             .insert(("pdh.tasks".into(), "tasks".into()), Default::default());
         let s = sections(Some(&t));
-        let titles: Vec<&str> = s.iter().map(Section::title).collect();
-        assert_eq!(
-            titles,
-            ["General", "Providers & keys", "Budgets", "Skills", "Mine"]
-        );
-        assert_eq!(chosen(&s, Some("pdh.settings/budgets")), 2);
+        let titles: Vec<&str> = s.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, ["General", "Budgets", "Skills", "Mine"]);
+        assert_eq!(chosen(&s, Some("pdh.settings/budgets")), 1);
         assert_eq!(chosen(&s, Some("gone/view")), 0);
-        assert_eq!(sections(None), [Section::Keys]);
+        assert!(sections(None).is_empty());
     }
 }

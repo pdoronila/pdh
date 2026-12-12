@@ -176,6 +176,11 @@ impl TextInput {
         }
     }
 
+    /// Whether it hides what is typed (a key).
+    pub fn is_masked(&self) -> bool {
+        self.masked
+    }
+
     pub fn text(&self) -> &str {
         self.buf.text()
     }

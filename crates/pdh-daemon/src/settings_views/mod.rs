@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use crate::user_settings::UserSettings;
 
 mod general;
+mod keys;
 mod models;
 mod plugins;
 pub mod sections;

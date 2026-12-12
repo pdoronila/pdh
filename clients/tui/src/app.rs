@@ -391,8 +391,6 @@ pub struct App {
     pub announced: Option<String>,
     /// The Daemon pane's last `daemon.info`.
     pub daemon_pane: crate::native::DaemonPane,
-    /// The Settings pane's last `settings.get` page, for the keys.
-    pub settings_page: Option<serde_json::Value>,
     ctrl_c: Option<Instant>,
 }
 
@@ -441,7 +439,6 @@ impl App {
             rex: false,
             announced: None,
             daemon_pane: crate::native::DaemonPane::default(),
-            settings_page: None,
             ctrl_c: None,
         }
     }
@@ -692,8 +689,8 @@ impl App {
         if self.settings_shown() {
             let (sections, at) = self.sections();
             let mut one = BTreeMap::new();
-            if let Some(Section::View { plugin, view, .. }) = sections.into_iter().nth(at) {
-                let key = (plugin, view);
+            if let Some(s) = sections.into_iter().nth(at) {
+                let key = (s.plugin, s.view);
                 let node = t.views.get(&key)?.clone();
                 one.insert(key, node);
             }
@@ -727,12 +724,6 @@ impl App {
         (all, at)
     }
 
-    /// Whether the section shown is drawn here, not as a view.
-    pub fn keys_shown(&self) -> bool {
-        let (all, at) = self.sections();
-        self.settings_shown() && all.get(at) == Some(&Section::Keys)
-    }
-
     /// The Settings section `by` further on, around the ends.
     fn turn_section(&mut self, by: isize) -> Vec<Action> {
         let (all, at) = self.sections();
@@ -742,11 +733,29 @@ impl App {
         self.panel_sel = 0;
         self.panel_field = 0;
         self.status.clear();
-        if self.keys_shown() {
-            vec![Action::SettingsReload]
-        } else {
-            Vec::new()
-        }
+        self.forget_keys();
+        Vec::new()
+    }
+
+    /// Whether what shows is the global host's: PDH's own pages, which may
+    /// take a key.
+    pub fn on_global(&self) -> bool {
+        self.global.is_some() && self.current == self.global
+    }
+
+    /// Drops what was typed into secret fields and not submitted.
+    fn forget_keys(&mut self) {
+        let Some(t) = self.transcript() else {
+            return;
+        };
+        let secret: Vec<String> = pdh_client::view_model::actions(&t.views)
+            .iter()
+            .flat_map(|a| {
+                let hidden = a.fields.iter().filter(|f| f.kind == FieldKind::Secret);
+                hidden.map(|f| f.key(&view_key(a))).collect::<Vec<_>>()
+            })
+            .collect();
+        self.panel_values.retain(|k, _| !secret.contains(k));
     }
 
     /// Shows Settings in the Panels tab: `host` is the global host.
@@ -1647,6 +1656,7 @@ impl App {
     pub fn switch_to(&mut self, id: &str) {
         self.ctl.unread.remove(id);
         if self.current.as_deref() != Some(id) {
+            self.forget_keys();
             self.current = Some(id.to_owned());
             self.pick = 0;
             self.scroll = 0;
@@ -1747,8 +1757,6 @@ impl App {
                     self.status = "reading Settings…".into();
                     return vec![Action::SettingsReload];
                 }
-                // Nothing to change there.
-                _ if self.keys_shown() => return Vec::new(),
                 _ => {}
             }
         }
@@ -1913,6 +1921,10 @@ impl App {
         if matches!(f.kind, FieldKind::Toggle | FieldKind::Select) {
             return self.change_field(a, false);
         }
+        if !f.credential.is_empty() && !self.on_global() {
+            self.status = pdh_client::view_model::NOT_OWN.into();
+            return Vec::new();
+        }
         if !a.enabled() {
             self.status = format!("{} is disabled", a.label);
             return Vec::new();
@@ -1985,6 +1997,15 @@ impl App {
             } else {
                 let args =
                     pdh_client::view_model::form_args(&a.fields, |f| self.field_value(&a, f));
+                // Keys go to the keychain, ahead of the form they were
+                // typed in.
+                let keys = pdh_client::view_model::form_keys(&a.fields, self.on_global(), |f| {
+                    self.field_value(&a, f)
+                });
+                out.extend(
+                    keys.into_iter()
+                        .map(|k| Action::Daemon(Request::Credential(k))),
+                );
                 let view = view_key(&a);
                 for f in &a.fields {
                     self.panel_values.remove(&f.key(&view));

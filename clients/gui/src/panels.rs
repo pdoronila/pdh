@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use gpui::{AnyElement, Context, Hsla, SharedString, div, prelude::*, px, relative};
 use pdh_client::Region;
+use pdh_client::app::Request;
 use pdh_client::pdh_protocol::view::{
     Cell, Field, FieldKind, Node, NodeKind, Paging, SubmitOn, sort_rows,
 };
@@ -91,6 +92,7 @@ impl Root {
             armed: self.armed.clone(),
             values: &self.form_values,
             drawn: &self.form_drawn,
+            own: self.global.has_view(plugin, view),
             local: &self.view_local,
         };
         Some(render_node(tree, &mut draw, cx))
@@ -124,6 +126,7 @@ impl Root {
             armed: None,
             values: &self.form_values,
             drawn: &self.form_drawn,
+            own: false,
             local: &self.view_local,
         };
         render_node(tree, &mut draw, cx)
@@ -259,6 +262,7 @@ impl Root {
             armed: self.armed.clone(),
             values: &self.form_values,
             drawn: &self.form_drawn,
+            own: false,
             local: &self.view_local,
         };
         let key = view_scroll_key(
@@ -742,6 +746,8 @@ pub struct Draw<'a> {
     pub values: &'a std::cell::RefCell<std::collections::HashMap<String, String>>,
     /// Each field's value as the view last drew it (`Root::form_drawn`).
     pub drawn: &'a std::cell::RefCell<std::collections::HashMap<String, String>>,
+    /// The view is the global host's: its key fields can be filled in.
+    pub own: bool,
     /// Open `details`, chosen tabs, sorts (`Root::view_local`).
     pub local: &'a view_model::Local,
 }
@@ -2068,6 +2074,11 @@ fn render_form(
                 }
                 row.into_any_element()
             }
+            _ if !f.credential.is_empty() && !d.own => div()
+                .text_xs()
+                .text_color(theme::dim())
+                .child(view_model::NOT_OWN)
+                .into_any_element(),
             (_, Some(entity)) => div()
                 .px_2()
                 .py_1()
@@ -2201,6 +2212,11 @@ impl Root {
         }
         let mut a = action.clone();
         a.args = view_model::form_args(&fields, current);
+        // Keys go to the keychain, ahead of the form they were typed in.
+        let own = self.global.has_view(&action.plugin, &action.view);
+        for key in view_model::form_keys(&fields, own, current) {
+            self.send(crate::bridge::Cmd::Daemon(Request::Credential(key)));
+        }
         self.run_view_action(&a, cx);
         for (f, entity) in inputs {
             if let Some(entity) = entity

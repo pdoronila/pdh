@@ -4,10 +4,10 @@
 //! same code as the protocol's `settings.*` calls ([`SettingsHost`]), so
 //! what a switch does is in one place.
 //!
-//! Keys are not here: a form's values pass through the plugin that owns
-//! the view, and a key goes straight to the keychain.
+//! A key never comes through here: the client takes it out of the form and
+//! gives it to the keychain ([`super::keys`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -19,7 +19,7 @@ use pdh_kernel::{
 };
 use serde_json::{Map, Value, json};
 
-use super::{general, models, plugins};
+use super::{general, keys, models, plugins};
 
 /// A change of settings, as `settings.*` takes it.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +39,10 @@ pub enum Change {
         ids: Vec<String>,
         on: bool,
     },
+    /// Adds, changes or removes a custom provider (never with its key).
+    Custom(pdh_client::pdh_protocol::SettingsCustomProvider),
+    /// Removes a key from the keychain, by env name.
+    RemoveKey(String),
 }
 
 /// The daemon, for the Settings sections.
@@ -53,6 +57,10 @@ pub trait SettingsHost: Send + Sync {
     fn clis<'a>(&'a self, only: Option<&'a str>) -> BoxFuture<'a, Vec<Value>>;
     /// The models `provider` reaches, as `settings.models` answers.
     fn models<'a>(&'a self, provider: &'a str) -> BoxFuture<'a, Value>;
+    /// Tries `provider`'s key, as `settings.test` answers.
+    fn test<'a>(&'a self, provider: &'a str) -> BoxFuture<'a, Value>;
+    /// Which of these keys exist; none is read.
+    fn saved(&self, names: Vec<String>) -> BoxFuture<'_, BTreeSet<String>>;
     /// Codemax's handbacks per implement model.
     fn handbacks(&self) -> BoxFuture<'_, Value>;
 }
@@ -73,12 +81,16 @@ struct Read {
     clis: Option<Vec<Value>>,
     handbacks: Value,
     listing: Listing,
+    /// Keys the keychain has that this home has no record of saving.
+    found: BTreeSet<String>,
+    tests: keys::Tests,
 }
 
 /// The views, with their titles.
-const VIEWS: [(&str, &str); 6] = [
+const VIEWS: [(&str, &str); 7] = [
     ("general", "General"),
     ("clis", "Agent CLIs"),
+    ("keys", "Providers & keys"),
     ("models", "Models"),
     ("codemax", "Codemax"),
     ("plugins", "Plugins"),
@@ -133,14 +145,15 @@ impl Plugin for SettingsPlugin {
             drawing: Default::default(),
         });
         ctx.provide(svc("ui@1"), Arc::new(Ui(Arc::clone(&shared))))?;
-        // Drawn again when settings.toml changes: by these views, the
-        // protocol, `pdh` in a shell, or by hand.
+        // Drawn again when settings.toml changes (by these views, the
+        // protocol, `pdh` in a shell, or by hand), or which keys are saved.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let mut watcher = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
             let ours = e.is_ok_and(|e| {
                 e.paths
                     .iter()
-                    .any(|p| p.file_name().is_some_and(|n| n == "settings.toml"))
+                    .filter_map(|p| p.file_name())
+                    .any(|n| n == "settings.toml" || n == "credentials.json")
             });
             if ours {
                 let _ = tx.send(());
@@ -176,6 +189,7 @@ impl Shared {
         let read = lock(&self.read).clone();
         match view {
             "clis" => plugins::clis(read.clis.as_deref()),
+            "keys" => keys::keys(page, &read.tests),
             "models" => models::models(page, &read.listing),
             "codemax" => models::codemax(page, &read.handbacks),
             "plugins" => plugins::plugins(page),
@@ -184,10 +198,16 @@ impl Shared {
         }
     }
 
+    async fn page(&self) -> Result<Value, String> {
+        let mut page = self.host.page().await?;
+        keys::with_found(&mut page, &lock(&self.read).found);
+        Ok(page)
+    }
+
     /// Emits the views that changed.
     async fn publish(&self) {
         let _one = self.drawing.lock().await;
-        let page = self.host.page().await;
+        let page = self.page().await;
         for (view, title) in VIEWS {
             let tree = self.tree(view, &page);
             let key = tree.to_string();
@@ -211,6 +231,10 @@ impl Shared {
             REFRESH => self.later(|me| async move {
                 let handbacks = me.host.handbacks().await;
                 lock(&me.read).handbacks = handbacks;
+                if let Ok(page) = me.host.page().await {
+                    let found = me.host.saved(keys::unknown(&page)).await;
+                    lock(&me.read).found = found;
+                }
                 me.publish().await;
                 me.check(None).await;
             }),
@@ -239,12 +263,31 @@ impl Shared {
                     });
                 }
             }
+            "test" => {
+                let provider = args["provider"].as_str().unwrap_or_default().to_owned();
+                lock(&self.read).tests.insert(provider.clone(), None);
+                self.later(|me| async move {
+                    let answer = me.host.test(&provider).await;
+                    lock(&me.read).tests.insert(provider, Some(answer));
+                    me.publish().await;
+                });
+            }
+            // The client saved the key already; a test of the old one says
+            // nothing about it.
+            "keys_saved" => lock(&self.read).tests.clear(),
+            "remove_key" => {
+                let name = args["name"].as_str().unwrap_or_default().to_owned();
+                self.host.change(Change::RemoveKey(name.clone())).await?;
+                let mut read = lock(&self.read);
+                read.found.remove(&name);
+                read.tests.clear();
+            }
             "filter" => {
                 lock(&self.read).listing.filter =
                     args["filter"].as_str().unwrap_or_default().to_owned();
             }
             _ => {
-                let page = self.host.page().await?;
+                let page = self.page().await?;
                 let listing = lock(&self.read).listing.clone();
                 for change in changes(name, args, &page, &listing)? {
                     self.host.change(change).await?;
@@ -307,6 +350,15 @@ fn changes(
         "friction" => models::set_friction(args, page)?,
         "plugins" => plugins::set_plugins(args, page),
         "patches" => plugins::set_patches(args, page),
+        "local" | "local_anthropic" => keys::set_local(command, args)?,
+        "add_custom" => keys::set_custom(None, args, page)?,
+        "remove_custom" => keys::remove_custom(
+            args.get("slug").and_then(Value::as_str).unwrap_or_default(),
+            page,
+        )?,
+        _ if command.starts_with("custom:") => {
+            keys::set_custom(command.strip_prefix("custom:"), args, page)?
+        }
         other => return Err(format!("unknown command {other}")),
     })
 }
@@ -360,7 +412,7 @@ impl ServiceObj for Ui {
             match method {
                 "views" => Ok(json!(VIEWS.map(|(v, _)| v))),
                 "render" => {
-                    let page = self.0.host.page().await;
+                    let page = self.0.page().await;
                     let view = args["view"].as_str().unwrap_or_default();
                     Ok(self.0.tree(view, &page))
                 }
@@ -386,7 +438,9 @@ impl ServiceObj for Ui {
 #[cfg(test)]
 pub(super) fn check(tree: &Value) -> String {
     let node: pdh_protocol::view::Node = pdh_protocol::view::Node::parse(tree);
-    let problems = pdh_client::preview::lint(&node);
+    let mut problems = pdh_client::preview::lint(&node);
+    // These are PDH's own pages.
+    problems.retain(|p| !format!("{p:?}").contains("is for PDH's own pages"));
     assert!(problems.is_empty(), "{problems:?}");
     let mut seen = std::collections::BTreeSet::new();
     for a in pdh_client::view_model::view_actions(PLUGIN, "v", &node) {

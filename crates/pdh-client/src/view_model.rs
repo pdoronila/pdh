@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use pdh_protocol::SettingsCredential;
 use pdh_protocol::view::{Cell, Field, FieldKind, Node, NodeKind, Open, Paging, SubmitOn};
 use serde_json::{Map, Value};
 
@@ -473,14 +474,41 @@ pub fn count(n: &Node) -> usize {
 
 /// A form submit's args: `{name: value}`, each value typed by its field's
 /// kind (ADR 0042). `value` gives a field's current text (what the user
-/// typed, or the tree's value).
+/// typed, or the tree's value). A key ([`Field::credential`]) is never
+/// among them: see [`form_keys`].
 pub fn form_args(fields: &[Field], value: impl Fn(&Field) -> String) -> Value {
     let args: Map<String, Value> = fields
         .iter()
+        .filter(|f| f.credential.is_empty())
         .map(|f| (f.name.clone(), f.typed(&value(f))))
         .collect();
     Value::Object(args)
 }
+
+/// The keys typed into a form, for `settings.credential`; an empty field
+/// changes nothing. `own`: the view is the global host's, which only PDH's
+/// own plugins draw. From any other view there are none, so a session's
+/// plugin can't replace a key.
+pub fn form_keys(
+    fields: &[Field],
+    own: bool,
+    value: impl Fn(&Field) -> String,
+) -> Vec<SettingsCredential> {
+    fields
+        .iter()
+        .filter(|f| own && !f.credential.is_empty())
+        .filter_map(|f| {
+            let key = value(f).trim().to_owned();
+            (!key.is_empty()).then(|| SettingsCredential {
+                name: f.credential.clone(),
+                value: Some(key),
+            })
+        })
+        .collect()
+}
+
+/// What a key field says where it can't be filled in.
+pub const NOT_OWN: &str = "Only PDH's own pages can save a key.";
 
 /// Whether a form has a submit button: not when its toggles and selects
 /// submit as they change and there is nothing to type.
@@ -576,6 +604,27 @@ mod tests {
         assert_eq!(find_view(&k, "nope"), None);
         // An id with a slash that names no view still falls back.
         assert_eq!(find_view(&k, "x/y"), None);
+    }
+
+    /// ADR 0045: a key is not among a form's values, whoever draws the
+    /// form, and goes to the keychain only from PDH's own pages.
+    #[test]
+    fn a_key_goes_to_the_keychain_and_never_to_the_plugin() {
+        let tree = Node::parse(&json!({ "type": "form", "submit": "save", "fields": [
+            { "name": "url", "value": "http://x" },
+            { "name": "key", "kind": "secret", "credential": "X_API_KEY", "value": "drawn" } ] }));
+        let form = view_actions("p", "v", &tree).remove(0);
+        assert_eq!(form.args, json!({ "url": "http://x" }));
+        let typed = |f: &Field| format!(" {}-typed ", f.name);
+        let args = form_args(&form.fields, typed);
+        assert_eq!(args, json!({ "url": " url-typed " }));
+        let keys = form_keys(&form.fields, true, typed);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].name, "X_API_KEY");
+        assert_eq!(keys[0].value.as_deref(), Some("key-typed"));
+        assert!(!format!("{keys:?}").contains("typed"));
+        assert!(form_keys(&form.fields, false, typed).is_empty());
+        assert!(form_keys(&form.fields, true, |_| "  ".into()).is_empty());
     }
 
     #[test]

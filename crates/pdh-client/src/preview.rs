@@ -158,6 +158,12 @@ fn lint_node(n: &Node, parent: &str, ids: &mut BTreeSet<String>, out: &mut Vec<P
                 if !f.id.is_empty() && !ids.insert(f.id.clone()) {
                     problem(format!("{at}: duplicate id {:?}", f.id));
                 }
+                if !f.credential.is_empty() {
+                    problem(format!("{at}: `credential` is for PDH's own pages"));
+                    if f.kind != FieldKind::Secret {
+                        problem(format!("{at}: a `credential` that isn't a secret field"));
+                    }
+                }
                 match f.kind {
                     FieldKind::Select if f.options.is_empty() => {
                         problem(format!("{at}: select without `options`"));
@@ -350,6 +356,7 @@ pub fn text(
     let opts = view_text::Opts {
         width,
         field: None,
+        own: false,
         selected: None,
         view,
         values: Some(values),

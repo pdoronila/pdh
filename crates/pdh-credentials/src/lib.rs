@@ -34,6 +34,10 @@ type Result<T> = std::result::Result<T, CredentialsError>;
 /// Where secrets are kept.
 pub trait SecretStore: Send + Sync {
     fn get(&self, name: &str) -> Result<Option<String>>;
+    /// Whether there is a secret, without reading it.
+    fn has(&self, name: &str) -> Result<bool> {
+        Ok(self.get(name)?.is_some())
+    }
     fn set(&self, name: &str, value: &str) -> Result<()>;
     /// Returns whether there was a secret to delete.
     fn delete(&self, name: &str) -> Result<bool>;
@@ -107,6 +111,16 @@ impl SecretStore for Keychain {
             0 => Ok(Some(out.stdout.trim_end_matches('\n').to_owned())),
             security::NOT_FOUND => Ok(None),
             _ => Err(security::failed(name, "read", &out)),
+        }
+    }
+    /// Without `-w` only the item's attributes are read, which needs no
+    /// leave: macOS never asks the person.
+    fn has(&self, name: &str) -> Result<bool> {
+        let out = security::run(&["find-generic-password", "-s", SERVICE, "-a", name], None)?;
+        match out.code {
+            0 => Ok(true),
+            security::NOT_FOUND => Ok(false),
+            _ => Err(security::failed(name, "look up", &out)),
         }
     }
     fn set(&self, name: &str, value: &str) -> Result<()> {
@@ -384,6 +398,12 @@ impl Credentials {
             return Ok(None);
         }
         self.store.get(name)
+    }
+
+    /// Whether `name` has a value, without reading it (so macOS never asks
+    /// the person for leave).
+    pub fn has(&self, name: &str) -> Result<bool> {
+        Ok(valid_name(name).is_ok() && self.store.has(name)?)
     }
 
     pub fn set(&self, name: &str, value: &str) -> Result<()> {

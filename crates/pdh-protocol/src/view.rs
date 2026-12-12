@@ -834,6 +834,12 @@ pub struct Field {
     /// Keys the client's input state (else `view/name`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
+    /// The value is a key for the keychain, saved under this env name (ADR
+    /// 0045). The client sends it with `settings.credential` and leaves the
+    /// field out of the form's values. Only PDH's own pages (the global
+    /// host's) may have one; elsewhere it can't be filled in.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub credential: String,
 }
 
 /// What kind of input a [`Field`] is. Unknown kinds are `text`.
@@ -906,6 +912,7 @@ impl Field {
             required: truthy(&v["required"]),
             error: cell(&v["error"]),
             id: cell(&v["id"]),
+            credential: cell(&v["credential"]),
         }
     }
 

@@ -2134,18 +2134,6 @@ fn slash_pane_opens_a_pane() {
     );
 }
 
-fn settings_page() -> serde_json::Value {
-    serde_json::json!({
-        "providers": [
-            {"id": "anthropic", "title": "Anthropic", "env": "ANTHROPIC_API_KEY", "stored": true},
-            {"id": "commandcode", "title": "Command Code", "env": "COMMAND_CODE_API_KEY", "stored": false}],
-        "credentials": [
-            {"provider": "anthropic", "env": "ANTHROPIC_API_KEY", "stored": true},
-            {"provider": "github", "env": "GITHUB_TOKEN", "stored": false}],
-        "custom_providers": []
-    })
-}
-
 /// ADR 0045 phase 4: a view names a CLI to log in to, never a command: in
 /// Rex it runs beside the pane, elsewhere it is copied.
 #[test]
@@ -2178,6 +2166,56 @@ fn a_login_button_runs_pdh_s_own_command_for_the_cli() {
     app.on_key(key(KeyCode::Down));
     assert_eq!(app.on_key(key(KeyCode::Enter)), vec![]);
     assert!(app.status.contains("no login"), "{}", app.status);
+}
+
+/// ADR 0045: a key typed into one of PDH's own pages goes to the keychain,
+/// not to the page's plugin; another view's can't be filled in.
+#[test]
+fn a_key_is_saved_from_pdh_s_own_pages_only() {
+    let mut events = fixture();
+    let last = events.last().unwrap().clone();
+    events.push(view_event(
+        &last,
+        "zz",
+        "keys",
+        serde_json::json!({ "type": "form", "submit": "saved", "fields": [
+            { "name": "key", "label": "Key", "kind": "secret", "credential": "EXA_API_KEY" },
+            { "name": "url", "label": "Url", "value": "http://x" }] }),
+    ));
+    let mut app = app_with(&events);
+    app.tab = Tab::Panels;
+    app.focus = Focus::Main;
+    app.panel_sel = pdh_client::view_model::actions(&app.transcript().unwrap().views)
+        .iter()
+        .position(|a| a.plugin == "zz")
+        .unwrap();
+    app.on_key(key(KeyCode::Enter));
+    assert!(app.panel_edit.is_none());
+    assert!(screen(&app, 100, 60).contains("Only PDH's own pages"));
+
+    app.global = app.current.clone();
+    let fill = |app: &mut App| {
+        app.on_key(key(KeyCode::Enter));
+        app.on_paste("s3cret");
+        app.on_key(key(KeyCode::Enter));
+    };
+    fill(&mut app);
+    app.on_key(key(KeyCode::Down));
+    let sent = app.on_key(key(KeyCode::Enter));
+    assert!(
+        matches!(&sent[..], [Action::Daemon(Request::Credential(k)), Action::UiCommand { args, .. }]
+            if k.name == "EXA_API_KEY" && k.value.as_deref() == Some("s3cret")
+                && *args == serde_json::json!({ "url": "http://x" })),
+        "{sent:?}"
+    );
+    assert!(!format!("{sent:?}{}", app.status).contains("s3cret"));
+    assert!(app.panel_values.is_empty());
+    // Typed and not saved: gone with the page.
+    app.panel_field = 0;
+    fill(&mut app);
+    assert!(!app.panel_values.is_empty());
+    app.switch_to("elsewhere");
+    assert!(app.panel_values.is_empty());
 }
 
 /// A Settings view of the global host.
@@ -2214,25 +2252,18 @@ fn settings_shows_one_section_at_a_time() {
         s.contains("General switch") && !s.contains("Budgets switch"),
         "{s}"
     );
-    assert!(s.contains("Providers & keys"), "its sections: {s}");
+    assert!(
+        s.contains("Budgets") && s.contains("Skills"),
+        "its sections: {s}"
+    );
     let sent = app.on_key(key(KeyCode::Char(' ')));
     assert!(
         matches!(&sent[..], [Action::UiCommand { session, plugin, command, .. }]
             if session == "g" && plugin == "pdh.settings" && command == "general"),
         "{sent:?}"
     );
-    // The section drawn here reads the page.
-    assert_eq!(app.on_key(key(KeyCode::Tab)), vec![Action::SettingsReload]);
-    app.settings_page = Some(settings_page());
-    let s = screen(&app, 100, 30);
-    assert!(s.contains("Anthropic") && s.contains("key saved"), "{s}");
-    assert!(
-        s.contains("pdh auth add commandcode") && s.contains("pdh auth add github"),
-        "{s}"
-    );
     app.on_key(key(KeyCode::Tab));
     assert!(screen(&app, 100, 20).contains("Budgets switch"));
-    app.on_key(key(KeyCode::BackTab));
     app.on_key(key(KeyCode::BackTab));
     app.on_key(key(KeyCode::BackTab));
     assert!(
@@ -2243,7 +2274,6 @@ fn settings_shows_one_section_at_a_time() {
         app.on_key(key(KeyCode::Char('r'))),
         vec![Action::SettingsReload]
     );
-    app.settings_page = None;
 
     // The whole TUI: `/settings`, then `[` and `]`.
     let mut app = app_with(&fixture());

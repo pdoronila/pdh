@@ -177,7 +177,10 @@ async fn the_settings_sections_are_views_that_save() {
             token: TOKEN.to_owned(),
             redaction_key: Some([9; 32]),
             safe: false,
-            credentials: None,
+            credentials: Some(pdh_credentials::Credentials::new(
+                Arc::new(pdh_credentials::Memory::default()),
+                home.path(),
+            )),
         },
         socket: Some(socket.clone()),
         websocket: false,
@@ -286,6 +289,44 @@ async fn the_settings_sections_are_views_that_save() {
         assert!(tokio::time::Instant::now() < deadline, "{clis}");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+
+    // A custom provider, then its key: the client gives that to the
+    // keychain, the page shows it is saved, and no file has it.
+    press(
+        "add_custom",
+        json!({ "name": "Work router", "base_url": "http://127.0.0.1:9", "context_window": "", "models": "m1 Model one" }),
+    )
+    .await
+    .unwrap();
+    let env = "ANTHROPIC_CUSTOM_WORK_ROUTER_API_KEY";
+    let drawn = tree("keys").await.to_string();
+    assert!(
+        drawn.contains(env) && drawn.contains("Work router · http://127.0.0.1:9 · no key"),
+        "{drawn}"
+    );
+    client
+        .call(proto::SettingsCredential {
+            name: env.into(),
+            value: Some(SECRET.into()),
+        })
+        .await
+        .unwrap();
+    press("keys_saved", json!({})).await.unwrap();
+    let drawn = tree("keys").await.to_string();
+    assert!(
+        drawn.contains("Work router · http://127.0.0.1:9 · key saved"),
+        "{drawn}"
+    );
+    assert!(
+        files_with(home.path(), SECRET).is_empty(),
+        "the key reached a file"
+    );
+    press("remove_key", json!({ "name": env })).await.unwrap();
+    assert!(tree("keys").await.to_string().contains("9 · no key"));
+    press("remove_custom", json!({ "slug": "work-router" }))
+        .await
+        .unwrap();
+    assert!(!tree("keys").await.to_string().contains(env));
 
     // A file nobody can read is named, not overwritten.
     std::fs::write(home.path().join("settings.toml"), "nonsense = [").unwrap();

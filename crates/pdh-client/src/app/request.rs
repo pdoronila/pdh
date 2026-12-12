@@ -88,6 +88,7 @@ impl Request {
         matches!(
             self,
             Request::Change(Change::Configure { .. } | Change::ModeSubmit { .. })
+                | Request::Credential(_)
         )
     }
 
@@ -311,6 +312,13 @@ impl Request {
                     Err(e) => vec![failed("No fresh main session", &e)],
                 }
             }
+            Request::Credential(key) => {
+                let name = key.name.clone();
+                vec![match client.call(key).await {
+                    Ok(_) => Update::Said(format!("{name} saved in the keychain")),
+                    Err(e) => failed("The key was not saved", &e),
+                }]
+            }
             Request::Workspaces => vec![workspaces(client).await],
             Request::AddWorkspace { path, name } => {
                 let r = client.call(proto::WorkspaceAdd { path, name }).await;
@@ -366,6 +374,11 @@ impl Request {
             Request::Fork { .. } => vec![Update::ForkFailed("not connected".into())],
             Request::Settings(_) => Vec::new(),
             Request::Workspaces => vec![Update::Workspaces(None)],
+            Request::Credential(_) => {
+                vec![Update::Failed(
+                    "Not connected: the key was not saved.".into(),
+                )]
+            }
             Request::Archive(id) | Request::Delete(id) => vec![
                 Update::Left(id),
                 Update::Failed("Not connected: nothing changed.".into()),

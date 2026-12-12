@@ -24,7 +24,7 @@ fn sections(app: &App, width: u16) -> Vec<Line<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut used = 0;
     for (i, s) in all.iter().enumerate() {
-        let title = format!(" {} ", s.title());
+        let title = format!(" {} ", s.title);
         let w = title.chars().count() + 1;
         if used + w > width as usize && !spans.is_empty() {
             out.push(Line::from(std::mem::take(&mut spans)));
@@ -58,9 +58,6 @@ pub fn draw(f: &mut Frame, app: &App, area: Rect) {
         .split(area);
         f.render_widget(Paragraph::new(Text::from(head)), rows[0]);
         area = rows[1];
-        if app.keys_shown() {
-            return crate::ui::draw_keys(f, app, area);
-        }
     }
     let lines = lines(app, area.width);
     let height = area.height as usize;
@@ -136,6 +133,7 @@ pub fn lines(app: &App, width: u16) -> Vec<Line<'static>> {
             width,
             selected: Some(app.panel_sel),
             field: Some(app.panel_field),
+            own: app.on_global(),
             view: &key,
             values: Some(&values),
             terminal: Some(&terminal),

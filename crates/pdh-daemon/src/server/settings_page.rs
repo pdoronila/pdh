@@ -63,11 +63,17 @@ impl Sessions {
             .or_else(|| std::env::var(name).ok().filter(|v| !v.is_empty()))
     }
 
+    /// Whether a key exists, without reading it.
+    fn has_key(&self, name: &str) -> bool {
+        let saved = self.config.credentials.as_ref().map(|c| c.has(name));
+        matches!(saved, Some(Ok(true))) || std::env::var(name).is_ok_and(|v| !v.is_empty())
+    }
+
     /// `settings.get`: what settings.toml and the keychain say. Quick to
     /// read: what isn't (the agent CLIs, codemax's handbacks) only the
     /// Settings sections ask for.
     pub fn settings_get(&self) -> Result<Value, DaemonError> {
-        self.settings_page(|env| self.key(env).is_some())
+        self.settings_page(|env| self.has_key(env))
     }
 
     /// The page; `has_key` says whether a key this home has no record of
@@ -531,8 +537,8 @@ impl DaemonSettings {
 
 impl SettingsHost for DaemonSettings {
     fn page(&self) -> BoxFuture<'_, Result<Value, String>> {
-        // Drawn when the daemon starts, with nobody there: reading the
-        // keychain then could ask the person for leave, and wait for it.
+        // Drawn often, and when the daemon starts: the keychain is looked
+        // at only when Settings opens (`saved`).
         let in_env = |env: &str| std::env::var(env).is_ok_and(|v| !v.is_empty());
         Box::pin(async move { self.sessions()?.settings_page(in_env).map_err(said) })
     }
@@ -546,6 +552,8 @@ impl SettingsHost for DaemonSettings {
                 Change::Plugin { slot, enabled } => s.save_plugin(&slot, enabled),
                 Change::Patch { name, on } => s.save_patch(&name, on).await,
                 Change::Pick { ids, on } => s.save_pick(&ids, on),
+                Change::Custom(p) => s.settings_custom_provider(p).await.map(|_| ()),
+                Change::RemoveKey(name) => s.settings_credential(&name, None).await.map(|_| ()),
             }
             .map_err(said)
         })
@@ -576,6 +584,29 @@ impl SettingsHost for DaemonSettings {
                 Err(e) => Err(e),
             };
             answer.unwrap_or_else(|e| json!({ "ok": false, "error": e }))
+        })
+    }
+
+    fn test<'a>(&'a self, provider: &'a str) -> BoxFuture<'a, Value> {
+        Box::pin(async move {
+            let answer = match self.sessions() {
+                Ok(s) => s.settings_test(provider).await.map_err(said),
+                Err(e) => Err(e),
+            };
+            answer.unwrap_or_else(|e| json!({ "ok": false, "error": e }))
+        })
+    }
+
+    fn saved(&self, names: Vec<String>) -> BoxFuture<'_, std::collections::BTreeSet<String>> {
+        Box::pin(async move {
+            let Ok(s) = self.sessions() else {
+                return Default::default();
+            };
+            tokio::task::spawn_blocking(move || {
+                names.into_iter().filter(|n| s.has_key(n)).collect()
+            })
+            .await
+            .unwrap_or_default()
         })
     }
 

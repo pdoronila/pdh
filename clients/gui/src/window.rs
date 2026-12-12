@@ -1157,9 +1157,6 @@ impl Root {
                 self.settings_asked = false;
                 self.note = Some(why);
             }
-            Update::SettingsResult(key, value) => {
-                self.prefs.results.insert(key, value);
-            }
             Update::Global(id) => self.global_found(id),
             Update::Capture {
                 request_id,
@@ -7300,51 +7297,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_settings_page_has_custom_providers(cx: &mut TestAppContext) {
-        let (mut h, cx) = open(cx);
-        let mut page = settings_page();
-        page["web"] = json!(true);
-        page["custom_providers"] = json!([{ "name": "Work router", "slot": "work-router",
-            "base_url": "https://r.example.com", "env": "ANTHROPIC_CUSTOM_WORK_ROUTER_API_KEY",
-            "models": [{ "id": "m1", "name": "Model one" }], "stored": true }]);
-        page["credentials"] =
-            json!([{ "provider": "tavily", "env": "TAVILY_API_KEY", "help": "", "stored": false }]);
-        h.root.update(cx, |root, cx| {
-            root.open_settings(cx);
-            root.apply(Update::SettingsPage(page.clone()), cx);
-            root.prefs.section = Some("keys".into());
-        });
-        paint(cx);
-        h.sent();
-        // Edit loads the saved provider; Save sends it back with its models.
-        let edit = cx.debug_bounds("custom-edit-0").expect("Edit");
-        cx.simulate_click(edit.center(), Modifiers::none());
-        paint(cx);
-        let save = cx.debug_bounds("custom-save").expect("Save");
-        cx.simulate_click(save.center(), Modifiers::none());
-        let sent = h.sent();
-        assert!(
-            sent.iter()
-                .any(|c| matches!(c, Cmd::SettingsCustomProvider(r)
-                if r.name == "Work router" && r.base_url == "https://r.example.com"
-                    && r.models == vec![json!({ "id": "m1", "name": "Model one" })]
-                    && !r.remove)),
-            "{sent:?}"
-        );
-        let test = cx.debug_bounds("custom-test").expect("Test");
-        cx.simulate_click(test.center(), Modifiers::none());
-        assert!(
-            h.sent()
-                .contains(&Cmd::SettingsTest("custom:work-router".into()))
-        );
-        let remove = cx.debug_bounds("custom-remove").expect("Remove");
-        cx.simulate_click(remove.center(), Modifiers::none());
-        assert!(h.sent().iter().any(
-            |c| matches!(c, Cmd::SettingsCustomProvider(r) if r.remove && r.name == "Work router")
-        ));
-    }
-
-    #[gpui::test]
     fn the_settings_page_saves_keys_and_logs_in(cx: &mut TestAppContext) {
         let (mut h, cx) = open(cx);
         let mut main = session("m");
@@ -7391,42 +7343,53 @@ mod tests {
             h.root.read_with(cx, |r, _| r.current.clone()).as_deref(),
             Some("m")
         );
-        // Back to Settings: Providers & keys.
-        h.root.update(cx, |root, cx| root.open_settings(cx));
+        // Back to Settings: a key goes to the keychain, and the form's
+        // command carries none of it.
+        let secret = "sk-or-secret-xyz";
+        let form = |plugin: &str, region: &str| {
+            json!({ "plugin": plugin, "view": "keys", "region": region, "title": "Keys",
+                "tree": { "type": "form", "submit": "saved", "fields": [
+                    { "name": "url", "value": "http://x" },
+                    { "name": "key", "kind": "secret", "credential": "ANTHROPIC_API_KEY" }] } })
+        };
         h.root.update(cx, |root, cx| {
-            root.apply(Update::SettingsPage(settings_page()), cx);
-            root.prefs.section = Some("keys".into());
+            let drawn = event(2, "ui.view.updated", form("pdh.settings", "settings"));
+            root.apply(Update::Event("g".into(), drawn), cx);
+            root.open_settings(cx);
+            root.prefs.section = Some("pdh.settings/keys".into());
         });
         paint(cx);
         h.sent();
-        let field = h
-            .root
-            .read_with(cx, |r, _| {
-                r.prefs.inputs.get("anthropic:ANTHROPIC_API_KEY").cloned()
+        let field = |cx: &mut VisualTestContext| {
+            h.root.read_with(cx, |r, _| {
+                r.form_inputs.borrow().get("pdh.settings/keys/key").cloned()
             })
-            .expect("the key field");
-        field.update(cx, |i, cx| i.set_text("sk-or-secret-xyz", cx));
-        let save = cx.debug_bounds("save-anthropic").expect("Save");
+        };
+        let input = field(cx).expect("the key field");
+        input.update(cx, |i, cx| i.set_text(secret, cx));
+        let at = h.root.read_with(cx, |r, _| {
+            pdh_client::view_model::actions(&r.global.transcript.views)
+                .iter()
+                .position(|a| a.view == "keys")
+                .unwrap()
+        });
+        let save: &'static str = Box::leak(format!("action-{at}").into_boxed_str());
+        let save = cx.debug_bounds(save).expect("Save");
         cx.simulate_click(save.center(), Modifiers::none());
-        let sent = h.sent();
+        let sent: Vec<Cmd> = std::iter::from_fn(|| h.cmds.try_recv().ok()).collect();
         assert!(
-            sent.contains(&Cmd::SettingsCredential(proto::SettingsCredential {
-                name: "ANTHROPIC_API_KEY".into(),
-                value: Some("sk-or-secret-xyz".into()),
-            }))
+            matches!(&sent[..], [Cmd::Daemon(Request::Credential(k)), Cmd::UiCommand { args, .. }]
+                if k.name == "ANTHROPIC_API_KEY" && k.value.as_deref() == Some(secret)
+                    && *args == json!({ "url": "http://x" })),
+            "{sent:?}"
         );
-        assert!(
-            !format!("{sent:?}").contains("sk-or-secret-xyz"),
-            "Debug hides the key"
-        );
-        assert_eq!(
-            field.read_with(cx, |i, _| i.text().to_owned()),
-            "",
-            "the field is cleared"
-        );
-        let test = cx.debug_bounds("test-anthropic").expect("Test");
-        cx.simulate_click(test.center(), Modifiers::none());
-        assert!(h.sent().contains(&Cmd::SettingsTest("anthropic".into())));
+        assert!(!format!("{sent:?}").contains(secret), "Debug hides the key");
+        assert_eq!(input.read_with(cx, |i, _| i.text().to_owned()), "");
+        // One typed and not saved does not outlive the page.
+        input.update(cx, |i, cx| i.set_text(secret, cx));
+        h.root.update(cx, |root, cx| root.close_settings(cx));
+        assert!(field(cx).is_none());
+        h.root.update(cx, |root, cx| root.open_settings(cx));
         // Escape closes the page.
         cx.simulate_keystrokes("escape");
         assert!(!h.root.read_with(cx, |r, _| r.prefs.open));
@@ -7550,7 +7513,7 @@ mod tests {
         let (mut h, cx) = open(cx);
         h.root.update(cx, |root, cx| root.open_settings(cx));
         paint(cx);
-        assert!(cx.debug_bounds("settings-nav-keys").is_some());
+        assert!(cx.debug_bounds("settings-nav-window").is_some());
         assert!(
             cx.debug_bounds("settings-nav-pdh.settings/general")
                 .is_none()

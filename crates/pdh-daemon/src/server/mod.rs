@@ -14,7 +14,7 @@ pub mod leftovers;
 mod main_rotate;
 pub(crate) mod queue;
 pub(crate) mod sessions;
-mod settings_page;
+pub(crate) mod settings_page;
 pub mod upgrade;
 
 use std::net::SocketAddr;

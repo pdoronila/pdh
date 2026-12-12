@@ -175,33 +175,6 @@ fn draw_daemon(f: &mut Frame, app: &App) {
     pane_status(f, app, rows[1], " R restart · Ctrl-Q quit ");
 }
 
-/// The Settings section drawn here instead of as a view: which keys are
-/// saved (ADR 0045, decision 4).
-pub fn draw_keys(f: &mut Frame, app: &App, body: Rect) {
-    let Some(page) = &app.settings_page else {
-        f.render_widget(Paragraph::new("Reading Settings…").style(DIM), body);
-        return;
-    };
-    let mut lines: Vec<Line> = crate::native::key_rows(page)
-        .into_iter()
-        .map(|r| {
-            let saved = r.note.is_empty();
-            let color = if saved { Color::Green } else { Color::Yellow };
-            Line::from(vec![
-                Span::raw(format!("  {:<38} ", r.label)),
-                Span::styled(format!("{:<12}", r.value), Style::new().fg(color)),
-                Span::styled(r.note, DIM),
-            ])
-        })
-        .collect();
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "  Keys are in the keychain. Add one in a shell with the command beside it, or in the GUI.",
-        DIM,
-    )));
-    f.render_widget(Paragraph::new(Text::from(lines)), body);
-}
-
 /// `--pane sidebar` (ADR 0044): the sessions and the agents; Enter picks
 /// the group's session.
 fn draw_sidebar(f: &mut Frame, app: &App) {
