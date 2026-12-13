@@ -83,6 +83,32 @@ debug = false
 # worktrees set their own codegen-units for the workspace crates.)
 codegen-units = 256
 
+# Cranelift compiles every plugin a dev or test daemon loads; unoptimized it
+# takes about a minute of CPU for the full set, optimized a fraction of that.
+# Same in every checkout, so seeded worktree units still match.
+[profile.dev.package.cranelift-assembler-x64]
+opt-level = 3
+[profile.dev.package.cranelift-bforest]
+opt-level = 3
+[profile.dev.package.cranelift-bitset]
+opt-level = 3
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+[profile.dev.package.cranelift-control]
+opt-level = 3
+[profile.dev.package.cranelift-entity]
+opt-level = 3
+[profile.dev.package.cranelift-frontend]
+opt-level = 3
+[profile.dev.package.regalloc2]
+opt-level = 3
+[profile.dev.package.wasmparser]
+opt-level = 3
+[profile.dev.package.wasmtime-environ]
+opt-level = 3
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 3
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

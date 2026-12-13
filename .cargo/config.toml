@@ -5,3 +5,7 @@ pdh = "run -q -p xtask --"
 [env]
 # Fake credential for tests that exercise model plugins against local servers.
 PDH_TEST_API_KEY = "pdh-test-key"
+# One wasmtime compilation cache for every test (pdh_wasm_host::CACHE_ENV):
+# each daemon test has its own PDH_HOME, and compiling every plugin again
+# cost about a minute of CPU per test. Also used by `cargo run` daemons.
+PDH_WASM_CACHE = { value = "target/wasmtime-cache", relative = true }

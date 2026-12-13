@@ -5,12 +5,29 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  # A newer push to the same PR replaces a running check; main runs every push.
+  group: ci-${{ github.event_name == 'pull_request' && github.head_ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # .config/nextest.toml [profile.ci]: no fail-fast, all failures reported.
   NEXTEST_PROFILE: ci
 
 jobs:
-  ci:
+  changeset:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The changeset check diffs against the base branch's history.
+          fetch-depth: 0
+      - name: Shipped changes have a changeset (.changes/README.md)
+        run: python3 scripts/version.py check --base origin/${{ github.base_ref }}
+
+  # The test suite, on its own runner: the longest job.
+  test:
     strategy:
       fail-fast: false
       matrix:
@@ -18,50 +35,35 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
         with:
-          # The changeset check diffs against the base branch's history.
-          fetch-depth: 0
-      - name: Shipped changes have a changeset (.changes/README.md)
-        if: github.event_name == 'pull_request'
-        run: python3 scripts/version.py check --base origin/${{ github.base_ref }}
-      # Reads rust-toolchain.toml; caching is on by default.
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          rustflags: ""
-      # pdh-vt builds libghostty-vt (Ghostty's emulator) on macOS with Zig;
-      # Linux uses vt100 and needs nothing.
-      # Zig 0.15.2 cannot link against the macOS 26.5 SDK of the default Xcode
-      # (26.6 on macos-26-arm64): undefined libSystem symbols. Pin Xcode 26.1.1.
-      - if: runner.os == 'macOS'
-        run: echo "DEVELOPER_DIR=/Applications/Xcode_26.1.1.app/Contents/Developer" >> "$GITHUB_ENV"
-      - if: runner.os == 'macOS'
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.15.2
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest,just
-      # Tests commit and merge in scratch repos; runners have no git identity.
-      - name: Git identity for tests
-        run: |
-          git config --global user.name "PDH CI"
-          git config --global user.email "ci@pdh.invalid"
-      # search.grep and search.files run ripgrep, which the runners lack.
-      - name: Install ripgrep
-        run: |
-          if [ "$RUNNER_OS" = macOS ]; then
-            brew install ripgrep
-          else
-            sudo apt-get update -q && sudo apt-get install -y -q ripgrep
-          fi
-      - run: just check
+          cache-key: test
       - run: just test
+
+  # Everything else, beside the tests.
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: build
+      - run: just check
       - run: just lint
       - name: The no-web variant compiles
         run: cargo check -p pdh-daemon -p pdh-gui -p pdh-tui --features no-web
-      # Every release builds pdh this way (ADR 0043).
+      # Every release builds pdh this way (ADR 0043). The feature changes no
+      # platform code, so its tests run once, on Linux; macOS only compiles it.
       - name: The no-selfhost build passes its tests
+        if: runner.os == 'Linux'
         run: cargo nextest run -p pdh-daemon --features no-selfhost
+      - name: The no-selfhost build compiles
+        if: runner.os == 'macOS'
+        run: cargo check -p pdh-daemon --all-targets --features no-selfhost
       - run: just plugins
       - name: Every plugin template builds
         run: |

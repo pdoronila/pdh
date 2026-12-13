@@ -25,8 +25,15 @@ pub struct HostConfig {
     ///
     /// The engine is shared by the whole process and built on first use, so
     /// only the first [`WasmHost::new`] caller's value takes effect.
+    /// [`CACHE_ENV`], when set, replaces it.
     pub cache_dir: Option<PathBuf>,
 }
+
+/// Overrides [`HostConfig::cache_dir`] for the whole process when set to a
+/// non-empty absolute path. The test suites set it (.cargo/config.toml) so
+/// every test, each with its own `PDH_HOME`, shares one compilation cache
+/// instead of compiling every plugin again.
+pub const CACHE_ENV: &str = "PDH_WASM_CACHE";
 
 impl HostConfig {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
@@ -57,7 +64,10 @@ fn shared(cache_dir: Option<&PathBuf>) -> Result<&'static Shared, LoadError> {
     if let Some(shared) = SHARED.get() {
         return Ok(shared);
     }
-    let built = build_shared(cache_dir)?;
+    let from_env = std::env::var_os(CACHE_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let built = build_shared(from_env.as_ref().or(cache_dir))?;
     // Another thread may have won the race; either engine is equivalent.
     let _ = SHARED.set(built);
     SHARED

@@ -1,0 +1,65 @@
+# The toolchain every CI and release job builds PDH with.
+name: Set up PDH's build tools
+description: Rust (rust-toolchain.toml), Zig and a pinned Xcode on macOS, just, nextest, ripgrep, a git identity.
+inputs:
+  targets:
+    description: Extra rust targets to install (comma-separated).
+    default: ""
+  tools:
+    description: Tools for taiki-e/install-action.
+    default: cargo-nextest,just
+  cache-key:
+    description: Extra rust-cache key, to keep jobs that build different things apart.
+    default: ""
+  for-tests:
+    description: Also set up what the tests need (a git identity, ripgrep).
+    default: "true"
+runs:
+  using: composite
+  steps:
+    # Reads rust-toolchain.toml. Both workspaces are cached; caches are saved
+    # on main only (PRs restore them), which keeps the repo under its 10 GB.
+    - uses: actions-rust-lang/setup-rust-toolchain@v1
+      with:
+        rustflags: ""
+        target: ${{ inputs.targets }}
+        cache-key: ${{ inputs.cache-key }}
+        cache-workspaces: |
+          . -> target
+          plugins -> target
+        cache-save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
+    # pdh-vt builds libghostty-vt (Ghostty's emulator) on macOS with Zig;
+    # Linux uses vt100 and needs nothing.
+    # Zig 0.15.2 cannot link against the macOS 26.5 SDK of the default Xcode
+    # (26.6 on macos-26-arm64): undefined libSystem symbols. Pin Xcode 26.1.1.
+    - if: runner.os == 'macOS'
+      shell: bash
+      run: echo "DEVELOPER_DIR=/Applications/Xcode_26.1.1.app/Contents/Developer" >> "$GITHUB_ENV"
+    # Zig's own cache is not kept: cargo's (above) already holds what the
+    # build script produced, and a per-run zig cache filled the repo's quota.
+    - if: runner.os == 'macOS'
+      uses: mlugg/setup-zig@v2
+      with:
+        version: 0.15.2
+        use-cache: false
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: ${{ inputs.tools }}
+    # Tests commit and merge in scratch repos; runners have no git identity.
+    - name: Git identity for tests
+      if: inputs.for-tests == 'true'
+      shell: bash
+      run: |
+        git config --global user.name "PDH CI"
+        git config --global user.email "ci@pdh.invalid"
+    # search.grep and search.files run ripgrep, which the runners lack.
+    - name: Install ripgrep
+      if: inputs.for-tests == 'true'
+      shell: bash
+      run: |
+        if command -v rg >/dev/null; then exit 0; fi
+        if [ "$RUNNER_OS" = macOS ]; then
+          brew install ripgrep
+        else
+          sudo apt-get update -q && sudo apt-get install -y -q ripgrep
+        fi

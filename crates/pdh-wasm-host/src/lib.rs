@@ -34,7 +34,7 @@ mod ui;
 
 pub use cache::{cached_components, compile_count};
 pub use caps::{EnvVar, Grants, NetRule};
-pub use engine::{HostConfig, WasmHost};
+pub use engine::{CACHE_ENV, HostConfig, WasmHost};
 pub use error::{HostError, LoadError};
 pub use load::{History, HistoryRead, LoadOptions, LoadedPlugin, LogRead, LogSource, SessionLog};
 pub use manifest::{
