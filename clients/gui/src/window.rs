@@ -282,7 +282,14 @@ pub fn run() {
             cx.quit();
             return;
         }
-        cx.on_window_closed(|cx| cx.quit()).detach();
+        // Quit with the last window, not with any: a capture's window
+        // (capture.rs) closes by itself.
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         cx.activate(true);
     });
 }
