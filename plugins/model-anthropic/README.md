@@ -13,6 +13,14 @@ env = ["ANTHROPIC_API_KEY"]
 config = { model = "claude-opus-5-5", auth = "api_key" }
 ```
 
+## Prompt caching
+
+Every request carries `cache_control` breakpoints on the last tool, the
+system prompt and the last message's last block, so the conversation so far
+is read from cache on the next turn (direct API, gateways and custom
+providers alike). Config `cache = false` turns them off; `cache_ttl = "1h"`
+asks for the one-hour cache instead of five minutes.
+
 ## Auth modes
 
 - **`api_key`** (default): a Console API key, sent as `x-api-key`. Reads

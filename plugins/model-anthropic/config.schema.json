@@ -7,6 +7,8 @@
     "auth": { "enum": ["api_key", "oauth", "bearer"], "description": "api_key: Console key (x-api-key). oauth: `claude setup-token` token (Bearer + OAuth beta header). bearer: Authorization: Bearer only (gateways)." },
     "api_key_env": { "type": "string", "description": "Default ANTHROPIC_API_KEY (api_key) or CLAUDE_CODE_OAUTH_TOKEN (oauth)" },
     "max_tokens": { "type": "integer", "minimum": 1 },
+    "cache": { "type": "boolean", "description": "Prompt-caching breakpoints on the tools, system prompt and last message (default true)" },
+    "cache_ttl": { "type": "string", "description": "Breakpoint ttl, e.g. \"1h\" (default the API's 5 minutes)" },
     "params": { "type": "object", "description": "Merged into every request body" }
   },
   "required": ["model"],

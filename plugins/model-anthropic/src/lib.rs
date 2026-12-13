@@ -9,6 +9,10 @@
 //!
 //! Tool names are sent with `.` encoded as `__` because the API only allows
 //! `[a-zA-Z0-9_-]`.
+//!
+//! Prompt caching: breakpoints on the last tool, the system prompt and the
+//! last message (see `request_body`). Config `cache = false` turns them off;
+//! `cache_ttl` (e.g. `"1h"`) sets their `ttl`.
 
 wit_bindgen::generate!({
     path: "../../crates/pdh-wit/wit",
@@ -92,29 +96,67 @@ fn to_anthropic(messages: &[Message]) -> (String, Vec<Value>) {
     (system.join("\n\n"), turns)
 }
 
-/// The outgoing Messages API request body. A `cache_control` breakpoint on
-/// the system prompt and on the last tool marks the stable prefix (system +
-/// tool definitions) for prompt caching; a cache write costs a one-time 25%
-/// surcharge on the marked prefix, later turns read it at a tenth of the
-/// price, so this is set on every request.
+/// The `cache_control` value for each breakpoint, from config: `None` when
+/// `cache` is false, else ephemeral, with `cache_ttl` (e.g. `"1h"`) as `ttl`.
+fn cache_control(config: &Value) -> Option<Value> {
+    if config["cache"] == false {
+        return None;
+    }
+    let mut control = json!({ "type": "ephemeral" });
+    if let Some(ttl) = config["cache_ttl"].as_str() {
+        control["ttl"] = ttl.into();
+    }
+    Some(control)
+}
+
+/// Puts the rolling breakpoint on the last message's last content block that
+/// can carry one (thinking blocks can't).
+fn mark_last_message(messages: &mut [Value], control: &Value) {
+    let Some(blocks) = messages
+        .last_mut()
+        .and_then(|m| m["content"].as_array_mut())
+    else {
+        return;
+    };
+    if let Some(block) = blocks
+        .iter_mut()
+        .rev()
+        .find(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
+    {
+        block["cache_control"] = control.clone();
+    }
+}
+
+/// The outgoing Messages API request body. With `cache` set, three
+/// `cache_control` breakpoints (of the API's four) mark prefixes for prompt
+/// caching: the last tool (the tool list), the system prompt, and the last
+/// message's last block, which rolls forward each turn so the conversation
+/// so far is read from cache on the next request. A cache write costs a
+/// one-time surcharge (25%, or 100% with a `1h` ttl) on what is new since the
+/// last breakpoint; reads cost a tenth, so this is set on every request.
 fn request_body(
     model: &str,
     max_tokens: u64,
     system: &str,
-    messages: Vec<Value>,
+    mut messages: Vec<Value>,
     tools: &[ToolSpec],
+    cache: Option<&Value>,
 ) -> Map<String, Value> {
     let mut body = Map::new();
     body.insert("model".into(), model.into());
     body.insert("max_tokens".into(), max_tokens.into());
+    if let Some(control) = cache {
+        mark_last_message(&mut messages, control);
+    }
     body.insert("messages".into(), messages.into());
     if !system.is_empty() {
         // The API takes `system` as a string or as content blocks; as
         // blocks, the breakpoint rides on the text block.
-        body.insert(
-            "system".into(),
-            json!([{ "type": "text", "text": system, "cache_control": { "type": "ephemeral" } }]),
-        );
+        let mut block = json!({ "type": "text", "text": system });
+        if let Some(control) = cache {
+            block["cache_control"] = control.clone();
+        }
+        body.insert("system".into(), json!([block]));
     }
     if !tools.is_empty() {
         let mut tools: Vec<Value> = tools
@@ -127,8 +169,10 @@ fn request_body(
             .collect();
         // The tool block list is cached up to and including the marked tool,
         // so one breakpoint on the last one covers every tool.
-        if let Some(last) = tools.last_mut() {
-            last["cache_control"] = json!({ "type": "ephemeral" });
+        if let Some(control) = cache
+            && let Some(last) = tools.last_mut()
+        {
+            last["cache_control"] = control.clone();
         }
         body.insert("tools".into(), tools.into());
     }
@@ -231,6 +275,7 @@ impl Guest for Anthropic {
             &system,
             messages,
             &req.tools,
+            cache_control(&config).as_ref(),
         );
         body.insert("stream".into(), true.into());
         for params in [
@@ -407,6 +452,7 @@ mod tests {
                 tool("fs.read", "{ \"type\": \"object\" }"),
                 tool("fs.write", "{}"),
             ],
+            cache_control(&json!({})).as_ref(),
         );
         let system = &req["system"].as_array().expect("system as blocks")[0];
         assert_eq!(system["type"], "text");
@@ -419,13 +465,119 @@ mod tests {
         assert!(tools[0].get("cache_control").is_none());
         assert_eq!(tools[1]["cache_control"]["type"], "ephemeral");
         assert_eq!(tools[1]["name"], "fs__write");
+        // The last message's last block is the rolling breakpoint; earlier
+        // messages carry none.
+        let messages = req["messages"].as_array().expect("messages");
+        assert!(messages[0]["content"][0].get("cache_control").is_none());
+        assert_eq!(
+            messages[1]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+        let wire = serde_json::to_string(&req).expect("json");
+        assert_eq!(wire.matches("cache_control").count(), 3);
     }
 
     #[test]
     fn no_system_prompt_means_no_system_breakpoint() {
-        let req = request_body("claude-sonnet-5", 1024, "", vec![], &[]);
+        let control = cache_control(&json!({}));
+        let req = request_body("claude-sonnet-5", 1024, "", vec![], &[], control.as_ref());
         assert!(req.get("system").is_none());
         assert!(req.get("tools").is_none());
         assert_eq!(req["max_tokens"], 1024);
+    }
+
+    #[test]
+    fn a_tool_result_last_carries_the_breakpoint_with_the_ttl() {
+        let (_, turns) = to_anthropic(&[
+            message("user", "read it"),
+            Message {
+                role: "assistant".to_owned(),
+                content: vec![ContentPart::ToolCall(pdh::core::types::ToolCall {
+                    call_id: "c1".to_owned(),
+                    name: "fs.read".to_owned(),
+                    input: "{}".to_owned(),
+                })],
+            },
+            Message {
+                role: "tool".to_owned(),
+                content: vec![ContentPart::ToolResult(pdh::core::types::ToolResultPart {
+                    call_id: "c1".to_owned(),
+                    output: "contents".to_owned(),
+                    is_error: false,
+                })],
+            },
+        ]);
+        let control = cache_control(&json!({ "cache_ttl": "1h" }));
+        let req = request_body(
+            "m",
+            1024,
+            "sys",
+            turns,
+            &[tool("fs.read", "{}")],
+            control.as_ref(),
+        );
+        let last = &req["messages"][2]["content"][0];
+        assert_eq!(last["type"], "tool_result");
+        assert_eq!(
+            last["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" })
+        );
+        assert_eq!(req["system"][0]["cache_control"]["ttl"], "1h");
+        assert_eq!(req["tools"][0]["cache_control"]["ttl"], "1h");
+        assert!(
+            req["messages"][1]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn thinking_blocks_are_skipped_for_the_breakpoint() {
+        let control = cache_control(&json!({}));
+        let messages = vec![json!({
+            "role": "assistant",
+            "content": [
+                { "type": "text", "text": "answer" },
+                { "type": "thinking", "thinking": "hmm", "signature": "s" },
+                { "type": "redacted_thinking", "data": "x" },
+            ],
+        })];
+        let req = request_body("m", 1024, "", messages, &[], control.as_ref());
+        let blocks = req["messages"][0]["content"].as_array().expect("blocks");
+        assert_eq!(blocks[0]["cache_control"]["type"], "ephemeral");
+        assert!(blocks[1].get("cache_control").is_none());
+        assert!(blocks[2].get("cache_control").is_none());
+
+        // Only thinking: no block can carry it.
+        let messages = vec![json!({
+            "role": "assistant",
+            "content": [{ "type": "thinking", "thinking": "hmm", "signature": "s" }],
+        })];
+        let req = request_body("m", 1024, "", messages, &[], control.as_ref());
+        assert!(
+            !serde_json::to_string(&req)
+                .expect("json")
+                .contains("cache_control")
+        );
+    }
+
+    #[test]
+    fn cache_false_sends_no_breakpoints() {
+        let config = json!({ "cache": false, "cache_ttl": "1h" });
+        assert!(cache_control(&config).is_none());
+        let req = request_body(
+            "m",
+            1024,
+            "sys",
+            to_anthropic(&[message("user", "hi")]).1,
+            &[tool("fs.read", "{}")],
+            cache_control(&config).as_ref(),
+        );
+        assert!(
+            !serde_json::to_string(&req)
+                .expect("json")
+                .contains("cache_control")
+        );
+        assert_eq!(req["system"], json!([{ "type": "text", "text": "sys" }]));
     }
 }

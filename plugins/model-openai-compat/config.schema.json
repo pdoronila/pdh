@@ -23,6 +23,18 @@
       "type": "object",
       "description": "Merged into every request body (temperature, max_tokens, ...)"
     },
+    "cache_key": {
+      "enum": ["prompt_cache_key", "session_id", "both", "off"],
+      "description": "Where to send the per-conversation cache key (also header x-session-id unless off); default prompt_cache_key"
+    },
+    "cache_control": {
+      "enum": ["auto", true, false],
+      "description": "Anthropic cache_control breakpoints on the system and last message; auto (default) = on for Claude models"
+    },
+    "cache_ttl": {
+      "type": "string",
+      "description": "Breakpoint ttl, e.g. \"1h\""
+    },
     "models_url": {
       "type": "string",
       "description": "Model list for the catalog (default <base_url>/models)"
