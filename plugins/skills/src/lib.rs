@@ -170,12 +170,7 @@ pub fn file_in(dir: &Path, rel: &str) -> Option<PathBuf> {
 fn read_skill(path: &Path) -> Option<Skill> {
     let text = std::fs::read_to_string(path.join("SKILL.md")).ok()?;
     let (front, _) = split_front_matter(&text);
-    let field = |k: &str| {
-        front
-            .lines()
-            .find_map(|l| l.strip_prefix(&format!("{k}:")))
-            .map(|v| v.trim().trim_matches('"').to_owned())
-    };
+    let field = |k: &str| front_field(front, k);
     Some(Skill {
         name: field("name")?,
         description: field("description").unwrap_or_default(),
@@ -196,6 +191,31 @@ pub fn split_front_matter(text: &str) -> (&str, &str) {
         }
         None => ("", text),
     }
+}
+
+/// A top-level field of a skill's front matter, on one line: `key: value`,
+/// quoted or not, or a block (`key: |`, `key: >-`, or a plain value that goes
+/// on in indented lines), its lines joined with single spaces.
+pub fn front_field(front: &str, key: &str) -> Option<String> {
+    let mut lines = front.lines();
+    let first = lines
+        .by_ref()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))?
+        .trim();
+    let block = first.starts_with(['|', '>']);
+    let more = lines.take_while(|l| l.trim().is_empty() || l.starts_with([' ', '\t']));
+    let words: Vec<&str> = (!block)
+        .then_some(first)
+        .into_iter()
+        .chain(more)
+        .flat_map(str::split_whitespace)
+        .collect();
+    let value = words.join(" ");
+    let unquoted = ['"', '\'']
+        .iter()
+        .find_map(|q| value.strip_prefix(*q)?.strip_suffix(*q))
+        .unwrap_or(&value);
+    Some(unquoted.to_owned())
 }
 
 /// The skills the index lists (ADR 0035): with `builtin_mounts` set, the
@@ -417,6 +437,23 @@ mod tests {
         );
         assert_eq!(names(json!({ "builtin_mounts": 0 })), Vec::<String>::new());
         std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn front_fields_read_blocks_and_quotes_as_one_line() {
+        let front = "name: gh-stack\ndescription: |\n    Manages stacked PRs.\n    Use for stacks.\n\nmetadata:\n    name: nested\nother: >-\n  folded\n  text\nplain: starts here\n  and goes on\nquoted: 'single'\nempty:";
+        let f = |k| front_field(front, k);
+        assert_eq!(f("name").as_deref(), Some("gh-stack"));
+        assert_eq!(
+            f("description").as_deref(),
+            Some("Manages stacked PRs. Use for stacks.")
+        );
+        assert_eq!(f("other").as_deref(), Some("folded text"));
+        assert_eq!(f("plain").as_deref(), Some("starts here and goes on"));
+        assert_eq!(f("quoted").as_deref(), Some("single"));
+        assert_eq!(f("empty").as_deref(), Some(""));
+        assert_eq!(f("missing"), None);
+        assert_eq!(f("nam"), None, "a key is matched whole");
     }
 
     #[test]
