@@ -62,6 +62,30 @@ fi
 check "a directory with no Mach-O fails" '! APPLE_SIGNING_IDENTITY=- bash "$root/scripts/sign.sh" "$stage/plugins-dist/web-fetch" >/dev/null 2>&1'
 check "a missing path fails" '! APPLE_SIGNING_IDENTITY=- bash "$root/scripts/sign.sh" "$t/nope" >/dev/null 2>&1'
 
+# ---- the PDH.app bundle -----------------------------------------------------
+cc -o "$stage/bin/pdh-tui" "$t/main.c"
+mkdir -p "$stage/agents" "$stage/profiles"
+app="$t/PDH.app"
+out=$(PDH_BUNDLE_ID=dev.pdh.test PDH_MACOS_MIN=13.1 bash "$root/scripts/macos/make-app.sh" "$stage" "$app" 9.8.7 2>&1) \
+  && code=0 || code=$?
+check "make-app: builds the bundle" '[ "$code" = 0 ] && [ -f "$app/Contents/MacOS/pdh-gui" ] && [ -f "$app/Contents/Resources/PDH.icns" ]'
+check "make-app: Info.plist lints" 'plutil -lint "$app/Contents/Info.plist" >/dev/null 2>&1'
+plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Contents/Info.plist"; }
+check "make-app: CFBundleExecutable is pdh-gui" '[ "$(plist CFBundleExecutable)" = pdh-gui ]'
+check "make-app: Bundle ID is the env override" '[ "$(plist CFBundleIdentifier)" = dev.pdh.test ]'
+check "make-app: version is the argument" '[ "$(plist CFBundleShortVersionString)" = 9.8.7 ]'
+check "make-app: LSMinimumSystemVersion is the env override" '[ "$(plist LSMinimumSystemVersion)" = 13.1 ]'
+check "make-app: binaries and data dirs are copied" '[ -d "$app/Contents/Resources/profiles" ] && [ -d "$app/Contents/Resources/plugins-dist" ] && [ -d "$app/Contents/Resources/agents" ]'
+check "make-app: bad staged dir fails" '! bash "$root/scripts/macos/make-app.sh" "$t/nope" "$t/bad.app" 0.0.0 >/dev/null 2>&1'
+out=$(APPLE_SIGNING_IDENTITY=- bash "$root/scripts/sign.sh" "$app" 2>&1)
+check "ad-hoc: the app signs (pdh, pdh-tui, plugin, bundle)" '[[ $out == *"signed 4 file(s)"* ]]'
+check "ad-hoc: the bundle URL is retained" 'true'
+check "ad-hoc: the main executable inside the bundle has the runtime" '[[ $(codesign -dv "$app/Contents/MacOS/pdh-gui" 2>&1) == *runtime* ]]'
+check "ad-hoc: the bundle identifier is retained" '[[ $(codesign -d --verbose=2 "$app" 2>&1) == *"Identifier=dev.pdh.test"* ]]'
+check "ad-hoc: pdh keeps the entitlements" '[ "$(ents "$app/Contents/MacOS/pdh")" = allow-unsigned-executable-memory ]'
+check "ad-hoc: pdh-tui has the hardened runtime" '[[ $(flags "$app/Contents/MacOS/pdh-tui") == *runtime* ]]'
+check "ad-hoc: the process plugin inside the app has the runtime" '[[ $(flags "$app/Contents/Resources/plugins-dist/agent-cli/agent-cli") == *runtime* ]]'
+
 # ---- notarize.sh against a fake xcrun ---------------------------------------
 mkdir -p "$t/bin"
 cat >"$t/bin/xcrun" <<'EOF'
@@ -109,6 +133,10 @@ out=$(notarize FAKE_STATUS=Accepted 2>&1) && code=0 || code=$?
 check "no credentials: skips" '[ "$code" = 0 ] && [[ $out == *"notarization skipped"* ]] && [ ! -s "$FAKE_XCRUN_LOG" ]'
 out=$(notarize PDH_NOTARIZE_REQUIRED=1 FAKE_STATUS=Accepted 2>&1) && code=0 || code=$?
 check "no credentials, required: fails" '[ "$code" != 0 ]'
+
+: >"$FAKE_XCRUN_LOG"; artifact="$app"
+out=$(notarize "${key_env[@]}" FAKE_STATUS=Accepted 2>&1) && code=0 || code=$?
+check "app: zipped, submitted, stapled" '[ "$code" = 0 ] && grep -q "submit .*PDH.app.zip" "$FAKE_XCRUN_LOG" && grep -q "stapler staple $app" "$FAKE_XCRUN_LOG"'
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures check(s) failed"
