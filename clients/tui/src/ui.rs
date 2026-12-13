@@ -552,14 +552,18 @@ pub fn transcript_lines(app: &App, t: &Transcript, width: u16) -> (Vec<Line<'sta
                             )));
                         }
                     }
-                    let mut body = wrap(text, width as usize);
+                    let mut body = if text.is_empty() {
+                        Vec::new()
+                    } else {
+                        pdh_client::markdown::text_lines(text, width as usize, Style::new())
+                    };
                     if *streaming {
                         match body.last_mut() {
-                            Some(last) => last.push('▍'),
-                            None => body.push("▍".into()),
+                            Some(last) => last.spans.push(Span::raw("▍")),
+                            None => body.push(Line::from("▍")),
                         }
                     }
-                    lines.extend(body.into_iter().map(Line::from));
+                    lines.extend(body);
                 }
                 Item::Tool(call) => {
                     tool_lines(&mut lines, &mut starts, app, selected, call, 0, width);
@@ -702,12 +706,9 @@ fn tool_lines(
     match script {
         // A script call: its script (capped), then the calls it made.
         Some(script) => {
-            let all: Vec<String> = script.lines().map(str::to_owned).collect();
+            let all = pdh_client::markdown::code_lines("js", script, inner);
             for l in all.iter().take(SCRIPT_LINES) {
-                lines.push(Line::from(Span::styled(
-                    indent(truncate(l, inner)),
-                    Style::new().fg(Color::Gray),
-                )));
+                lines.push(indented(&indent(String::new()), l.clone()));
             }
             if all.len() > SCRIPT_LINES {
                 lines.push(Line::from(Span::styled(
@@ -717,11 +718,11 @@ fn tool_lines(
             }
         }
         None => {
-            for l in wrap(&pretty(&call.input), inner).into_iter().take(20) {
-                lines.push(Line::from(Span::styled(
-                    indent(l),
-                    Style::new().fg(Color::Gray),
-                )));
+            for l in pdh_client::markdown::code_lines("json", &pretty(&call.input), inner)
+                .into_iter()
+                .take(20)
+            {
+                lines.push(indented(&indent(String::new()), l));
             }
         }
     }
@@ -743,8 +744,20 @@ fn tool_lines(
             serde_json::Value::String(s) => s.clone(),
             other => pretty(other),
         };
-        for l in wrap(&text, inner).into_iter().take(30) {
-            lines.push(Line::from(Span::styled(indent(l), DIM)));
+        match pdh_client::highlight::guess(&text) {
+            "" => {
+                for l in wrap(&text, inner).into_iter().take(30) {
+                    lines.push(Line::from(Span::styled(indent(l), DIM)));
+                }
+            }
+            lang => {
+                for l in pdh_client::markdown::code_lines(lang, &text, inner)
+                    .into_iter()
+                    .take(30)
+                {
+                    lines.push(indented(&indent(String::new()), l));
+                }
+            }
         }
     }
 }
@@ -1422,6 +1435,12 @@ fn truncate(s: &str, max: usize) -> String {
     } else {
         s
     }
+}
+
+/// `line` after `pad`.
+fn indented(pad: &str, mut line: Line<'static>) -> Line<'static> {
+    line.spans.insert(0, Span::raw(pad.to_owned()));
+    line
 }
 
 fn pretty(v: &serde_json::Value) -> String {

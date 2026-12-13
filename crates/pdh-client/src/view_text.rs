@@ -140,13 +140,23 @@ fn node(
                 }
             }
         }
-        NodeKind::Text { text } | NodeKind::Markdown { text } => {
+        NodeKind::Text { text } => {
             let style = match tone {
                 "" => Style::new(),
                 t => Style::new().fg(tone_color(t)),
             };
             for l in wrap(text, inner) {
                 out.push(Line::from(Span::styled(format!("{pad}{l}"), style)));
+            }
+        }
+        NodeKind::Markdown { text } => {
+            let style = match tone {
+                "" => Style::new(),
+                t => Style::new().fg(tone_color(t)),
+            };
+            for mut l in crate::markdown::text_lines(text, inner, style) {
+                l.spans.insert(0, Span::raw(pad.clone()));
+                out.push(l);
             }
         }
         NodeKind::Stat { label, value } => out.push(Line::from(vec![
@@ -464,9 +474,9 @@ fn node(
             let first = (*start_line).max(1) as usize;
             let lines: Vec<&str> = text.lines().collect();
             let digits = (first + lines.len()).to_string().len();
-            for (i, l) in lines.iter().enumerate() {
+            for (i, spans_of) in crate::highlight::lines(lang, text).into_iter().enumerate() {
                 let mut spans = vec![Span::styled(format!("{pad}{:>digits$} │ ", first + i), DIM)];
-                for (kind, s) in crate::highlight::line(lang, l) {
+                for (kind, s) in spans_of {
                     spans.push(Span::styled(s.to_owned(), code_style(kind)));
                 }
                 out.push(Line::from(spans));
@@ -906,14 +916,21 @@ fn diff_line(pad: &str, l: &str) -> Line<'static> {
     Line::from(Span::styled(format!("{pad}{l}"), style))
 }
 
-fn code_style(kind: crate::highlight::Kind) -> Style {
+/// How a highlighted span looks in a terminal (the TUI's chat and the text
+/// render): the GUI's colours, in the 16 a terminal has.
+pub fn code_style(kind: crate::highlight::Kind) -> Style {
     use crate::highlight::Kind;
     match kind {
         Kind::Plain => Style::new(),
         Kind::Keyword => Style::new().fg(Color::Magenta),
-        Kind::String => Style::new().fg(Color::Green),
-        Kind::Number => Style::new().fg(Color::Yellow),
-        Kind::Comment => DIM,
+        Kind::String | Kind::Added => Style::new().fg(Color::Green),
+        Kind::Number | Kind::Constant => Style::new().fg(Color::LightYellow),
+        Kind::Comment => DIM.italic(),
+        Kind::Type => Style::new().fg(Color::Yellow),
+        Kind::Function => Style::new().fg(Color::Blue),
+        Kind::Property | Kind::Variable | Kind::Removed => Style::new().fg(Color::Red),
+        Kind::Punct => DIM,
+        Kind::Meta => Style::new().fg(Color::Cyan),
     }
 }
 

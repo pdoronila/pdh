@@ -368,6 +368,24 @@ decision 4 left open:
 - So no section of Settings is drawn by a client but the GUI's "This
   window".
 
+### Markdown and code colours
+
+Chat text, `markdown` nodes and code are drawn the same way in both
+clients:
+
+- `pdh_client::markdown` parses markdown into blocks (moved from the GUI).
+  The GUI draws them with GPUI; `markdown::text_lines` draws them as
+  terminal lines (words wrapped with their styles, code boxed, lists, quotes,
+  tables), used by the TUI's chat and by the text render of `markdown` nodes.
+- `pdh_client::highlight` stays a small tokenizer, not syntect, now with
+  C, C++, JavaScript, TypeScript, Python, shell, Swift, Elixir, Rust, Go,
+  JSON, TOML/YAML, SQL and diffs. `lines` follows comments and strings across
+  lines; a span's kind adds types, calls, constants, keys, punctuation,
+  attributes and shell variables. Each client has one colour per kind
+  (`theme::code`, `view_text::code_style`).
+- Tool input is coloured as JSON, and a result when it is JSON
+  (`highlight::guess`).
+
 ## Consequences
 
 - A new panel costs no client code; a new action costs one implementation

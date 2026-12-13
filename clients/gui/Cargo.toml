@@ -37,7 +37,6 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = ["
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSGeometry", "NSString"] }
 pdh-vt.workspace = true
 png = "0.18"
-pulldown-cmark = { version = "0.13", default-features = false }
 serde.workspace = true
 unicode-segmentation = "1.12"
 

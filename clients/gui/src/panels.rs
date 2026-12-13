@@ -1682,9 +1682,9 @@ fn render_code(
         col = col.child(wire(el, i, d, cx));
     }
     let first = start_line.max(1) as usize;
-    let lines: Vec<&str> = text.lines().collect();
+    let lines = highlight::lines(lang, text);
     let digits = (first + lines.len()).to_string().len();
-    for (n, l) in lines.iter().enumerate() {
+    for (n, spans) in lines.into_iter().enumerate() {
         let number = first + n;
         let mut row = div()
             .id(SharedString::from(format!(
@@ -1697,15 +1697,15 @@ fn render_code(
                     .text_color(theme::dim())
                     .child(format!("{number:>digits$}  ")),
             );
-        for (kind, s) in highlight::line(lang, l) {
-            let color = match kind {
-                Kind::Plain => theme::fg(),
-                Kind::Keyword => theme::purple(),
-                Kind::String => theme::green(),
-                Kind::Number => theme::yellow(),
-                Kind::Comment => theme::dim(),
+        for (kind, s) in spans {
+            let color = theme::code(kind);
+            let el = div().text_color(color);
+            let el = if kind == Kind::Comment {
+                el.italic()
+            } else {
+                el
             };
-            row = row.child(div().text_color(color).child(s.to_owned()));
+            row = row.child(el.child(s.to_owned()));
         }
         if let Some(a) = action
             .and_then(|i| d.actions.get(i))

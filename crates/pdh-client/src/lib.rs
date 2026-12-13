@@ -15,6 +15,7 @@ pub mod app;
 pub mod attach;
 pub mod health;
 pub mod highlight;
+pub mod markdown;
 #[cfg(feature = "text")]
 pub mod preview;
 pub mod sessions;

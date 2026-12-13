@@ -11,6 +11,7 @@ base64 = "0.23"
 chrono.workspace = true
 pdh-protocol.workspace = true
 png = "0.18"
+pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", optional = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true

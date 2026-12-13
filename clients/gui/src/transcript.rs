@@ -549,8 +549,9 @@ impl Root {
                 }
                 None => {
                     let input = serde_json::to_string_pretty(&call.input).unwrap_or_default();
-                    body = body.child(markdown::code_block(
+                    body = body.child(markdown::code_block_as(
                         "input",
+                        "json",
                         &input,
                         &format!("in-{}", call.call_id),
                     ));
@@ -567,8 +568,9 @@ impl Root {
             };
             if !output.is_empty() {
                 let shown = tail(&output, 20_000);
-                body = body.child(markdown::code_block(
+                body = body.child(markdown::code_block_as(
                     "output",
+                    pdh_client::highlight::guess(&shown),
                     &shown,
                     &format!("out-{}", call.call_id),
                 ));

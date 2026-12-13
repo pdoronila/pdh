@@ -1,7 +1,7 @@
 View tree gallery
   Last action none yet
   Every node and attribute of ADR 0042, phase A.
-  **Markdown** with `code` and a [link](https://example.com).
+  Markdown with code and a link (https://example.com).
   Tokens 52k  │  Cost $0.42
   [ok] [warn] [error]
   ███████░░░░░░░░░░░░░ context  52k of 160k

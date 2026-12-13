@@ -56,6 +56,21 @@ pub fn series(i: usize) -> Hsla {
         _ => dim(),
     }
 }
+/// A highlighted span's colour (One Dark, like the rest of the palette).
+pub fn code(kind: pdh_client::highlight::Kind) -> Hsla {
+    use pdh_client::highlight::Kind;
+    match kind {
+        Kind::Plain => fg(),
+        Kind::Keyword => purple(),
+        Kind::String | Kind::Added => green(),
+        Kind::Number | Kind::Constant => rgb(0xd19a66).into(),
+        Kind::Comment | Kind::Punct => dim(),
+        Kind::Type => yellow(),
+        Kind::Function => blue(),
+        Kind::Property | Kind::Variable | Kind::Removed => red(),
+        Kind::Meta => accent(),
+    }
+}
 pub fn code_bg() -> Hsla {
     rgb(0x16171a).into()
 }
