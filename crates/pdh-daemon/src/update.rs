@@ -98,17 +98,22 @@ impl Release {
     }
 }
 
+/// How long one request (the API call or a whole download) may take before
+/// the check gives up, so a stalled connection never holds the update lock.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// An HTTP client that names itself `pdh/<version>` (GitHub requires a
 /// user agent).
 pub fn client() -> Result<reqwest::Client, UpdateError> {
     Ok(reqwest::Client::builder()
         .user_agent(concat!("pdh/", env!("CARGO_PKG_VERSION")))
+        .timeout(REQUEST_TIMEOUT)
         .build()?)
 }
 
-/// The latest published release.
-pub async fn latest(client: &reqwest::Client) -> Result<Release, UpdateError> {
-    let url = format!("{}/releases/latest", api_base());
+/// The latest published release under the API root `api` (see [`api_base`]).
+pub async fn latest(client: &reqwest::Client, api: &str) -> Result<Release, UpdateError> {
+    let url = format!("{api}/releases/latest");
     let resp = client
         .get(&url)
         .header("Accept", "application/vnd.github+json")
@@ -479,6 +484,14 @@ pub async fn stage(
             return Err(msg(format!("{} is missing", target.display())));
         }
         verify_signature(&exe, &target, deep)?;
+        // `apply` swaps every file in `bin/`, so each must be ours.
+        if kind != Kind::App {
+            for bin in bin_files(&root.join("bin"))? {
+                if bin != target {
+                    verify_signature(&exe, &bin, false)?;
+                }
+            }
+        }
         std::fs::remove_file(&pkg_path)?;
         Ok(root)
     })
@@ -491,6 +504,19 @@ pub async fn stage(
     }
     std::fs::write(dir.join(VERIFIED), result.root.to_string_lossy().as_bytes())?;
     Ok(result)
+}
+
+/// The files in a staged `bin/` (symlinks and folders aside), sorted.
+fn bin_files(bin: &Path) -> Result<Vec<PathBuf>, UpdateError> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(bin)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 /// Copies `src` into `dst`, merging into what is there: folders are
@@ -707,6 +733,23 @@ mod tests {
             assets: names.iter().map(|n| asset(n)).collect(),
             body: String::new(),
         }
+    }
+
+    #[test]
+    fn update_bin_files_lists_every_file_to_verify() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(bin.join("sub")).unwrap();
+        for name in ["pdh", "pdh-tui", "pdh-gui"] {
+            std::fs::write(bin.join(name), "").unwrap();
+        }
+        std::os::unix::fs::symlink("pdh", bin.join("link")).unwrap();
+        let names: Vec<_> = bin_files(&bin)
+            .unwrap()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["pdh", "pdh-gui", "pdh-tui"]);
     }
 
     #[test]

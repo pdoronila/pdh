@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::Sessions;
 use crate::DaemonError;
-use crate::update::{self, Install, Staged, UpdateError};
+use crate::update::{self, Applied, Install, Staged, UpdateError};
 
 /// The daemon-wide update state.
 pub struct UpdateCtl {
@@ -25,6 +25,13 @@ pub struct UpdateCtl {
     busy: tokio::sync::Mutex<()>,
     /// The release `daemon.update.available` was last logged for.
     announced: Mutex<Option<String>>,
+    /// A release installed that needs a restart (another protocol): this
+    /// daemon still reports the old version, so later checks must not
+    /// install it again.
+    installed_release: Mutex<Option<String>>,
+    /// Tests point the check at a local server (and so enable it).
+    #[cfg(test)]
+    test_api: Mutex<Option<String>>,
 }
 
 impl Default for UpdateCtl {
@@ -37,8 +44,38 @@ impl Default for UpdateCtl {
             }),
             busy: tokio::sync::Mutex::new(()),
             announced: Mutex::new(None),
+            installed_release: Mutex::new(None),
+            #[cfg(test)]
+            test_api: Mutex::new(None),
         }
     }
+}
+
+impl UpdateCtl {
+    #[cfg(test)]
+    fn api_override(&self) -> Option<String> {
+        self.test_api
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(not(test))]
+    fn api_override(&self) -> Option<String> {
+        None
+    }
+
+    fn enabled(&self) -> bool {
+        update::enabled() || self.api_override().is_some()
+    }
+
+    fn api(&self) -> String {
+        self.api_override().unwrap_or_else(update::api_base)
+    }
+}
+
+fn restart_message(version: &str) -> String {
+    format!("PDH {version} is installed; quit and reopen PDH to use it")
 }
 
 fn process(e: UpdateError) -> DaemonError {
@@ -112,16 +149,17 @@ impl Sessions {
         let Ok(_busy) = self.update.busy.try_lock() else {
             return Err(DaemonError::Process("already checking for updates".into()));
         };
-        if !update::enabled() {
+        if !self.update.enabled() {
             return Ok(self.set_update(
                 "disabled",
                 Some("this build updates through self-hosting".into()),
             ));
         }
         self.set_update("checking", None);
+        let api = self.update.api();
         let found = async {
             let client = update::client()?;
-            let release = update::latest(&client).await?;
+            let release = update::latest(&client, &api).await?;
             Ok::<_, UpdateError>((client, release))
         }
         .await;
@@ -142,6 +180,23 @@ impl Sessions {
         let current = env!("CARGO_PKG_VERSION");
         if !update::newer(current, &latest) {
             return Ok(self.set_update("up_to_date", None));
+        }
+        {
+            let mut installed = self
+                .update
+                .installed_release
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match installed.as_deref() {
+                // Installed already, waiting for a restart: not again.
+                Some(v) if v == latest => {
+                    drop(installed);
+                    return Ok(self.set_update("restart_needed", Some(restart_message(&latest))));
+                }
+                // A later release supersedes it.
+                Some(_) => *installed = None,
+                None => {}
+            }
         }
         self.set_update("available", None);
         let first = {
@@ -185,22 +240,28 @@ impl Sessions {
         self.set_update("installing", None);
         match self.install_release(&found, &staged).await {
             Ok(true) => Ok(self.set_update("installed", Some(format!("PDH {latest} is starting")))),
-            Ok(false) => Ok(self.set_update(
-                "restart_needed",
-                Some(format!(
-                    "PDH {latest} is installed; quit and reopen PDH to use it"
-                )),
-            )),
-            Err(e) => {
-                let reason = e.to_string();
-                self.broadcast(
-                    "daemon.update.failed",
-                    json!({ "version": latest, "reason": reason }),
-                )
-                .await;
-                Ok(self.set_update("failed", Some(reason)))
+            Ok(false) => {
+                *self
+                    .update
+                    .installed_release
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(latest.clone());
+                Ok(self.set_update("restart_needed", Some(restart_message(&latest))))
             }
+            // `install_release` logged the failure already (a failed
+            // handover as `daemon.upgrade.failed`).
+            Err(e) => Ok(self.set_update("failed", Some(e.to_string()))),
         }
+    }
+
+    /// Logs `daemon.update.failed` for `version` and passes `e` on.
+    async fn update_failed(&self, version: &str, e: DaemonError) -> DaemonError {
+        self.broadcast(
+            "daemon.update.failed",
+            json!({ "version": version, "reason": e.to_string() }),
+        )
+        .await;
+        e
     }
 
     /// Puts `staged` in place and hands the daemon over to it: `Ok(true)`.
@@ -211,13 +272,20 @@ impl Sessions {
         staged: &Staged,
     ) -> Result<bool, DaemonError> {
         let from = env!("CARGO_PKG_VERSION");
-        let version = super::upgrade::binary_version(&staged.pdh()).await?;
+        let version = match super::upgrade::binary_version(&staged.pdh()).await {
+            Ok(version) => version,
+            Err(e) => return Err(self.update_failed(&staged.version, e).await),
+        };
         if version["protocol"].as_u64() != Some(u64::from(proto::PROTOCOL_VERSION)) {
             let (i, s) = (install.clone(), staged.clone());
             let applied = tokio::task::spawn_blocking(move || update::apply(&i, &s))
                 .await
-                .map_err(|e| DaemonError::Process(e.to_string()))?
-                .map_err(process)?;
+                .map_err(|e| DaemonError::Process(e.to_string()))
+                .and_then(|r| r.map_err(process));
+            let applied = match applied {
+                Ok(applied) => applied,
+                Err(e) => return Err(self.update_failed(&staged.version, e).await),
+            };
             applied.finish();
             self.broadcast(
                 "daemon.update.installed",
@@ -226,8 +294,13 @@ impl Sessions {
             .await;
             return Ok(false);
         }
+        // What `apply` swapped: rolled back if the handover fails, its file
+        // backups dropped once it succeeded.
+        let slot: Arc<Mutex<Option<Applied>>> = Arc::new(Mutex::new(None));
         let me = Arc::clone(self);
         let (install, staged) = (install.clone(), staged.clone());
+        let held = Arc::clone(&slot);
+        // A failure here is logged as `daemon.upgrade.failed`.
         self.guarded(json!({ "update": staged.version }), async move {
             me.wait_idle().await?;
             let (i, s) = (install.clone(), staged.clone());
@@ -248,10 +321,177 @@ impl Sessions {
                 json!({ "from": from, "to": staged.version, "restart": false }),
             )
             .await;
-            let undo: Box<dyn FnOnce() + Send> = Box::new(move || applied.rollback());
+            *held.lock().unwrap_or_else(PoisonError::into_inner) = Some(applied);
+            let undo: Box<dyn FnOnce() + Send> = Box::new(move || {
+                if let Some(applied) = held.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                    applied.rollback();
+                }
+            });
             me.hand_over(&exe, &hash, &version, None, Some(undo)).await
         })
         .await?;
+        let applied = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(applied) = applied {
+            applied.finish();
+        }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! `update_now`'s states against a fake GitHub API on 127.0.0.1.
+    #![allow(clippy::unwrap_used)]
+
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::path::Path;
+
+    use super::*;
+    use crate::server::DaemonConfig;
+
+    fn sessions(home: &Path) -> Arc<Sessions> {
+        Sessions::shared(DaemonConfig {
+            home: home.to_owned(),
+            token: "test".into(),
+            redaction_key: Some([7; 32]),
+            safe: false,
+            credentials: None,
+        })
+    }
+
+    /// Serves `status` with `body` to every request; the API root.
+    fn fake_api(status: u16, body: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn release(tag: &str) -> String {
+        json!({ "tag_name": tag, "draft": false, "prerelease": false, "assets": [], "body": "notes" })
+            .to_string()
+    }
+
+    /// A daemon whose checks go to an API serving `status`/`body`, with
+    /// automatic updates off.
+    fn daemon(home: &Path, status: u16, body: String) -> Arc<Sessions> {
+        std::fs::write(home.join("settings.toml"), "auto_update = false\n").unwrap();
+        let s = sessions(home);
+        *s.update.test_api.lock().unwrap() = Some(fake_api(status, body));
+        s
+    }
+
+    #[tokio::test]
+    async fn update_disabled_build_short_circuits() {
+        if update::enabled() {
+            return; // PDH_UPDATE_FORCE is set around this test run
+        }
+        let home = tempfile::tempdir().unwrap();
+        let s = sessions(home.path());
+        let st = s.update_now(true).await.unwrap();
+        assert_eq!(st.state, "disabled");
+        assert!(st.latest.is_none());
+    }
+
+    #[tokio::test]
+    async fn update_same_version_is_up_to_date() {
+        let home = tempfile::tempdir().unwrap();
+        let current = env!("CARGO_PKG_VERSION");
+        let s = daemon(home.path(), 200, release(&format!("v{current}")));
+        let st = s.update_now(false).await.unwrap();
+        assert_eq!(st.state, "up_to_date");
+        assert_eq!(st.latest.as_deref(), Some(current));
+        assert!(st.checked.is_some());
+        let saved: proto::UpdateStatus = serde_json::from_slice(
+            &std::fs::read(home.path().join("updates/status.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved, st);
+    }
+
+    #[tokio::test]
+    async fn update_newer_release_is_announced_once_when_auto_is_off() {
+        let home = tempfile::tempdir().unwrap();
+        let s = daemon(home.path(), 200, release("v999.0.0"));
+        let st = s.update_now(false).await.unwrap();
+        assert_eq!(st.state, "available");
+        assert_eq!(st.latest.as_deref(), Some("999.0.0"));
+        assert_eq!(
+            s.update.announced.lock().unwrap().as_deref(),
+            Some("999.0.0")
+        );
+        assert_eq!(s.update_now(false).await.unwrap().state, "available");
+    }
+
+    #[tokio::test]
+    async fn update_restart_needed_release_is_not_installed_again() {
+        let home = tempfile::tempdir().unwrap();
+        let s = daemon(home.path(), 200, release("v999.0.0"));
+        *s.update.installed_release.lock().unwrap() = Some("999.0.0".into());
+        // Even an explicit Install stops before downloading or announcing.
+        let st = s.update_now(true).await.unwrap();
+        assert_eq!(st.state, "restart_needed");
+        assert_eq!(
+            st.message.as_deref(),
+            Some("PDH 999.0.0 is installed; quit and reopen PDH to use it")
+        );
+        assert!(s.update.announced.lock().unwrap().is_none());
+        assert!(!home.path().join("updates/999.0.0").exists());
+    }
+
+    #[tokio::test]
+    async fn update_a_later_release_supersedes_the_installed_one() {
+        let home = tempfile::tempdir().unwrap();
+        let s = daemon(home.path(), 200, release("v999.1.0"));
+        *s.update.installed_release.lock().unwrap() = Some("999.0.0".into());
+        let st = s.update_now(false).await.unwrap();
+        assert_eq!(st.state, "available");
+        assert!(s.update.installed_release.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn update_api_errors_and_drafts_fail_the_check() {
+        let home = tempfile::tempdir().unwrap();
+        let s = daemon(home.path(), 500, "{}".into());
+        let st = s.update_now(false).await.unwrap();
+        assert_eq!(st.state, "failed");
+        assert!(st.message.unwrap().contains("500"));
+
+        let home = tempfile::tempdir().unwrap();
+        let draft = json!({ "tag_name": "v999.0.0", "draft": true }).to_string();
+        let s = daemon(home.path(), 200, draft);
+        let st = s.update_now(false).await.unwrap();
+        assert_eq!(st.state, "failed");
+        assert!(st.message.unwrap().contains("draft"));
+    }
+
+    #[tokio::test]
+    async fn update_one_check_at_a_time() {
+        let home = tempfile::tempdir().unwrap();
+        let s = daemon(home.path(), 200, release("v999.0.0"));
+        let busy = s.update.busy.lock().await;
+        let e = s.update_now(false).await.unwrap_err();
+        assert!(e.to_string().contains("already checking"));
+        drop(busy);
+        assert_eq!(s.update_now(false).await.unwrap().state, "available");
     }
 }
