@@ -6385,6 +6385,64 @@ mod tests {
         );
     }
 
+    /// A todo's long first line wraps inside its card instead of running
+    /// past the page.
+    #[gpui::test]
+    fn a_long_todo_summary_wraps_inside_the_page(cx: &mut TestAppContext) {
+        let (h, cx) = open(cx);
+        let mut view: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../fixtures/views/todos.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let long = "a word ".repeat(80);
+        fn set(v: &mut serde_json::Value, long: &str) {
+            match v {
+                serde_json::Value::Object(m) => {
+                    if m.get("type").and_then(|t| t.as_str()) == Some("details") {
+                        m.insert("summary".into(), long.into());
+                    }
+                    m.values_mut().for_each(|c| set(c, long));
+                }
+                serde_json::Value::Array(a) => a.iter_mut().for_each(|c| set(c, long)),
+                _ => {}
+            }
+        }
+        set(&mut view, &long);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Sessions(vec![session("s")]), cx);
+            root.current = Some("s".into());
+            root.apply(Update::Global("g".into()), cx);
+            root.apply(
+                Update::Event("g".into(), event(1, "ui.view.updated", view)),
+                cx,
+            );
+            root.open_tasks(cx);
+        });
+        paint(cx);
+        let page = cx.debug_bounds("tasks-page").expect("the page");
+        let i = h.root.read_with(cx, |root, _| {
+            pdh_client::view_model::actions(&root.global.transcript.views)
+                .into_iter()
+                .position(|a| a.label.starts_with("a word"))
+                .expect("the details' summary")
+        });
+        let summary = cx
+            .debug_bounds(format!("action-{i}").leak())
+            .expect("the summary is drawn");
+        assert!(
+            summary.right() <= page.right(),
+            "summary {summary:?} runs past the page {page:?}"
+        );
+        assert!(
+            summary.size.height > px(30.),
+            "it wraps onto several lines: {summary:?}"
+        );
+    }
+
     /// ADR 0032: the Suggested section (the golden tree) on the Tasks page:
     /// Start sends `start` for its todo, and the daemon's answer opens the
     /// new session.

@@ -355,10 +355,15 @@ fn node(
             } else {
                 Style::new().bold()
             };
-            out.push(Line::from(Span::styled(
-                format!("{pad}{} {summary}", if shown { "▾" } else { "▸" }),
-                style,
-            )));
+            // Wrapped under its text, the arrow only on the first line.
+            let arrow = if shown { "▾" } else { "▸" };
+            for (k, l) in wrap(summary, inner.saturating_sub(2).max(1))
+                .into_iter()
+                .enumerate()
+            {
+                let lead = if k == 0 { arrow } else { " " };
+                out.push(Line::from(Span::styled(format!("{pad}{lead} {l}"), style)));
+            }
             for c in children {
                 if shown {
                     node(out, c, indent + 2, opts, action, disabled);
@@ -1148,6 +1153,19 @@ mod tests {
             ..Default::default()
         };
         plain(&tree(&n, &opts, &mut 0))
+    }
+
+    #[test]
+    fn a_long_details_summary_wraps_under_its_text() {
+        let text = draw(
+            json!({"type": "details", "summary": "word ".repeat(30), "children": []}),
+            None,
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.len() > 1, "{text}");
+        assert!(lines[0].starts_with("▸ word"), "{text}");
+        assert!(lines[1].starts_with("  word"), "{text}");
+        assert!(lines.iter().all(|l| l.chars().count() <= 60), "{text}");
     }
 
     #[test]

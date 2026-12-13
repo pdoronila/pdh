@@ -1101,17 +1101,18 @@ fn render_kind(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement
                 .debug_selector(move || format!("action-{i}"))
                 .flex()
                 .gap_1()
-                .items_center()
+                .items_start()
                 .cursor_pointer()
                 .text_color(theme::fg())
                 .when(d.rows, |h| h.text_sm().py_1())
                 .hover(|s| s.text_color(theme::accent()))
-                .child(
-                    div()
-                        .text_color(theme::dim())
-                        .child(if shown { "▾" } else { "▸" }),
-                )
-                .child(summary.clone());
+                .child(div().flex_none().text_color(theme::dim()).child(if shown {
+                    "▾"
+                } else {
+                    "▸"
+                }))
+                // Wraps inside the row instead of running past it.
+                .child(div().flex_1().min_w_0().child(summary.clone()));
             let mut el = div().flex().flex_col().gap_2().child(wire(head, i, d, cx));
             for c in children {
                 if shown {
