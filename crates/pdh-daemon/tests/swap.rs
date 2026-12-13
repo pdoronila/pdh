@@ -130,6 +130,15 @@ async fn model_swap_via_profile_change_keeps_the_session() {
     assert_eq!(sent.path, "/v1/messages");
     assert_eq!(sent.header("x-api-key"), Some("pdh-test-key"));
     assert_eq!(sent.header("anthropic-version"), Some("2023-06-01"));
+    // Bodies go out sized, not chunked: gateways cap chunked bodies lower.
+    for request in openai.requests().iter().chain([sent]) {
+        assert!(
+            request.header("content-length").is_some(),
+            "{:?}",
+            request.headers
+        );
+        assert_eq!(request.header("transfer-encoding"), None);
+    }
     // System blocks, the last with cache_control (e0c9a2a).
     assert!(
         sent.body["system"][0]["text"]

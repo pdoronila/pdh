@@ -222,6 +222,27 @@ pub mod http {
             .map(|(_, v)| v.as_str())
     }
 
+    /// Request header fields, lowercased. A request with a body declares its
+    /// length: without `content-length` the host sends the body chunked, and
+    /// some gateways in front of model APIs cap chunked bodies far below
+    /// sized ones (HTTP 413 once a conversation grows). A caller's own
+    /// `content-length` is kept.
+    fn header_entries(
+        headers: &[(String, String)],
+        body_len: Option<usize>,
+    ) -> Vec<(String, Vec<u8>)> {
+        let mut entries: Vec<(String, Vec<u8>)> = headers
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone().into_bytes()))
+            .collect();
+        if let Some(len) = body_len
+            && !entries.iter().any(|(k, _)| k == "content-length")
+        {
+            entries.push(("content-length".to_owned(), len.to_string().into_bytes()));
+        }
+        entries
+    }
+
     async fn request(
         method: Method,
         url: &str,
@@ -241,10 +262,7 @@ pub mod http {
             let _ = options.set_between_bytes_timeout(nanos(t.between_bytes));
             options
         });
-        let entries: Vec<(String, Vec<u8>)> = headers
-            .iter()
-            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone().into_bytes()))
-            .collect();
+        let entries = header_entries(headers, body.as_ref().map(Vec::len));
         let fields = Fields::from_list(&entries).map_err(|e| format!("bad header: {e:?}"))?;
         let (trailers_tx, trailers_rx) =
             wit_future::new::<Result<Option<Fields>, ErrorCode>>(|| Ok(None));
