@@ -83,9 +83,21 @@ bumps one target by hand (with its lock file).
    refuses `web.*`, Settings has no web section and `pdh --version` ends with `(no-web)`. The release
    workflow's file globs (`dist/*.tar.gz`, `*.dmg`, `*.sha256`) and its notes already cover it.
 6. Only with `APPLE_SIGNING_IDENTITY` set, before each tarball is packed (so after `lipo`): signs
-   every Mach-O file in the staged directory, wraps that directory in `pdh-<version>-macos-<arch>.dmg`,
-   signs, notarizes and staples the `.dmg` and writes its `.sha256` (see "Signing and
-   notarization"). Without it nothing here runs and the build is unsigned, as before.
+   every Mach-O file in the staged directory; builds the `PDH.app` from the staged tree and signs
+   it inside out (every Mach-O but the main executable, then the bundle itself with `--options
+   runtime`); notarizes and staples the app; builds the `.dmg` that holds the `.app` and an
+   `/Applications` symlink, and signs, notarizes, staples and writes the `.sha256` of that
+   `.dmg` (see "Signing and notarization"). Without it nothing here runs and the build is
+   unsigned, as before.
+
+A signed release also ships `PDH.app`, built by `scripts/macos/make-app.sh` (Info.plist with
+`CFBundleIdentifier` `dev.pdh.PDH` and the release version, `PDH.icns`, `pdh-gui`, `pdh` and
+`pdh-tui` in `Contents/MacOS`, the data directories `profiles/`, `plugins-dist/`, `agents/`,
+`pipelines/`, `catalog/` and `skills/` in `Contents/Resources`): signed by `scripts/sign.sh` inside
+out, notarized and stapled by `scripts/notarize.sh` like the `.dmg`. A daemon that runs from a
+`.app` finds its data in `Contents/Resources` (`profile::bundle_resources`, `crates/pdh-daemon/src/profile.rs`):
+after `$PDH_HOME`, before the working directory — the lookup that makes an app Finder can open
+start with its data in place.
 
 The version comes from `[workspace.package] version` in the root `Cargo.toml`. An argument only
 renames the artifacts; if it differs from `Cargo.toml` the script warns, because the binaries keep
@@ -112,15 +124,17 @@ writable and then makes it executable without `MAP_JIT`; under the hardened runt
 WASM plugin runs. Nothing else links wasmtime and nothing loads third-party dylibs, so the others
 need no entitlements.
 
-Each architecture's staged directory then goes into a `.dmg` (the volume holds the one
-`pdh-<version>-macos-<arch>/` folder), which is signed, sent to Apple's notary service and
-stapled. The service checks every binary inside, so the tarball packed next from the same files
-holds notarized binaries too; only the `.dmg` can carry the stapled ticket, though: for a tarball,
-Gatekeeper looks the ticket up online on first run.
+A `.app` is signed inside out: every Mach-O in it but the main executable, one by one, then the bundle itself, which signs the main executable (CFBundleExecutable) with the bundle's Info.plist and the hardened runtime. Each architecture's staged directory then goes into a `.dmg` that holds the `PDH.app` (with an
+`/Applications` symlink beside it), which is signed, sent to Apple's notary service and
+stapled along with the app itself — two submissions per variant, one for the app and one for the
+`.dmg`. The service checks every binary inside, so the tarball packed next from the same files
+holds notarized binaries too; only a `.dmg` or a `.app` can carry the stapled ticket, though:
+for a tarball, Gatekeeper looks the ticket up online on first run.
 
 | Script | Recipe | What it does |
 | --- | --- | --- |
-| `scripts/sign.sh [paths]` | `just sign [paths]` | signs every Mach-O file in the paths (default: every `dist/pdh-*-macos-*/`), or a `.dmg`; identity `-` signs ad-hoc for testing; no `APPLE_SIGNING_IDENTITY`: does nothing |
+| `scripts/sign.sh [paths]` | `just sign [paths]` | signs every Mach-O file in the paths (default: every `dist/pdh-*-macos-*/`), a `.dmg`, or a `.app` (signed inside out: every Mach-O but the main executable, one by one, then the bundle itself); identity `-` signs ad-hoc for testing; no `APPLE_SIGNING_IDENTITY`: does nothing |
+| `scripts/macos/make-app.sh <staged> <out>.app <version>` | (`scripts/release.sh`) | builds `PDH.app` from a staged release directory: Info.plist, icon, the three binaries in `Contents/MacOS`, the data directories in `Contents/Resources` |
 | `scripts/notarize.sh <path>` | `just notarize <path>` | `xcrun notarytool submit --wait` (a directory or a binary is zipped first); prints `notarytool log` and fails on anything but Accepted; staples and validates a `.dmg`/`.pkg`/`.app` |
 | `scripts/macos-sign-test.sh` | (nextest: `macos_sign_script`) | tests both offline: ad-hoc signing of real binaries, notarytool through a fake `xcrun` |
 
@@ -189,6 +203,8 @@ codesign -d --entitlements - dist/pdh-0.2.0-macos-universal/bin/pdh     # allow-
 spctl -a -vv -t execute dist/pdh-0.2.0-macos-universal/bin/pdh           # source=Notarized Developer ID
 spctl -a -vv -t open --context context:primary-signature dist/pdh-0.2.0-macos-universal.dmg
 xcrun stapler validate dist/pdh-0.2.0-macos-universal.dmg               # The validate action worked!
+codesign --verify --deep --strict /Applications/PDH.app                   # or dist/app-pdh-<ver>/PDH.app
+spctl -a -vv -t open /Applications/PDH.app                              # source=Notarized Developer ID
 ```
 
 ## Verifying a release
@@ -238,15 +254,6 @@ for it, as a draft; the tag must match `Cargo.toml`. Tags the workflow pushes do
 
 What is still missing:
 
-- a `.app` bundle for the GUI: there is no `Info.plist`, icon or `package.metadata.bundle` yet, so
-  `bin/pdh-gui` is a plain executable (signed, but not an app). The bundle itself is easy; what
-  blocks it is that the daemon finds its data (`profiles/`, `plugins-dist/`, `agents/`, …) relative
-  to its working directory. A daemon started where there is no `profiles/` (an app opened from Finder
-  starts in `/`) moves to the nearest folder above its executable that has one, else `$PDH_HOME`
-  (`profile::data_root`); `Contents/MacOS` has neither. It needs a lookup in
-  `PDH.app/Contents/Resources` (or a first-run install into `$PDH_HOME`) first;
-  then `PDH.app` (with `pdh` next to `pdh-gui` in `Contents/MacOS`, hardened runtime, the same
-  entitlements on `pdh`) goes into the `.dmg` and is stapled with it;
 - Linux and Windows: `scripts/release.sh` has `release_linux`/`release_windows` stubs that exit 1.
   Linux would reuse the same steps with the GNU targets and `sha256sum`, once the data layout and
   the GUI question (pdh-vt falls back to vt100, gpui is macOS-only) are settled;
