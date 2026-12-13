@@ -154,7 +154,8 @@ renders; keys client state and preview steps), `tone`, `tooltip`,
 before running the action) and `fallback` (a node drawn by clients that
 don't know this node's type). Form fields are typed: `{name, label, value,
 kind: text|multiline|number|toggle|select|secret|path, options: [{value,
-label}], placeholder, help, required, error, id}`; the submit's args are
+label}], placeholder, help, required, error, id}`, a number also `step`,
+`min` and `max` (for − and +; check what is typed yourself); the submit's args are
 typed (numbers, booleans); `submit_on: "change"` makes toggles and selects
 submit as they change (settings rows). Buttons, toolbar items and entries
 take `open: {kind, ...}` with or without a `command`: `file {path, line}`,

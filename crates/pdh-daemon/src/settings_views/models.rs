@@ -66,7 +66,7 @@ fn ids(page: &Value) -> Vec<String> {
 pub(super) fn models(page: &Value, listing: &Listing) -> Value {
     let ticked = ids(page);
     let mut out = vec![text(if ticked.is_empty() {
-        "The model pickers show every model. Tick some below to show only those."
+        "The model pickers show every model. Switch some on below to show only those."
     } else {
         "The model pickers show these. A model whose provider a profile lacks brings that provider into new sessions when its key is saved."
     })];
@@ -83,7 +83,7 @@ pub(super) fn models(page: &Value, listing: &Listing) -> Value {
         let limits: Vec<Value> = ticked
             .iter()
             .map(|id| {
-                json!({ "name": id, "id": format!("limit-{id}"), "kind": "number",
+                json!({ "name": id, "id": format!("limit-{id}"), "kind": "number", "min": 1000, "step": 10_000,
                         "value": page["context_limits"][id.as_str()].as_u64().map(|n| n.to_string()).unwrap_or_default(),
                         "placeholder": format!("{default} (default)") })
             })
@@ -290,19 +290,19 @@ pub(super) fn codemax(page: &Value, stats: &Value) -> Value {
     let mut rules = Vec::new();
     for ((key, label), n) in FRICTION_COUNTS.iter().zip(COUNT_LABELS).zip(counts) {
         rules.push(
-            json!({ "name": key, "label": label, "kind": "number", "placeholder": n.to_string(),
+            json!({ "name": key, "label": label, "kind": "number", "min": 0, "placeholder": n.to_string(),
                            "value": friction[*key].as_u64().map(|n| n.to_string()).unwrap_or_default() }),
         );
     }
     let percent = |share: f64| format!("{:.0}", share * 100.0);
-    rules.push(json!({ "name": "budget", "label": "Share of the turn's steps, in percent", "kind": "number",
+    rules.push(json!({ "name": "budget", "label": "Share of the turn's steps, in percent", "kind": "number", "min": 0, "max": 100, "step": 5,
                        "placeholder": percent(budget), "value": friction["budget"].as_f64().map(percent).unwrap_or_default() }));
     for (key, label) in FRICTION_SWITCHES.iter().zip(SWITCH_LABELS) {
         rules.push(json!({ "name": key, "label": label, "kind": "toggle", "value": on(&json!(friction[*key] != false)) }));
     }
 
     let limit = |key: &str, label: &str| {
-        json!({ "name": key, "label": label, "kind": "number",
+        json!({ "name": key, "label": label, "kind": "number", "min": 0, "max": 20,
                 "value": cm[key].as_u64().unwrap_or(2).to_string() })
     };
     json!({ "type": "panel", "children": [
@@ -351,7 +351,7 @@ fn handbacks(stats: &Value) -> Value {
                 "columns": ["Implement model", "Turns", "Handed back", "Planner finished", "Signals", "Reviews"] })
     };
     json!({ "type": "panel", "title": "Handbacks per implement model", "children": [
-        body, text("`pdh codemax stats --since <date>` filters by day.") ] })
+        body, text("pdh codemax stats --since <date> filters by day.") ] })
 }
 
 pub(super) fn set_codemax(args: &Map<String, Value>, page: &Value) -> Vec<Change> {

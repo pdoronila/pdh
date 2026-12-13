@@ -840,6 +840,14 @@ pub struct Field {
     /// host's) may have one; elsewhere it can't be filled in.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub credential: String,
+    /// For `number`: what − and + (←/→ in the TUI) add, 1 when unset, and
+    /// where they stop. What is typed is the plugin's to check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
 }
 
 /// What kind of input a [`Field`] is. Unknown kinds are `text`.
@@ -913,6 +921,9 @@ impl Field {
             error: cell(&v["error"]),
             id: cell(&v["id"]),
             credential: cell(&v["credential"]),
+            step: v["step"].as_f64(),
+            min: v["min"].as_f64(),
+            max: v["max"].as_f64(),
         }
     }
 
@@ -931,6 +942,34 @@ impl Field {
             }
             _ => Value::String(raw.to_owned()),
         }
+    }
+
+    /// A number field's text one step up or down from `raw`. An empty one
+    /// goes from the number its placeholder shows (the default), if any.
+    pub fn stepped(&self, raw: &str, up: bool) -> String {
+        let number = |s: &str| {
+            let digits: String = s
+                .trim()
+                .chars()
+                .filter(|c| !matches!(c, '_' | ','))
+                .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-'))
+                .collect();
+            digits.parse::<f64>().ok()
+        };
+        let by = self.step.filter(|s| *s > 0.0).unwrap_or(1.0);
+        let from = number(raw).or_else(|| number(&self.placeholder));
+        let next = match from {
+            Some(n) if up => n + by,
+            Some(n) => n - by,
+            // Nothing to count down from.
+            None if !up => return raw.to_owned(),
+            None => by,
+        };
+        let next = next
+            .max(self.min.unwrap_or(f64::MIN))
+            .min(self.max.unwrap_or(f64::MAX));
+        // 0.1 + 0.2 is 0.3 here.
+        ((next * 1e6).round() / 1e6).to_string()
     }
 
     /// A select option's label, or its value.
@@ -1416,6 +1455,24 @@ mod tests {
             open: None,
         }
         .into()
+    }
+
+    #[test]
+    fn a_number_steps_from_its_value_or_its_default() {
+        let f = |v: Value| Field::parse(&v);
+        let days = f(json!({ "name": "d", "kind": "number", "min": 0, "max": 20 }));
+        assert_eq!(days.stepped("14", true), "15");
+        assert_eq!(days.stepped("0", false), "0");
+        assert_eq!(days.stepped("20", true), "20");
+        assert_eq!(days.stepped("", true), "1");
+        assert_eq!(days.stepped("", false), "", "nothing to count down from");
+        let tokens = f(json!({ "name": "t", "step": 10000, "placeholder": "512000 (default)" }));
+        assert_eq!(tokens.stepped("", false), "502000");
+        assert_eq!(tokens.stepped("1_000,000", true), "1010000");
+        assert_eq!(
+            f(json!({ "name": "x", "step": 0.1 })).stepped("0.2", true),
+            "0.3"
+        );
     }
 
     #[test]

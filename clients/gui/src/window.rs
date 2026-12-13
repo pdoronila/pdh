@@ -469,6 +469,10 @@ pub struct Root {
     pub(crate) motions: crate::layout::Motions,
     /// The Settings page (ADR 0024).
     pub(crate) prefs: crate::settings::SettingsState,
+    /// The open drop-down, by its field's key, and one the same click just
+    /// closed (so its button doesn't open it again).
+    pub(crate) open_menu: Option<String>,
+    pub(crate) menu_left: Option<String>,
     /// A `settings.get` is on its way.
     settings_asked: bool,
     /// The Archive page and the archived session being read (ADR 0036).
@@ -671,6 +675,8 @@ impl Root {
             drawer_open: false,
             motions,
             prefs: Default::default(),
+            open_menu: None,
+            menu_left: None,
             settings_asked: false,
             archive: Default::default(),
             tasks: Default::default(),
@@ -7508,6 +7514,119 @@ mod tests {
             Cmd::UiCommand { session, plugin, command, args }
                 if session == "g" && plugin == "pdh.settings.skills" && command == "set" && args["grilling"] == true)),
             "a toggle submits to the global host");
+    }
+
+    /// The Settings page's controls: a drop-down picks and saves, − and +
+    /// change a number, Save shows once something changed, and Enter saves.
+    #[gpui::test]
+    fn settings_have_switches_steppers_and_drop_downs(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Global("g".into()), cx);
+            root.apply(
+                Update::Event(
+                    "g".into(),
+                    event(
+                        1,
+                        "ui.view.updated",
+                        json!({ "plugin": "pdh.settings", "view": "general", "region": "settings", "title": "General",
+                                "tree": { "type": "panel", "children": [
+                                    { "type": "form", "submit": "general", "submit_on": "change", "fields": [
+                                        { "name": "mode", "label": "Mode", "kind": "select", "value": "ask", "options": ["ask", "auto"] },
+                                        { "name": "code", "label": "Code mode", "kind": "toggle", "value": "false" }] },
+                                    { "type": "form", "submit": "limits", "fields": [
+                                        { "name": "days", "label": "Days", "kind": "number", "value": "14", "min": 0 }] }] } }),
+                    ),
+                ),
+                cx,
+            );
+            root.open_settings(cx);
+        });
+        paint(cx);
+        let commands = |h: &mut Harness| -> Vec<(String, serde_json::Value)> {
+            let sent = h.sent().into_iter();
+            sent.filter_map(|c| match c {
+                Cmd::UiCommand { command, args, .. } => Some((command, args)),
+                _ => None,
+            })
+            .collect()
+        };
+        commands(&mut h);
+        assert!(
+            cx.debug_bounds("field-pdh.settings/general/mode=auto")
+                .is_none()
+        );
+        click(cx, "field-pdh.settings/general/mode");
+        paint(cx);
+        click(cx, "field-pdh.settings/general/mode=auto");
+        paint(cx);
+        assert_eq!(
+            commands(&mut h),
+            [(
+                "general".to_owned(),
+                json!({ "mode": "auto", "code": false })
+            )]
+        );
+        assert!(h.root.read_with(cx, |r, _| r.open_menu.is_none()));
+        click(cx, "field-pdh.settings/general/code");
+        assert_eq!(commands(&mut h)[0].1["code"], true);
+        // Its own button closes an open one, and so does a click elsewhere.
+        for close in ["field-pdh.settings/general/mode", "settings-nav-window"] {
+            click(cx, "field-pdh.settings/general/mode");
+            paint(cx);
+            assert!(h.root.read_with(cx, |r, _| r.open_menu.is_some()));
+            click(cx, close);
+            assert!(
+                h.root.read_with(cx, |r, _| r.open_menu.is_none()),
+                "{close}"
+            );
+        }
+        click(cx, "settings-nav-pdh.settings/general");
+        paint(cx);
+
+        assert!(cx.debug_bounds("action-1").is_none(), "nothing to save yet");
+        click(cx, "field-pdh.settings/general/days-up");
+        click(cx, "field-pdh.settings/general/days-up");
+        click(cx, "field-pdh.settings/general/days-down");
+        paint(cx);
+        click(cx, "action-1");
+        assert_eq!(
+            commands(&mut h),
+            [("limits".to_owned(), json!({ "days": 15 }))]
+        );
+        h.root.update(cx, |root, cx| {
+            let days = root.form_inputs.borrow()["pdh.settings/general/days"].clone();
+            days.update(cx, |t, cx| {
+                t.set_text("30", cx);
+                cx.emit(crate::input::InputEvent::Submit);
+            });
+        });
+        assert_eq!(
+            commands(&mut h),
+            [("limits".to_owned(), json!({ "days": 30 }))]
+        );
+    }
+
+    /// A daemon from before this window has no settings plugin: the page
+    /// says so and offers to restart it, instead of a failed command.
+    #[gpui::test]
+    fn an_older_daemon_is_named_on_the_settings_page(cx: &mut TestAppContext) {
+        let (mut h, cx) = open(cx);
+        h.root.update(cx, |root, cx| {
+            root.apply(Update::Global("g".into()), cx);
+            root.apply(
+                Update::GlobalAttached {
+                    session: "g".into(),
+                    result: Ok(()),
+                },
+                cx,
+            );
+            root.open_settings(cx);
+        });
+        paint(cx);
+        assert!(!h.sent().iter().any(|c| matches!(c, Cmd::UiCommand { .. })));
+        click(cx, "settings-restart-daemon");
+        assert!(h.sent().contains(&Cmd::RestartDaemon));
     }
 
     /// ADR 0045 phase 4: opening Settings has its views read again what is

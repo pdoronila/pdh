@@ -59,7 +59,8 @@ pub(super) fn unknown(page: &Value) -> Vec<String> {
 /// A field whose value goes to the keychain as `env`.
 fn key_field(env: &str, stored: bool, required: bool) -> Value {
     json!({ "name": "key", "id": format!("key-{env}"), "kind": "secret", "credential": env,
-            "label": if stored { "A new key, to replace the saved one" } else { "Key" },
+            "label": if stored { "New key" } else { "Key" }, "placeholder": "Paste a key",
+            "help": if stored { "Replaces the saved one." } else { "" },
             "required": required })
 }
 
@@ -134,8 +135,10 @@ fn provider(page: &Value, p: &Value, tests: &Tests) -> Value {
             let field = |name: &str, label: &str, value: String, hint: &str| json!({ "name": name, "id": format!("{key}-{name}"), "label": label, "value": value, "placeholder": hint });
             body.push(json!({ "type": "form", "id": format!("form-{key}"), "submit": key, "submit_label": "Save", "fields": [
                 field("base_url", "Server address", s(&now["base_url"]).to_owned(), address),
-                field("model", "Model id", s(&now["model"]).to_owned(), "Models lists what the server has"),
-                field("context_window", "Context window in tokens", window.map(|n| n.to_string()).unwrap_or_default(), "128000"),
+                field("model", "Model id", s(&now["model"]).to_owned(), ""),
+                json!({ "name": "context_window", "id": format!("{key}-context_window"), "label": "Context window in tokens",
+                        "kind": "number", "min": 0, "step": 1000, "placeholder": "128000",
+                        "value": window.map(|n| n.to_string()).unwrap_or_default() }),
                 key_field(env, stored, false) ] }));
         }
         None => body.push(key_form(env, stored)),
@@ -181,7 +184,7 @@ fn custom(page: &Value, tests: &Tests) -> Value {
         vec![
             json!({ "name": "base_url", "id": id("base_url"), "label": "Base URL", "value": s(&p["base_url"]), "required": true,
                     "placeholder": "https://router.example.com, with or without /v1" }),
-            json!({ "name": "context_window", "id": id("context_window"), "label": "Context window in tokens (optional)",
+            json!({ "name": "context_window", "id": id("context_window"), "label": "Context window in tokens (optional)", "kind": "number", "min": 0, "step": 1000,
                     "value": window.map(|n| n.to_string()).unwrap_or_default() }),
             json!({ "name": "models", "id": id("models"), "label": "Models", "kind": "multiline", "value": lines(p),
                     "help": "One per line: the model id, then the name the pickers show." }),

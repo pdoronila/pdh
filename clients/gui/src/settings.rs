@@ -9,8 +9,9 @@ use pdh_client::settings;
 use serde_json::{Value, json};
 
 use crate::bridge::Cmd;
+use crate::controls;
 use crate::theme;
-use crate::window::{Root, button};
+use crate::window::{Root, button, toned_button};
 
 /// This window's own section, after the shared ones
 /// ([`settings::sections`]).
@@ -41,6 +42,14 @@ impl Root {
 
     /// The views read what isn't in settings.toml again (logins, …).
     fn refresh_settings_views(&mut self) {
+        // An older daemon has no such plugin: the page says so.
+        let has = self.global.transcript.views.keys();
+        if !has
+            .into_iter()
+            .any(|(plugin, _)| plugin == settings::PLUGIN)
+        {
+            return;
+        }
         if let Some(session) = self.global.id.clone() {
             self.send(Cmd::UiCommand {
                 session,
@@ -63,6 +72,7 @@ impl Root {
 
     pub(crate) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.prefs.open = false;
+        self.open_menu = None;
         // Nothing typed into a key field outlives the page.
         self.form_inputs
             .borrow_mut()
@@ -102,12 +112,13 @@ impl Root {
             .position(|(id, _)| Some(id.as_str()) == chosen)
             .unwrap_or(0);
         let nav = div()
-            .w(px(190.))
+            .w(px(210.))
             .flex_none()
             .flex()
             .flex_col()
-            .gap_1()
-            .p_3()
+            .gap_0p5()
+            .px_3()
+            .py_4()
             .border_r_1()
             .border_color(theme::border())
             .children(sections.iter().enumerate().map(|(i, (id, title))| {
@@ -118,6 +129,7 @@ impl Root {
                     .px_2()
                     .py_1()
                     .rounded_md()
+                    .text_sm()
                     .cursor_pointer()
                     .when(i == at, |d| d.bg(theme::raised()).text_color(theme::fg()))
                     .when(i != at, |d| d.text_color(theme::dim()))
@@ -125,6 +137,7 @@ impl Root {
                     .child(name)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.prefs.section = Some(id.clone());
+                        this.open_menu = None;
                         cx.notify();
                     }))
             }));
@@ -137,27 +150,23 @@ impl Root {
                 .debug_selector(|| "settings-plugin-section".into())
                 .flex()
                 .flex_col()
-                .gap_3()
-                .child(heading(&title, ""))
+                .gap_4()
+                .child(controls::page_title(&title))
                 .children(self.view_body_with(plugin, view, true, true, cx))
                 .into_any_element()
         };
-        // Without the daemon's views: why, and what still works.
-        // Not while the first attach is still on its way.
+        // Without the daemon's views: why, and what still works. Not while
+        // the first attach is still on its way.
         let answered = self.global.attached || self.global.error.is_some();
-        let no_views = answered && !sections.iter().any(|(id, _)| id.contains('/'));
+        let ours = |(id, _): &(String, String)| id.starts_with(settings::PLUGIN);
+        let missing = answered && !sections.iter().any(ours);
         let body = div()
+            .w_full()
+            .max_w(px(820.))
             .flex()
             .flex_col()
-            .gap_3()
-            .when(no_views, |d| {
-                let why = self.global.error.clone();
-                d.child(
-                    card("The daemon's settings pages are not here")
-                        .children(why.map(|e| line(&e)))
-                        .child(dim(settings::WAY_BACK)),
-                )
-            })
+            .gap_5()
+            .when(missing, |d| d.child(self.missing_pages(cx)))
             .child(body);
         let sessions: Vec<String> = self
             .ctl
@@ -218,112 +227,102 @@ impl Root {
                         .flex_1()
                         .min_w_0()
                         .overflow_y_scroll()
-                        .p_4()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
+                        .px_8()
+                        .py_6()
                         .child(body),
                 ),
             )
             .into_any_element()
     }
 
-    /// What only this window keeps (gui.json).
-    fn window_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let notify = self.ui.notify;
-        let restart = self.ui.auto_restart;
-        let window = card("Notifications and updates")
+    /// Said in place of the sections a running daemon doesn't have.
+    fn missing_pages(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let (title, text) = match &self.global.error {
+            Some(e) => ("The daemon's settings pages didn't load", e.clone()),
+            None => (
+                "This daemon is older than this window",
+                "It has no pages for most settings. Restarting it brings them in: running turns stop, and sessions resume.".to_owned(),
+            ),
+        };
+        div()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::yellow())
+            .flex()
+            .items_center()
+            .gap_4()
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .items_center()
-                    .gap_2()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_sm().child(title))
                     .child(
-                        toggle("notify", notify).on_click(cx.listener(|this, _, _, cx| {
-                            this.ui.notify = !this.ui.notify;
-                            this.save_ui();
-                            cx.notify();
-                        })),
-                    )
-                    .child(line("Notify me when an agent finishes or waits for me")),
+                        div()
+                            .text_xs()
+                            .text_color(theme::dim())
+                            .child(format!("{text} {}", settings::WAY_BACK)),
+                    ),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(toggle("auto-restart", restart).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.ui.auto_restart = !this.ui.auto_restart;
-                            this.auto_restart = this.ui.auto_restart;
-                            this.save_ui();
-                            cx.notify();
-                        },
-                    )))
-                    .child(line("Restart into a new build by itself when idle")),
-            );
+                toned_button("settings-restart-daemon", "Restart the daemon", "")
+                    .debug_selector(|| "settings-restart-daemon".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.send(Cmd::RestartDaemon);
+                        cx.notify();
+                    })),
+            )
+    }
+
+    /// What only this window keeps (gui.json).
+    fn window_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let notify = controls::switch("toggle-notify", self.ui.notify, true).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.ui.notify = !this.ui.notify;
+                this.save_ui();
+                cx.notify();
+            },
+        ));
+        let restart = controls::switch("toggle-auto-restart", self.ui.auto_restart, true).on_click(
+            cx.listener(|this, _, _, cx| {
+                this.ui.auto_restart = !this.ui.auto_restart;
+                this.auto_restart = this.ui.auto_restart;
+                this.save_ui();
+                cx.notify();
+            }),
+        );
+        let row = |label, help, el: gpui::Stateful<gpui::Div>| {
+            controls::row(label, help, "", Some(el.into_any_element()), None)
+        };
         div()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(heading(
-                "This window",
-                "Kept in gui.json, for this Mac only.",
-            ))
-            .child(window)
+            .gap_4()
+            .child(controls::page_title("This window"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(row(
+                        "Notifications",
+                        "When an agent finishes or waits for you.",
+                        notify,
+                    ))
+                    .child(row(
+                        "Restart into new builds",
+                        "By itself, once nothing is running or being typed.",
+                        restart,
+                    )),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::dim())
+                    .child("Kept in gui.json, for this Mac only."),
+            )
             .into_any_element()
     }
-}
-
-fn heading(title: &str, about: &str) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(div().text_color(theme::fg()).child(title.to_owned()))
-        .child(dim(about))
-}
-
-fn card(title: &str) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .p_3()
-        .rounded_md()
-        .border_1()
-        .border_color(theme::border())
-        .bg(theme::surface())
-        .child(div().text_color(theme::fg()).child(title.to_owned()))
-}
-
-fn line(text: &str) -> gpui::Div {
-    div().text_sm().child(text.to_owned())
-}
-
-fn dim(text: &str) -> gpui::Div {
-    div()
-        .text_xs()
-        .text_color(theme::dim())
-        .child(text.to_owned())
-}
-
-/// On / Off.
-fn toggle(id: &str, on: bool) -> gpui::Stateful<gpui::Div> {
-    let key = id.to_owned();
-    div()
-        .id(SharedString::from(format!("toggle-{id}")))
-        .debug_selector(move || format!("toggle-{key}"))
-        .flex_none()
-        .w(px(44.))
-        .px_1()
-        .rounded_md()
-        .text_xs()
-        .text_center()
-        .border_1()
-        .border_color(theme::border())
-        .when(on, |d| d.bg(theme::accent()).text_color(theme::bg()))
-        .when(!on, |d| d.text_color(theme::dim()))
-        .cursor_pointer()
-        .child(if on { "On" } else { "Off" })
 }

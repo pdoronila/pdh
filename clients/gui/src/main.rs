@@ -26,6 +26,8 @@ mod chat;
 #[cfg(target_os = "macos")]
 mod commands;
 #[cfg(target_os = "macos")]
+mod controls;
+#[cfg(target_os = "macos")]
 mod dialog;
 #[cfg(target_os = "macos")]
 mod edit;

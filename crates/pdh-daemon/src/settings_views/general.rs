@@ -4,17 +4,21 @@ use serde_json::{Map, Value, json};
 
 use super::sections::{Change, changed, text, whole};
 
-/// The limits that are numbers: (key, label, help).
-const LIMITS: [(&str, &str, &str); 2] = [
+/// The limits that are numbers: (key, label, help, least, step).
+const LIMITS: [(&str, &str, &str, u64, u64); 2] = [
     (
         "agent_step_limit",
         "Steps per turn before asking to continue",
         "New sessions, and a session you refresh. Empty: the profile's or agent's own limit.",
+        1,
+        10,
     ),
     (
         "archive_after_days",
         "Days without activity before a session archives itself",
         "Never one that is working or waiting; 0 never. Archived sessions stay on disk and can be restored.",
+        0,
+        1,
     ),
 ];
 
@@ -67,8 +71,8 @@ pub(super) fn general(page: &Value) -> Value {
     }
     let limits: Vec<Value> = LIMITS
         .iter()
-        .map(|(key, label, help)| {
-            json!({ "name": key, "label": label, "kind": "number", "help": help,
+        .map(|(key, label, help, min, step)| {
+            json!({ "name": key, "label": label, "kind": "number", "help": help, "min": min, "step": step,
                     "value": number(&g[*key]) })
         })
         .collect();
@@ -124,12 +128,12 @@ pub(super) fn budgets(page: &Value) -> Value {
     for (key, label, help) in BUDGETS {
         fields.push(
             json!({ "name": format!("{key}.dollars"), "label": format!("{label}, in dollars"),
-                    "kind": "number", "value": number(&b[key]["dollars"]), "placeholder": "no limit",
+                    "kind": "number", "min": 0, "step": 5, "value": number(&b[key]["dollars"]), "placeholder": "no limit",
                     "help": help }),
         );
         fields.push(
             json!({ "name": format!("{key}.tokens"), "label": format!("{label}, in tokens"),
-                    "kind": "number", "value": number(&b[key]["tokens"]), "placeholder": "no limit" }),
+                    "kind": "number", "min": 0, "step": 100_000, "value": number(&b[key]["tokens"]), "placeholder": "no limit" }),
         );
     }
     json!({ "type": "panel", "children": [

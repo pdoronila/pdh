@@ -1846,9 +1846,10 @@ impl App {
             KeyCode::Left | KeyCode::Right | KeyCode::Char('h') | KeyCode::Char('l') => {
                 let back = matches!(key.code, KeyCode::Left | KeyCode::Char('h'));
                 if let Some(a) = form
-                    && a.fields
-                        .get(self.panel_field)
-                        .is_some_and(|f| matches!(f.kind, FieldKind::Toggle | FieldKind::Select))
+                    && a.fields.get(self.panel_field).is_some_and(|f| {
+                        use FieldKind::{Number, Select, Toggle};
+                        matches!(f.kind, Toggle | Select | Number)
+                    })
                 {
                     return self.change_field(a, back);
                 }
@@ -1897,6 +1898,7 @@ impl App {
         self.status = match f.kind {
             FieldKind::Toggle => format!("{label}: Space switches it"),
             FieldKind::Select => format!("{label}: ←/→ or Space pick"),
+            FieldKind::Number => format!("{label}: ←/→ change it, Enter types into it"),
             _ => format!("{label}: Enter types into it"),
         };
     }
@@ -1951,6 +1953,7 @@ impl App {
         }
         let value = self.field_value(&a, &f);
         let next = match f.kind {
+            FieldKind::Number => f.stepped(&value, !back),
             FieldKind::Toggle => {
                 if f.typed(&value) == serde_json::Value::Bool(true) {
                     "false".to_owned()

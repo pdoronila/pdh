@@ -206,8 +206,8 @@ pub(crate) fn tree(page: &Value) -> Value {
     let (own, other): (Vec<Value>, Vec<Value>) =
         rows.into_iter().partition(|r| r["builtin"] == true);
     let mut children = vec![
-        json!({ "type": "text", "text": "Which skills the prompt lists by name and description. PDH's own are always listed; tick others to list them too. An agent can still load any skill by name." }),
-        json!({ "type": "text", "id": "skills-total", "tone": "context", "text": format!(
+        json!({ "type": "text", "text": "Which skills the prompt lists by name and description. PDH's own are always listed; switch others on to list them too. An agent can still load any skill by name." }),
+        json!({ "type": "text", "id": "skills-total", "tone": "quiet", "text": format!(
             "about {} tokens per request now · {} with every skill listed",
             page["listed_tokens"].as_u64().unwrap_or(0),
             page["all_tokens"].as_u64().unwrap_or(0)) }),

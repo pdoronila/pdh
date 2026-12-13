@@ -1617,6 +1617,10 @@ fn a_form_is_filled_in_with_the_keys() {
     let s = screen(&app, 100, 24);
     assert!(s.contains("Dollars: 5") && !s.contains("line 1 "), "{s}");
 
+    // → is the GUI's +.
+    app.on_key(key(KeyCode::Right));
+    assert!(screen(&app, 100, 24).contains("Dollars: 6"));
+    app.on_key(key(KeyCode::Left));
     app.on_key(key(KeyCode::Enter));
     app.on_key(key(KeyCode::Backspace));
     for c in "7.5jq".chars() {

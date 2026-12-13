@@ -11,6 +11,8 @@ use pdh_client::pdh_protocol::view::{
 };
 use pdh_client::view_model::{self, Action, Block};
 
+use crate::controls;
+use crate::input::InputEvent;
 use crate::markdown;
 use crate::theme;
 use crate::window::{Root, button, toned_button};
@@ -93,9 +95,18 @@ impl Root {
             values: &self.form_values,
             drawn: &self.form_drawn,
             own: self.global.has_view(plugin, view),
+            rows: page && self.in_settings(plugin, view),
+            menu: self.open_menu.clone(),
             local: &self.view_local,
         };
         Some(render_node(tree, &mut draw, cx))
+    }
+
+    /// Whether the view is a section of the Settings page.
+    fn in_settings(&self, plugin: &str, view: &str) -> bool {
+        let key = (plugin.to_owned(), view.to_owned());
+        let meta = self.global.transcript.view_meta.get(&key);
+        self.prefs.open && meta.is_some_and(|m| m.region == Region::Settings)
     }
 
     /// A capture's tree (ADR 0042, previews layer 3), drawn as a view on
@@ -127,6 +138,8 @@ impl Root {
             values: &self.form_values,
             drawn: &self.form_drawn,
             own: false,
+            rows: false,
+            menu: None,
             local: &self.view_local,
         };
         render_node(tree, &mut draw, cx)
@@ -263,6 +276,8 @@ impl Root {
             values: &self.form_values,
             drawn: &self.form_drawn,
             own: false,
+            rows: false,
+            menu: None,
             local: &self.view_local,
         };
         let key = view_scroll_key(
@@ -748,6 +763,11 @@ pub struct Draw<'a> {
     pub drawn: &'a std::cell::RefCell<std::collections::HashMap<String, String>>,
     /// The view is the global host's: its key fields can be filled in.
     pub own: bool,
+    /// A section of the Settings page: a row per setting, groups under a
+    /// name instead of boxes, and Save only once something is typed.
+    pub rows: bool,
+    /// The open drop-down, by its field's key (`Root::open_menu`).
+    pub menu: Option<String>,
     /// Open `details`, chosen tabs, sorts (`Root::view_local`).
     pub local: &'a view_model::Local,
 }
@@ -785,11 +805,14 @@ pub fn render_blocks(
                 .into_any_element(),
             Block::Buttons(row) => {
                 let mut el = div().flex().flex_wrap().gap_2().items_center();
+                if d.rows {
+                    el = el.py_2();
+                }
                 let mut spaced = false;
                 for n in row {
                     let n = n.drawable();
                     let tone = n.attrs.tone.as_str();
-                    if tone == "quiet" && !spaced {
+                    if tone == "quiet" && !spaced && !d.rows {
                         el = el.child(div().flex_1());
                         spaced = true;
                     }
@@ -924,6 +947,21 @@ fn render_kind(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement
                             .child(with_icon(&n.attrs.icon, title)),
                     );
                 }
+            } else if d.rows && depth > 0 {
+                // A group of settings: its name over its rows, no box.
+                el = el
+                    .when(depth > 1, |e| e.pt_2())
+                    .when(!title.is_empty() && depth == 1, |e| {
+                        e.child(controls::group(title))
+                    })
+                    .when(!title.is_empty() && depth > 1, |e| {
+                        e.child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(title.clone()),
+                        )
+                    });
             } else if depth == 0 {
                 // The page itself: no box, no title (the page names it).
                 el = el.gap_5();
@@ -958,6 +996,17 @@ fn render_kind(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement
             d.depth = depth;
             el.children(kids).into_any_element()
         }
+        // On the Settings page text explains a setting, or is a state.
+        NodeKind::Text { text } if d.rows => div()
+            .py_1()
+            .text_sm()
+            .text_color(if tone.is_empty() {
+                theme::dim()
+            } else {
+                theme::tone(tone)
+            })
+            .child(text.clone())
+            .into_any_element(),
         NodeKind::Text { text } => div().child(text.clone()).into_any_element(),
         NodeKind::Markdown { text } => {
             markdown::render(text, &format!("view-md-{}", d.index)).into_any_element()
@@ -1055,6 +1104,7 @@ fn render_kind(n: &Node, d: &mut Draw<'_>, cx: &mut Context<Root>) -> AnyElement
                 .items_center()
                 .cursor_pointer()
                 .text_color(theme::fg())
+                .when(d.rows, |h| h.text_sm().py_1())
                 .hover(|s| s.text_color(theme::accent()))
                 .child(
                     div()
@@ -1959,7 +2009,8 @@ fn render_form(
                     }
                     None => {
                         let input = cx.new(|cx| {
-                            let hint = if f.placeholder.is_empty() {
+                            // A row has its label beside it.
+                            let hint = if f.placeholder.is_empty() && !d.rows {
                                 &f.label
                             } else {
                                 &f.placeholder
@@ -1974,6 +2025,17 @@ fn render_form(
                             t.set_text(&f.value, cx);
                             t
                         });
+                        // Enter saves its form, or starts a line.
+                        let (field, lines) = (key.clone(), f.kind == FieldKind::Multiline);
+                        cx.subscribe(&input, move |root, input, e: &InputEvent, cx| match e {
+                            InputEvent::Submit if lines => {
+                                input.update(cx, |t, cx| t.insert_newline(cx));
+                            }
+                            InputEvent::Submit => root.enter_in_form(&field, cx),
+                            InputEvent::Changed => cx.notify(),
+                            _ => {}
+                        })
+                        .detach();
                         d.inputs.borrow_mut().insert(key, input.clone());
                         input
                     }
@@ -1983,7 +2045,10 @@ fn render_form(
         inputs.push((f.clone(), entity));
     }
     let live = submit_on == SubmitOn::Change;
-    let mut col = div().flex().flex_col().gap_2();
+    let mut col = div().flex().flex_col();
+    if !d.rows {
+        col = col.gap_2();
+    }
     if disabled {
         col = col.opacity(0.45);
     }
@@ -2001,25 +2066,7 @@ fn render_form(
         let control: AnyElement = match (f.kind, entity) {
             (FieldKind::Toggle, _) => {
                 let on = f.typed(&value) == serde_json::Value::Bool(true);
-                let mut chip = div()
-                    .id(SharedString::from(format!("field-{i}-{n}")))
-                    .debug_selector({
-                        let k = key.clone();
-                        move || format!("field-{k}")
-                    })
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .size(px(14.))
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(if on { theme::accent() } else { theme::border() })
-                            .bg(if on { theme::accent() } else { theme::bg() }),
-                    )
-                    .child(div().text_xs().child(if on { "on" } else { "off" }));
+                let mut chip = controls::switch(&format!("field-{key}"), on, !disabled);
                 if !disabled {
                     let (k, all, a) = (key.clone(), inputs.clone(), action.clone());
                     chip = chip.on_click(cx.listener(move |this, _, _, cx| {
@@ -2035,6 +2082,17 @@ fn render_form(
                 }
                 chip.into_any_element()
             }
+            (FieldKind::Select, _) if d.rows => render_dropdown(
+                f,
+                &key,
+                &value,
+                disabled,
+                &inputs,
+                action.as_ref(),
+                live,
+                d,
+                cx,
+            ),
             (FieldKind::Select, _) => {
                 let mut row = div().flex().flex_wrap().gap_1();
                 for (m, o) in f.options.iter().enumerate() {
@@ -2079,25 +2137,48 @@ fn render_form(
                 .text_color(theme::dim())
                 .child(view_model::NOT_OWN)
                 .into_any_element(),
-            (_, Some(entity)) => div()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .border_1()
-                .border_color(if f.error.is_empty() {
-                    theme::border()
-                } else {
-                    theme::red()
+            (FieldKind::Number, Some(entity)) => {
+                let step = |up: bool| {
+                    let id = format!("field-{key}-{}", if up { "up" } else { "down" });
+                    let b = controls::step_button(&id, up, !disabled);
+                    if disabled {
+                        return b;
+                    }
+                    let (f, entity) = (f.clone(), entity.clone());
+                    b.on_click(move |_, _, cx| {
+                        let next = f.stepped(entity.read(cx).text(), up);
+                        entity.update(cx, |t, cx| t.set_text(&next, cx));
+                    })
+                };
+                div()
+                    .flex()
+                    .child(controls::stepper(
+                        step(false),
+                        entity.clone(),
+                        step(true),
+                        !f.error.is_empty(),
+                    ))
+                    .into_any_element()
+            }
+            (_, Some(entity)) => controls::field_box(!f.error.is_empty())
+                .when(d.rows && f.kind != FieldKind::Multiline, |e| {
+                    e.w(px(controls::CONTROL)).flex_none().text_sm()
                 })
-                .bg(theme::bg())
-                .when(
-                    f.kind == FieldKind::Path || f.kind == FieldKind::Number,
-                    |e| e.font_family("Menlo"),
-                )
+                .when(f.kind == FieldKind::Path, |e| e.font_family("Menlo"))
                 .child(entity.clone())
                 .into_any_element(),
             (_, None) => div().into_any_element(),
         };
+        if d.rows {
+            let wide = f.kind == FieldKind::Multiline;
+            let (control, below) = if wide {
+                (None, Some(control))
+            } else {
+                (Some(control), None)
+            };
+            col = col.child(controls::row(&label, &f.help, &f.error, control, below));
+            continue;
+        }
         // A switch reads as one line: its state, its name, what it does.
         if f.kind == FieldKind::Toggle {
             col = col.child(
@@ -2148,7 +2229,12 @@ fn render_form(
                 }),
         );
     }
-    if !view_model::has_submit(fields, submit_on) {
+    // Settings ask to be saved only once something is typed.
+    let typed = inputs.iter().any(|(f, e)| {
+        e.as_ref()
+            .is_some_and(|e| e.read(cx).text().trim() != f.value.trim())
+    });
+    if !view_model::has_submit(fields, submit_on) || (d.rows && !typed) {
         return col.into_any_element();
     }
     let armed = is_armed(d, i);
@@ -2186,10 +2272,131 @@ fn render_form(
             }));
         }
     }
-    col.child(div().flex().child(el)).into_any_element()
+    col.child(div().flex().when(d.rows, |e| e.py_2()).child(el))
+        .into_any_element()
+}
+
+/// A select on the Settings page: a drop-down with its choices in a menu.
+#[allow(clippy::too_many_arguments)]
+fn render_dropdown(
+    f: &Field,
+    key: &str,
+    value: &str,
+    disabled: bool,
+    inputs: &[FormInput],
+    action: Option<&Action>,
+    live: bool,
+    d: &Draw<'_>,
+    cx: &mut Context<Root>,
+) -> AnyElement {
+    let open = d.menu.as_deref() == Some(key);
+    let shown = f
+        .options
+        .iter()
+        .find(|o| o.value == value)
+        .map_or(value, Field::option_label);
+    let mut head = controls::dropdown(&format!("field-{key}"), shown, open, !disabled);
+    if !disabled {
+        let k = key.to_owned();
+        head = head.on_click(cx.listener(move |this, _, _, cx| this.toggle_menu(&k, cx)));
+    }
+    let mut el = div().relative().flex_none().child(head);
+    if open {
+        let k = key.to_owned();
+        let mut menu = div()
+            .id(SharedString::from(format!("menu-{key}")))
+            .occlude()
+            .mt_1()
+            .p_1()
+            .min_w(px(160.))
+            .max_h(px(320.))
+            .overflow_y_scroll()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::surface())
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            // A click beside it closes it; one on its button does already.
+            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                if this.open_menu.as_deref() == Some(k.as_str()) {
+                    this.menu_left = this.open_menu.take();
+                    cx.notify();
+                }
+            }));
+        for o in &f.options {
+            let chosen = o.value == value;
+            let (k, v) = (key.to_owned(), o.value.clone());
+            let (all, a) = (inputs.to_vec(), action.cloned());
+            menu = menu.child(
+                div()
+                    .id(SharedString::from(format!("field-{key}={}", o.value)))
+                    .debug_selector({
+                        let s = format!("field-{key}={}", o.value);
+                        move || s
+                    })
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_sm()
+                    .cursor_pointer()
+                    .text_color(if chosen { theme::accent() } else { theme::fg() })
+                    .hover(|s| s.bg(theme::raised()))
+                    .child(Field::option_label(o).to_owned())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_menu = None;
+                        this.form_values.borrow_mut().insert(k.clone(), v.clone());
+                        if live && let Some(a) = &a {
+                            this.submit_form(a, &all, cx);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        el = el.child(
+            div().absolute().top_full().right_0().child(
+                gpui::deferred(
+                    gpui::anchored()
+                        .anchor(gpui::Corner::TopRight)
+                        .snap_to_window()
+                        .child(menu),
+                )
+                .with_priority(1),
+            ),
+        );
+    }
+    el.into_any_element()
 }
 
 impl Root {
+    /// Enter in a form's text field saves the form.
+    fn enter_in_form(&mut self, key: &str, cx: &mut Context<Self>) {
+        let mut all = view_model::actions(&self.global.transcript.views);
+        if let Some(t) = self.transcript() {
+            all.extend(view_model::actions(&t.views));
+        }
+        let holds = |a: &Action| {
+            let view = format!("{}/{}", a.plugin, a.view);
+            a.fields.iter().any(|f| f.key(&view) == key)
+        };
+        // One that asks first is for its button.
+        let Some(a) = all
+            .into_iter()
+            .find(|a| holds(a) && a.enabled() && a.confirm.is_empty())
+        else {
+            return;
+        };
+        let view = format!("{}/{}", a.plugin, a.view);
+        let inputs: Vec<FormInput> = {
+            let known = self.form_inputs.borrow();
+            let input = |f: &Field| known.get(&f.key(&view)).cloned();
+            a.fields.iter().map(|f| (f.clone(), input(f))).collect()
+        };
+        self.submit_form(&a, &inputs, cx);
+        cx.notify();
+    }
+
     /// Submits a form: each field's typed value (ADR 0042), unless a
     /// required one is empty; then fields that started empty clear.
     fn submit_form(&mut self, action: &Action, inputs: &[FormInput], cx: &mut Context<Self>) {

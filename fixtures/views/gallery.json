@@ -226,6 +226,8 @@
             "name": "count",
             "label": "Count",
             "kind": "number",
+            "step": 1,
+            "min": 0,
             "value": "3"
           },
           {

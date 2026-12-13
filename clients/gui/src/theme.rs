@@ -14,6 +14,14 @@ pub fn raised() -> Hsla {
 pub fn border() -> Hsla {
     rgb(0x3c3f45).into()
 }
+/// The line between two rows: fainter than a box's border.
+pub fn line() -> Hsla {
+    rgb(0x2e3035).into()
+}
+/// A switch that is on: the accent, quieter, as a page may have many.
+pub fn switch_on() -> Hsla {
+    rgb(0x3d7f88).into()
+}
 pub fn fg() -> Hsla {
     rgb(0xdcdfe4).into()
 }

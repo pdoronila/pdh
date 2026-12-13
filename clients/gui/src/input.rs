@@ -428,6 +428,11 @@ impl TextInput {
             self.changed(cx);
         }
     }
+    /// A new line where the cursor is.
+    pub fn insert_newline(&mut self, cx: &mut Context<Self>) {
+        self.buf.insert("\n");
+        self.changed(cx);
+    }
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(InputEvent::Submit);
     }

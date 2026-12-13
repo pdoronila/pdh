@@ -18,7 +18,7 @@ pub(super) fn plugins(page: &Value) -> Value {
         .as_str()
         .unwrap_or("coding");
     let mut out = vec![text(format!(
-        "What new sessions on the {profile} profile start with. `/refresh` applies a change to an open session."
+        "What new sessions on the {profile} profile start with. /refresh applies a change to an open session."
     ))];
     for e in rows(page, "plugins").filter_map(|p| p["error"].as_str()) {
         out.push(json!({ "type": "text", "tone": "error", "text": format!("The profile can't be read: {e}") }));
