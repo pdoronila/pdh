@@ -270,6 +270,19 @@ impl Profile {
     }
 }
 
+/// The data folder of the app bundle `exe` runs from: `<X>.app/Contents/Resources`
+/// when `exe` is `<X>.app/Contents/MacOS/<bin>` and that folder holds a
+/// `profiles/` (a release's PDH.app). `None` for any other binary.
+pub fn bundle_resources(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    if macos.file_name()? != "MacOS" || contents.file_name()? != "Contents" {
+        return None;
+    }
+    let resources = contents.join("Resources");
+    resources.join("profiles").is_dir().then_some(resources)
+}
+
 /// Where the daemon should work when its working directory has no
 /// `profiles/`: the daemon reads `profiles/`, `agents/`, `pipelines/` and
 /// `plugins-dist/` relative to it, and a client may start it anywhere (a
@@ -277,8 +290,15 @@ impl Profile {
 /// above `exe` with a `profiles/` (a checkout for `target/debug/pdh`, the
 /// unpacked release for its `pdh`), else `home` if it has one (a release
 /// installed into `$PDH_HOME`). `None`: stay (the working directory is
-/// already one, or nothing better is known).
+/// already one, or nothing better is known). An app bundle's binary uses
+/// `Contents/Resources` (see `bundle_resources`), before the working directory.
 pub fn data_root(cwd: &Path, exe: &Path, home: &Path) -> Option<PathBuf> {
+    // An app bundle's daemon works in its own Resources, whatever folder Finder
+    // or a terminal started it in. `$PDH_HOME` still comes first: every lookup
+    // tries it by absolute path before the relative one.
+    if let Some(resources) = bundle_resources(exe) {
+        return (cwd != resources.as_path()).then_some(resources);
+    }
     let has_profiles = |d: &Path| d.join("profiles").is_dir();
     if has_profiles(cwd) {
         return None;
@@ -1181,5 +1201,29 @@ config = { dirs = ["/repo/skills", "/home/me/.pdh/skills"] }
         assert_eq!(data_root(&elsewhere, &lone, &pdh_home), None);
         std::fs::create_dir_all(pdh_home.join("profiles")).unwrap();
         assert_eq!(data_root(&elsewhere, &lone, &pdh_home), Some(pdh_home));
+    }
+
+    #[test]
+    fn an_app_bundles_daemon_works_in_its_resources() {
+        let t = tempfile::tempdir().unwrap();
+        let contents = t.path().join("Applications/PDH.app/Contents");
+        let exe = contents.join("MacOS/pdh");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let resources = contents.join("Resources");
+        let elsewhere = t.path().join("home-folder");
+        let pdh_home = t.path().join("pdh-home");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(pdh_home.join("profiles")).unwrap();
+        assert_eq!(bundle_resources(&exe), None);
+        assert_eq!(data_root(&elsewhere, &exe, &pdh_home), Some(pdh_home.clone()));
+        std::fs::create_dir_all(resources.join("profiles")).unwrap();
+        assert_eq!(bundle_resources(&exe), Some(resources.clone()));
+        assert_eq!(data_root(&elsewhere, &exe, &pdh_home), Some(resources.clone()));
+        let repo = t.path().join("repo");
+        std::fs::create_dir_all(repo.join("profiles")).unwrap();
+        assert_eq!(data_root(&repo, &exe, &pdh_home), Some(resources.clone()));
+        assert_eq!(data_root(&resources, &exe, &pdh_home), None);
+        assert_eq!(dirs(&pdh_home, None), vec![pdh_home.join("profiles"), PathBuf::from("profiles")]);
+        assert_eq!(bundle_resources(&t.path().join("x/MacOS/pdh")), None);
     }
 }
