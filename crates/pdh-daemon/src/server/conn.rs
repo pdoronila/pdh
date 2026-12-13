@@ -200,6 +200,7 @@ impl Connection {
                 },
             )),
             Call::DaemonUpgrade(req) => to_value(s.upgrade(req).await.map_err(failed)?),
+            Call::DaemonUpdate(req) => to_value(s.update_now(req.install).await.map_err(failed)?),
             Call::SessionCreate(_)
             | Call::SessionMain(_)
             | Call::SessionMainNew(_)

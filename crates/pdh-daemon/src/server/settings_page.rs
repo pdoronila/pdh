@@ -149,11 +149,14 @@ impl Sessions {
                          "default_mode": s.default_mode.clone().unwrap_or_else(|| "ask".into()),
                          "code_mode": s.code_mode,
                          "automation_auto_merge": s.automation_auto_merge,
+                         "auto_update": s.auto_update != Some(false),
                          "archive_after_days": s.archive_after_days.unwrap_or(super::archive::DEFAULT_AFTER_DAYS),
                          "agent_step_limit": s.agent_step_limit,
                          "profiles": profiles, "clis": s.clis, "local": s.local,
                          "local_anthropic": s.local_anthropic },
             "file": crate::user_settings::path(home),
+            "update": self.update_status(),
+            "update_enabled": crate::update::enabled(),
         }))
     }
 
@@ -305,6 +308,12 @@ impl Sessions {
             s.automation_auto_merge = on.as_bool().ok_or_else(|| {
                 DaemonError::Profile(format!("automation_auto_merge is true or false, not {on}"))
             })?;
+        }
+        if let Some(on) = general.get("auto_update") {
+            let on = on.as_bool().ok_or_else(|| {
+                DaemonError::Profile(format!("auto_update is true or false, not {on}"))
+            })?;
+            s.auto_update = if on { None } else { Some(false) };
         }
         let codemax_changed = match general.get("codemax") {
             Some(c) => {
@@ -607,6 +616,20 @@ impl SettingsHost for DaemonSettings {
             })
             .await
             .unwrap_or_default()
+        })
+    }
+
+    fn update(&self, install: bool) -> BoxFuture<'_, Value> {
+        Box::pin(async move {
+            let answer = match self.sessions() {
+                Ok(s) => s
+                    .update_now(install)
+                    .await
+                    .map_err(said)
+                    .and_then(|st| serde_json::to_value(st).map_err(|e| e.to_string())),
+                Err(e) => Err(e),
+            };
+            answer.unwrap_or_else(|e| json!({ "ok": false, "error": e }))
         })
     }
 

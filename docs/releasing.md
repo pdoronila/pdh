@@ -207,6 +207,16 @@ codesign --verify --deep --strict /Applications/PDH.app                   # or d
 spctl -a -vv -t open /Applications/PDH.app                              # source=Notarized Developer ID
 ```
 
+## Automatic updates
+
+Release builds update themselves from this repository's GitHub releases
+(ADR 0046): the latest **published, non-draft, non-pre-release** release is
+installed when its version is newer. So publish the draft the workflow makes
+when it is ready, and keep the asset names (`pdh-<version>-macos-<universal|arch>[-no-web].tar.gz`
+and `.dmg`) and each one's `.sha256` file: the daemon picks a
+package by name and refuses one whose checksum or code signature does not
+match. `pdh update --check` shows what a running PDH sees.
+
 ## Verifying a release
 
 ```sh

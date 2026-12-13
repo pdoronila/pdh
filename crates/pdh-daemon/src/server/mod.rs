@@ -16,6 +16,7 @@ pub(crate) mod queue;
 mod search;
 pub(crate) mod sessions;
 pub(crate) mod settings_page;
+mod update;
 pub mod upgrade;
 
 use std::net::SocketAddr;
@@ -115,6 +116,10 @@ impl Daemon {
         }
         // Expired sessions archive themselves (ADR 0036), now and hourly.
         tasks.push(tokio::spawn(Arc::clone(&sessions).sweep(stop.clone())));
+        // New PDH releases (ADR 0046); release builds only.
+        tasks.push(tokio::spawn(
+            Arc::clone(&sessions).update_loop(stop.clone()),
+        ));
         // Containers a crashed daemon of this home left behind.
         tasks.push(tokio::spawn(sweep_leftovers(
             Arc::clone(&sessions),

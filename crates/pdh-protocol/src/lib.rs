@@ -286,6 +286,8 @@ pub enum Call {
     DaemonInfo(DaemonInfo),
     #[serde(rename = "daemon.upgrade")]
     DaemonUpgrade(DaemonUpgrade),
+    #[serde(rename = "daemon.update")]
+    DaemonUpdate(DaemonUpdate),
     #[serde(rename = "profile.list")]
     ProfileList(ProfileList),
     #[serde(rename = "session.rename")]
@@ -388,6 +390,7 @@ impl Call {
             Call::SessionModel(_) => SessionModel::NAME,
             Call::DaemonInfo(_) => DaemonInfo::NAME,
             Call::DaemonUpgrade(_) => DaemonUpgrade::NAME,
+            Call::DaemonUpdate(_) => DaemonUpdate::NAME,
             Call::ProfileList(_) => ProfileList::NAME,
             Call::SessionRename(_) => SessionRename::NAME,
             Call::WorkspaceList(_) => WorkspaceList::NAME,
@@ -1481,6 +1484,31 @@ pub struct Upgraded {
     pub sessions: Vec<SessionRef>,
 }
 method!(DaemonUpgrade, DaemonUpgrade, "daemon.upgrade", Upgraded);
+
+/// Looks for a newer PDH release on GitHub (ADR 0046); with `install`,
+/// downloads, verifies and installs it even when automatic updates are off,
+/// then hands the daemon over to it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DaemonUpdate {
+    #[serde(default)]
+    pub install: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct UpdateStatus {
+    /// disabled | idle | checking | up_to_date | available | downloading |
+    /// installing | installed | restart_needed | failed
+    pub state: String,
+    pub current: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// RFC 3339, the last check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<String>,
+}
+method!(DaemonUpdate, DaemonUpdate, "daemon.update", UpdateStatus);
 
 // ---- terminal ------------------------------------------------------------
 

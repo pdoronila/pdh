@@ -12,6 +12,8 @@
 //! - `code_mode`: new sessions start with code mode on (ADR 0030);
 //! - `automation_auto_merge`: automations with Auto-merge on approve their
 //!   own `self.merge` / `task.merge` (ADR 0041);
+//! - `auto_update`: release builds install new PDH releases by themselves
+//!   (ADR 0046; unset = on);
 //! - `context_limits`: tokens above which the compactor compacts, per
 //!   `provider/model` (Settings → Models; ADR 0031 decision 3);
 //! - `[codemax]`: the plan, implement and review models, whether new
@@ -56,6 +58,10 @@ pub struct UserSettings {
     /// self.merge / task.merge (ADR 0041). Off by default.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub automation_auto_merge: bool,
+    /// Release builds download and install new PDH releases by themselves
+    /// (ADR 0046). `None` = on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<bool>,
     /// Patch names (or paths) every new session starts with.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub patches: Vec<String>,

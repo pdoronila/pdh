@@ -119,8 +119,8 @@ pub async fn latest(client: &reqwest::Client) -> Result<Release, UpdateError> {
         return Err(msg(format!("{url}: {status}")));
     }
     let bytes = resp.bytes().await?;
-    let release: Release = serde_json::from_slice(&bytes)
-        .map_err(|e| msg(format!("{url}: not a release: {e}")))?;
+    let release: Release =
+        serde_json::from_slice(&bytes).map_err(|e| msg(format!("{url}: not a release: {e}")))?;
     if release.draft || release.prerelease {
         return Err(msg(format!(
             "the latest release {} is a draft or pre-release",
@@ -173,9 +173,7 @@ impl Install {
                 .ok_or_else(|| msg(format!("{} is not in an app", exe.display())))?;
             (Kind::App, app.to_path_buf())
         } else if parent.file_name().is_some_and(|n| n == "bin")
-            && parent
-                .parent()
-                .is_some_and(|r| r.join("profiles").is_dir())
+            && parent.parent().is_some_and(|r| r.join("profiles").is_dir())
         {
             let root = parent.parent().unwrap_or(parent);
             (Kind::Tree, root.to_path_buf())
@@ -387,7 +385,13 @@ fn unpack_dmg(dmg: &Path, dir: &Path) -> Result<PathBuf, UpdateError> {
     let mount = dir.join("mnt");
     std::fs::create_dir_all(&mount)?;
     run(Command::new("hdiutil")
-        .args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"])
+        .args([
+            "attach",
+            "-nobrowse",
+            "-readonly",
+            "-noautoopen",
+            "-mountpoint",
+        ])
         .arg(&mount)
         .arg(dmg))?;
     let copied = (|| -> Result<PathBuf, UpdateError> {
@@ -396,14 +400,14 @@ fn unpack_dmg(dmg: &Path, dir: &Path) -> Result<PathBuf, UpdateError> {
             .map(|e| e.path())
             .find(|p| p.extension().is_some_and(|e| e == "app"))
             .ok_or_else(|| msg("the .dmg holds no .app"))?;
-        let name = app
-            .file_name()
-            .ok_or_else(|| msg("the .app has no name"))?;
+        let name = app.file_name().ok_or_else(|| msg("the .app has no name"))?;
         let dest = dir.join(name);
         run(Command::new("ditto").arg(&app).arg(&dest))?;
         Ok(dest)
     })();
-    let detached = run(Command::new("hdiutil").args(["detach", "-quiet"]).arg(&mount));
+    let detached = run(Command::new("hdiutil")
+        .args(["detach", "-quiet"])
+        .arg(&mount));
     let dest = copied?;
     detached?;
     let _ = std::fs::remove_dir(&mount);
@@ -489,6 +493,201 @@ pub async fn stage(
     Ok(result)
 }
 
+/// Copies `src` into `dst`, merging into what is there: folders are
+/// created, symlinks recreated, files copied (with their permissions).
+pub fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        let link = std::fs::read_link(src)?;
+        if std::fs::symlink_metadata(dst).is_ok() {
+            remove_any(dst)?;
+        }
+        std::os::unix::fs::symlink(link, dst)?;
+    } else if meta.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else {
+        if dst.is_dir() {
+            std::fs::remove_dir_all(dst)?;
+        }
+        std::fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+/// Removes a file, symlink or folder.
+fn remove_any(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        remove_any(path)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Swap {
+    target: PathBuf,
+    old: Option<PathBuf>,
+    keep_old: bool,
+}
+
+/// The swaps an [`apply`] made: [`Applied::rollback`] undoes them,
+/// [`Applied::finish`] drops the file backups.
+#[derive(Debug, Default)]
+pub struct Applied {
+    swaps: Vec<Swap>,
+}
+
+/// Puts `src` in place of `target` (merged over a copy of it with `merge`),
+/// keeping the old one beside it as `.<name>.pdh-old`.
+fn swap_in(target: &Path, src: &Path, merge: bool) -> Result<Swap, UpdateError> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| msg(format!("{} has no folder", target.display())))?;
+    let name = target
+        .file_name()
+        .ok_or_else(|| msg(format!("{} has no name", target.display())))?
+        .to_string_lossy()
+        .into_owned();
+    let tmp = parent.join(format!(".{name}.pdh-new"));
+    let old = parent.join(format!(".{name}.pdh-old"));
+    remove_if_present(&tmp)?;
+    remove_if_present(&old)?;
+    if merge && target.is_dir() {
+        copy_tree(target, &tmp)?;
+    }
+    copy_tree(src, &tmp)?;
+    let had = std::fs::symlink_metadata(target).is_ok();
+    if had {
+        std::fs::rename(target, &old)?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        if had {
+            let _ = std::fs::rename(&old, target);
+        }
+        let _ = remove_if_present(&tmp);
+        return Err(e.into());
+    }
+    Ok(Swap {
+        target: target.to_path_buf(),
+        old: had.then_some(old),
+        keep_old: merge,
+    })
+}
+
+impl Applied {
+    /// Puts every swapped path back, newest first.
+    pub fn rollback(self) {
+        for swap in self.swaps.into_iter().rev() {
+            if let Err(error) = remove_if_present(&swap.target) {
+                tracing::warn!(%error, target = %swap.target.display(), "rollback: removing");
+            }
+            if let Some(old) = &swap.old
+                && let Err(error) = std::fs::rename(old, &swap.target)
+            {
+                tracing::warn!(%error, target = %swap.target.display(), "rollback: restoring");
+            }
+        }
+    }
+
+    /// Drops the replaced files; folder backups stay until the next update.
+    pub fn finish(self) {
+        for swap in self.swaps {
+            if swap.keep_old {
+                continue;
+            }
+            if let Some(old) = &swap.old
+                && std::fs::symlink_metadata(old).is_ok_and(|m| !m.is_dir())
+                && let Err(error) = std::fs::remove_file(old)
+            {
+                tracing::warn!(%error, old = %old.display(), "removing the old file");
+            }
+        }
+    }
+}
+
+/// The data folders a release ships beside its binaries.
+pub const DATA_DIRS: [&str; 6] = [
+    "profiles",
+    "agents",
+    "pipelines",
+    "catalog",
+    "skills",
+    "plugins-dist",
+];
+/// The ones a `$PDH_HOME` may hold its own copy of.
+pub const HOME_DATA_DIRS: [&str; 4] = ["profiles", "agents", "pipelines", "plugins-dist"];
+
+/// Installs `staged` over `install`. On a failure, what was swapped already
+/// is rolled back.
+pub fn apply(install: &Install, staged: &Staged) -> Result<Applied, UpdateError> {
+    let mut applied = Applied::default();
+    match apply_into(install, staged, &mut applied) {
+        Ok(()) => Ok(applied),
+        Err(e) => {
+            applied.rollback();
+            Err(e)
+        }
+    }
+}
+
+fn apply_into(
+    install: &Install,
+    staged: &Staged,
+    applied: &mut Applied,
+) -> Result<(), UpdateError> {
+    let bins = |dest: &Path, applied: &mut Applied| -> Result<(), UpdateError> {
+        for entry in std::fs::read_dir(staged.root.join("bin"))? {
+            let entry = entry?;
+            applied.swaps.push(swap_in(
+                &dest.join(entry.file_name()),
+                &entry.path(),
+                false,
+            )?);
+        }
+        Ok(())
+    };
+    match install.kind {
+        Kind::App => applied
+            .swaps
+            .push(swap_in(&install.root, &staged.root, false)?),
+        Kind::Tree => {
+            bins(&install.root.join("bin"), applied)?;
+            for d in DATA_DIRS {
+                let src = staged.data(d);
+                if src.exists() {
+                    applied
+                        .swaps
+                        .push(swap_in(&install.root.join(d), &src, d != "plugins-dist")?);
+                }
+            }
+        }
+        Kind::Loose => bins(&install.root, applied)?,
+    }
+    if install.home.join("profiles").is_dir() && install.home != install.root {
+        for d in HOME_DATA_DIRS {
+            let (dest, src) = (install.home.join(d), staged.data(d));
+            if dest.exists() && src.exists() {
+                applied
+                    .swaps
+                    .push(swap_in(&dest, &src, d != "plugins-dist")?);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,9 +746,16 @@ mod tests {
         let (pkg, sha) = pick(&r, Kind::Tree, true).unwrap();
         assert_eq!(pkg.name, "pdh-1.0.0-macos-universal.tar.gz");
         assert_eq!(sha.name, "pdh-1.0.0-macos-universal.tar.gz.sha256");
-        assert_eq!(pick(&r, Kind::App, true).unwrap().0.name, "pdh-1.0.0-macos-universal.dmg");
+        assert_eq!(
+            pick(&r, Kind::App, true).unwrap().0.name,
+            "pdh-1.0.0-macos-universal.dmg"
+        );
 
-        let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x86_64" };
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x86_64"
+        };
         let name = format!("pdh-1.0.0-macos-{arch}-no-web.tar.gz");
         let sha_name = format!("{name}.sha256");
         let r = release("v1.0.0", &[name.as_str(), sha_name.as_str()]);
@@ -634,7 +840,10 @@ mod tests {
             ..app
         };
         assert_eq!(tree.pdh(), PathBuf::from("/u/pdh-1.0.0/bin/pdh"));
-        assert_eq!(tree.data("profiles"), PathBuf::from("/u/pdh-1.0.0/profiles"));
+        assert_eq!(
+            tree.data("profiles"),
+            PathBuf::from("/u/pdh-1.0.0/profiles")
+        );
     }
 
     #[tokio::test]
@@ -667,5 +876,98 @@ mod tests {
         std::fs::write(inner.join("bin/pdh"), "").unwrap();
         assert_eq!(tree_root(tmp.path()).unwrap(), inner);
         assert!(tree_root(&inner.join("bin")).is_err());
+    }
+
+    fn put(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// An installed tree and a staged release beside it.
+    fn tree_fixture(dir: &Path) -> (Install, Staged) {
+        let root = dir.join("install");
+        put(&root.join("bin/pdh"), "old");
+        put(&root.join("profiles/coding.toml"), "old");
+        put(&root.join("profiles/mine.toml"), "mine");
+        put(&root.join("plugins-dist/x"), "x");
+        let new = dir.join("staged");
+        put(&new.join("bin/pdh"), "new");
+        put(&new.join("profiles/coding.toml"), "new");
+        put(&new.join("plugins-dist/y"), "y");
+        let install = Install {
+            kind: Kind::Tree,
+            exe: root.join("bin/pdh"),
+            root: root.clone(),
+            home: dir.join("home"),
+        };
+        let staged = Staged {
+            version: "9.9.9".into(),
+            kind: Kind::Tree,
+            root: new,
+        };
+        (install, staged)
+    }
+
+    #[test]
+    fn update_apply_tree_merges_and_replaces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (install, staged) = tree_fixture(tmp.path());
+        let applied = apply(&install, &staged).unwrap();
+        let root = &install.root;
+        assert_eq!(read(&root.join("bin/pdh")), "new");
+        assert_eq!(read(&root.join("profiles/coding.toml")), "new");
+        assert_eq!(read(&root.join("profiles/mine.toml")), "mine");
+        assert!(root.join("plugins-dist/y").is_file());
+        assert!(!root.join("plugins-dist/x").exists());
+        assert!(root.join(".profiles.pdh-old").is_dir());
+        applied.finish();
+        assert!(!root.join("bin/.pdh.pdh-old").exists());
+        assert!(root.join(".profiles.pdh-old").is_dir());
+    }
+
+    #[test]
+    fn update_rollback_restores() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (install, staged) = tree_fixture(tmp.path());
+        apply(&install, &staged).unwrap().rollback();
+        let root = &install.root;
+        assert_eq!(read(&root.join("bin/pdh")), "old");
+        assert_eq!(read(&root.join("profiles/coding.toml")), "old");
+        assert_eq!(read(&root.join("profiles/mine.toml")), "mine");
+        assert!(root.join("plugins-dist/x").is_file());
+        assert!(!root.join("plugins-dist/y").exists());
+    }
+
+    #[test]
+    fn update_apply_refreshes_home_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        put(&dir.join("loose/pdh"), "old");
+        put(&dir.join("home/profiles/coding.toml"), "old");
+        put(&dir.join("home/profiles/mine.toml"), "mine");
+        put(&dir.join("staged/bin/pdh"), "new");
+        put(&dir.join("staged/profiles/coding.toml"), "new");
+        put(&dir.join("staged/agents/a.toml"), "a");
+        let install = Install {
+            kind: Kind::Loose,
+            exe: dir.join("loose/pdh"),
+            root: dir.join("loose"),
+            home: dir.join("home"),
+        };
+        let staged = Staged {
+            version: "9.9.9".into(),
+            kind: Kind::Loose,
+            root: dir.join("staged"),
+        };
+        apply(&install, &staged).unwrap().finish();
+        assert_eq!(read(&dir.join("loose/pdh")), "new");
+        assert_eq!(read(&dir.join("home/profiles/coding.toml")), "new");
+        assert_eq!(read(&dir.join("home/profiles/mine.toml")), "mine");
+        // A folder the home does not hold is left out.
+        assert!(!dir.join("home/agents").exists());
     }
 }

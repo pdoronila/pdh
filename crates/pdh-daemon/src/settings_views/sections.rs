@@ -63,6 +63,9 @@ pub trait SettingsHost: Send + Sync {
     fn saved(&self, names: Vec<String>) -> BoxFuture<'_, BTreeSet<String>>;
     /// Codemax's handbacks per implement model.
     fn handbacks(&self) -> BoxFuture<'_, Value>;
+    /// `daemon.update`: checks for a newer PDH release (and with
+    /// `install`, installs it); the status it ends in.
+    fn update(&self, install: bool) -> BoxFuture<'_, Value>;
 }
 
 /// The provider whose models Settings → Models lists, what its list is
@@ -281,6 +284,13 @@ impl Shared {
                 let mut read = lock(&self.read);
                 read.found.remove(&name);
                 read.tests.clear();
+            }
+            "update_check" | "update_install" => {
+                let install = name == "update_install";
+                self.later(|me| async move {
+                    let _ = me.host.update(install).await;
+                    me.publish().await;
+                });
             }
             "filter" => {
                 lock(&self.read).listing.filter =

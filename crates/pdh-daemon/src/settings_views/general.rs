@@ -61,6 +61,12 @@ pub(super) fn general(page: &Value) -> Value {
                 "value": on(&g["automation_auto_merge"]),
                 "help": "Only an automation with Auto-merge on, and only once checks, eval and review pass." }),
     ];
+    let updates = page["update_enabled"] == true;
+    if updates {
+        switches.push(json!({ "name": "auto_update", "label": "Automatic updates", "kind": "toggle",
+                "value": on(&g["auto_update"]),
+                "help": "Download and install new PDH releases by themselves; sessions carry on." }));
+    }
     // A build without the web has nothing to switch.
     if let Some(web) = page["web"].as_bool() {
         switches.push(
@@ -77,12 +83,51 @@ pub(super) fn general(page: &Value) -> Value {
         })
         .collect();
     json!({ "type": "panel", "children": [
+        update_block(page),
         { "type": "form", "id": "general", "submit": "general", "submit_label": "Save",
           "submit_on": "change", "fields": switches },
         { "type": "form", "id": "limits", "submit": "limits", "submit_label": "Save limits", "fields": limits },
         { "type": "text", "tone": "quiet", "text": format!(
             "Settings are kept in {}; keys are in the keychain.",
             page["file"].as_str().unwrap_or("settings.toml")) } ] })
+}
+
+/// Settings → General's Updates row (ADR 0046): the state, and Check /
+/// Install buttons in a release build.
+fn update_block(page: &Value) -> Value {
+    if page["update_enabled"] != true {
+        return json!({ "type": "text", "tone": "quiet",
+            "text": "Built from source: PDH updates through self-hosting." });
+    }
+    let u = &page["update"];
+    let mut line = format!(
+        "PDH {} · {}",
+        u["current"].as_str().unwrap_or("?"),
+        u["message"]
+            .as_str()
+            .or(u["state"].as_str())
+            .unwrap_or("idle")
+            .replace('_', " ")
+    );
+    if let Some(latest) = u["latest"].as_str() {
+        line.push_str(&format!(" · latest {latest}"));
+    }
+    if let Some(checked) = u["checked"].as_str() {
+        line.push_str(&format!(" · checked {checked}"));
+    }
+    let mut row = vec![
+        json!({ "type": "text", "text": line }),
+        json!({ "type": "button", "label": "Check for updates", "command": "update_check" }),
+    ];
+    if u["state"] == "available"
+        && let Some(latest) = u["latest"].as_str()
+    {
+        row.push(
+            json!({ "type": "button", "label": format!("Install {latest}"),
+            "command": "update_install" }),
+        );
+    }
+    json!({ "type": "row", "id": "updates", "children": row })
 }
 
 /// What `set_general`'s form holds, as the page has it.
@@ -224,6 +269,24 @@ mod tests {
         let mut no_web = page();
         no_web["web"] = json!("compiled-out");
         assert!(!check(&general(&no_web)).contains("Web search"));
+    }
+
+    #[test]
+    fn general_shows_update_controls_when_enabled() {
+        let s = check(&general(&page()));
+        assert!(s.contains("self-hosting"), "{s}");
+        assert!(!s.contains("Check for updates"), "{s}");
+        let mut p = page();
+        p["update_enabled"] = json!(true);
+        p["general"]["auto_update"] = json!(true);
+        p["update"] = json!({ "state": "available", "current": "0.5.0", "latest": "0.6.0" });
+        let s = check(&general(&p));
+        assert!(s.contains("Automatic updates: [x]"), "{s}");
+        assert!(s.contains("PDH 0.5.0 · available · latest 0.6.0"), "{s}");
+        assert!(s.contains("Check for updates"), "{s}");
+        assert!(s.contains("Install 0.6.0"), "{s}");
+        p["update"]["state"] = json!("up_to_date");
+        assert!(!check(&general(&p)).contains("Install 0.6.0"));
     }
 
     #[test]

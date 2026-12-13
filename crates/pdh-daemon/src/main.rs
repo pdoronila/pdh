@@ -31,6 +31,7 @@ const USAGE: &str = "usage:
   pdh eval gate --report <report.json> [--suite <evals dir>] [--baseline <file>] [--json]
   pdh codemax stats [--since <YYYY-MM-DD>] [--implement <provider/model>] [--json]   (handbacks per implement model)
   pdh upgrade --from <worktree> [--repo <dir>] [--skip-tests] [--yes]   (build, test, gate, hand the daemon over)
+  pdh update [--check]   (look for a newer PDH release; without --check install it and hand the daemon over; ADR 0046)
   pdh main new [--yes]        (a fresh main session; the current one is archived with a handoff)
   pdh sessions [--all] [--json]   (top-level sessions; --all adds subagents)
   pdh views [<session> | --group <g>] [--global] [--json]   (a session's views, default `last`; --global: the global host's, too or alone)
@@ -72,6 +73,7 @@ async fn main() -> Result<()> {
         Some("eval") => eval(&args[1..]).await,
         Some("codemax") => codemax(&args[1..]),
         Some("upgrade") => upgrade(&args[1..]).await,
+        Some("update") => update_cmd(&args[1..]).await,
         Some("main") => main_session(&args[1..]).await,
         Some("sessions") => sessions_cmd(&args[1..]).await,
         Some("views") => views_cmd(&args[1..]).await,
@@ -1556,6 +1558,34 @@ async fn eval(args: &[String]) -> Result<()> {
         }
         other => bail!("unknown eval command {other:?}\n{USAGE}"),
     }
+}
+
+/// `pdh update [--check]`: asks the daemon for `daemon.update` (ADR 0046).
+async fn update_cmd(args: &[String]) -> Result<()> {
+    let mut install = true;
+    for arg in args {
+        match arg.as_str() {
+            "--check" => install = false,
+            other => bail!("unexpected argument {other:?}\n{USAGE}"),
+        }
+    }
+    let home = pdh_home();
+    let info = pdh_client::pdh_protocol::runtime::read(&home)
+        .context("no daemon is running; start PDH first")?;
+    let (client, _notices) =
+        pdh_client::Client::connect(&info.socket, &info.token, "pdh-update").await?;
+    let status = client
+        .call(pdh_client::pdh_protocol::DaemonUpdate { install })
+        .await?;
+    let mut line = format!("{}: PDH {}", status.state, status.current);
+    if let Some(latest) = &status.latest {
+        line.push_str(&format!(", latest {latest}"));
+    }
+    if let Some(message) = &status.message {
+        line.push_str(&format!(" — {message}"));
+    }
+    println!("{line}");
+    Ok(())
 }
 
 /// `pdh upgrade --from <worktree>`: build the worktree's HEAD, run the tests

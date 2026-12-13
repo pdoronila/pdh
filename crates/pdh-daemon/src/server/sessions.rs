@@ -1416,6 +1416,8 @@ pub struct Sessions {
     starting: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     /// Self-upgrade state (ADR 0013).
     pub upgrade: super::upgrade::UpgradeCtl,
+    /// Updates from GitHub releases (ADR 0046).
+    pub update: super::update::UpdateCtl,
     /// A handle to itself: sessions start their subagents here.
     me: std::sync::Weak<Sessions>,
     /// Sessions the main session handed work to, watched for the end of
@@ -1445,6 +1447,7 @@ impl Sessions {
             running: AsyncMutex::new(HashMap::new()),
             starting: AsyncMutex::new(HashMap::new()),
             upgrade: Default::default(),
+            update: Default::default(),
             me: me.clone(),
             watched: Mutex::new(Default::default()),
             reactions: Mutex::new(HashMap::new()),

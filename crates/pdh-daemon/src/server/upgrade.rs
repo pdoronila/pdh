@@ -163,7 +163,7 @@ impl Sessions {
     }
 
     /// Emits `topic` into every live session's log.
-    async fn broadcast(&self, topic: &str, payload: Value) {
+    pub(super) async fn broadcast(&self, topic: &str, payload: Value) {
         let all: Vec<_> = self.running.lock().await.values().cloned().collect();
         for r in all {
             let _ = r.session.kernel().emit(topic, payload.clone());
@@ -187,6 +187,24 @@ impl Sessions {
         self: &Arc<Self>,
         req: proto::DaemonUpgrade,
     ) -> Result<proto::Upgraded, DaemonError> {
+        self.guarded(
+            json!({ "binary": req.binary, "commit": req.commit }),
+            self.upgrade_inner(&req),
+        )
+        .await
+    }
+
+    /// Runs `work` as the one upgrade in progress: refuses a second, stops
+    /// this daemon once `work` handed over, and on a failure logs
+    /// `daemon.upgrade.failed` (`what` plus the `reason`) everywhere.
+    pub(super) async fn guarded<F>(
+        self: &Arc<Self>,
+        what: Value,
+        work: F,
+    ) -> Result<proto::Upgraded, DaemonError>
+    where
+        F: std::future::Future<Output = Result<proto::Upgraded, DaemonError>>,
+    {
         if self
             .upgrade
             .upgrading
@@ -195,7 +213,7 @@ impl Sessions {
         {
             return Err(err("an upgrade is already in progress"));
         }
-        let outcome = self.upgrade_inner(&req).await;
+        let outcome = work.await;
         match &outcome {
             Ok(done) => {
                 tracing::info!(pid = done.pid, "handed over; stopping");
@@ -208,11 +226,11 @@ impl Sessions {
                 }
             }
             Err(error) => {
-                self.broadcast(
-                    "daemon.upgrade.failed",
-                    json!({ "binary": req.binary, "commit": req.commit, "reason": error.to_string() }),
-                )
-                .await;
+                let mut payload = what;
+                if let Some(map) = payload.as_object_mut() {
+                    map.insert("reason".into(), json!(error.to_string()));
+                }
+                self.broadcast("daemon.upgrade.failed", payload).await;
                 self.upgrade.upgrading.store(false, Ordering::SeqCst);
             }
         }
@@ -234,7 +252,21 @@ impl Sessions {
             )));
         }
         self.wait_idle().await?;
+        self.hand_over(&binary, &hash, &version, req.commit.clone(), None)
+            .await
+    }
 
+    /// Closes every live session and hands them to `<binary> daemon
+    /// --takeover`. On a failure, `before_resume` runs, then the sessions
+    /// resume here.
+    pub(super) async fn hand_over(
+        self: &Arc<Self>,
+        binary: &Path,
+        hash: &str,
+        version: &Value,
+        commit: Option<String>,
+        before_resume: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<proto::Upgraded, DaemonError> {
         let from = json!({
             "pid": std::process::id(),
             "version": env!("CARGO_PKG_VERSION"),
@@ -242,7 +274,7 @@ impl Sessions {
         });
         self.broadcast(
             "daemon.handoff.started",
-            json!({ "to": { "binary": binary, "binary_hash": hash, "version": version["version"], "commit": req.commit }, "from": from }),
+            json!({ "to": { "binary": binary, "binary_hash": hash, "version": version["version"], "commit": commit }, "from": from }),
         )
         .await;
         // Close every live session cleanly; remember how to resume it.
@@ -261,13 +293,16 @@ impl Sessions {
             }
         }
 
-        match self.spawn_successor(&binary, &handoff).await {
+        match self.spawn_successor(binary, &handoff).await {
             Ok(pid) => Ok(proto::Upgraded {
                 pid,
                 sessions: handoff.sessions.iter().map(|s| s.id.clone()).collect(),
             }),
             Err(error) => {
                 // Roll back: the sessions come back here.
+                if let Some(undo) = before_resume {
+                    undo();
+                }
                 let _ = std::fs::remove_file(next_socket(&pdh_protocol::runtime::socket_path(
                     &self.config.home,
                 )));
@@ -282,7 +317,7 @@ impl Sessions {
     }
 
     /// Waits until no turn is running and no approval is pending.
-    async fn wait_idle(&self) -> Result<(), DaemonError> {
+    pub(super) async fn wait_idle(&self) -> Result<(), DaemonError> {
         let timeout = *self
             .upgrade
             .idle_timeout
