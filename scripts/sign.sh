@@ -4,15 +4,20 @@
 #   APPLE_SIGNING_IDENTITY="Developer ID Application: Jane Doe (TEAMID1234)" just sign
 #   APPLE_SIGNING_IDENTITY=- just sign dist/pdh-0.2.0-macos-arm64   # ad-hoc: exercises the script
 #
-# Arguments: staged release directories, binaries or .dmg files; none means every
-# dist/pdh-*-macos-*/ directory. In a directory every Mach-O file is signed (bin/*
-# and the process plugins inside plugins-dist/), one by one, never --deep:
+# Arguments: staged release directories, binaries, .app bundles or .dmg files;
+# none means every dist/pdh-*-macos-*/ directory. In a directory every Mach-O
+# file is signed (bin/* and the process plugins inside plugins-dist/), one by
+# one, never --deep:
 #
 #   codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY"
 #
 # plus scripts/macos/pdh.entitlements for `pdh` (wasmtime needs executable
 # memory). Universal binaries are signed as they are, so sign after lipo:
-# `just release` does. A .dmg is signed without the runtime options.
+# `just release` does. A .dmg is signed without the runtime options. A .app is
+# signed inside out: every Mach-O in it except the main executable, one by
+# one (pdh keeps its entitlements), then the bundle itself signs the main
+# executable (CFBundleExecutable) with the bundle's Info.plist, with
+# --options runtime.
 #
 # Without APPLE_SIGNING_IDENTITY it signs nothing and exits 0, so unsigned
 # local builds are unchanged. The identity `-` signs ad-hoc (no timestamp):
@@ -58,9 +63,36 @@ sign_dmg() {
   signed=$((signed + 1))
 }
 
+sign_app() {
+  local app=${1%/} main f
+  [ -f "$app/Contents/Info.plist" ] || die "$app has no Contents/Info.plist"
+  main=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist") \
+    || die "$app/Contents/Info.plist has no CFBundleExecutable"
+  [ -f "$app/Contents/MacOS/$main" ] || die "$app has no Contents/MacOS/$main"
+  while IFS= read -r f; do
+    [ "$f" != "$app/Contents/MacOS/$main" ] || continue
+    if is_macho "$f"; then sign_binary "$f"; fi
+  done < <(find "$app" -type f ! -path "$app/Contents/_CodeSignature/*" | sort)
+  codesign --force --options runtime "$timestamp" --sign "$identity" "$app" || die "codesign failed on $app"
+  # Apple's strict deep check does not like the Mach-O files (process plugins)
+  # the release ships under Contents/Resources/plugins-dist: those are signed
+  # individually above, so fall back to the non-deep check for those failures.
+  if ! out=$(codesign --verify --deep --strict "$app" 2>&1); then
+    if printf '%s\n' "$out" | grep -q 'Contents/Resources/plugins-dist'; then
+      codesign --verify --strict "$app" || die "the signature on $app does not verify"
+    else
+      printf '%s\n' "$out" >&2
+      die "the signature on $app does not verify"
+    fi
+  fi
+  say "signed  ${app#"$root"/}"
+  signed=$((signed + 1))
+}
+
 sign_path() {
   local p=$1 f
-  if [ -d "$p" ]; then
+  if [ -d "$p" ] && [[ ${p%/} == *.app ]]; then sign_app "$p"
+  elif [ -d "$p" ]; then
     # Regular files only: symlinks point at something signed on its own.
     while IFS= read -r f; do
       if is_macho "$f"; then sign_binary "$f"; fi
@@ -68,7 +100,7 @@ sign_path() {
   elif [ -f "$p" ]; then
     case "$p" in
       *.dmg) sign_dmg "$p" ;;
-      *) is_macho "$p" || die "$p is not a Mach-O binary, a .dmg or a directory"; sign_binary "$p" ;;
+      *) is_macho "$p" || die "$p is not a Mach-O binary, a .dmg, a .app or a directory"; sign_binary "$p" ;;
     esac
   else
     die "no such file or directory: $p"
