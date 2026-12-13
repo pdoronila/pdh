@@ -18,7 +18,18 @@ import sys
 import threading
 import time
 import zlib
+import socketserver
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class Server(ThreadingHTTPServer):
+    """ThreadingHTTPServer without HTTPServer.server_bind's getfqdn: on some
+    macOS CI runners the reverse lookup of 127.0.0.1 waits 35s for DNS."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = self.server_address[0]
+        self.server_port = self.server_address[1]
 
 
 def frame(headers, payload):
@@ -116,7 +127,7 @@ if __name__ == "__main__":
     exit_with_parent()
     Handler.script = json.load(open(sys.argv[1]))
     Handler.log = sys.argv[2]
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = Server(("127.0.0.1", 0), Handler)
     with open(sys.argv[3] + ".tmp", "w") as f:
         f.write(str(server.server_address[1]))
     os.replace(sys.argv[3] + ".tmp", sys.argv[3])

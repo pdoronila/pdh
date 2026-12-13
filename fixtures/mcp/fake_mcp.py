@@ -16,7 +16,18 @@ import json
 import os
 import sys
 import uuid
+import socketserver
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class Server(ThreadingHTTPServer):
+    """ThreadingHTTPServer without HTTPServer.server_bind's getfqdn: on some
+    macOS CI runners the reverse lookup of 127.0.0.1 waits 35s for DNS."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = self.server_address[0]
+        self.server_port = self.server_address[1]
 
 TOOLS = [
     {"name": "echo", "description": "Echo text back.",
@@ -119,7 +130,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def http(port_file):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = Server(("127.0.0.1", 0), Handler)
     with open(port_file + ".tmp", "w") as f:
         f.write(str(server.server_address[1]))
     os.replace(port_file + ".tmp", port_file)
