@@ -12,7 +12,19 @@ APPLE_SIGNING_IDENTITY="Developer ID Application: …" just release   # signed +
 ```
 
 `scripts/release.sh` is what the recipe runs; it does everything below in one
-go and is safe to re-run (it cleans its own staging directories first).
+go and is safe to re-run (it cleans its own staging directories first). The same
+work also runs in phases, which the release workflow spreads over runners:
+
+```sh
+scripts/release.sh plugins              # just plugins: plugins-dist/
+scripts/release.sh build arm64          # one arch's binaries (native or cross), both variants,
+scripts/release.sh build x86_64         #   copied to target/release-bins/<arch>/{web,no-web}/
+scripts/release.sh package [version]    # stage, lipo, sign, .dmg, notarize, pack from those
+```
+
+Each variant is one `cargo build --release --locked` of every shipped binary (`pdh` with
+`--features pdh-daemon/no-selfhost`), so cargo builds the packages in parallel. `package`
+notarizes all the `.dmg`s at once.
 
 ## Versions and changesets
 
@@ -142,11 +154,11 @@ Repository → Settings → Secrets and variables → Actions → New repository
 Or with the CLI: `gh secret set APPLE_CERTIFICATE_P12_BASE64 < <(base64 -i developer-id.p12)`,
 `gh secret set APPLE_API_KEY_P8 < AuthKey_KEYID.p8`, `gh secret set APPLE_API_KEY_ID` (prompts).
 
-The build job compiles everything first with no secret in reach (dependencies' build scripts run
-then), then imports the `.p12` into a temporary keychain with a random password (plus Apple's
-Developer ID G2 intermediate), writes the API key to `$RUNNER_TEMP` (mode 600), runs `just release`
-again, which finds the build fresh and only signs, notarizes and packs, and deletes the keychain and
-the key in an `always()` step. Without the certificate secrets the artifacts are unsigned; without the
+The plugins and build jobs compile everything with no secret in reach (dependencies' build scripts
+run there). The package job, which compiles nothing, imports the `.p12` into a temporary keychain
+with a random password (plus Apple's Developer ID G2 intermediate), writes the API key to
+`$RUNNER_TEMP` (mode 600), runs `scripts/release.sh package`, which stages, signs, notarizes and
+packs, and deletes the keychain and the key in an `always()` step. Without the certificate secrets the artifacts are unsigned; without the
 API key secrets they are signed but not notarized. Either way the job warns and the release is
 always a draft.
 
@@ -209,9 +221,11 @@ workflow, on `main`; or `gh workflow run release.yml -f draft=true`):
    `Release <version>` to `main`, tags `v<version>` and pushes both. It fails if that tag already
    exists, i.e. nothing bumped `workspace` since the last release. It pushes to `main` with the
    workflow's `GITHUB_TOKEN`, so a protected `main` must let GitHub Actions push.
-2. **build** (macOS arm64 runner): `just release` at the tag: the arm64 and universal tarballs
-   and their `.sha256`; with the Apple secrets set, signed and notarized, plus a stapled `.dmg` of
-   each (see "Signing and notarization").
+2. **plugins** (Linux), **build** (two macOS arm64 runners at once: `build arm64` and the
+   `build x86_64` cross build) and **package** (macOS): the phases above at the tag. Only
+   `package` sees the Apple secrets, and it compiles nothing. Out come the arm64 and universal
+   tarballs (and their no-web variants) with their `.sha256`; with the Apple secrets set, signed
+   and notarized, plus a stapled `.dmg` of each (see "Signing and notarization").
 3. **publish**: `gh release create v<version>` with the tarballs and `.dmg`s; the notes are the
    newest `CHANGELOG.md` section. A draft unless you untick `draft`; a build that isn't signed and
    notarized is always a draft.
