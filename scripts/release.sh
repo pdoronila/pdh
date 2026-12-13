@@ -19,6 +19,8 @@
 # dist/pdh-<version>-macos-<arch>.tar.gz plus its .sha256. With lipo it then
 # cross-builds the other architecture, merges every native binary into a
 # universal one and packs dist/pdh-<version>-macos-universal.tar.gz the same way.
+# It also builds a PDH.app from each staged release and packs it into the release's
+# .dmg, with an /Applications link.
 #
 # Unpack it and run from the unpacked directory (profiles reference
 # ../plugins-dist/... relative to themselves), or copy profiles/ into
@@ -201,6 +203,8 @@ skills/) into \$PDH_HOME (default ~/.pdh), where later starts find them:
   mkdir -p ~/.pdh && cp -R profiles agents pipelines catalog skills ~/.pdh/
   cp -R plugins-dist ~/.pdh/
 
+The .dmg of this release holds PDH.app: drag it to Applications. Its command-line tools are \`PDH.app/Contents/MacOS/pdh\` and \`pdh-tui\` (link them onto your PATH). It reads its data from \`PDH.app/Contents/Resources\`, after \$PDH_HOME's.
+
 Provider keys live in the OS keychain: ./bin/pdh auth add <provider>.
 EOF
   if [ -n "$identity" ] && [ "$notarize" != 0 ]; then
@@ -219,63 +223,81 @@ EOF
   fi
 }
 
-# Signs the staged <dist>/<name>/ and, with notarization on, puts it in
-# <name>.dmg and signs that. Apple's notary service checks every binary inside
-# the .dmg, so the tarball packed next from the same signed files holds
-# notarized binaries too. Nothing without APPLE_SIGNING_IDENTITY.
-sign_and_dmg() {
-  local name=${1:?} dmg="$dist/$1.dmg" try wrap
+# Builds dist/app-<name>/PDH.app from the staged dist/<name>/ (scripts/macos/make-app.sh)
+# beside an /Applications symlink: what the .dmg holds. The version is Cargo.toml's,
+# what the binaries report, whatever the release is named.
+build_app() {
+  local name=${1:?} out="$dist/app-$1"
+  say "-- dist/app-$name/PDH.app"
+  rm -rf "$out" && mkdir -p "$out"
+  bash "$root/scripts/macos/make-app.sh" "$dist/$name" "$out/PDH.app" "$(workspace_version)"
+  ln -s /Applications "$out/Applications"
+}
+
+# Signs the staged dist/<name>/ and, inside out, dist/app-<name>/PDH.app.
+# Nothing without APPLE_SIGNING_IDENTITY.
+sign_release() {
+  local name=${1:?}
   [ -n "$identity" ] || return 0
-  say "-- signing dist/$name"
-  APPLE_SIGNING_IDENTITY="$identity" bash "$root/scripts/sign.sh" "$dist/$name"
-  [ "$notarize" != 0 ] || return 0
+  say "-- signing dist/$name and dist/app-$name/PDH.app"
+  APPLE_SIGNING_IDENTITY="$identity" bash "$root/scripts/sign.sh" "$dist/$name" "$dist/app-$name/PDH.app"
+}
+
+# dist/app-<name>/ (PDH.app + Applications) as <name>.dmg, signed.
+make_dmg() {
+  local name=${1:?} dmg="$dist/$1.dmg" try
   say "-- dist/$name.dmg"
   rm -f "$dmg" "$dmg.sha256"
-  # hdiutil puts a single -srcfolder's contents at the volume root; wrap it so
-  # the volume holds the one folder to drag out (cp -c clones on APFS).
-  wrap="$dist/.dmg-$name"
-  rm -rf "$wrap" && mkdir -p "$wrap"
-  cp -Rc "$dist/$name" "$wrap/" 2>/dev/null || cp -R "$dist/$name" "$wrap/"
-  # hdiutil sometimes fails with "Resource busy" right after a build; retry.
   for try in 1 2 3; do
-    if hdiutil create -quiet -volname "PDH $version" -srcfolder "$wrap" -format UDZO -ov "$dmg"; then break; fi
-    [ "$try" -lt 3 ] || { rm -rf "$wrap"; die "hdiutil create failed for $dmg"; }
+    if hdiutil create -quiet -volname "PDH $version" -srcfolder "$dist/app-$name" -format UDZO -ov "$dmg"; then break; fi
+    [ "$try" -lt 3 ] || die "hdiutil create failed for $dmg"
     sleep 5
   done
-  rm -rf "$wrap"
   APPLE_SIGNING_IDENTITY="$identity" bash "$root/scripts/sign.sh" "$dmg"
 }
 
-# Notarizes and staples every <name>.dmg at once (each waits minutes on
-# Apple's service, not on this machine), then writes their .sha256. Dies if
-# any fails.
-notarize_dmgs() {
-  if [ -z "$identity" ]; then return 0; fi
-  if [ "$notarize" = 0 ]; then
-    say "notarization skipped (PDH_NOTARIZE=0 or an ad-hoc identity)"
-    return 0
-  fi
-  local name i failed=0 pids=() names=()
-  for name in "$@"; do
-    say "-- notarizing dist/$name.dmg"
-    PDH_NOTARIZE_REQUIRED=1 bash "$root/scripts/notarize.sh" "$dist/$name.dmg" >"$dist/.notarize-$name.log" 2>&1 &
+# Notarizes (and, for a .app or .dmg, staples) every path at once: each waits
+# minutes on Apple's service, not on this machine. Dies if any fails.
+notarize_all() {
+  local i failed=0 paths=("$@") pids=() logs=()
+  for i in "${!paths[@]}"; do
+    logs[i]="$dist/.notarize-$i.log"
+    say "-- notarizing ${paths[$i]#"$dist"/}"
+    PDH_NOTARIZE_REQUIRED=1 bash "$root/scripts/notarize.sh" "${paths[$i]}" >"${logs[$i]}" 2>&1 &
     pids+=("$!")
-    names+=("$name")
   done
   for i in "${!pids[@]}"; do
-    name=${names[$i]}
     if wait "${pids[$i]}"; then
-      sed 's/^/   /' "$dist/.notarize-$name.log"
-      rm -f "$dist/.notarize-$name.log"
-      (cd "$dist" && shasum -a 256 "$name.dmg" >"$name.dmg.sha256")
-      say "packed  dist/$name.dmg  ($(ls -lh "$dist/$name.dmg" | awk '{print $5}'))"
+      sed 's/^/   /' "${logs[$i]}"
+      rm -f "${logs[$i]}"
     else
-      warn "notarizing dist/$name.dmg failed (log: dist/.notarize-$name.log):"
-      cat "$dist/.notarize-$name.log" >&2
+      warn "notarizing ${paths[$i]#"$dist"/} failed (log: ${logs[$i]#"$root"/}):"
+      cat "${logs[$i]}" >&2
       failed=1
     fi
   done
   [ "$failed" = 0 ] || die "notarization failed"
+}
+
+# With signing and notarization on: notarizes and staples each PDH.app, puts
+# it in its .dmg (next to the Applications link), then notarizes and staples
+# the .dmgs and writes their .sha256. The notary checks every binary inside,
+# so the tarballs packed next from the same signed files hold notarized binaries.
+notarize_release() {
+  local name apps=() dmgs=()
+  [ -n "$identity" ] || return 0
+  if [ "$notarize" = 0 ]; then
+    say "notarization and .dmg skipped (PDH_NOTARIZE=0 or an ad-hoc identity)"
+    return 0
+  fi
+  for name in "$@"; do apps+=("$dist/app-$name/PDH.app"); done
+  notarize_all "${apps[@]}"
+  for name in "$@"; do make_dmg "$name"; dmgs+=("$dist/$name.dmg"); done
+  notarize_all "${dmgs[@]}"
+  for name in "$@"; do
+    (cd "$dist" && shasum -a 256 "$name.dmg" >"$name.dmg.sha256")
+    say "packed  dist/$name.dmg  ($(ls -lh "$dist/$name.dmg" | awk '{print $5}'))"
+  done
 }
 
 # tar + sha256, both with paths relative to dist/ so `shasum -c` works there.
@@ -328,6 +350,7 @@ package_macos() {
   arch=$(arch_name)
   [ -d "$bins/$arch/web" ] || die "no $arch binaries in target/release-bins: run \`scripts/release.sh build $arch\` first"
   rm -rf "${dist:?}/pdh-$version-macos-"* 2>/dev/null || true
+  rm -rf "${dist:?}/app-pdh-$version-macos-"* 2>/dev/null || true
   for variant in web no-web; do
     if [ ! -d "$bins/$arch/$variant" ]; then
       say "$variant variant skipped (not built)"
@@ -357,8 +380,8 @@ package_macos() {
   done
   no_web=0
   # Signed after lipo: a signature covers the whole universal file.
-  for name in "${names[@]}"; do sign_and_dmg "$name"; done
-  notarize_dmgs "${names[@]}"
+  for name in "${names[@]}"; do build_app "$name"; sign_release "$name"; done
+  notarize_release "${names[@]}"
   for name in "${names[@]}"; do pack "$name"; done
 }
 
@@ -425,7 +448,7 @@ publish() {
   say ""
   say "CI publishes for real: GitHub Actions → Release (.github/workflows/release.yml),"
   say "signed and notarized when the Apple secrets are set (docs/releasing.md)."
-  say "Still missing: a .app bundle for the GUI."
+  say "    dist/pdh-$version-macos-*.dmg dist/pdh-$version-macos-*.dmg.sha256 \\"
   exit 1
 }
 
