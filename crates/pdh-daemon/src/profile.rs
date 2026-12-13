@@ -1215,15 +1215,24 @@ config = { dirs = ["/repo/skills", "/home/me/.pdh/skills"] }
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::create_dir_all(pdh_home.join("profiles")).unwrap();
         assert_eq!(bundle_resources(&exe), None);
-        assert_eq!(data_root(&elsewhere, &exe, &pdh_home), Some(pdh_home.clone()));
+        assert_eq!(
+            data_root(&elsewhere, &exe, &pdh_home),
+            Some(pdh_home.clone())
+        );
         std::fs::create_dir_all(resources.join("profiles")).unwrap();
         assert_eq!(bundle_resources(&exe), Some(resources.clone()));
-        assert_eq!(data_root(&elsewhere, &exe, &pdh_home), Some(resources.clone()));
+        assert_eq!(
+            data_root(&elsewhere, &exe, &pdh_home),
+            Some(resources.clone())
+        );
         let repo = t.path().join("repo");
         std::fs::create_dir_all(repo.join("profiles")).unwrap();
         assert_eq!(data_root(&repo, &exe, &pdh_home), Some(resources.clone()));
         assert_eq!(data_root(&resources, &exe, &pdh_home), None);
-        assert_eq!(dirs(&pdh_home, None), vec![pdh_home.join("profiles"), PathBuf::from("profiles")]);
+        assert_eq!(
+            dirs(&pdh_home, None),
+            vec![pdh_home.join("profiles"), PathBuf::from("profiles")]
+        );
         assert_eq!(bundle_resources(&t.path().join("x/MacOS/pdh")), None);
     }
 }
