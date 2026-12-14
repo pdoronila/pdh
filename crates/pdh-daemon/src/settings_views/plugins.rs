@@ -83,10 +83,11 @@ pub(super) fn set_patches(args: &Map<String, Value>, page: &Value) -> Vec<Change
 }
 
 /// The agent CLIs as last probed (`None`: not yet).
-pub(super) fn clis(probed: Option<&[Value]>) -> Value {
+/// `custom` (Settings' custom Claude CLIs) goes last.
+pub(super) fn clis(probed: Option<&[Value]>, custom: Value) -> Value {
     let Some(probed) = probed else {
         return json!({ "type": "panel", "children": [ text("Looking for the agent CLIs…"),
-            { "type": "button", "label": "Check", "command": "check" } ] });
+            { "type": "button", "label": "Check", "command": "check" }, custom ] });
     };
     let mut out = vec![text(
         "The command-line agents PDH drives. Log in runs the CLI's own sign-in in a terminal.",
@@ -122,6 +123,7 @@ pub(super) fn clis(probed: Option<&[Value]>) -> Value {
                               "tone": "quiet" }));
         out.push(json!({ "type": "panel", "title": c["title"], "children": children }));
     }
+    out.push(custom);
     json!({ "type": "panel", "children": out })
 }
 
@@ -165,13 +167,18 @@ mod tests {
 
     #[test]
     fn clis_offer_to_log_in_or_install() {
-        assert!(check(&clis(None)).contains("Looking for"));
-        let s = check(&clis(Some(&[
-            json!({ "name": "claude", "title": "Claude Code", "installed": true, "version": "2.1", "logged_in": false,
+        assert!(
+            check(&clis(None, json!({ "type": "text", "text": "custom" }))).contains("Looking for")
+        );
+        let s = check(&clis(
+            Some(&[
+                json!({ "name": "claude", "title": "Claude Code", "installed": true, "version": "2.1", "logged_in": false,
                     "used_by": "claude-plan", "install": "" }),
-            json!({ "name": "codex", "title": "Codex", "installed": false, "logged_in": null,
+                json!({ "name": "codex", "title": "Codex", "installed": false, "logged_in": null,
                     "used_by": "the codex agent", "install": "brew install codex" }),
-        ])));
+            ]),
+            json!({ "type": "text", "text": "custom" }),
+        ));
         assert!(
             s.contains("2.1 · not logged in") && s.contains("[ Log in"),
             "{s}"

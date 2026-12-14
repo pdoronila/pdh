@@ -1017,3 +1017,74 @@ async fn code_mode_from_settings_mounts_the_patch_and_configure_removes_it() {
     assert!(!saved.contains("code_mode"), "{saved}");
     daemon.shutdown().await;
 }
+
+/// Custom Claude CLIs: saved through `settings.general` as the whole list,
+/// mounted as `model-claude-sdk` slots with the gateway's variables and a
+/// catalog entry per alias; removing takes the slot away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_cli_is_added_and_removed() {
+    let home = TempDir::new().unwrap();
+    let socket = home.path().join("d.sock");
+    let daemon = Daemon::serve(ServeOptions {
+        config: DaemonConfig {
+            home: home.path().to_owned(),
+            token: TOKEN.into(),
+            redaction_key: Some([9; 32]),
+            safe: false,
+            credentials: None,
+        },
+        socket: Some(socket.clone()),
+        websocket: false,
+        write_runtime_info: false,
+    })
+    .await
+    .unwrap();
+    let (client, _notices) = Client::connect(&socket, TOKEN, "test").await.unwrap();
+    let page = client
+        .call(proto::SettingsGeneral {
+            general: json!({ "claude_clis": [ { "name": "work",
+                "base_url": "https://gateway.example.com",
+                "opus": "gw.opus[1m]", "sonnet": "gw.sonnet[1m]", "haiku": "gw.haiku[1m]" } ] }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(page["claude_clis"][0]["slot"], "claude-work");
+    let profile = common::repo_root().join("profiles/coding.toml");
+    let composed = pdh_daemon::profile::compose(&profile, home.path(), &[]).unwrap();
+    let slot = composed
+        .profile
+        .entry("claude-work")
+        .expect("the CLI's slot");
+    assert_eq!(
+        slot.config["env"]["ANTHROPIC_BASE_URL"],
+        "https://gateway.example.com"
+    );
+    assert_eq!(slot.config["user_api_key_helper"], true);
+    let models = composed.profile.entry("catalog").unwrap().config["models"].clone();
+    let names: Vec<&str> = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["provider"] == "claude-work")
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["work-opus", "work-sonnet", "work-haiku"]);
+
+    let bad = client
+        .call(proto::SettingsGeneral {
+            general: json!({ "claude_clis": [ { "name": "plan", "opus": "x" } ] }),
+        })
+        .await;
+    assert!(bad.is_err(), "claude-plan is PDH's own");
+
+    let page = client
+        .call(proto::SettingsGeneral {
+            general: json!({ "claude_clis": [] }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(page["claude_clis"], json!([]));
+    let composed = pdh_daemon::profile::compose(&profile, home.path(), &[]).unwrap();
+    assert!(composed.profile.entry("claude-work").is_none());
+    daemon.shutdown().await;
+}

@@ -130,9 +130,20 @@ impl Sessions {
             .into_iter()
             .map(|p| p.name)
             .collect();
+        let claude_clis: Vec<Value> = s
+            .claude_clis
+            .iter()
+            .map(|c| {
+                let mut row = json!(c);
+                row["slug"] = json!(c.slug());
+                row["slot"] = json!(c.slot());
+                row
+            })
+            .collect();
         Ok(json!({
             "providers": providers,
             "custom_providers": custom_providers,
+            "claude_clis": claude_clis,
             "web": if crate::WEB_ENABLED { json!(s.web != Some(false)) } else { json!("compiled-out") },
             "credentials": credentials,
             "custom_credentials": custom,
@@ -372,6 +383,14 @@ impl Sessions {
                 })?,
             );
         }
+        if let Some(list) = general.get("claude_clis") {
+            let clis: Vec<crate::user_settings::ClaudeCli> =
+                serde_json::from_value(list.clone())
+                    .map_err(|e| DaemonError::Profile(format!("claude_clis: {e}")))?;
+            let plugin = std::path::absolute("plugins-dist/model-claude-sdk")
+                .map_err(|e| DaemonError::Profile(e.to_string()))?;
+            s.set_claude_clis(clis, &plugin)?;
+        }
         if let Some(clis) = general.get("clis").and_then(Value::as_object) {
             for (name, cmd) in clis {
                 let cmd: Vec<String> = match cmd {
@@ -442,6 +461,18 @@ impl Sessions {
 
     pub async fn settings_test(&self, provider: &str) -> Result<Value, DaemonError> {
         let s = self.user_settings()?;
+        // A custom Claude CLI: one short turn through `claude -p`.
+        if let Some(slug) = provider.strip_prefix("claude-cli:") {
+            let Some(cli) = s.claude_clis.iter().find(|c| c.slug() == slug) else {
+                return Ok(json!({ "ok": false, "error": format!("no Claude CLI {slug}") }));
+            };
+            let bin = s
+                .clis
+                .get("claude")
+                .and_then(|c| c.first())
+                .map_or("claude", String::as_str);
+            return Ok(crate::clis::try_claude_cli(cli, bin).await);
+        }
         Ok(crate::keys::test(provider, |name| self.key(name), &Self::endpoints(&s)).await)
     }
 
