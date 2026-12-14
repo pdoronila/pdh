@@ -926,8 +926,7 @@ impl Guard {
 /// The turn that sends review findings back to the implement model.
 fn fix_prompt(verdict: &Value, round: u32, rounds: u32) -> String {
     let mut out = format!(
-        "[Codemax review, round {round} of {rounds}] The review asked for changes. Fix these, check the \
-         work, then finish:\n"
+        "[Codemax review, round {round} of {rounds}] The review asked for changes. Fix these, then finish:\n"
     );
     for f in verdict["findings"].as_array().into_iter().flatten() {
         let at = match (f["file"].as_str(), f["line"].as_u64()) {

@@ -790,7 +790,7 @@ memory_mb = 32
 
 **In Creator mode** (the tools do the steps; you supply the code):
 
-1. `pdh_inspect` to see what is mounted and which services exist.
+1. Optional: `pdh_inspect` to see what is mounted and which services exist.
 2. `plugin_scaffold {name, world}`: creates the plugin from the template above and returns its files.
 3. `plugin_build {name, files: {"src/lib.rs": "..."}}`: writes the files and builds. On errors it returns `{file, line, message}` items; fix and build again.
 4. `plugin_trial {build_id, tests: [{tool, input}]}`: mounts the build in a throwaway child kernel with mock services, runs its health check (tool specs, prompt sections or views) and the test calls. Fix until it passes.

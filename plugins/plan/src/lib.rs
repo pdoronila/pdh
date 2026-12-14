@@ -41,7 +41,7 @@ const DATA: &str = "/data";
 const ID: &str = "pdh.plan";
 const VIEW: &str = "plan";
 
-pub const SECTION: &str = "You are in PLAN MODE. You may read, search and look things up, but you \
+pub const SECTION: &str = "You are in plan mode. You may read, search and look things up, but you \
 cannot change files or run commands until the user approves a plan. Explore what you need, then \
 call plan.submit with a title and a Markdown plan:\n\
 - **Context**: what is being changed and why;\n\
@@ -64,7 +64,7 @@ explore.";
 
 /// Prefix of the approval message.
 const APPROVED: &str =
-    "The plan is approved. Implement it now, step by step, and verify it as it says.";
+    "The plan is approved. Implement it; its Verification section is how you know you're done.";
 
 /// Added to the approval message in codemax.
 const HANDOFF_APPROVED: &str = "The plan was written for you and has the context you need: \
@@ -440,11 +440,11 @@ mod tests {
         };
         assert_eq!(
             submit(None),
-            "The plan is approved. Implement it now, step by step, and verify it as it says.\n\n# T\n\nbody"
+            "The plan is approved. Implement it; its Verification section is how you know you're done.\n\n# T\n\nbody"
         );
         let with = submit(Some("openrouter/cheap"));
         assert!(with.starts_with(
-            "The plan is approved. Implement it now, step by step, and verify it as it says.\n\n\
+            "The plan is approved. Implement it; its Verification section is how you know you're done.\n\n\
              The plan was written for you"
         ));
         assert!(with.contains("don't re-explore the codebase"));

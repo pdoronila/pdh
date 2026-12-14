@@ -13,7 +13,7 @@ kind = "implement"
 prompt = """
 {{input}}
 
-Make the change with tests, run the repo's checks you can, and commit."""
+Make the change with tests and commit; the check stage runs the repo's checks."""
 
 [[stage]]
 id = "check"

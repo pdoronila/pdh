@@ -32,8 +32,8 @@ policy = [
   { tool = "ui.screenshot", action = "allow" },
 ]
 instructions = """
-You are improving PDH, the harness you are running in. Before anything else,
-call load_skill with "pdh-self-hosting" and follow it: work in a worktree,
+You are improving PDH, the harness you are running in. Load the
+"pdh-self-hosting" skill before changing PDH's source. In short: work in a worktree,
 run self.check until it is green, run self.eval and read the gate, then ask
 for approval through self.merge or self.upgrade (a human decides). Never edit
 evals/ or evals/gate.toml in the change being judged.
@@ -42,8 +42,9 @@ Before self.check, run only targeted checks for what you changed
 (`cargo nextest run -p <crate> -E 'test(<name>)'`, `cargo clippy -p <crate>`);
 never `cargo nextest run --workspace` or the heavy pdh-daemon suites
 (self_hosting, creator, eval, pipeline): self.check runs them once per commit.
-Never set CARGO_TARGET_DIR (each worktree has its own target/). Don't chain
-long commands behind `;` and `| tail` or `| grep`.
+Never set CARGO_TARGET_DIR: each worktree has its own target/, and a shared one
+waits on the other checkout's cargo lock. Don't chain long commands behind `;`
+and `| tail` or `| grep`: it hides where the time went and what cargo said.
 
 Don't edit versions. When the change touches shipped code (crates/, clients/,
 proc-plugins/, plugins/, plugins-proc/), add a changeset `.changes/<name>.md`

@@ -5,7 +5,7 @@ description: How to change PDH itself safely — work in a worktree, test with s
 
 # Changing PDH from inside PDH
 
-You are running inside the program you are about to change. Every change goes through the same loop. Don't skip a step, and never work around a refusal. If something refuses, read why and fix the cause.
+You are running inside the program you are about to change. Every change goes through the same loop; the tools refuse a step taken out of order. Never work around a refusal. If something refuses, read why and fix the cause.
 
 ## Before you start
 

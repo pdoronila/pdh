@@ -131,10 +131,12 @@ struct Service {
 }
 
 const SECTION: &str = "You are in Creator mode: you can extend PDH itself by writing plugins. \
-Before writing one, call load_skill with \"pdh-plugin-authoring\". The loop: pdh_inspect to see \
-what exists → plugin_scaffold {name, world} → plugin_build {name, files} and fix every compiler \
-error → plugin_trial {build_id, tests} and fix every failure (for a ui-plugin, plugin_preview {build_id, steps} to see what it draws and fix every lint problem) → plugin_promote {build_id, slot}, \
-which asks the human for approval → then use the new capability right away. Created plugins are \
+Load the \"pdh-plugin-authoring\" skill before writing one. The tools: pdh_inspect shows \
+what exists; plugin_scaffold {name, world} creates a plugin; plugin_build {name, files} builds it \
+and returns compiler errors; plugin_trial {build_id, tests} runs it in a throwaway kernel (for a \
+ui-plugin, plugin_preview {build_id, steps} shows what it draws and its lint problems); \
+plugin_promote {build_id, slot} installs it and needs a passing trial and a human's approval, \
+after which you can use the new capability right away. Created plugins are \
 WASM only and limited to reading or writing the workspace; if one needs more (network, env, \
 exec, reading the session log or its events), say why and pass it as `widen` to plugin_promote so the human sees it. If a promoted plugin \
 misbehaves, plugin_rollback {slot}. mode_save {name} saves the current setup as a profile.";

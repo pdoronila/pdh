@@ -1487,7 +1487,7 @@ async fn mode_submit_switches_mode_then_runs_the_turn() {
             .any(|e| e.topic == "tool.call.approval.requested")
     );
     let request = events.iter().find(|e| e.topic == "model.request").unwrap();
-    assert!(!request.payload.to_string().contains("PLAN MODE"));
+    assert!(!request.payload.to_string().contains("You are in plan mode"));
 
     let log = common::events(&h.log(&id));
     let changed = log
@@ -1674,7 +1674,7 @@ async fn plan_mode_plans_then_an_approved_plan_runs() {
     );
     // The prompt said plan mode; the view is in the main region.
     let request = events.iter().find(|e| e.topic == "model.request").unwrap();
-    assert!(request.payload.to_string().contains("PLAN MODE"));
+    assert!(request.payload.to_string().contains("You are in plan mode"));
     let view = events
         .iter()
         .rev()
@@ -1713,7 +1713,7 @@ async fn plan_mode_plans_then_an_approved_plan_runs() {
     assert_eq!(status(&events, "fs.write"), ["ok"]);
     assert!(ws.path().join("new.txt").exists());
     let request = events.iter().find(|e| e.topic == "model.request").unwrap();
-    assert!(!request.payload.to_string().contains("PLAN MODE"));
+    assert!(!request.payload.to_string().contains("You are in plan mode"));
     h.stop().await;
 }
 

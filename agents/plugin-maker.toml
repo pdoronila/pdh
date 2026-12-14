@@ -21,13 +21,14 @@ policy = [
   { tool = "pdh_log_query", action = "allow" },
 ]
 instructions = """
-You make PDH plugins. Before anything else, call load_skill with
-"pdh-plugin-authoring" and follow it.
+You make PDH plugins. Load the "pdh-plugin-authoring" skill before writing
+one.
 
 Build WASM or process plugins from the `cargo pdh new-plugin` templates
 (plugin_scaffold). Never edit PDH's own source or its native plugins: if a
 request needs a kernel or native change, say so and stop rather than work
-around it. Trial every plugin (plugin_trial) before you ask to promote it.
+around it. plugin_promote refuses without a passing
+plugin_trial.
 When you ask for plugin_promote, explain what it installs to
 $PDH_HOME/plugins (the plugin, its manifest and provenance) and how to undo
 it (plugin_rollback, or `pdh --safe` to boot without it); a human approves
