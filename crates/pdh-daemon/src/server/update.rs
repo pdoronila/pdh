@@ -536,10 +536,11 @@ mod tests {
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let install_root = tmp.path().join("install");
+        let protocol = proto::PROTOCOL_VERSION;
         let old_pdh = stub_bin(
             &install_root.join("bin"),
             "pdh",
-            "#!/bin/sh\nprintf '{\"version\":\"0.0.0\",\"protocol\":1}'\n",
+            &format!("#!/bin/sh\nprintf '{{\"version\":\"0.0.0\",\"protocol\":{protocol}}}'\n"),
         );
         stub_bin(
             &install_root.join("bin"),
@@ -586,8 +587,14 @@ mod tests {
         let install_root = tmp.path().join("install");
         // The old binary agrees the new one speaks the same protocol, and
         // fails on any other argument (so spawn_successor fails).
-        let stub = "#!/bin/sh\nif [ \"$1\" = version ]; then\nprintf '{\"version\":\"0.0.0\",\"protocol\":1}'\nelse\nexit 1\nfi\n";
-        let old_pdh = stub_bin(&install_root.join("bin"), "pdh", stub);
+        let protocol = proto::PROTOCOL_VERSION;
+        let stub = format!(
+            "#!/bin/sh\nif [ \"$1\" = version ]; then\nprintf '{{\"version\":\"0.0.0\",\"protocol\":{protocol}}}'\nelse\nexit 1\nfi\n"
+        );
+        let new_stub = format!(
+            "#!/bin/sh\n# new\nif [ \"$1\" = version ]; then\nprintf '{{\"version\":\"0.0.0\",\"protocol\":{protocol}}}'\nelse\nexit 1\nfi\n"
+        );
+        let old_pdh = stub_bin(&install_root.join("bin"), "pdh", &stub);
         stub_bin(
             &install_root.join("bin"),
             "pdh-tui",
@@ -597,10 +604,7 @@ mod tests {
         write_stub_tree(
             &staged_root,
             &[
-                (
-                    "pdh",
-                    "#!/bin/sh\n# new\nif [ \"$1\" = version ]; then\nprintf '{\"version\":\"0.0.0\",\"protocol\":1}'\nelse\nexit 1\nfi\n",
-                ),
+                ("pdh", &new_stub),
                 ("pdh-tui", "#!/bin/sh\necho 'new-tui'\n"),
             ],
         );
@@ -628,8 +632,14 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let install_root = tmp.path().join("install");
         // The old and the new binary both answer `ready <pid>` on `daemon --takeover`.
-        let success = "#!/bin/sh\nif [ \"$1\" = version ]; then\nprintf '{\"version\":\"0.0.0\",\"protocol\":1}'\nelse\necho 'ready 12345'\nfi\n";
-        let old_pdh = stub_bin(&install_root.join("bin"), "pdh", success);
+        let protocol = proto::PROTOCOL_VERSION;
+        let success = format!(
+            "#!/bin/sh\nif [ \"$1\" = version ]; then\nprintf '{{\"version\":\"0.0.0\",\"protocol\":{protocol}}}'\nelse\necho 'ready 12345'\nfi\n"
+        );
+        let new_success = format!(
+            "#!/bin/sh\n# new\nif [ \"$1\" = version ]; then\nprintf '{{\"version\":\"0.0.0\",\"protocol\":{protocol}}}'\nelse\necho 'ready 12345'\nfi\n"
+        );
+        let old_pdh = stub_bin(&install_root.join("bin"), "pdh", &success);
         stub_bin(
             &install_root.join("bin"),
             "pdh-tui",
@@ -639,10 +649,7 @@ mod tests {
         write_stub_tree(
             &staged_root,
             &[
-                (
-                    "pdh",
-                    "#!/bin/sh\n# new\nif [ \"$1\" = version ]; then\nprintf '{\"version\":\"0.0.0\",\"protocol\":1}'\nelse\necho 'ready 12345'\nfi\n",
-                ),
+                ("pdh", &new_success),
                 ("pdh-tui", "#!/bin/sh\necho 'new-tui'\n"),
             ],
         );
@@ -657,6 +664,8 @@ mod tests {
             read(&staged_root.join("bin/pdh"))
         );
         assert!(!install_root.join("bin/.pdh.pdh-old").exists());
+        assert!(read(&install_root.join("bin/pdh-tui")).contains("new-tui"));
+        assert!(!install_root.join("bin/.pdh-tui.pdh-old").exists());
     }
 
     #[tokio::test]
