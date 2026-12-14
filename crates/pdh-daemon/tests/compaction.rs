@@ -135,6 +135,90 @@ config = { strategy = "summarize", context_window = 1200, threshold = 0.5, keep_
     assert!(!resumed.contains("Turn 1:"));
 }
 
+/// The summary request reuses the cached prefix: the last step's messages
+/// unchanged, the same tools, then one instruction.
+#[tokio::test(flavor = "multi_thread")]
+async fn summary_requests_extend_the_last_steps_prefix() {
+    let ws = workspace("sample-repo");
+    let responses: Vec<Value> = (1..=6)
+        .map(|i| json!({ "text": format!("ok {i}") }))
+        .collect();
+    std::fs::write(
+        ws.path().join(".pdh/turns.json"),
+        json!({ "responses": responses }).to_string(),
+    )
+    .unwrap();
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("s.jsonl");
+    // A big window (the request fits) and a low absolute cap (it compacts).
+    let compactor = r#"
+[[plugin]]
+slot = "compactor"
+wasm = "../plugins-dist/compactor"
+config = { strategy = "summarize", context_window = 1000000, max_context_tokens = 450, keep_turns = 2 }
+"#;
+    let profile = profile(dir.path(), ".pdh/turns.json", compactor);
+    let session = start(&profile, ws.path(), &log, false).await;
+    for i in 1..=5 {
+        let out = session.run_turn(&turn(i)).await.unwrap();
+        assert_eq!(out["text"], format!("ok {i}"), "the script stays in step");
+    }
+    session.shutdown().await.unwrap();
+
+    let events = events_hydrated(&log);
+    let requests: Vec<&Value> = events
+        .iter()
+        .filter(|e| e.topic == "model.request")
+        .map(|e| &e.payload)
+        .collect();
+    let at = requests
+        .iter()
+        .position(|r| r["purpose"] == "compaction")
+        .unwrap_or_else(|| {
+            let seen: Vec<String> = events
+                .iter()
+                .filter(|e| e.topic.starts_with("context.") || e.topic.starts_with("model.r"))
+                .map(|e| {
+                    format!(
+                        "{} {}",
+                        e.topic,
+                        e.payload.to_string().chars().take(300).collect::<String>()
+                    )
+                })
+                .collect();
+            panic!("no compaction request: {seen:#?}")
+        });
+    let (summary, step) = (requests[at], requests[at - 1]);
+    let sent = summary["messages"].as_array().unwrap();
+    let before = step["messages"].as_array().unwrap();
+    assert!(sent.len() > before.len());
+    assert_eq!(&sent[..before.len()], &before[..], "the last step's prefix");
+    assert_eq!(sent[0]["role"], "system");
+    assert_eq!(summary["tools"], step["tools"], "the same tools");
+    let last = sent.last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert!(
+        last["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[Compaction request]"),
+        "{last}"
+    );
+    let c = events
+        .iter()
+        .find(|e| e.topic == "context.compacted")
+        .unwrap();
+    assert_eq!(c.payload["strategy"], "summarize");
+    assert!(
+        c.payload["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("Summary: the user sent numbered turns"),
+        "{}",
+        c.payload
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_turn_continues_across_the_threshold_with_truncation() {
     let ws = workspace("sample-repo");

@@ -5,11 +5,13 @@ kind = "wasm"
 artifact = "compactor.wasm"
 world = "service-plugin"
 
-# model@1 is only called by the summarize strategy.
+# model@1 is only called by the summarize strategy; prompt@1 and
+# tool-registry@1 give its request the loop's system prompt and tools, so the
+# provider's cached prefix is reused.
 [services]
 provide = ["compactor@1"]
 require = ["session-store@1"]
-optional = ["model@1", "model-catalog@1"]
+optional = ["model@1", "model-catalog@1", "prompt@1", "tool-registry@1"]
 
 [config]
 schema = "config.schema.json"

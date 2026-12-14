@@ -33,6 +33,18 @@
 //! - `summarize` (default) asks `model@1` for a summary;
 //! - `truncate` drops the old messages with a one-line note.
 //!
+//! The summary request reuses the conversation prefix the provider cached
+//! on the last turn: the same system prompt (`prompt@1`), the session's
+//! messages unchanged and the same tool specs (`tool-registry@1`), as the
+//! loop sends them, then one user message asking for a summary of the
+//! messages before the cut ([`summary_request`]). Tools stay in the request
+//! (with no `tool_choice`) because they are part of the cached prefix and
+//! changing `tool_choice` invalidates Anthropic's cached messages; the
+//! instruction asks for text only instead. When that request would not fit
+//! the window, fails, or comes back without a text-only answer, the old
+//! fresh prompt (a plain-text rendering of the old messages under a
+//! summarizer system prompt, [`fallback_request`]) is sent instead.
+//!
 //! The user's current request is never left to the summarizer: when the cut
 //! falls inside the current turn (so its opening message is compacted), the
 //! compactor appends that message verbatim to the summary, and carries it
@@ -433,13 +445,163 @@ pub fn truncate_note(old: &[Value]) -> String {
     }
 }
 
-const SUMMARIZE: &str = "Summarize the conversation below for an agent that will continue it \
-without seeing the original. Keep: the user's requests (quote the latest one verbatim), \
+/// What a summary keeps, for both requests.
+macro_rules! summary_rules {
+    () => {
+        "Keep: the user's requests (quote the latest one verbatim), \
 decisions made, files read or changed and what changed, commands run and their outcomes, \
 errors still open, and what remains to do toward the user's request. Things the agent \
 came across along the way (other tasks, other sessions' work) are not requests: never \
 describe them, or the agent's own plans, as what the user asked for. Be concrete and \
-brief; no preamble.";
+brief; no preamble."
+    };
+}
+
+/// The fallback request's system prompt.
+const SUMMARIZE: &str = concat!(
+    "Summarize the conversation below for an agent that will continue it \
+without seeing the original. ",
+    summary_rules!()
+);
+
+/// Opens the instruction appended to the conversation (the mock model
+/// knows a compaction request by it).
+pub const INSTRUCTION_HEAD: &str = "[Compaction request]";
+
+/// The first kept message, as the instruction names it.
+fn describe(m: &Value) -> String {
+    let role = m["role"].as_str().unwrap_or("?");
+    let blocks: Vec<&Value> = m["content"].as_array().into_iter().flatten().collect();
+    if let Some(text) = blocks
+        .iter()
+        .filter_map(|b| b["text"].as_str())
+        .map(str::trim)
+        .find(|t| !t.is_empty())
+    {
+        let line = text.lines().next().unwrap_or_default();
+        let snippet: String = line.chars().take(80).collect();
+        let more = if snippet.len() < text.len() {
+            "…"
+        } else {
+            ""
+        };
+        return format!("the {role} message that begins \"{snippet}{more}\"");
+    }
+    if let Some(name) = blocks
+        .iter()
+        .find(|b| b["type"] == "tool_call")
+        .and_then(|b| b["name"].as_str())
+    {
+        return format!("the {role} message calling {name}");
+    }
+    format!("the {role} message")
+}
+
+/// The user message that ends a summary request: summarize the first `cut`
+/// messages of `messages` (the rest stay in the view).
+pub fn instruction(messages: &[Value], cut: usize) -> String {
+    let kept = &messages[cut.min(messages.len())..];
+    let first = kept
+        .first()
+        .map(describe)
+        .unwrap_or_else(|| "the end".to_owned());
+    format!(
+        "{INSTRUCTION_HEAD} Stop working on the task for this one answer: call no tools and \
+answer with text only. The context window is nearly full, so the first {cut} messages of \
+this conversation (everything before {first}) are about to be replaced by your summary; the \
+last {} messages stay as they are. Summarize those first {cut} messages, including any \
+summary of earlier work they open with, for an agent that will continue the conversation \
+without seeing them. {}",
+        kept.len(),
+        summary_rules!()
+    )
+}
+
+/// The cache-friendly summary request: what the loop sends on a step
+/// (`system` first, the view's `messages` unchanged, the same `tools`),
+/// plus one user message asking for a summary of the first `cut` messages.
+pub fn summary_request(
+    system: Option<&str>,
+    messages: &[Value],
+    tools: &Value,
+    cut: usize,
+) -> Value {
+    let mut all: Vec<Value> = system
+        .filter(|t| !t.is_empty())
+        .map(|text| json!({ "role": "system", "content": [{ "type": "text", "text": text }] }))
+        .into_iter()
+        .collect();
+    all.extend(messages.iter().cloned());
+    all.push(json!({ "role": "user", "content": [{ "type": "text", "text": instruction(messages, cut) }] }));
+    json!({ "messages": all, "tools": tools, "purpose": "compaction" })
+}
+
+/// The fresh summary request: `old` rendered as text under [`SUMMARIZE`].
+pub fn fallback_request(old: &[Value]) -> Value {
+    json!({
+        "messages": [
+            { "role": "system", "content": [{ "type": "text", "text": SUMMARIZE }] },
+            { "role": "user", "content": [{ "type": "text", "text": render(old) }] },
+        ],
+        "tools": [],
+        "purpose": "compaction",
+    })
+}
+
+/// Whether `request` fits a `window`-token context with room for the
+/// answer (nine tenths of it); `tokens` is the view's size as measured.
+pub fn fits(request: &Value, tokens: u64, window: u64) -> bool {
+    let messages = request["messages"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let size = estimate(messages) + request["tools"].to_string().len() as u64 / 4;
+    size.max(tokens) <= window / 10 * 9
+}
+
+/// A summary from a model response: its text, when it called no tools.
+pub fn summary_text(response: &Value) -> Option<String> {
+    let calls = response["tool_calls"]
+        .as_array()
+        .is_some_and(|c| !c.is_empty());
+    let text = response["text"].as_str().unwrap_or_default().trim();
+    (!calls && !text.is_empty()).then(|| text.to_owned())
+}
+
+/// Asks `model@1` for a summary of `messages[..cut]`: first with the
+/// conversation prefix the provider has cached, then, if that doesn't fit,
+/// fails or calls a tool, with the fresh fallback prompt.
+async fn summarize(
+    messages: &[Value],
+    cut: usize,
+    tokens: u64,
+    window: u64,
+) -> Result<String, String> {
+    let system = call("prompt@1", "assemble", json!({}))
+        .await
+        .ok()
+        .and_then(|p| p["text"].as_str().map(str::to_owned));
+    let tools = call("tool-registry@1", "specs", json!({}))
+        .await
+        .unwrap_or_else(|_| json!([]));
+    let request = summary_request(system.as_deref(), messages, &tools, cut);
+    if fits(&request, tokens, window) {
+        match call("model@1", "complete", request).await {
+            Ok(response) => match summary_text(&response) {
+                Some(text) => return Ok(text),
+                None => host::log(
+                    "warn",
+                    "the summary request came back without a text-only answer; asking with a fresh prompt",
+                ),
+            },
+            Err(error) => host::log(
+                "warn",
+                &format!("the summary request failed ({error}); asking with a fresh prompt"),
+            ),
+        }
+    }
+    let response = call("model@1", "complete", fallback_request(&messages[..cut])).await?;
+    summary_text(&response).ok_or_else(|| "the model returned an empty summary".to_owned())
+}
 
 async fn call(service: &str, method: &str, args: Value) -> Result<Value, String> {
     let out = host::call_service(service.into(), method.into(), args.to_string()).await?;
@@ -554,26 +716,10 @@ async fn maybe_compact(
     let old = &messages[..cut];
     let (summary, strategy) = match settings.strategy {
         Strategy::Truncate => (truncate_note(old), "truncate"),
-        Strategy::Summarize => {
-            let request = json!({
-                "messages": [
-                    { "role": "system", "content": [{ "type": "text", "text": SUMMARIZE }] },
-                    { "role": "user", "content": [{ "type": "text", "text": render(old) }] },
-                ],
-                "tools": [],
-                "purpose": "compaction",
-            });
-            let response = call("model@1", "complete", request).await?;
-            let text = response["text"]
-                .as_str()
-                .unwrap_or_default()
-                .trim()
-                .to_owned();
-            if text.is_empty() {
-                return Err("the model returned an empty summary".into());
-            }
-            (text, "summarize")
-        }
+        Strategy::Summarize => (
+            summarize(&messages, cut, tokens, window).await?,
+            "summarize",
+        ),
     };
     let summary = with_pinned(&summary, pinned_request(old, &messages[cut..]).as_deref());
     let tokens_after = estimate(&messages[cut..]) + summary.len() as u64 / 4;
@@ -846,6 +992,105 @@ mod tests {
         // a 128k window's 96k.
         assert_eq!(trim.threshold(160_000), 100_000);
         assert_eq!(trim.threshold(96_000), 72_000);
+    }
+
+    #[test]
+    fn the_summary_request_reuses_the_loops_prefix_and_ends_with_the_instruction() {
+        let mut view = vec![
+            user("earlier question"),
+            assistant(),
+            user("write the plan as a markdown file"),
+        ];
+        for _ in 0..6 {
+            view.extend([assistant(), tool()]);
+        }
+        let tools = json!([{ "name": "fs.read", "description": "read", "input_schema": { "type": "object" } }]);
+        let cut = cut_point(&view, 2, 6).unwrap();
+        let request = summary_request(Some("You are PDH."), &view, &tools, cut);
+
+        // What the loop sends on a step: system, then the view, same tools.
+        let mut step = vec![
+            json!({ "role": "system", "content": [{ "type": "text", "text": "You are PDH." }] }),
+        ];
+        step.extend(view.iter().cloned());
+        let sent = request["messages"].as_array().unwrap();
+        assert_eq!(sent.len(), step.len() + 1);
+        assert_eq!(&sent[..step.len()], &step[..], "the prefix is unchanged");
+        assert_eq!(request["tools"], tools);
+        assert_eq!(request["purpose"], "compaction");
+        assert!(request.get("params").is_none(), "no tool_choice");
+
+        // One user message at the end asks for the summary of the cut.
+        let last = sent.last().unwrap();
+        assert_eq!(last["role"], "user");
+        let text = last["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(INSTRUCTION_HEAD), "{text}");
+        assert!(
+            text.contains(&format!("the first {cut} messages")),
+            "{text}"
+        );
+        assert!(text.contains(&format!("the last {} messages", view.len() - cut)));
+        assert!(text.contains("the assistant message calling x"), "{text}");
+        assert!(text.contains("call no tools") && text.contains("quote the latest one verbatim"));
+
+        // Without a system prompt there is none, as in the loop.
+        let bare = summary_request(None, &view, &json!([]), cut);
+        assert_eq!(bare["messages"][0], view[0]);
+        assert_eq!(bare["messages"].as_array().unwrap().len(), view.len() + 1);
+
+        // The answer is pinned as before.
+        let summary = summary_text(&json!({ "text": "  **Done:** read files.  " })).unwrap();
+        let (old, kept) = view.split_at(cut);
+        let pinned = with_pinned(&summary, pinned_request(old, kept).as_deref());
+        assert!(pinned.starts_with("**Done:** read files.\n\n"), "{pinned}");
+        assert!(pinned.ends_with(&format!("{PIN_NOTE}\n\nwrite the plan as a markdown file")));
+    }
+
+    #[test]
+    fn a_tool_call_or_no_text_is_no_summary() {
+        assert_eq!(summary_text(&json!({ "text": "s" })).as_deref(), Some("s"));
+        assert_eq!(summary_text(&json!({ "text": "  " })), None);
+        assert_eq!(
+            summary_text(&json!({ "text": "let me look", "tool_calls": [{ "name": "fs.read" }] })),
+            None
+        );
+        assert_eq!(
+            summary_text(&json!({ "text": "s", "tool_calls": [] })).as_deref(),
+            Some("s")
+        );
+    }
+
+    #[test]
+    fn the_fallback_renders_the_old_messages_under_the_summarizer_prompt() {
+        let old = [user("a"), assistant(), tool()];
+        let request = fallback_request(&old);
+        let sent = request["messages"].as_array().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(
+            sent[0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Summarize the conversation below")
+        );
+        assert!(SUMMARIZE.ends_with("no preamble."));
+        assert_eq!(sent[1]["content"][0]["text"], render(&old));
+        assert_eq!(request["tools"], json!([]));
+        assert_eq!(request["purpose"], "compaction");
+    }
+
+    #[test]
+    fn the_prefix_request_must_fit_the_window() {
+        let view = [user(&"x".repeat(4_000)), assistant(), tool()];
+        let request = summary_request(Some("sys"), &view, &json!([]), 1);
+        assert!(fits(&request, 0, 128_000));
+        assert!(
+            !fits(&request, 0, 1_000),
+            "the view alone is over 1k tokens"
+        );
+        assert!(
+            !fits(&request, 120_000, 128_000),
+            "measured over nine tenths"
+        );
     }
 
     #[test]

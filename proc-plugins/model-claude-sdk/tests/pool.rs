@@ -84,6 +84,20 @@ impl Plugin {
         )
     }
 
+    /// A compactor summary request: the conversation plus one instruction.
+    fn compact(&mut self, model: &str, history: &[Value], instruction: &str) -> Value {
+        let mut messages = vec![
+            json!({ "role": "system", "content": [{ "type": "text", "text": "You are PDH." }] }),
+        ];
+        messages.extend(history.iter().cloned());
+        messages.push(user(instruction));
+        self.call(
+            "service.call",
+            json!({ "service": "model@1", "method": "complete",
+                    "args": { "model": model, "messages": messages, "tools": [], "purpose": "compaction" } }),
+        )
+    }
+
     fn restarts(&self) -> Vec<Value> {
         self.emitted
             .iter()
@@ -154,6 +168,48 @@ fn a_swap_and_back_reuses_the_first_process() {
         caught_up.contains("ok sonnet 1") && caught_up.contains("review it"),
         "{caught_up}"
     );
+}
+
+#[test]
+fn a_compaction_request_runs_aside_and_leaves_the_session_process_alone() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let log = dir.path().join("claude.log");
+    let mut p = Plugin::start(&log);
+
+    let mut history = vec![user("plan it")];
+    assert_eq!(p.complete("opus", &history)["text"], "ok opus 1");
+    history.push(assistant("ok opus 1"));
+
+    // The summary comes from a process of its own, seeded, not a restart.
+    let r = p.compact(
+        "opus",
+        &history,
+        "[Compaction request] summarize the first 1 messages",
+    );
+    assert_eq!(r["text"], "ok opus 1", "a new process's first answer");
+    assert!(p.restarts().is_empty(), "{:?}", p.restarts());
+    let response = p
+        .emitted
+        .iter()
+        .rfind(|e| e["topic"] == "model.response")
+        .unwrap();
+    assert_eq!(response["payload"]["purpose"], "compaction");
+    let lines = journal(&log);
+    let aside = lines.iter().rfind(|l| l.starts_with("user opus ")).unwrap();
+    assert!(
+        aside.contains("Conversation so far") && aside.contains("[Compaction request]"),
+        "{aside}"
+    );
+
+    // The session's process goes on where it was.
+    history.push(user("go on"));
+    assert_eq!(p.complete("opus", &history)["text"], "ok opus 2");
+    assert!(p.restarts().is_empty());
+    let starts = journal(&log)
+        .into_iter()
+        .filter(|l| l.starts_with("start "))
+        .count();
+    assert_eq!(starts, 2, "the session's process and the one aside");
 }
 
 /// ADR 0035: each rate_limit_event becomes model.plan_limits.

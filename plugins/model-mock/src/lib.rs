@@ -4,7 +4,9 @@
 //! Response `n` is chosen by the number of assistant messages already in the
 //! request, so the plugin holds no state and survives remounts and resumes.
 //!
-//! A compaction request (system prompt "Summarize the conversation…") gets
+//! A compaction request (the conversation ending with a "[Compaction
+//! request] … the first N messages …" user message, or the fallback's
+//! system prompt "Summarize the conversation…") gets
 //! config `summary` (or a default) tagged with the step count, and the
 //! count is added back after compactions, so a script runs past them.
 //!
@@ -78,6 +80,14 @@ fn markers(text: &str) -> usize {
         .sum()
 }
 
+/// `N` from a compactor instruction ("[Compaction request] … the first N
+/// messages …").
+fn summarize_first(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix("[Compaction request]")?;
+    let (_, after) = rest.split_once("the first ")?;
+    after.split(' ').next()?.parse().ok()
+}
+
 fn script_summary() -> Result<String, String> {
     let config: Value = serde_json::from_str(&host::config()).map_err(|e| e.to_string())?;
     Ok(config["summary"]
@@ -110,7 +120,39 @@ impl Guest for Mock {
             m.role == "system"
                 && m.content.iter().any(|p| matches!(p, ContentPart::Text(t) if t.starts_with("Summarize the conversation")))
         });
-        let (step, response) = if summarizing {
+        // The cache-friendly request: the conversation, then an instruction
+        // to summarize its first N messages.
+        let summarize_first = req
+            .messages
+            .last()
+            .filter(|m| m.role == "user")
+            .and_then(|m| {
+                m.content.iter().find_map(|p| match p {
+                    ContentPart::Text(t) => summarize_first(t),
+                    _ => None,
+                })
+            });
+        let (step, response) = if let Some(n) = summarize_first {
+            // Assistant messages (and earlier summaries' counts) in the
+            // first `n` messages after the system prompt.
+            let old: Vec<_> = req
+                .messages
+                .iter()
+                .filter(|m| m.role != "system")
+                .take(n)
+                .collect();
+            let steps: usize = old.iter().filter(|m| m.role == "assistant").count()
+                + old
+                    .iter()
+                    .flat_map(|m| &m.content)
+                    .filter_map(|part| match part {
+                        ContentPart::Text(t) => Some(markers(t)),
+                        _ => None,
+                    })
+                    .sum::<usize>();
+            let summary = format!("{} [mock-steps:{steps}]", script_summary()?);
+            (0, json!({ "text": summary }))
+        } else if summarizing {
             // A compaction: summarize with the step count folded in, so the
             // script stays in step once the old messages leave the view.
             let steps: usize = texts

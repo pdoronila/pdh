@@ -241,6 +241,12 @@ impl Plugin {
             config["model"] = Value::String(model.clone());
         }
 
+        if args["purpose"] == "compaction" {
+            return self
+                .compact_aside(&config, &system, &history, &model, started)
+                .await;
+        }
+
         let mut pool = self.session.lock().await;
         // A compaction rewrites the history's old messages into a summary,
         // keeping a tail, and the turn after it adds new messages, so the
@@ -361,19 +367,58 @@ impl Plugin {
             .seen
             .push(json!({ "role": "assistant", "content": content }));
 
+        drop(pool);
+        Ok(self.respond(reply, &model, started, None).await)
+    }
+
+    /// A compaction summary (`purpose: "compaction"`): the compactor sends
+    /// the session's conversation plus one instruction. Fed to the
+    /// session's process it would become part of that conversation (and
+    /// answer pending tool calls), so it goes to a process of its own,
+    /// seeded with the transcript and offered no tools, which can only
+    /// answer in text and is stopped afterwards. The pool is left as it
+    /// is, so the next turn hands its process the summary
+    /// (`compaction_of`) instead of reseeding it.
+    async fn compact_aside(
+        &self,
+        config: &Value,
+        system: &str,
+        history: &[Value],
+        model: &str,
+        started: std::time::Instant,
+    ) -> Result<Value> {
+        let mut aside = Session::start(config, system, &[]).await?;
+        let reply = match aside.send_user(&seed(history), Vec::new()).await {
+            Ok(()) => aside.drive(&self.host).await,
+            Err(error) => Err(error),
+        };
+        let _ = aside.child.kill().await;
+        Ok(self
+            .respond(reply?, model, started, Some("compaction"))
+            .await)
+    }
+
+    /// Logs `model.response` and returns the answer.
+    async fn respond(
+        &self,
+        reply: Reply,
+        model: &str,
+        started: std::time::Instant,
+        purpose: Option<&str>,
+    ) -> Value {
         let stop = if reply.tool_calls.is_empty() {
             "end"
         } else {
             "tool_use"
         };
-        self.host.emit(
-            "model.response",
-            json!({ "usage": reply.usage, "latency_ms": started.elapsed().as_millis() as u64, "stop": stop, "model": model,
-                    "provider": self.config.lock().await["__label"].as_str().unwrap_or("anthropic") }),
-        );
-        Ok(
-            json!({ "text": reply.text, "thinking": reply.thinking, "tool_calls": reply.tool_calls, "usage": reply.usage, "stop": stop }),
-        )
+        let mut response = json!({ "usage": reply.usage, "latency_ms": started.elapsed().as_millis() as u64, "stop": stop, "model": model,
+                    "provider": self.config.lock().await["__label"].as_str().unwrap_or("anthropic") });
+        // Readers that follow the conversation skip other purposes.
+        if let Some(purpose) = purpose {
+            response["purpose"] = json!(purpose);
+        }
+        self.host.emit("model.response", response);
+        json!({ "text": reply.text, "thinking": reply.thinking, "tool_calls": reply.tool_calls, "usage": reply.usage, "stop": stop })
     }
 }
 
