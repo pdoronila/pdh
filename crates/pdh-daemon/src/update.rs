@@ -676,6 +676,11 @@ fn apply_into(
     let bins = |dest: &Path, applied: &mut Applied| -> Result<(), UpdateError> {
         for entry in std::fs::read_dir(staged.root.join("bin"))? {
             let entry = entry?;
+            // `stage` only verifies regular files; a symlink or folder here
+            // would be installed unverified.
+            if !entry.file_type()?.is_file() {
+                return Err(msg(format!("{} is not a file", entry.path().display())));
+            }
             applied.swaps.push(swap_in(
                 &dest.join(entry.file_name()),
                 &entry.path(),
@@ -970,6 +975,33 @@ mod tests {
         applied.finish();
         assert!(!root.join("bin/.pdh.pdh-old").exists());
         assert!(root.join(".profiles.pdh-old").is_dir());
+    }
+
+    #[test]
+    fn update_apply_rejects_a_symlink_in_bin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install_root = tmp.path().join("install");
+        put(&install_root.join("bin/pdh"), "old");
+        let staged_root = tmp.path().join("staged");
+        put(&staged_root.join("bin/pdh"), "new");
+        std::os::unix::fs::symlink("pdh", staged_root.join("bin/link")).unwrap();
+        let install = Install {
+            kind: Kind::Tree,
+            exe: install_root.join("bin/pdh"),
+            root: install_root.clone(),
+            home: tmp.path().join("home"),
+        };
+        let staged = Staged {
+            version: "9.9.9".into(),
+            kind: Kind::Tree,
+            root: staged_root,
+        };
+        let e = apply(&install, &staged).unwrap_err();
+        assert!(e.to_string().contains("is not a file"), "{e}");
+        // Nothing moved: the old file is still there, no swaps are left.
+        assert_eq!(read(&install_root.join("bin/pdh")), "old");
+        assert!(!install_root.join("bin/.pdh.pdh-new").exists());
+        assert!(!install_root.join("bin/.pdh.pdh-old").exists());
     }
 
     #[test]

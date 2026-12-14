@@ -249,7 +249,7 @@ impl Sessions {
                 Ok(self.set_update("restart_needed", Some(restart_message(&latest))))
             }
             // `install_release` logged the failure already (a failed
-            // handover as `daemon.upgrade.failed`).
+            // handover as `daemon.update.failed`).
             Err(e) => Ok(self.set_update("failed", Some(e.to_string()))),
         }
     }
@@ -300,35 +300,41 @@ impl Sessions {
         let me = Arc::clone(self);
         let (install, staged) = (install.clone(), staged.clone());
         let held = Arc::clone(&slot);
-        // A failure here is logged as `daemon.upgrade.failed`.
-        self.guarded(json!({ "update": staged.version }), async move {
-            me.wait_idle().await?;
-            let (i, s) = (install.clone(), staged.clone());
-            let applied = tokio::task::spawn_blocking(move || update::apply(&i, &s))
-                .await
-                .map_err(|e| DaemonError::Process(e.to_string()))?
-                .map_err(process)?;
-            let exe = install.exe.clone();
-            let Some(hash) = crate::eval::file_hash(&exe) else {
-                applied.rollback();
-                return Err(DaemonError::Process(format!(
-                    "cannot read {}",
-                    exe.display()
-                )));
-            };
-            me.broadcast(
-                "daemon.update.installed",
-                json!({ "from": from, "to": staged.version, "restart": false }),
-            )
-            .await;
-            *held.lock().unwrap_or_else(PoisonError::into_inner) = Some(applied);
-            let undo: Box<dyn FnOnce() + Send> = Box::new(move || {
-                if let Some(applied) = held.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        // A failure here is logged as `daemon.update.failed`.
+        self.guarded(
+            "daemon.update.failed",
+            json!({ "version": staged.version }),
+            async move {
+                me.wait_idle().await?;
+                let (i, s) = (install.clone(), staged.clone());
+                let applied = tokio::task::spawn_blocking(move || update::apply(&i, &s))
+                    .await
+                    .map_err(|e| DaemonError::Process(e.to_string()))?
+                    .map_err(process)?;
+                let exe = install.exe.clone();
+                let Some(hash) = crate::eval::file_hash(&exe) else {
                     applied.rollback();
-                }
-            });
-            me.hand_over(&exe, &hash, &version, None, Some(undo)).await
-        })
+                    return Err(DaemonError::Process(format!(
+                        "cannot read {}",
+                        exe.display()
+                    )));
+                };
+                me.broadcast(
+                    "daemon.update.installed",
+                    json!({ "from": from, "to": staged.version, "restart": false }),
+                )
+                .await;
+                *held.lock().unwrap_or_else(PoisonError::into_inner) = Some(applied);
+                let undo: Box<dyn FnOnce() + Send> = Box::new(move || {
+                    if let Some(applied) =
+                        held.lock().unwrap_or_else(PoisonError::into_inner).take()
+                    {
+                        applied.rollback();
+                    }
+                });
+                me.hand_over(&exe, &hash, &version, None, Some(undo)).await
+            },
+        )
         .await?;
         let applied = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(applied) = applied {
@@ -482,6 +488,175 @@ mod tests {
         let st = s.update_now(false).await.unwrap();
         assert_eq!(st.state, "failed");
         assert!(st.message.unwrap().contains("draft"));
+    }
+
+    // --- `install_release` ---------------------------------------------
+
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Writes an executable shell script and returns its path.
+    fn stub_bin(dir: &Path, name: &str, script: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn write_stub_tree(root: &Path, scripts: &[(&str, &str)]) {
+        for (name, script) in scripts {
+            stub_bin(&root.join("bin"), name, script);
+        }
+    }
+
+    fn staged_for(root: &Path) -> Staged {
+        Staged {
+            version: "0.0.0".into(),
+            kind: update::Kind::Tree,
+            root: root.to_path_buf(),
+        }
+    }
+
+    fn install_for(root: &Path, exe: &Path, home: &Path) -> Install {
+        Install {
+            kind: update::Kind::Tree,
+            exe: exe.to_path_buf(),
+            root: root.to_path_buf(),
+            home: home.to_path_buf(),
+        }
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn update_restart_needed_install_replaces_bin_and_drops_file_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let install_root = tmp.path().join("install");
+        let old_pdh = stub_bin(
+            &install_root.join("bin"),
+            "pdh",
+            "#!/bin/sh\nprintf '{\"version\":\"0.0.0\",\"protocol\":1}'\n",
+        );
+        stub_bin(
+            &install_root.join("bin"),
+            "pdh-tui",
+            "#!/bin/sh\necho 'old-tui'\n",
+        );
+        let staged_root = tmp.path().join("staged");
+        // A release that speaks another protocol.
+        write_stub_tree(
+            &staged_root,
+            &[
+                (
+                    "pdh",
+                    "#!/bin/sh\nif [ \"$1\" = version ]; then\nprintf '{\"version\":\"0.0.0\",\"protocol\":999}'\nelse\nexit 1\nfi\n",
+                ),
+                ("pdh-tui", "#!/bin/sh\necho 'new-tui'\n"),
+            ],
+        );
+        let install = install_for(&install_root, &old_pdh, &home);
+        let staged = staged_for(&staged_root);
+        let s = sessions(&home);
+        let restart = s.install_release(&install, &staged).await.unwrap();
+        assert!(!restart, "a release on another protocol needs a restart");
+        assert_eq!(
+            read(&install_root.join("bin/pdh")),
+            read(&staged_root.join("bin/pdh"))
+        );
+        assert_eq!(
+            read(&install_root.join("bin/pdh-tui")),
+            "#!/bin/sh\necho 'new-tui'\n"
+        );
+        // Nothing is left behind: apply finished, no .pdh-old/.pdh-new.
+        assert!(!install_root.join("bin/.pdh.pdh-old").exists());
+        assert!(!install_root.join("bin/.pdh.pdh-new").exists());
+        assert!(!install_root.join("bin/.pdh-tui.pdh-old").exists());
+        assert!(!install_root.join("bin/.pdh-tui.pdh-new").exists());
+    }
+
+    #[tokio::test]
+    async fn update_rollback_on_failed_handover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let install_root = tmp.path().join("install");
+        // The old binary agrees the new one speaks the same protocol, and
+        // fails on any other argument (so spawn_successor fails).
+        let stub = "#!/bin/sh\nif [ \"$1\" = version ]; then\nprintf '{\"version\":\"0.0.0\",\"protocol\":1}'\nelse\nexit 1\nfi\n";
+        let old_pdh = stub_bin(&install_root.join("bin"), "pdh", stub);
+        stub_bin(
+            &install_root.join("bin"),
+            "pdh-tui",
+            "#!/bin/sh\necho 'old-tui'\n",
+        );
+        let staged_root = tmp.path().join("staged");
+        write_stub_tree(
+            &staged_root,
+            &[
+                (
+                    "pdh",
+                    "#!/bin/sh\n# new\nif [ \"$1\" = version ]; then\nprintf '{\"version\":\"0.0.0\",\"protocol\":1}'\nelse\nexit 1\nfi\n",
+                ),
+                ("pdh-tui", "#!/bin/sh\necho 'new-tui'\n"),
+            ],
+        );
+        let install = install_for(&install_root, &old_pdh, &home);
+        let staged = staged_for(&staged_root);
+        let s = sessions(&home);
+        let e = s.install_release(&install, &staged).await.unwrap_err();
+        assert!(e.to_string().contains("exited"), "{e}");
+        // The failed handover rolled the files back.
+        assert_eq!(read(&install_root.join("bin/pdh")), stub);
+        assert_eq!(
+            read(&install_root.join("bin/pdh-tui")),
+            "#!/bin/sh\necho 'old-tui'\n"
+        );
+        assert!(!install_root.join("bin/.pdh.pdh-old").exists());
+        assert!(!install_root.join("bin/.pdh.pdh-new").exists());
+        assert!(!install_root.join("bin/.pdh-tui.pdh-old").exists());
+        assert!(!install_root.join("bin/.pdh-tui.pdh-new").exists());
+    }
+
+    #[tokio::test]
+    async fn update_finish_after_successful_handover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let install_root = tmp.path().join("install");
+        // The old and the new binary both answer `ready <pid>` on `daemon --takeover`.
+        let success = "#!/bin/sh\nif [ \"$1\" = version ]; then\nprintf '{\"version\":\"0.0.0\",\"protocol\":1}'\nelse\necho 'ready 12345'\nfi\n";
+        let old_pdh = stub_bin(&install_root.join("bin"), "pdh", success);
+        stub_bin(
+            &install_root.join("bin"),
+            "pdh-tui",
+            "#!/bin/sh\necho 'old-tui'\n",
+        );
+        let staged_root = tmp.path().join("staged");
+        write_stub_tree(
+            &staged_root,
+            &[
+                (
+                    "pdh",
+                    "#!/bin/sh\n# new\nif [ \"$1\" = version ]; then\nprintf '{\"version\":\"0.0.0\",\"protocol\":1}'\nelse\necho 'ready 12345'\nfi\n",
+                ),
+                ("pdh-tui", "#!/bin/sh\necho 'new-tui'\n"),
+            ],
+        );
+        let install = install_for(&install_root, &old_pdh, &home);
+        let staged = staged_for(&staged_root);
+        let s = sessions(&home);
+        let ok = s.install_release(&install, &staged).await.unwrap();
+        assert!(ok, "a same-protocol release hands over");
+        assert!(read(&install_root.join("bin/pdh")).contains("# new"));
+        assert_eq!(
+            read(&install_root.join("bin/pdh")),
+            read(&staged_root.join("bin/pdh"))
+        );
+        assert!(!install_root.join("bin/.pdh.pdh-old").exists());
     }
 
     #[tokio::test]

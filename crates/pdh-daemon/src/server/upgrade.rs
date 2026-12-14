@@ -188,6 +188,7 @@ impl Sessions {
         req: proto::DaemonUpgrade,
     ) -> Result<proto::Upgraded, DaemonError> {
         self.guarded(
+            "daemon.upgrade.failed",
             json!({ "binary": req.binary, "commit": req.commit }),
             self.upgrade_inner(&req),
         )
@@ -196,10 +197,13 @@ impl Sessions {
 
     /// Runs `work` as the one upgrade in progress: refuses a second, stops
     /// this daemon once `work` handed over, and on a failure logs
-    /// `daemon.upgrade.failed` (`what` plus the `reason`) everywhere.
+    /// `failed_event` (`failed_payload` plus the `reason`) everywhere. The
+    /// update path passes `daemon.update.failed`, an upgrade passes
+    /// `daemon.upgrade.failed`.
     pub(super) async fn guarded<F>(
         self: &Arc<Self>,
-        what: Value,
+        failed_event: &str,
+        failed_payload: Value,
         work: F,
     ) -> Result<proto::Upgraded, DaemonError>
     where
@@ -226,11 +230,11 @@ impl Sessions {
                 }
             }
             Err(error) => {
-                let mut payload = what;
+                let mut payload = failed_payload;
                 if let Some(map) = payload.as_object_mut() {
                     map.insert("reason".into(), json!(error.to_string()));
                 }
-                self.broadcast("daemon.upgrade.failed", payload).await;
+                self.broadcast(failed_event, payload).await;
                 self.upgrade.upgrading.store(false, Ordering::SeqCst);
             }
         }
