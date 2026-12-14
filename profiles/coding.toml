@@ -40,7 +40,7 @@ slot = "commandcode"
 wasm = "../plugins-dist/model-openai-compat"
 as = "model-provider@1"
 env = ["COMMAND_CODE_API_KEY"]
-config = { base_url = "https://api.commandcode.ai/provider/v1", model = "deepseek/deepseek-v4-flash", api_key_env = "COMMAND_CODE_API_KEY" }
+config = { base_url = "https://api.commandcode.ai/provider/v1", model = "deepseek/deepseek-v4-flash", api_key_env = "COMMAND_CODE_API_KEY", cache_key = "both" }
 
 [[plugin]]
 slot = "policy"
