@@ -180,6 +180,19 @@ fn stopped(
     (event, out)
 }
 
+/// What a step's model request carries besides messages and tools: the
+/// configured `model` and `params`, when set. The compactor gets the same
+/// (`maybe_compact {step}`) so its summary request matches the step's.
+fn step_fields(config: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in ["model", "params"] {
+        if let Some(value) = config.get(key) {
+            out.insert(key.into(), value.clone());
+        }
+    }
+    Value::Object(out)
+}
+
 async fn steps(session_id: &str, config: &Value, batch: u64, turn: u64) -> Result<String, String> {
     let mut seen: Option<u64> = None;
     let mut single_reads = 0u32;
@@ -221,7 +234,9 @@ async fn steps(session_id: &str, config: &Value, batch: u64, turn: u64) -> Resul
         // Shrink the model's view first if it nears the context window
         // of the model the request goes to (optional; the log keeps
         // everything either way).
-        let mut compact = json!({});
+        // `step`: what the request carries besides messages and tools, so a
+        // summary request can match it (the provider's cached prefix).
+        let mut compact = json!({ "step": step_fields(config) });
         if let Some(model) = guard["model"].as_str() {
             compact["model"] = json!(model);
         }
@@ -246,12 +261,9 @@ async fn steps(session_id: &str, config: &Value, batch: u64, turn: u64) -> Resul
         let code_mode = tools
             .as_array()
             .is_some_and(|t| t.iter().any(|s| s["name"] == "code.run"));
-        let mut request = json!({ "messages": messages, "tools": tools });
-        for key in ["model", "params"] {
-            if let (Some(value), Some(obj)) = (config.get(key), request.as_object_mut()) {
-                obj.insert(key.into(), value.clone());
-            }
-        }
+        let mut request = step_fields(config);
+        request["messages"] = Value::Array(messages);
+        request["tools"] = tools;
         let response = call("model@1", "complete", request).await?;
         let tool_calls = response["tool_calls"]
             .as_array()
@@ -311,6 +323,16 @@ export!(Loop);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn step_fields_are_the_configured_model_and_params_only() {
+        let config = json!({ "max_steps": 3, "model": "opus", "params": { "temperature": 0 } });
+        assert_eq!(
+            step_fields(&config),
+            json!({ "model": "opus", "params": { "temperature": 0 } })
+        );
+        assert_eq!(step_fields(&json!({ "max_steps": 3 })), json!({}));
+    }
 
     #[test]
     fn continue_waits_for_the_person_unless_a_timeout_is_set() {

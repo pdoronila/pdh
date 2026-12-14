@@ -195,6 +195,8 @@ config = { strategy = "summarize", context_window = 1000000, max_context_tokens 
     assert_eq!(&sent[..before.len()], &before[..], "the last step's prefix");
     assert_eq!(sent[0]["role"], "system");
     assert_eq!(summary["tools"], step["tools"], "the same tools");
+    assert_eq!(summary["model"], step["model"], "the same model");
+    assert_eq!(summary["params"], step["params"], "the same params");
     let last = sent.last().unwrap();
     assert_eq!(last["role"], "user");
     assert!(

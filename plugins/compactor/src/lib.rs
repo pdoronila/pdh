@@ -17,7 +17,7 @@
 //! tokens_after}` event. Batches only start above `trim_at`, so the cached
 //! prefix stays the same between them. The log keeps the results.
 //!
-//! The loop calls `maybe_compact {force?, model?}` before each model request
+//! The loop calls `maybe_compact {force?, model?, step?}` before each model request
 //! (`model`, `provider/model`: where the next request goes when that changed,
 //! a codemax handback; its window decides). Over
 //! `threshold × context_window` tokens (the last `model.response` input
@@ -37,7 +37,12 @@
 //! on the last turn: the same system prompt (`prompt@1`), the session's
 //! messages unchanged and the same tool specs (`tool-registry@1`), as the
 //! loop sends them, then one user message asking for a summary of the
-//! messages before the cut ([`summary_request`]). Tools stay in the request
+//! messages before the cut ([`summary_request`]). It goes where the step
+//! went ([`Target`]): the loop's `model` and `params` (`maybe_compact
+//! {step}`) and a `route` to the model the window was taken from (the
+//! override, else the last step's), so the router doesn't pick another
+//! one. When this call trimmed results first, the prefix is still the view
+//! as the last step sent it, untrimmed. Tools stay in the request
 //! (with no `tool_choice`) because they are part of the cached prefix and
 //! changing `tool_choice` invalidates Anthropic's cached messages; the
 //! instruction asks for text only instead. When that request would not fit
@@ -517,9 +522,72 @@ without seeing them. {}",
     )
 }
 
+/// Where a summary request goes: the model the loop's next request goes to
+/// (`maybe_compact {model}`, a codemax handback) or else the one the last
+/// step used, the window that model has, and what the loop's step request
+/// carries besides messages and tools (`maybe_compact {step}`: its
+/// `model`, `params`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    /// `{provider, model}` (either may be null when unknown).
+    pub model: Value,
+    /// The model's context window (or the configured one).
+    pub window: u64,
+    /// `{model?, params?}` as the loop sends them.
+    pub step: Value,
+}
+
+impl Target {
+    /// The model for `override_model` (`provider/model`), else `last`
+    /// (the session's `last_response`).
+    pub fn model_of(override_model: Option<&str>, last: &Value) -> Value {
+        match override_model.and_then(|m| m.split_once('/')) {
+            Some((provider, model)) => json!({ "provider": provider, "model": model }),
+            None => json!({ "provider": last["provider"], "model": last["model"] }),
+        }
+    }
+
+    /// `provider/model`, when both are known: the router tries it first,
+    /// so the summary goes to the model that has the prefix cached and
+    /// whose window [`Target::fits`] checks.
+    pub fn route(&self) -> Option<String> {
+        let provider = self.model["provider"].as_str().filter(|p| !p.is_empty())?;
+        let model = self.model["model"].as_str().filter(|m| !m.is_empty())?;
+        Some(format!("{provider}/{model}"))
+    }
+
+    /// The cache-friendly summary request ([`summary_request`]) sent where
+    /// the step went: the step's `model` and `params`, and a `route` to
+    /// the target model.
+    pub fn request(
+        &self,
+        system: Option<&str>,
+        messages: &[Value],
+        tools: &Value,
+        cut: usize,
+    ) -> Value {
+        let mut request = summary_request(system, messages, tools, cut);
+        for key in ["model", "params"] {
+            if let Some(value) = self.step.get(key).filter(|v| !v.is_null()) {
+                request[key] = value.clone();
+            }
+        }
+        if let Some(route) = self.route() {
+            request["route"] = json!([route]);
+        }
+        request
+    }
+
+    /// Whether `request` fits this model's window ([`fits`]).
+    pub fn fits(&self, request: &Value, tokens: u64) -> bool {
+        fits(request, tokens, self.window)
+    }
+}
+
 /// The cache-friendly summary request: what the loop sends on a step
 /// (`system` first, the view's `messages` unchanged, the same `tools`),
 /// plus one user message asking for a summary of the first `cut` messages.
+/// [`Target::request`] adds where it goes.
 pub fn summary_request(
     system: Option<&str>,
     messages: &[Value],
@@ -567,14 +635,17 @@ pub fn summary_text(response: &Value) -> Option<String> {
     (!calls && !text.is_empty()).then(|| text.to_owned())
 }
 
-/// Asks `model@1` for a summary of `messages[..cut]`: first with the
-/// conversation prefix the provider has cached, then, if that doesn't fit,
-/// fails or calls a tool, with the fresh fallback prompt.
+/// Asks `model@1` for a summary of the first `cut` messages: first with
+/// the conversation prefix the provider has cached (`sent`, the view as the
+/// last step sent it, then what came since; to `target`'s model), then, if
+/// that doesn't fit its window, fails or calls a tool, with the fresh
+/// fallback prompt over `messages[..cut]` (the view as it is now).
 async fn summarize(
+    sent: &[Value],
     messages: &[Value],
     cut: usize,
     tokens: u64,
-    window: u64,
+    target: &Target,
 ) -> Result<String, String> {
     let system = call("prompt@1", "assemble", json!({}))
         .await
@@ -583,8 +654,8 @@ async fn summarize(
     let tools = call("tool-registry@1", "specs", json!({}))
         .await
         .unwrap_or_else(|_| json!([]));
-    let request = summary_request(system.as_deref(), messages, &tools, cut);
-    if fits(&request, tokens, window) {
+    let request = target.request(system.as_deref(), sent, &tools, cut);
+    if target.fits(&request, tokens) {
         match call("model@1", "complete", request).await {
             Ok(response) => match summary_text(&response) {
                 Some(text) => return Ok(text),
@@ -646,11 +717,14 @@ fn announce_limit(limit: u64, window: u64, trim_at: u64, target: &Value) {
 }
 
 /// `model` (`provider/model`): the model the next request goes to, when it
-/// isn't the last one (a codemax handback, ADR 0029); its window decides.
+/// isn't the last one (a codemax handback, ADR 0029); its window decides,
+/// and a summary request goes to it. `step`: what the loop's step request
+/// carries besides messages and tools (`{model?, params?}`).
 async fn maybe_compact(
     settings: &Settings,
     force: bool,
     model: Option<&str>,
+    step: &Value,
 ) -> Result<Value, String> {
     let view = call("session-store@1", "view", json!({})).await?;
     let messages = view["messages"].as_array().cloned().unwrap_or_default();
@@ -662,16 +736,17 @@ async fn maybe_compact(
         .collect();
     let last = &view["last_response"];
     let mut tokens = estimate(&messages).max(last["input_tokens"].as_u64().unwrap_or(0));
-    let target = match model.and_then(|m| m.split_once('/')) {
-        Some((provider, model)) => json!({ "provider": provider, "model": model }),
-        None => last.clone(),
-    };
+    let target = Target::model_of(model, last);
     let window = match settings.context_window {
         Some(w) => w,
         None => catalog_window(&target).await.unwrap_or(128_000),
     };
     let limit = settings.limit(&target, window);
     announce_limit(limit, window, settings.trim.threshold(limit), &target);
+    // The view as the last step sent it (plus what came since): a summary
+    // request extends this prefix even when results are trimmed below.
+    let sent = messages.clone();
+    let measured = tokens;
     let mut messages = messages;
     let mut trimmed_note = None;
     if settings.trim.on && !force && tokens > settings.trim.threshold(limit) {
@@ -716,10 +791,19 @@ async fn maybe_compact(
     let old = &messages[..cut];
     let (summary, strategy) = match settings.strategy {
         Strategy::Truncate => (truncate_note(old), "truncate"),
-        Strategy::Summarize => (
-            summarize(&messages, cut, tokens, window).await?,
-            "summarize",
-        ),
+        Strategy::Summarize => {
+            let target = Target {
+                model: target,
+                window,
+                step: step.clone(),
+            };
+            // Trimming keeps every message in place, so `cut` indexes
+            // `sent` too; its size is the one measured before trimming.
+            (
+                summarize(&sent, &messages, cut, measured, &target).await?,
+                "summarize",
+            )
+        }
     };
     let summary = with_pinned(&summary, pinned_request(old, &messages[cut..]).as_deref());
     let tokens_after = estimate(&messages[cut..]) + summary.len() as u64 / 4;
@@ -745,11 +829,14 @@ impl Guest for Compactor {
         let config: Value = serde_json::from_str(&host::config()).unwrap_or_default();
         let settings = Settings::from_config(&config);
         match method.as_str() {
-            "maybe_compact" => {
-                maybe_compact(&settings, args["force"] == true, args["model"].as_str())
-                    .await
-                    .map(|v| v.to_string())
-            }
+            "maybe_compact" => maybe_compact(
+                &settings,
+                args["force"] == true,
+                args["model"].as_str(),
+                &args["step"],
+            )
+            .await
+            .map(|v| v.to_string()),
             other => Err(format!("unknown method {other}")),
         }
     }
@@ -1018,7 +1105,10 @@ mod tests {
         assert_eq!(&sent[..step.len()], &step[..], "the prefix is unchanged");
         assert_eq!(request["tools"], tools);
         assert_eq!(request["purpose"], "compaction");
-        assert!(request.get("params").is_none(), "no tool_choice");
+        assert!(
+            request.get("params").is_none(),
+            "no tool_choice (params only when the loop sends them)"
+        );
 
         // One user message at the end asks for the summary of the cut.
         let last = sent.last().unwrap();
@@ -1090,6 +1180,62 @@ mod tests {
         assert!(
             !fits(&request, 120_000, 128_000),
             "measured over nine tenths"
+        );
+    }
+
+    #[test]
+    fn the_summary_request_goes_where_the_step_went() {
+        let view = [user(&"x".repeat(4_000)), assistant(), tool()];
+        let last =
+            json!({ "input_tokens": 900, "provider": "claude-plan", "model": "claude-opus-5-5" });
+        let step = json!({ "model": "opus", "params": { "temperature": 0.2 } });
+
+        // The last step's model, the loop's model and params.
+        let target = Target {
+            model: Target::model_of(None, &last),
+            window: 128_000,
+            step: step.clone(),
+        };
+        let request = target.request(Some("sys"), &view, &json!([]), 1);
+        assert_eq!(request["route"], json!(["claude-plan/claude-opus-5-5"]));
+        assert_eq!(request["model"], "opus");
+        assert_eq!(request["params"], step["params"]);
+        assert_eq!(
+            request["messages"],
+            summary_request(Some("sys"), &view, &json!([]), 1)["messages"],
+            "the prefix is unchanged"
+        );
+
+        // A handback's model wins over the last step's.
+        let handback = Target::model_of(Some("big/plan"), &last);
+        assert_eq!(handback, json!({ "provider": "big", "model": "plan" }));
+        let target = Target {
+            model: handback,
+            window: 1_000,
+            step: json!(null),
+        };
+        let request = target.request(Some("sys"), &view, &json!([]), 1);
+        assert_eq!(request["route"], json!(["big/plan"]));
+        assert!(request.get("model").is_none() && request.get("params").is_none());
+        // The window checked is that model's.
+        assert!(!target.fits(&request, 0), "over big/plan's 1k window");
+        let roomy = Target {
+            window: 128_000,
+            ..target
+        };
+        assert!(roomy.fits(&request, 0));
+
+        // No known model: no route (the router picks as for a step).
+        let unknown = Target {
+            model: Target::model_of(None, &Value::Null),
+            window: 128_000,
+            step: json!({}),
+        };
+        assert!(
+            unknown
+                .request(None, &view, &json!([]), 1)
+                .get("route")
+                .is_none()
         );
     }
 
