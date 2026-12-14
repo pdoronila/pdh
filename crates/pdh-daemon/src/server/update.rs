@@ -625,6 +625,71 @@ mod tests {
         assert!(!install_root.join("bin/.pdh-tui.pdh-new").exists());
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_failed_handover_logs_daemon_update_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        // A live session (native plugins only) to log the outcome into.
+        let source = home.join("source.toml");
+        std::fs::write(
+            &source,
+            "[[plugin]]\nslot = \"loop\"\nnative = \"global-host\"\n",
+        )
+        .unwrap();
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let s = sessions(&home);
+        let id = s
+            .create(proto::SessionCreate {
+                profile: source,
+                workspace,
+                env: Default::default(),
+                title: None,
+                patches: Vec::new(),
+                safe: false,
+                agent: None,
+                codemax: None,
+                code_mode: None,
+            })
+            .await
+            .unwrap()
+            .session_id;
+        // Same protocol, but the successor fails to start.
+        let protocol = proto::PROTOCOL_VERSION;
+        let stub = |tag: &str| {
+            format!(
+                "#!/bin/sh\n# {tag}\nif [ \"$1\" = version ]; then\nprintf '{{\"version\":\"0.0.0\",\"protocol\":{protocol}}}'\nelse\nexit 1\nfi\n"
+            )
+        };
+        let install_root = tmp.path().join("install");
+        let old_pdh = stub_bin(&install_root.join("bin"), "pdh", &stub("old"));
+        let staged_root = tmp.path().join("staged");
+        write_stub_tree(&staged_root, &[("pdh", &stub("new"))]);
+        let install = install_for(&install_root, &old_pdh, &home);
+        s.install_release(&install, &staged_for(&staged_root))
+            .await
+            .unwrap_err();
+        // The session was resumed after the failed handover; its log (the
+        // closed run and the resumed one) holds the outcome.
+        let running = s.get(&id).await.expect("resumed after the failure");
+        running.session.kernel().flush_log().unwrap();
+        let topics: Vec<String> = read(&running.log())
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|e| e["topic"].as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            topics.iter().any(|t| t == "daemon.update.failed"),
+            "{topics:?}"
+        );
+        assert!(
+            !topics.iter().any(|t| t == "daemon.upgrade.failed"),
+            "{topics:?}"
+        );
+        s.close(&id).await.unwrap();
+    }
+
     #[tokio::test]
     async fn update_finish_after_successful_handover() {
         let tmp = tempfile::tempdir().unwrap();
