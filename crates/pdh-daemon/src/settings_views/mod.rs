@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::user_settings::UserSettings;
 
+mod claude_clis;
 mod general;
 mod keys;
 mod models;

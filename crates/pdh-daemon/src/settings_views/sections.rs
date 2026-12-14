@@ -19,7 +19,7 @@ use pdh_kernel::{
 };
 use serde_json::{Map, Value, json};
 
-use super::{general, keys, models, plugins};
+use super::{claude_clis, general, keys, models, plugins};
 
 /// A change of settings, as `settings.*` takes it.
 #[derive(Debug, Clone, PartialEq)]
@@ -191,7 +191,7 @@ impl Shared {
         };
         let read = lock(&self.read).clone();
         match view {
-            "clis" => plugins::clis(read.clis.as_deref()),
+            "clis" => plugins::clis(read.clis.as_deref(), claude_clis::card(page, &read.tests)),
             "keys" => keys::keys(page, &read.tests),
             "models" => models::models(page, &read.listing),
             "codemax" => models::codemax(page, &read.handbacks),
@@ -366,6 +366,14 @@ fn changes(
             args.get("slug").and_then(Value::as_str).unwrap_or_default(),
             page,
         )?,
+        "add_claude_cli" => claude_clis::set(None, args, page)?,
+        "remove_claude_cli" => claude_clis::remove(
+            args.get("slug").and_then(Value::as_str).unwrap_or_default(),
+            page,
+        )?,
+        _ if command.starts_with("claude_cli:") => {
+            claude_clis::set(command.strip_prefix("claude_cli:"), args, page)?
+        }
         _ if command.starts_with("custom:") => {
             keys::set_custom(command.strip_prefix("custom:"), args, page)?
         }

@@ -98,6 +98,11 @@ pub struct UserSettings {
     /// a provider slot (ADR 0024 addendum).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub custom_providers: Vec<CustomProvider>,
+    /// `claude -p` with a gateway's variables, like a shell function that
+    /// sets them and runs `claude`: each a provider slot with Opus, Sonnet
+    /// and Haiku (ADR 0024 addendum).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub claude_clis: Vec<ClaudeCli>,
     #[serde(rename = "plugin", skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PatchEntry>,
 }
@@ -147,6 +152,98 @@ impl CustomProvider {
     /// The env name its key is saved under.
     pub fn env(&self) -> String {
         custom_env(&self.slug())
+    }
+}
+
+/// `[[claude_clis]]`: Claude Code run with a gateway's environment. The
+/// model ids are `claude-<slug>/opus|sonnet|haiku` (`--model opus`, which
+/// `ANTHROPIC_DEFAULT_OPUS_MODEL` maps to the gateway's id), shown as
+/// `<slug>-opus`, ….
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClaudeCli {
+    pub name: String,
+    /// `ANTHROPIC_BASE_URL`; empty leaves Claude Code's own.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub base_url: String,
+    /// The gateway's model id behind each alias; an empty one is left out.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub opus: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub sonnet: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub haiku: String,
+    /// The command Claude Code runs for its key, as `apiKeyHelper` in
+    /// its settings.json; empty uses the one in `~/.claude/settings.json`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub api_key_helper: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    /// More variables, set last.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+impl ClaudeCli {
+    pub fn slug(&self) -> String {
+        slug(&self.name)
+    }
+
+    /// `claude-<slug>`: its profile slot and model-id prefix.
+    pub fn slot(&self) -> String {
+        format!("claude-{}", self.slug())
+    }
+
+    /// `(alias, gateway id)` for each model it has.
+    pub fn models(&self) -> Vec<(&'static str, &str)> {
+        [
+            ("opus", self.opus.trim()),
+            ("sonnet", self.sonnet.trim()),
+            ("haiku", self.haiku.trim()),
+        ]
+        .into_iter()
+        .filter(|(_, id)| !id.is_empty())
+        .collect()
+    }
+
+    /// What `claude` runs with: the base URL, each alias's model, the
+    /// default (Sonnet, else the first) and the small fast one (Haiku,
+    /// else the default), then `env`.
+    pub fn env_vars(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        if !self.base_url.trim().is_empty() {
+            out.insert("ANTHROPIC_BASE_URL".into(), self.base_url.trim().to_owned());
+        }
+        let models = self.models();
+        for (alias, id) in &models {
+            out.insert(
+                format!("ANTHROPIC_DEFAULT_{}_MODEL", alias.to_ascii_uppercase()),
+                (*id).to_owned(),
+            );
+        }
+        let pick = |alias: &str| models.iter().find(|(a, _)| *a == alias).map(|(_, id)| *id);
+        if let Some(default) = pick("sonnet").or_else(|| models.first().map(|(_, id)| *id)) {
+            out.insert("ANTHROPIC_MODEL".into(), default.to_owned());
+            let fast = pick("haiku").unwrap_or(default);
+            out.insert("ANTHROPIC_SMALL_FAST_MODEL".into(), fast.to_owned());
+        }
+        for (k, v) in &self.env {
+            out.insert(k.clone(), v.clone());
+        }
+        out
+    }
+
+    /// The `model-claude-sdk` config: `env`, the default model and the
+    /// key helper (its own, else the user's settings.json's, read by the
+    /// plugin at each start).
+    pub fn config(&self) -> Value {
+        let model = self.models().first().map_or("sonnet", |(a, _)| *a);
+        let mut config = serde_json::json!({ "model": model, "env": self.env_vars() });
+        match self.api_key_helper.trim() {
+            "" => config["user_api_key_helper"] = Value::Bool(true),
+            helper => config["api_key_helper"] = Value::String(helper.to_owned()),
+        }
+        config
     }
 }
 
@@ -784,6 +881,77 @@ impl UserSettings {
         Ok(())
     }
 
+    /// Replaces the custom Claude CLIs: one `model-claude-sdk` slot at
+    /// `plugin` per CLI and a catalog entry per model; pickers follow as
+    /// for custom providers.
+    pub fn set_claude_clis(
+        &mut self,
+        clis: Vec<ClaudeCli>,
+        plugin: &Path,
+    ) -> Result<(), DaemonError> {
+        let mut seen = Vec::new();
+        for c in &clis {
+            let bad = |m: &str| DaemonError::Profile(format!("Claude CLI {:?}: {m}", c.name));
+            let slug = c.slug();
+            if slug.is_empty() {
+                return Err(bad("the name needs letters or digits"));
+            }
+            // claude-plan and claude_code are PDH's own.
+            if matches!(slug.as_str(), "plan" | "code" | "sdk") {
+                return Err(bad("this name is PDH's own; pick another"));
+            }
+            if seen.contains(&slug) {
+                return Err(bad("two Claude CLIs share this name"));
+            }
+            let url = c.base_url.trim();
+            if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err(bad("the base URL starts with http:// or https://"));
+            }
+            if c.models().is_empty() {
+                return Err(bad("give at least one of opus, sonnet and haiku"));
+            }
+            if let Some(k) = c.env.keys().find(|k| {
+                k.is_empty() || !k.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            }) {
+                return Err(bad(&format!("{k:?} is not a variable name")));
+            }
+            seen.push(slug);
+        }
+        let ids = |list: &[ClaudeCli]| -> Vec<String> {
+            list.iter()
+                .flat_map(|c| {
+                    let slot = c.slot();
+                    c.models()
+                        .into_iter()
+                        .map(move |(alias, _)| format!("{slot}/{alias}"))
+                })
+                .collect()
+        };
+        let before = ids(&self.claude_clis);
+        let after = ids(&clis);
+        let old_slots: Vec<String> = self.claude_clis.iter().map(ClaudeCli::slot).collect();
+        self.plugins.retain(|p| !old_slots.contains(&p.slot));
+        self.models
+            .retain(|m| !before.contains(m) || after.contains(m));
+        if !self.models.is_empty() {
+            for id in after.iter().filter(|id| !before.contains(id)) {
+                self.models.push(id.clone());
+            }
+        }
+        for c in &clis {
+            self.plugins.push(PatchEntry {
+                slot: c.slot(),
+                process: Some(plugin.to_path_buf()),
+                provide_as: Some("model-provider@1".into()),
+                config: Some(c.config()),
+                ..PatchEntry::default()
+            });
+        }
+        self.claude_clis = clis;
+        self.rebuild_catalog();
+        Ok(())
+    }
+
     /// Turns web search and fetch on (the default) or off: off removes
     /// every web slot from new sessions.
     pub fn set_web(&mut self, on: bool) {
@@ -824,6 +992,12 @@ impl UserSettings {
         for p in &self.custom_providers {
             for m in &p.models {
                 add(&p.slot(), &m.id, Some(&m.name), p.context_window);
+            }
+        }
+        for c in &self.claude_clis {
+            for (alias, _) in c.models() {
+                let name = format!("{}-{alias}", c.slug());
+                add(&c.slot(), alias, Some(&name), c.context_window);
             }
         }
         if !models.is_empty() {
@@ -998,6 +1172,128 @@ mod tests {
             "removal keeps core entries"
         );
         assert!(s.plugins.iter().all(|e| !e.slot.starts_with("custom-")));
+    }
+
+    fn promise() -> ClaudeCli {
+        ClaudeCli {
+            name: "Promise".into(),
+            base_url: "https://gw.example/sub".into(),
+            opus: "gov.opus[1m]".into(),
+            sonnet: "gov.sonnet[1m]".into(),
+            haiku: "gov.haiku[1m]".into(),
+            ..ClaudeCli::default()
+        }
+    }
+
+    #[test]
+    fn a_claude_cli_is_a_claude_sdk_slot_with_three_models() {
+        let mut s = UserSettings {
+            models: vec!["claude-plan/claude-opus-5-5".into()],
+            ..UserSettings::default()
+        };
+        s.set_claude_clis(vec![promise()], Path::new("/dist/model-claude-sdk"))
+            .unwrap();
+        let entry = s
+            .plugins
+            .iter()
+            .find(|p| p.slot == "claude-promise")
+            .unwrap();
+        assert_eq!(
+            entry.process.as_deref(),
+            Some(Path::new("/dist/model-claude-sdk"))
+        );
+        let config = entry.config.clone().unwrap();
+        assert_eq!(config["model"], "opus");
+        assert_eq!(config["user_api_key_helper"], true);
+        assert_eq!(
+            config["env"],
+            json!({ "ANTHROPIC_BASE_URL": "https://gw.example/sub",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL": "gov.opus[1m]",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": "gov.sonnet[1m]",
+                    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "gov.haiku[1m]",
+                    "ANTHROPIC_MODEL": "gov.sonnet[1m]",
+                    "ANTHROPIC_SMALL_FAST_MODEL": "gov.haiku[1m]" })
+        );
+        let catalog = s.plugins.iter().find(|p| p.slot == "catalog").unwrap();
+        let names: Vec<&str> = catalog.config.as_ref().unwrap()["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["promise-opus", "promise-sonnet", "promise-haiku"]);
+        assert!(
+            s.models.contains(&"claude-promise/haiku".to_owned()),
+            "ticked lists gain them"
+        );
+
+        // Its own helper and env; an alias left empty leaves its model out.
+        let mut own = promise();
+        own.api_key_helper = "~/bin/key.sh".into();
+        own.haiku = String::new();
+        own.env.insert("ANTHROPIC_MODEL".into(), "custom".into());
+        s.set_claude_clis(vec![own], Path::new("/p")).unwrap();
+        let config = s
+            .plugins
+            .iter()
+            .find(|p| p.slot == "claude-promise")
+            .unwrap()
+            .config
+            .clone()
+            .unwrap();
+        assert_eq!(config["api_key_helper"], "~/bin/key.sh");
+        assert_eq!(config.get("user_api_key_helper"), None);
+        assert_eq!(config["env"]["ANTHROPIC_MODEL"], "custom");
+        assert_eq!(
+            config["env"]["ANTHROPIC_SMALL_FAST_MODEL"],
+            "gov.sonnet[1m]"
+        );
+        assert!(!s.models.contains(&"claude-promise/haiku".to_owned()));
+
+        s.set_claude_clis(vec![], Path::new("/p")).unwrap();
+        assert!(
+            s.plugins
+                .iter()
+                .all(|p| p.slot != "claude-promise" && p.slot != "catalog")
+        );
+        assert_eq!(s.models, ["claude-plan/claude-opus-5-5"]);
+    }
+
+    #[test]
+    fn claude_clis_are_checked() {
+        let mut s = UserSettings::default();
+        let with = |f: fn(&mut ClaudeCli)| {
+            let mut c = promise();
+            f(&mut c);
+            vec![c]
+        };
+        for bad in [
+            with(|c| c.name = "Plan".into()),
+            with(|c| c.name = "!!".into()),
+            with(|c| c.base_url = "gw.example".into()),
+            with(|c| {
+                c.opus.clear();
+                c.sonnet.clear();
+                c.haiku.clear();
+            }),
+            with(|c| {
+                c.env.insert("NOT A NAME".into(), "x".into());
+            }),
+            vec![promise(), promise()],
+        ] {
+            assert!(s.set_claude_clis(bad, Path::new("/p")).is_err());
+        }
+        assert!(s.plugins.is_empty());
+        let text = {
+            s.set_claude_clis(vec![promise()], Path::new("/p")).unwrap();
+            toml::to_string(&s).unwrap()
+        };
+        assert!(
+            text.contains("[[claude_clis]]") && !text.contains("\napi_key_helper"),
+            "{text}"
+        );
+        let back: UserSettings = toml::from_str(&text).unwrap();
+        assert_eq!(back.claude_clis, [promise()]);
     }
 
     #[test]

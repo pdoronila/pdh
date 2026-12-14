@@ -887,6 +887,21 @@ fn claude_command(config: &Value, system: &str, port: u16, workdir: &std::path::
             command.env_remove(name);
         }
     }
+    // A custom Claude CLI (Settings → Agent CLIs): its gateway and model
+    // variables, set after the stripping so they win.
+    for (name, value) in config["env"].as_object().into_iter().flatten() {
+        if let Some(value) = value.as_str() {
+            command.env(name, value);
+        }
+    }
+    // `--setting-sources project` keeps the user's settings (hooks,
+    // permissions, MCP servers) out, so the one setting a gateway needs,
+    // the key helper, comes in through `--settings`.
+    if let Some(helper) = api_key_helper(config, user_settings_path().as_deref()) {
+        command
+            .arg("--settings")
+            .arg(json!({ "apiKeyHelper": helper }).to_string());
+    }
     if let Some(model) = config["model"].as_str() {
         command.args(["--model", model]);
     }
@@ -894,6 +909,38 @@ fn claude_command(config: &Value, system: &str, port: u16, workdir: &std::path::
         command.arg(arg.as_str().unwrap_or_default());
     }
     command
+}
+
+/// The command `claude` runs for a key: config `api_key_helper`, else,
+/// with `user_api_key_helper`, the `apiKeyHelper` of the user's
+/// `settings.json` (read at every start, so edits there apply).
+fn api_key_helper(config: &Value, user_settings: Option<&std::path::Path>) -> Option<String> {
+    let own = config["api_key_helper"]
+        .as_str()
+        .map(str::trim)
+        .filter(|h| !h.is_empty());
+    if let Some(helper) = own {
+        return Some(helper.to_owned());
+    }
+    if config["user_api_key_helper"] != true {
+        return None;
+    }
+    let text = std::fs::read_to_string(user_settings?).ok()?;
+    let settings: Value = serde_json::from_str(&text).ok()?;
+    settings["apiKeyHelper"]
+        .as_str()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned)
+}
+
+/// `$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`.
+fn user_settings_path() -> Option<std::path::PathBuf> {
+    let dir = match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => std::path::PathBuf::from(std::env::var_os("HOME")?).join(".claude"),
+    };
+    Some(dir.join("settings.json"))
 }
 
 impl Session {
@@ -1282,6 +1329,68 @@ mod tests {
         assert!(!env.iter().any(|(n, _)| n == "ANTHROPIC_BASE_URL"));
         assert!(env.contains(&("ANTHROPIC_API_KEY".to_owned(), None)));
         assert_eq!(mcp_config(&command)["mcpServers"]["pdh"]["timeout"], 5000);
+    }
+
+    fn settings_arg(command: &Command) -> Option<Value> {
+        let args: Vec<&OsStr> = command.as_std().get_args().collect();
+        let at = args.iter().position(|a| *a == "--settings")?;
+        serde_json::from_str(args[at + 1].to_str().unwrap()).ok()
+    }
+
+    #[test]
+    fn a_custom_cli_sets_its_env_over_the_stripped_one() {
+        let config = json!({ "env": { "ANTHROPIC_BASE_URL": "https://gw.example",
+                                      "ANTHROPIC_DEFAULT_OPUS_MODEL": "gov.opus[1m]" },
+                             "model": "opus" });
+        let command = claude_command(&config, "PDH", 1, std::path::Path::new("."));
+        let env = env_of(&command);
+        assert!(env.contains(&(
+            "ANTHROPIC_BASE_URL".to_owned(),
+            Some("https://gw.example".to_owned())
+        )));
+        assert!(env.contains(&(
+            "ANTHROPIC_DEFAULT_OPUS_MODEL".to_owned(),
+            Some("gov.opus[1m]".to_owned())
+        )));
+        assert!(env.contains(&("ANTHROPIC_API_KEY".to_owned(), None)));
+        assert_eq!(settings_arg(&command), None);
+    }
+
+    #[test]
+    fn the_key_helper_is_its_own_or_the_users() {
+        let dir = std::env::temp_dir().join(format!("pdh-helper-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        std::fs::write(&file, r#"{ "apiKeyHelper": "~/bin/key.sh", "hooks": {} }"#).unwrap();
+        let helper = |config: Value| api_key_helper(&config, Some(&file));
+        assert_eq!(helper(json!({})), None);
+        assert_eq!(
+            helper(json!({ "user_api_key_helper": true })).as_deref(),
+            Some("~/bin/key.sh")
+        );
+        assert_eq!(
+            helper(json!({ "user_api_key_helper": true, "api_key_helper": " own.sh " })).as_deref(),
+            Some("own.sh")
+        );
+        assert_eq!(
+            api_key_helper(
+                &json!({ "user_api_key_helper": true }),
+                Some(&dir.join("none.json"))
+            ),
+            None
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let command = claude_command(
+            &json!({ "api_key_helper": "own.sh" }),
+            "PDH",
+            1,
+            std::path::Path::new("."),
+        );
+        assert_eq!(
+            settings_arg(&command),
+            Some(json!({ "apiKeyHelper": "own.sh" }))
+        );
     }
 
     fn user(text: &str) -> Value {

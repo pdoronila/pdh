@@ -155,9 +155,10 @@ impl Fold {
         }
     }
 
-    /// Whether `claude -p` wraps the requests (the claude-plan provider).
+    /// Whether `claude -p` wraps the requests: claude-plan, and the
+    /// custom Claude CLIs from Settings (`claude-<name>`).
     fn wrapped(&self) -> bool {
-        self.provider.starts_with("claude-plan") || self.provider == "claude"
+        self.provider.starts_with("claude-") || self.provider == "claude"
     }
 
     /// The parts of the last request, largest first: `(name, tokens)`.
