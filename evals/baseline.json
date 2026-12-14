@@ -40,7 +40,7 @@
       "pass": true,
       "turns": 4,
       "steps": 7,
-      "tokens": 4088,
+      "tokens": 4076,
       "millis": 0
     },
     "codemode-explore-calc-off": {
@@ -161,7 +161,7 @@
       "identical": true,
       "diverged": 0,
       "steps": 7,
-      "tokens": 4088
+      "tokens": 4076
     },
     "codemode-explore-calc-off": {
       "identical": true,
