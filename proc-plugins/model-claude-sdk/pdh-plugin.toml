@@ -1,6 +1,6 @@
 [plugin]
 id = "pdh.model.claude-sdk"
-version = "0.1.0"
+version = "0.2.0"
 kind = "process"
 command = ["model-claude-sdk"]
 

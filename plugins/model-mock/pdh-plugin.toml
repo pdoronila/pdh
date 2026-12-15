@@ -1,6 +1,6 @@
 [plugin]
 id = "pdh.model.mock"
-version = "0.1.1"
+version = "0.1.2"
 kind = "wasm"
 artifact = "model_mock.wasm"
 world = "model-plugin"
